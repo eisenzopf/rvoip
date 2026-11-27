@@ -165,13 +165,14 @@ async fn smoke_callee(
             Err(_) => break,
         }
     }
+    // Audio first, so a DTMF failure does not hide the audio result.
+    audio.require_media()?;
     if !saw_dtmf {
         anyhow::bail!("callee did not receive expected DTMF {}", options.test_dtmf);
     }
     if !saw_end {
         anyhow::bail!("callee did not observe call end");
     }
-    audio.require_media()?;
     if options.register_on_start {
         let _ = control
             .unregister_and_wait(Some(Duration::from_secs(3)))

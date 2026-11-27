@@ -272,7 +272,9 @@ cargo run -p rvoip-sip --example sip_client -- \
 ```
 
 Use the usernames you configured for `--username` and the internal numbers
-the box shows for `--dial`. Without `--test`, the same flags start the TUI, so
+the box shows for `--dial`. The callee's audio check passes, but it then
+reports `did not receive expected DTMF`: the box relays DTMF to IP phones as
+SIP INFO (`application/dtmf-relay`), which rvoip does not handle yet. Without `--test`, the same flags start the TUI, so
 you can also call a DECT handset and listen.
 
 To check the media itself, capture the call (`http://fritz.box/html/capture.html`
