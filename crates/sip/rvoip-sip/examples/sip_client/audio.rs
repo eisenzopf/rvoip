@@ -19,9 +19,32 @@ use rvoip_sip::{EndpointAudioFrame, EndpointAudioSender, EndpointCall};
 
 use crate::ui::UiEvent;
 
-pub(crate) const SAMPLE_RATE: u32 = 8_000;
 pub(crate) const FRAME_MS: u32 = 20;
-pub(crate) const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * FRAME_MS as usize) / 1_000;
+
+/// The PCM rate a call's frames use: 16 kHz for wideband codecs (wideband
+/// G.711, AMR-WB), otherwise 8 kHz.
+pub(crate) async fn call_sample_rate(call: &EndpointCall) -> u32 {
+    match call.negotiated_media().await {
+        Ok(Some(media)) if media.clock_rate == 16_000 => 16_000,
+        _ => 8_000,
+    }
+}
+
+/// Samples in one 20 ms frame at `sample_rate`.
+pub(crate) fn frame_samples(sample_rate: u32) -> usize {
+    (sample_rate * FRAME_MS / 1_000) as usize
+}
+
+/// `PCMA/16000 (PT 120)`, or `unknown codec` before negotiation completes.
+pub(crate) async fn codec_label(call: &EndpointCall) -> String {
+    match call.negotiated_media().await {
+        Ok(Some(media)) => format!(
+            "{}/{} (PT {})",
+            media.codec, media.clock_rate, media.payload_type
+        ),
+        _ => "unknown codec".into(),
+    }
+}
 
 pub(crate) async fn start_cpal_audio(
     bridge: &AudioBridge,
@@ -66,6 +89,8 @@ impl AudioBridge {
     }
 
     pub(crate) async fn start(&self, call: EndpointCall) -> anyhow::Result<RunningAudio> {
+        let call_rate = call_sample_rate(&call).await;
+        let codec = codec_label(&call).await;
         let audio = call.audio().await?;
         let (sender, mut receiver) = audio.split();
         let host = cpal::default_host();
@@ -107,7 +132,7 @@ impl AudioBridge {
         output_stream.play()?;
 
         let input_task = tokio::spawn(async move {
-            send_microphone_frames(&mut mic_rx, input_sample_rate, sender).await;
+            send_microphone_frames(&mut mic_rx, input_sample_rate, call_rate, sender).await;
         });
 
         let output_task = tokio::spawn(async move {
@@ -132,7 +157,7 @@ impl AudioBridge {
         });
 
         let _ = self.event_tx.send(UiEvent::AudioStarted(format!(
-            "{input_name} -> {output_name}"
+            "{input_name} -> {output_name}, {codec}"
         )));
 
         Ok(RunningAudio {
@@ -157,13 +182,15 @@ impl AudioBridge {
 async fn send_microphone_frames(
     mic_rx: &mut mpsc::UnboundedReceiver<Vec<f32>>,
     input_sample_rate: u32,
+    call_rate: u32,
     sender: EndpointAudioSender,
 ) {
+    let frame_len = frame_samples(call_rate);
     let mut mono_buffer = Vec::<f32>::new();
     let mut timestamp = 0u32;
     // Bound the accumulation buffer so latency can't grow without limit if the
     // capture clock runs slightly faster than the 20 ms send clock.
-    let max_buffer = (SAMPLE_RATE as usize) / 2; // 0.5 s of 8 kHz audio
+    let max_buffer = call_rate as usize / 2; // 0.5 s
 
     let mut ticker = tokio::time::interval(Duration::from_millis(FRAME_MS as u64));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -173,14 +200,14 @@ async fn send_microphone_frames(
             biased;
             // Emit exactly one 20 ms frame per tick.
             _ = ticker.tick() => {
-                let pcm: Vec<i16> = if mono_buffer.len() >= FRAME_SAMPLES {
-                    mono_buffer.drain(..FRAME_SAMPLES).map(float_to_i16).collect()
+                let pcm: Vec<i16> = if mono_buffer.len() >= frame_len {
+                    mono_buffer.drain(..frame_len).map(float_to_i16).collect()
                 } else {
                     // Underrun: send silence to hold the RTP cadence.
-                    vec![0i16; FRAME_SAMPLES]
+                    vec![0i16; frame_len]
                 };
-                let frame = EndpointAudioFrame::pcmu_sized_mono_8khz(pcm, timestamp);
-                timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+                let frame = EndpointAudioFrame::new(pcm, call_rate, 1, timestamp);
+                timestamp = timestamp.wrapping_add(frame_len as u32);
                 if sender.send(frame).await.is_err() {
                     return;
                 }
@@ -188,7 +215,7 @@ async fn send_microphone_frames(
             // Drain whatever the mic captured into the accumulation buffer.
             maybe = mic_rx.recv() => {
                 let Some(samples) = maybe else { return };
-                let resampled = resample_linear(&samples, input_sample_rate, SAMPLE_RATE);
+                let resampled = resample_linear(&samples, input_sample_rate, call_rate);
                 mono_buffer.extend(resampled);
                 if mono_buffer.len() > max_buffer {
                     let overflow = mono_buffer.len() - max_buffer;

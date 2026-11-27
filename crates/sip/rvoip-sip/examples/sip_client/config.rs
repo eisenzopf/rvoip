@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use rvoip_sip::{
-    EndpointAccountConfig, EndpointConfig, EndpointMediaConfig, EndpointNetworkConfig,
+    Endpoint, EndpointAccountConfig, EndpointConfig, EndpointMediaConfig, EndpointNetworkConfig,
     EndpointProfileName, EndpointRegistrationInfo, EndpointRegistrationStatus, EndpointSrtpMode,
     EndpointTransport,
 };
@@ -93,6 +93,12 @@ pub(crate) struct Cli {
     #[arg(long, value_enum)]
     pub(crate) srtp: Option<CliSrtp>,
 
+    /// RTP payload types to offer, in preference order (e.g.
+    /// `121,120,0,8,101` for wideband G.711 first). Defaults to the profile's
+    /// codecs.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) codecs: Option<Vec<u8>>,
+
     /// Input device name substring or index from --list-devices.
     #[arg(long)]
     pub(crate) input_device: Option<String>,
@@ -136,6 +142,11 @@ pub(crate) struct Cli {
     /// Smoke-test audio backend.
     #[arg(long, value_enum, default_value_t = TestAudio::Synthetic)]
     pub(crate) test_audio: TestAudio,
+
+    /// Fail smoke mode unless the call negotiates this RTP clock rate (e.g.
+    /// `16000` to require a wideband codec).
+    #[arg(long)]
+    pub(crate) test_expect_clock_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -244,6 +255,7 @@ pub(crate) enum TestAudio {
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeOptions {
     pub(crate) endpoint: EndpointConfig,
+    pub(crate) offered_codecs: Option<Vec<u8>>,
     pub(crate) register_on_start: bool,
     pub(crate) dial: Option<String>,
     pub(crate) input_device: Option<String>,
@@ -253,6 +265,7 @@ pub(crate) struct RuntimeOptions {
     pub(crate) test_timeout: Duration,
     pub(crate) test_dtmf: char,
     pub(crate) test_audio: TestAudio,
+    pub(crate) test_expect_clock_rate: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -270,8 +283,12 @@ pub(crate) fn build_runtime_options(cli: &Cli) -> anyhow::Result<RuntimeOptions>
     let register_on_start = cli.register
         || endpoint.register_on_start.unwrap_or(false)
         || matches!(cli.test, Some(TestRole::PbxCaller | TestRole::PbxCallee));
+    if matches!(cli.codecs.as_deref(), Some([])) {
+        anyhow::bail!("--codecs needs at least one payload type");
+    }
     Ok(RuntimeOptions {
         endpoint,
+        offered_codecs: cli.codecs.clone(),
         register_on_start,
         dial: cli.dial.clone(),
         input_device: cli.input_device.clone(),
@@ -281,7 +298,17 @@ pub(crate) fn build_runtime_options(cli: &Cli) -> anyhow::Result<RuntimeOptions>
         test_timeout: Duration::from_secs(cli.test_timeout),
         test_dtmf: cli.test_dtmf,
         test_audio: cli.test_audio,
+        test_expect_clock_rate: cli.test_expect_clock_rate,
     })
+}
+
+/// Start the endpoint, applying `--codecs` to the generated config.
+pub(crate) async fn build_endpoint(options: &RuntimeOptions) -> anyhow::Result<Endpoint> {
+    let mut builder = Endpoint::builder().config(options.endpoint.clone())?;
+    if let Some(codecs) = options.offered_codecs.clone() {
+        builder = builder.configure(move |config| config.offered_codecs = codecs);
+    }
+    Ok(builder.build().await?)
 }
 
 fn load_endpoint_config(

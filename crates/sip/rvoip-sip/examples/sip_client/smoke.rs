@@ -14,29 +14,33 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use rvoip_sip::{
-    Endpoint, EndpointAudioFrame, EndpointCall, EndpointCallId, EndpointControl, EndpointEvent,
+    EndpointAudioFrame, EndpointCall, EndpointCallId, EndpointControl, EndpointEvent,
     EndpointEvents, EndpointIncomingCall, EndpointRegistrationStatus, EndpointSipTrace,
     SessionError,
 };
 
 use crate::audio::{
-    float_to_i16, resample_linear, AudioBridge, RunningAudio, FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE,
+    call_sample_rate, codec_label, float_to_i16, frame_samples, resample_linear, AudioBridge,
+    RunningAudio, FRAME_MS,
 };
-use crate::config::{format_registration, RuntimeOptions, TestAudio, TestRole};
+use crate::config::{build_endpoint, format_registration, RuntimeOptions, TestAudio, TestRole};
 use crate::runtime::TraceFile;
 
 const CALLER_TEST_TONE_HZ: f32 = 440.0;
 const CALLEE_TEST_TONE_HZ: f32 = 660.0;
+// On a 16 kHz call the tones sit above 4 kHz, the Nyquist limit at 8 kHz, so
+// they only arrive if the whole path really runs at 16 kHz.
+const CALLER_WIDEBAND_TEST_TONE_HZ: f32 = 5_000.0;
+const CALLEE_WIDEBAND_TEST_TONE_HZ: f32 = 6_000.0;
 const TEST_TONE_AMPLITUDE: f32 = 0.30;
-const TEST_TONE_MAX_SAMPLES: usize = SAMPLE_RATE as usize * 10;
-const TEST_TONE_MIN_SAMPLES: usize = SAMPLE_RATE as usize / 2;
+const TEST_TONE_MAX_SECONDS: usize = 10;
 const TEST_TONE_MIN_RMS: f32 = 0.02;
 const TEST_TONE_MIN_POWER: f32 = 0.001;
 const TEST_TONE_MIN_DOMINANCE: f32 = 3.0;
 const TEST_TONE_MAX_FREQ_ERROR_HZ: f32 = 40.0;
 
 pub(crate) async fn run_smoke(role: TestRole, options: RuntimeOptions) -> anyhow::Result<()> {
-    let mut endpoint = Endpoint::from_config(options.endpoint.clone()).await?;
+    let mut endpoint = build_endpoint(&options).await?;
     let must_register =
         options.register_on_start || matches!(role, TestRole::PbxCaller | TestRole::PbxCallee);
     if must_register {
@@ -84,11 +88,12 @@ async fn smoke_caller(
     println!("calling {target} ({})", call.id());
     let call = wait_for_answered(&mut events, call.id(), options.test_timeout, trace_file).await?;
     println!("answered {}", call.id());
+    let sample_rate = check_negotiated_media(&call, options).await?;
 
     let audio = start_test_audio(
         call.clone(),
         options,
-        TestTonePlan::for_role(TestRole::Caller),
+        TestTonePlan::for_role(TestRole::Caller, sample_rate),
     )
     .await?;
     call.send_dtmf(options.test_dtmf).await?;
@@ -128,10 +133,11 @@ async fn smoke_callee(
     let incoming = wait_for_incoming(&mut events, options.test_timeout, trace_file).await?;
     println!("answering incoming call from {}", incoming.from());
     let call = incoming.answer().await?;
+    let sample_rate = check_negotiated_media(&call, options).await?;
     let audio = start_test_audio(
         call.clone(),
         options,
-        TestTonePlan::for_role(TestRole::Callee),
+        TestTonePlan::for_role(TestRole::Callee, sample_rate),
     )
     .await?;
     let deadline = Instant::now() + options.test_timeout + options.test_duration;
@@ -174,6 +180,27 @@ async fn smoke_callee(
     control.shutdown().await?;
     println!("callee smoke passed");
     Ok(())
+}
+
+/// Print the negotiated codec and enforce `--test-expect-clock-rate`. Returns
+/// the PCM rate the call's frames use.
+async fn check_negotiated_media(
+    call: &EndpointCall,
+    options: &RuntimeOptions,
+) -> anyhow::Result<u32> {
+    let sample_rate = call_sample_rate(call).await;
+    println!("negotiated {}", codec_label(call).await);
+    if let Some(expected) = options.test_expect_clock_rate {
+        let actual = call
+            .negotiated_media()
+            .await?
+            .map(|media| media.clock_rate)
+            .unwrap_or(0);
+        if actual != expected {
+            anyhow::bail!("negotiated clock rate {actual} Hz, expected {expected} Hz");
+        }
+    }
+    Ok(sample_rate)
 }
 
 async fn wait_for_answered(
@@ -305,24 +332,28 @@ async fn start_test_audio(
 
 #[derive(Debug, Clone, Copy)]
 struct TestTonePlan {
+    sample_rate: u32,
     send_hz: f32,
     expect_hz: f32,
     reject_hz: f32,
 }
 
 impl TestTonePlan {
-    fn for_role(role: TestRole) -> Self {
-        match role {
-            TestRole::Caller | TestRole::PbxCaller => Self {
-                send_hz: CALLER_TEST_TONE_HZ,
-                expect_hz: CALLEE_TEST_TONE_HZ,
-                reject_hz: CALLER_TEST_TONE_HZ,
-            },
-            TestRole::Callee | TestRole::PbxCallee => Self {
-                send_hz: CALLEE_TEST_TONE_HZ,
-                expect_hz: CALLER_TEST_TONE_HZ,
-                reject_hz: CALLEE_TEST_TONE_HZ,
-            },
+    fn for_role(role: TestRole, sample_rate: u32) -> Self {
+        let (caller_hz, callee_hz) = if sample_rate >= 16_000 {
+            (CALLER_WIDEBAND_TEST_TONE_HZ, CALLEE_WIDEBAND_TEST_TONE_HZ)
+        } else {
+            (CALLER_TEST_TONE_HZ, CALLEE_TEST_TONE_HZ)
+        };
+        let (send_hz, expect_hz) = match role {
+            TestRole::Caller | TestRole::PbxCaller => (caller_hz, callee_hz),
+            TestRole::Callee | TestRole::PbxCallee => (callee_hz, caller_hz),
+        };
+        Self {
+            sample_rate,
+            send_hz,
+            expect_hz,
+            reject_hz: send_hz,
         }
     }
 }
@@ -333,15 +364,16 @@ async fn start_synthetic_audio(
 ) -> anyhow::Result<TestAudioRun> {
     let audio = call.audio().await?;
     let (sender, mut receiver) = audio.split();
-    let capture = Arc::new(ToneCapture::default());
+    let capture = Arc::new(ToneCapture::new(tone.sample_rate));
     let capture_for_task = capture.clone();
     let send_task = tokio::spawn(async move {
         let mut timestamp = 0u32;
         let mut phase = 0.0f32;
         loop {
-            let pcm = tone_frame(tone.send_hz, &mut phase);
-            let frame = EndpointAudioFrame::pcmu_sized_mono_8khz(pcm, timestamp);
-            timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+            let pcm = tone_frame(tone.send_hz, tone.sample_rate, &mut phase);
+            let samples = pcm.len() as u32;
+            let frame = EndpointAudioFrame::new(pcm, tone.sample_rate, 1, timestamp);
+            timestamp = timestamp.wrapping_add(samples);
             if sender.send(frame).await.is_err() {
                 break;
             }
@@ -389,13 +421,22 @@ impl TestAudioRun {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ToneCapture {
+    sample_rate: u32,
     received: AtomicUsize,
     samples: Mutex<Vec<f32>>,
 }
 
 impl ToneCapture {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            received: AtomicUsize::new(0),
+            samples: Mutex::new(Vec::new()),
+        }
+    }
+
     fn record(&self, frame: &EndpointAudioFrame) {
         if frame.samples.is_empty() {
             return;
@@ -407,12 +448,13 @@ impl ToneCapture {
             .iter()
             .map(|sample| *sample as f32 / i16::MAX as f32)
             .collect::<Vec<_>>();
-        if frame.sample_rate != SAMPLE_RATE {
-            samples = resample_linear(&samples, frame.sample_rate, SAMPLE_RATE);
+        if frame.sample_rate != self.sample_rate {
+            samples = resample_linear(&samples, frame.sample_rate, self.sample_rate);
         }
 
         if let Ok(mut captured) = self.samples.lock() {
-            let remaining = TEST_TONE_MAX_SAMPLES.saturating_sub(captured.len());
+            let max_samples = self.sample_rate as usize * TEST_TONE_MAX_SECONDS;
+            let remaining = max_samples.saturating_sub(captured.len());
             captured.extend(samples.into_iter().take(remaining));
         }
     }
@@ -427,18 +469,19 @@ impl ToneCapture {
             .samples
             .lock()
             .map_err(|_| anyhow::anyhow!("tone capture buffer poisoned"))?;
-        if samples.len() < TEST_TONE_MIN_SAMPLES {
+        let min_samples = self.sample_rate as usize / 2;
+        if samples.len() < min_samples {
             anyhow::bail!(
                 "not enough inbound audio for tone analysis: {} samples, need at least {}",
                 samples.len(),
-                TEST_TONE_MIN_SAMPLES
+                min_samples
             );
         }
 
         let rms = rms(&samples);
-        let expected_power = goertzel_power(&samples, SAMPLE_RATE, tone.expect_hz);
-        let rejected_power = goertzel_power(&samples, SAMPLE_RATE, tone.reject_hz);
-        let (dominant_hz, dominant_power) = dominant_tone(&samples);
+        let expected_power = goertzel_power(&samples, self.sample_rate, tone.expect_hz);
+        let rejected_power = goertzel_power(&samples, self.sample_rate, tone.reject_hz);
+        let (dominant_hz, dominant_power) = dominant_tone(&samples, self.sample_rate);
         let dominance = expected_power / rejected_power.max(1.0e-9);
 
         if rms < TEST_TONE_MIN_RMS {
@@ -491,10 +534,11 @@ struct ToneAnalysis {
     dominant_hz: f32,
 }
 
-fn tone_frame(freq_hz: f32, phase: &mut f32) -> Vec<i16> {
-    let phase_step = std::f32::consts::TAU * freq_hz / SAMPLE_RATE as f32;
-    let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
-    for _ in 0..FRAME_SAMPLES {
+fn tone_frame(freq_hz: f32, sample_rate: u32, phase: &mut f32) -> Vec<i16> {
+    let phase_step = std::f32::consts::TAU * freq_hz / sample_rate as f32;
+    let frame_len = frame_samples(sample_rate);
+    let mut pcm = Vec::with_capacity(frame_len);
+    for _ in 0..frame_len {
         pcm.push(float_to_i16(TEST_TONE_AMPLITUDE * phase.sin()));
         *phase += phase_step;
         if *phase >= std::f32::consts::TAU {
@@ -509,12 +553,13 @@ fn rms(samples: &[f32]) -> f32 {
     power.sqrt()
 }
 
-fn dominant_tone(samples: &[f32]) -> (f32, f32) {
+/// The strongest tone between 300 Hz and just below Nyquist, in 20 Hz steps.
+fn dominant_tone(samples: &[f32], sample_rate: u32) -> (f32, f32) {
     let mut best_hz = 0.0;
     let mut best_power = 0.0;
-    for hz in (300..=900).step_by(20) {
+    for hz in (300..sample_rate / 2 - 100).step_by(20) {
         let hz = hz as f32;
-        let power = goertzel_power(samples, SAMPLE_RATE, hz);
+        let power = goertzel_power(samples, sample_rate, hz);
         if power > best_power {
             best_power = power;
             best_hz = hz;
