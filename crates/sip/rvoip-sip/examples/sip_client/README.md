@@ -213,6 +213,72 @@ Useful smoke flags:
 Use `--test-audio cpal` to exercise real microphone/speaker devices instead of
 deterministic tone checks.
 
+## Wideband Audio
+
+`--codecs` sets the RTP payload types to offer, in preference order. Wideband
+G.711 is `120` (PCMA/16000) and `121` (PCMU/16000):
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --preset alice-loopback \
+  --codecs 121,120,0,8,101 \
+  --dial sip:bob@127.0.0.1:5081
+```
+
+Microphone, speaker, and smoke audio run at the rate the call negotiated, 16
+kHz for wideband codecs. The audio line in the TUI and the `negotiated ...`
+line in smoke mode show the codec.
+
+On a 16 kHz call the smoke tones move to 5 kHz (caller) and 6 kHz (callee).
+Both are above 4 kHz, the Nyquist limit at 8 kHz, so they only arrive if the
+whole path runs at 16 kHz. `--test-expect-clock-rate 16000` also fails the
+test when the call falls back to narrowband:
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --test callee --preset bob-loopback --codecs 121,120,0,8,101
+```
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --test caller --preset alice-loopback --codecs 121,120,0,8,101 \
+  --test-expect-clock-rate 16000 \
+  --dial sip:bob@127.0.0.1:5081
+```
+
+### Against a FRITZ!Box
+
+Set up two IP phones on the box (Telefonie → Telefoniegeräte → Neues Gerät
+einrichten → Telefon → LAN/WLAN), then register one client per account.
+`192.168.178.10` stands for this machine's LAN address:
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --test pbx-callee --profile lan-pbx --registrar sip:192.168.178.1:5060 \
+  --username 620 --password secret \
+  --bind 0.0.0.0:5080 --advertise 192.168.178.10:5080 \
+  --media-public 192.168.178.10 \
+  --codecs 121,120,0,8,101 --test-expect-clock-rate 16000
+```
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --test pbx-caller --profile lan-pbx --registrar sip:192.168.178.1:5060 \
+  --username 621 --password secret \
+  --bind 0.0.0.0:5082 --advertise 192.168.178.10:5082 \
+  --media-public 192.168.178.10 \
+  --codecs 121,120,0,8,101 --test-expect-clock-rate 16000 \
+  --dial '**620'
+```
+
+Use the usernames you configured for `--username` and the internal numbers
+the box shows for `--dial`. Without `--test`, the same flags start the TUI, so
+you can also call a DECT handset and listen.
+
+To check the media itself, capture the call (`http://fritz.box/html/capture.html`
+or `tcpdump`) and look at the RTP: payload type `120` or `121`, 320-byte
+payloads every 20 ms, and timestamps that advance by 320 per packet.
+
 ## Network Notes
 
 - Open the SIP TCP/UDP bind port, commonly `5060` or the selected preset port.
