@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 
 use rvoip_sip_core::types::uri::{Scheme, Uri};
 
-use crate::api::audio::{AudioReceiver, AudioSender, AudioStream};
+use crate::api::audio::{AudioReceiver, AudioSendError, AudioSender, AudioStream};
 use crate::api::events::Event;
 use crate::api::handle::{CallId, SessionHandle};
 use crate::api::incoming::{IncomingCall, IncomingCallGuard};
@@ -1059,8 +1059,38 @@ pub struct EndpointAudioSender {
 
 impl EndpointAudioSender {
     /// Send one audio frame to the remote party.
+    ///
+    /// When the call's bounded outbound queue (nine frames plus the one
+    /// being sent) is full, this waits for room for up to
+    /// [`Config::audio_send_timeout`](crate::api::unified::Config::audio_send_timeout)
+    /// (default 60 ms), so sending faster than real time is paced rather
+    /// than refused. If the queue stays full for the whole wait, this frame
+    /// is refused with [`SessionError::Timeout`] and the stream stays open;
+    /// retry it or drop it. A media failure or the end of the call returns
+    /// another error and is permanent. See
+    /// [`AudioSender`] for the details.
     pub async fn send(&self, frame: EndpointAudioFrame) -> Result<()> {
         self.sender.send(frame.into()).await
+    }
+
+    /// Send one audio frame, waiting at most `timeout` for queue space.
+    ///
+    /// A queue still full after `timeout` returns
+    /// [`AudioSendError::Overloaded`] with its capacity and depth; that frame
+    /// is dropped and the stream stays open. [`AudioSendError::Closed`] means
+    /// the stream has ended. A zero `timeout` never waits.
+    pub async fn send_timeout(
+        &self,
+        frame: EndpointAudioFrame,
+        timeout: Duration,
+    ) -> std::result::Result<(), AudioSendError> {
+        self.sender.send_timeout(frame.into(), timeout).await
+    }
+
+    /// Send one audio frame without waiting: a full queue returns
+    /// [`AudioSendError::Overloaded`] at once and the stream stays open.
+    pub fn try_send(&self, frame: EndpointAudioFrame) -> std::result::Result<(), AudioSendError> {
+        self.sender.try_send(frame.into())
     }
 
     /// Return whether the underlying audio channel is open.
