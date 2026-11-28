@@ -134,7 +134,9 @@ wide offer policy and therefore cannot bleed into concurrent calls.
 
 Two `Config` settings decide what a listener hears and what the far end can
 measure about a call. Both default to the LAN/lab-friendly choice; the rustdoc
-on `Config::playout` and `Config::rtcp_mux_required` is the full reference.
+on `Config::playout` and `Config::rtcp_mux_required` is the full reference. A
+third, `Config::audio_send_timeout`, bounds how long an outbound audio send
+waits for room.
 
 ### Inbound jitter buffer (`Config::playout`)
 
@@ -212,6 +214,22 @@ call's peer, and sends VoIP-metrics XR only when `rtcp_xr_voip_metrics` is on
 and the peer asked for it. Per-call quality, including the peer-reported
 fields, is available from `UnifiedCoordinator::media_quality`; see
 [`docs/MEDIA_QUALITY.md`](docs/MEDIA_QUALITY.md).
+
+### Outbound audio back-pressure (`Config::audio_send_timeout`)
+
+Audio an application sends with `AudioSender::send` or
+`EndpointAudioSender::send` passes through a bounded per-call queue: nine
+pending frames plus the one being sent, 200 ms of 20 ms audio. A producer
+faster than real time, such as TTS or a file reader, fills it; `send` then
+waits for room for up to `Config::audio_send_timeout` (default 60 ms, three
+frame periods), so `for frame in frames { sender.send(frame).await? }` is
+paced to what the call can take. If the queue stays full for the whole wait,
+that one frame is refused with `SessionError::Timeout` and the stream stays
+open; retry or drop it. `send_timeout(frame, timeout)` sets the wait per call
+and returns the typed `AudioSendError::Overloaded { capacity_frames,
+pending_frames }`; `try_send` never waits. A media failure or the end of the
+call still ends the stream for good (`SessionError::MediaError` with
+`failure_reason()`, or `SessionError::Other` after a hang-up).
 
 ### Choosing settings by deployment
 

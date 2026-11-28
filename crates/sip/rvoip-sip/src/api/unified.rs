@@ -2832,6 +2832,34 @@ pub struct Config {
     /// `Event::MediaQuality` for SIP connections.
     pub media_quality_interval: Option<Duration>,
 
+    /// How long [`AudioSender::send`](crate::api::audio::AudioSender::send)
+    /// (and so `EndpointAudioSender::send`) waits for room when a call's
+    /// outbound audio queue is full.
+    ///
+    /// Each call's outbound audio passes through a bounded queue to its
+    /// media pump: nine pending frames plus the one being sent, 200 ms of
+    /// 20 ms audio. A producer faster than real time (TTS, a file reader)
+    /// fills it; `send` then waits for the pump to take a frame instead of
+    /// failing. If the queue is still full when this wait ends, that one
+    /// frame is refused with [`SessionError::Timeout`] and the stream stays
+    /// open, so the application can retry or drop it. A media failure or
+    /// hang-up still ends the stream at once, whatever this is set to.
+    /// [`AudioSender::send_timeout`](crate::api::audio::AudioSender::send_timeout)
+    /// overrides the wait per call.
+    ///
+    /// `Duration::ZERO` never waits: a full queue refuses the frame at once,
+    /// still without closing the stream.
+    ///
+    /// Default: 60 ms, three 20 ms frame periods. The pump is not paced; it
+    /// hands each frame to the transport as soon as it has one, so in a
+    /// healthy call a full queue frees a slot within one scheduler turn and
+    /// the wait is far shorter than this. A wait of three frame periods
+    /// rides out a busy runtime or a brief transport stall without the
+    /// application seeing an error, while a pump that is stuck for longer is
+    /// reported before a real-time producer falls more than three frames
+    /// behind its own clock.
+    pub audio_send_timeout: Duration,
+
     /// Send and receive RTCP on a separate port for peers that decline
     /// RTP/RTCP multiplexing.
     ///
@@ -3763,6 +3791,7 @@ impl std::fmt::Debug for Config {
             .field("media_mode", &self.media_mode)
             .field("rtcp_mux_required", &self.rtcp_mux_required)
             .field("media_quality_interval", &self.media_quality_interval)
+            .field("audio_send_timeout", &self.audio_send_timeout)
             .field("media_session_capacity", &self.media_session_capacity)
             .field("stun_configured", &self.stun_server.is_some())
             .field("offered_codec_count", &self.offered_codecs.len())
@@ -3972,6 +4001,7 @@ impl Config {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             media_quality_interval: None,
+            audio_send_timeout: Self::DEFAULT_AUDIO_SEND_TIMEOUT,
             rtcp_non_mux: false,
             rtcp_xr_voip_metrics: false,
             rtcp_reduced_minimum_interval: false,
@@ -4123,6 +4153,7 @@ impl Config {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             media_quality_interval: None,
+            audio_send_timeout: Self::DEFAULT_AUDIO_SEND_TIMEOUT,
             rtcp_non_mux: false,
             rtcp_xr_voip_metrics: false,
             rtcp_reduced_minimum_interval: false,
@@ -5265,6 +5296,16 @@ impl Config {
     /// [`Config::media_quality_interval`].
     pub fn with_media_quality_interval(mut self, interval: Duration) -> Self {
         self.media_quality_interval = Some(interval);
+        self
+    }
+
+    /// Default for [`Config::audio_send_timeout`]: three 20 ms frame periods.
+    pub const DEFAULT_AUDIO_SEND_TIMEOUT: Duration = Duration::from_millis(60);
+
+    /// Set how long an audio send waits for room in a full outbound queue.
+    /// See [`Config::audio_send_timeout`].
+    pub fn with_audio_send_timeout(mut self, timeout: Duration) -> Self {
+        self.audio_send_timeout = timeout;
         self
     }
 
@@ -10478,6 +10519,12 @@ impl UnifiedCoordinator {
                 tracing::warn!("inbound INVITE observer panicked; ignoring observer failure");
             }
         }
+    }
+
+    /// [`Config::audio_send_timeout`] for the audio streams this
+    /// coordinator opens.
+    pub(crate) fn audio_send_timeout(&self) -> Duration {
+        self.config.audio_send_timeout
     }
 
     /// SIP_API_DESIGN_2 Phase C — read-only access to
