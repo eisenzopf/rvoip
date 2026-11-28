@@ -1068,7 +1068,7 @@ impl EndpointAudioSender {
     /// is refused with [`SessionError::Timeout`] and the stream stays open;
     /// retry it or drop it. A media failure or the end of the call returns
     /// another error and is permanent. See
-    /// [`AudioSender`](crate::api::audio::AudioSender) for the details.
+    /// [`AudioSender`] for the details.
     pub async fn send(&self, frame: EndpointAudioFrame) -> Result<()> {
         self.sender.send(frame.into()).await
     }
