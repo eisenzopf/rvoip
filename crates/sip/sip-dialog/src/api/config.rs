@@ -111,6 +111,8 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
+
+use crate::subscription::SubscriptionPolicy;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -486,6 +488,17 @@ pub struct DialogConfig {
     /// (RFC 3261 §11.2). List only what is implemented.
     #[serde(default)]
     pub uas_capabilities: rvoip_sip_core::validation::UasCapabilities,
+
+    /// Admission and resource policy for inbound SUBSCRIBE requests
+    /// (RFC 6665). The default rejects every new subscription with
+    /// `403 Forbidden`, caps a granted `Expires` at 3600 seconds, and holds at
+    /// most 1024 subscriptions (64 per source IP). Opt in per event package
+    /// with [`SubscriptionPolicy::accept_event_packages`], or restore the
+    /// legacy accept-everything behaviour with
+    /// [`SubscriptionPolicy::accept_all`]. The implicit subscription a REFER
+    /// creates (RFC 3515) is not affected.
+    #[serde(default)]
+    pub subscription_policy: SubscriptionPolicy,
 }
 
 fn default_min_se() -> u32 {
@@ -514,6 +527,7 @@ impl Default for DialogConfig {
             session_timer_secs: None,
             session_timer_min_se: default_min_se(),
             uas_capabilities: rvoip_sip_core::validation::UasCapabilities::default(),
+            subscription_policy: SubscriptionPolicy::default(),
         }
     }
 }
@@ -692,6 +706,12 @@ impl DialogConfig {
     /// initial INVITE's connection. See [`Self::retain_outbound_tls_flow`].
     pub fn with_retained_outbound_tls_flow(mut self, retain: bool) -> Self {
         self.retain_outbound_tls_flow = retain;
+        self
+    }
+
+    /// Set the inbound SUBSCRIBE policy. See [`Self::subscription_policy`].
+    pub fn with_subscription_policy(mut self, policy: SubscriptionPolicy) -> Self {
+        self.subscription_policy = policy;
         self
     }
 

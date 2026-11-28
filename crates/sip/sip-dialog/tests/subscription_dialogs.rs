@@ -17,10 +17,17 @@ use std::sync::Arc;
 use rvoip_sip_dialog::{
     dialog::{SubscriptionState, SubscriptionTerminationReason},
     events::DialogEvent,
-    subscription::SubscriptionManager,
+    subscription::{SubscriptionManager, SubscriptionPolicy},
 };
 
 use rvoip_sip_core::{builder::SimpleRequestBuilder, Method, Request};
+
+/// These tests exercise subscription mechanics, so they opt in to the
+/// legacy accept-all admission; the default policy rejects new
+/// subscriptions (see `subscribe_admission_policy.rs`).
+fn accept_all_policy() -> SubscriptionPolicy {
+    SubscriptionPolicy::accept_all()
+}
 
 /// Helper to create a SUBSCRIBE request
 fn create_subscribe_request(event: &str, expires: u32) -> Request {
@@ -67,7 +74,8 @@ async fn test_subscribe_creates_dialog() {
     let (event_tx, mut event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     // Create SUBSCRIBE request
     let request = create_subscribe_request("presence", 3600);
@@ -112,7 +120,8 @@ async fn test_subscribe_with_unsupported_event_package() {
     let (event_tx, _event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     // Create SUBSCRIBE request with unsupported event
     let request = create_subscribe_request("unsupported-event", 3600);
@@ -141,7 +150,8 @@ async fn test_subscribe_with_zero_expires_terminates() {
     let (event_tx, mut event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     // Create SUBSCRIBE request with Expires: 0
     let request = create_subscribe_request("presence", 0);
@@ -179,7 +189,8 @@ async fn test_notify_always_returns_200() {
     let (event_tx, _event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     // Send NOTIFY without a subscription (should still return 200 OK per RFC 6665)
     let notify = create_notify_request("active;expires=3600", Some("presence data"));
@@ -200,7 +211,8 @@ async fn test_notify_with_terminated_state() {
     let (event_tx, _event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     // Send NOTIFY with terminated state (should still return 200 OK)
     let notify = create_notify_request("terminated;reason=deactivated", None);
@@ -289,7 +301,8 @@ async fn test_multiple_subscriptions() {
     let (event_tx, mut event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     let source: SocketAddr = "192.168.1.100:5060".parse().unwrap();
     let local: SocketAddr = "192.168.1.200:5060".parse().unwrap();
@@ -361,7 +374,8 @@ async fn test_subscription_manager_cloning() {
     let (event_tx, _event_rx) = mpsc::channel(100);
     let dialogs = Arc::new(DashMap::new());
     let dialog_lookup = Arc::new(DashMap::new());
-    let subscription_manager = SubscriptionManager::new(dialogs, dialog_lookup, event_tx);
+    let subscription_manager =
+        SubscriptionManager::with_policy(dialogs, dialog_lookup, event_tx, accept_all_policy());
 
     // Clone the manager
     let cloned = subscription_manager.clone();

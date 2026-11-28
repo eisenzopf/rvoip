@@ -99,6 +99,7 @@ pub use rvoip_rtp_core::{RtpSessionBufferConfig, RtpTransportBufferConfig};
 pub use rvoip_sip_core::validation::UasCapabilities;
 pub use rvoip_sip_dialog::api::RelUsage;
 pub use rvoip_sip_dialog::api::SipTlsProxyFlowPolicy;
+pub use rvoip_sip_dialog::subscription::{SubscriptionAdmission, SubscriptionPolicy};
 
 const MAX_INBOUND_INVITE_OBSERVERS: usize = 16;
 const OUTBOUND_DISPATCH_JOIN_FAILURE: &str = "SIP outbound dispatch task failed (class=join)";
@@ -2583,6 +2584,20 @@ pub struct Config {
     /// `false` (normal routing).
     pub sip_retain_outbound_tls_flow: bool,
 
+    /// Admission and resource policy for inbound SUBSCRIBE requests
+    /// (RFC 6665): which event packages accept new subscriptions, the
+    /// largest `Expires` granted, and how many subscriptions are held in
+    /// total and per source IP. The default rejects every new subscription
+    /// with `403 Forbidden` (no state is kept), caps a granted `Expires` at
+    /// 3600 seconds, and holds at most 1024 subscriptions, 64 per source IP;
+    /// over a cap the answer is `503` with `Retry-After`. Opt in per event
+    /// package with [`SubscriptionPolicy::accept_event_packages`], or restore
+    /// the earlier accept-everything behaviour with
+    /// [`SubscriptionPolicy::accept_all`]. REFER transfers (RFC 3515
+    /// implicit subscriptions) and this endpoint's own outbound
+    /// subscriptions are not affected.
+    pub sip_subscription_policy: SubscriptionPolicy,
+
     /// What this endpoint implements as a UAS. Inbound requests are checked
     /// against it before they are processed (RFC 3261 §8.2: 405/501 with
     /// Allow, 416, 420 with Unsupported, 415 with Accept, 406), and the
@@ -3719,6 +3734,7 @@ impl std::fmt::Debug for Config {
                 "sip_retain_outbound_tls_flow",
                 &self.sip_retain_outbound_tls_flow,
             )
+            .field("sip_subscription_policy", &self.sip_subscription_policy)
             .field("uas_capabilities", &self.uas_capabilities)
             .field("tls_bind_configured", &self.tls_bind_addr.is_some())
             .field(
@@ -3953,6 +3969,7 @@ impl Config {
             sip_allow_tls_contact_on_sips: false,
             sip_tls_proxy_flow_policies: Vec::new(),
             sip_retain_outbound_tls_flow: false,
+            sip_subscription_policy: SubscriptionPolicy::default(),
             uas_capabilities: UasCapabilities::default(),
             tls_bind_addr: None,
             tls_advertised_addr: None,
@@ -4104,6 +4121,7 @@ impl Config {
             sip_allow_tls_contact_on_sips: false,
             sip_tls_proxy_flow_policies: Vec::new(),
             sip_retain_outbound_tls_flow: false,
+            sip_subscription_policy: SubscriptionPolicy::default(),
             uas_capabilities: UasCapabilities::default(),
             tls_bind_addr: None,
             tls_advertised_addr: None,
@@ -5783,6 +5801,13 @@ impl Config {
     /// verified connection. See [`Config::sip_retain_outbound_tls_flow`].
     pub fn with_sip_retain_outbound_tls_flow(mut self, retain: bool) -> Self {
         self.sip_retain_outbound_tls_flow = retain;
+        self
+    }
+
+    /// Set the inbound SUBSCRIBE admission and resource policy. See
+    /// [`Config::sip_subscription_policy`].
+    pub fn with_sip_subscription_policy(mut self, policy: SubscriptionPolicy) -> Self {
+        self.sip_subscription_policy = policy;
         self
     }
 
@@ -15280,6 +15305,7 @@ impl UnifiedCoordinator {
                 dialog.allow_tls_contact_on_sips = config.sip_allow_tls_contact_on_sips;
                 dialog.tls_proxy_flow_policies = config.sip_tls_proxy_flow_policies.clone();
                 dialog.retain_outbound_tls_flow = config.sip_retain_outbound_tls_flow;
+                dialog.subscription_policy = config.sip_subscription_policy.clone();
                 dialog.uas_capabilities = config.effective_uas_capabilities();
                 dialog.tls_local_address = dialog_tls_local_address;
                 dialog.tls_advertised_local_address = config.tls_advertised_addr;
