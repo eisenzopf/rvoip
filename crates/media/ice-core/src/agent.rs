@@ -142,7 +142,28 @@ pub struct AgentConfig {
     pub keepalive_interval: Duration,
     /// Silence on consent checks after which the peer is presumed gone.
     pub consent_expiry: Duration,
+    /// Most peer-reflexive remote candidates the agent learns from inbound
+    /// checks (RFC 8445 §7.3.1.3). The agent is single-stream and
+    /// single-component, so this is the cap per component.
+    ///
+    /// Every authenticated check from a new source address would otherwise
+    /// add a candidate and re-run pairing, so a replayed check sprayed from
+    /// spoofed sources grows memory and CPU without bound. Once the cap is
+    /// reached, checks from further unknown sources are still answered but
+    /// learn nothing: no candidate, no pair, no triggered check, no
+    /// nomination. Candidates signaled in SDP do not count against it, and
+    /// [`IceAgent::restart`] resets it. `0` disables peer-reflexive learning.
+    ///
+    /// Default [`DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES`] (64). A genuine peer
+    /// yields one prflx candidate per NAT mapping it checks from, which is a
+    /// handful in practice; and at most 64 pairs are kept anyway, so
+    /// candidates beyond that could never all be paired.
+    pub max_peer_reflexive_candidates: usize,
 }
+
+/// Default for [`AgentConfig::max_peer_reflexive_candidates`]: matches the
+/// pair-table ceiling, far above what a genuine peer produces.
+pub const DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES: usize = 64;
 
 impl AgentConfig {
     /// A full agent.
@@ -160,6 +181,7 @@ impl AgentConfig {
             nomination_delay: Duration::from_millis(150),
             keepalive_interval: Duration::from_secs(15),
             consent_expiry: Duration::from_secs(30),
+            max_peer_reflexive_candidates: DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
         }
     }
 
@@ -250,6 +272,9 @@ pub struct IceAgent {
     last_consent_at: Option<Instant>,
     consent_expired: bool,
     early_checks: Vec<EarlyCheck>,
+    /// The prflx cap has been logged since the last restart; the log is
+    /// once per agent, not once per packet.
+    prflx_cap_logged: bool,
 }
 
 impl IceAgent {
@@ -280,6 +305,7 @@ impl IceAgent {
             last_consent_at: None,
             consent_expired: false,
             early_checks: Vec::new(),
+            prflx_cap_logged: false,
             config,
         }
     }
@@ -383,6 +409,7 @@ impl IceAgent {
         self.next_keepalive_at = None;
         self.last_consent_at = None;
         self.consent_expired = false;
+        self.prflx_cap_logged = false;
         self.set_state(IceState::Checking);
     }
 
@@ -541,6 +568,22 @@ impl IceAgent {
         use_candidate: bool,
     ) {
         if !self.remote_candidates.iter().any(|c| c.addr == source) {
+            let learned = self
+                .remote_candidates
+                .iter()
+                .filter(|c| c.kind == CandidateKind::PeerReflexive)
+                .count();
+            if learned >= self.config.max_peer_reflexive_candidates {
+                if !self.prflx_cap_logged {
+                    self.prflx_cap_logged = true;
+                    tracing::debug!(
+                        cap = self.config.max_peer_reflexive_candidates,
+                        "ICE peer-reflexive candidate cap reached; checks from further \
+                         unknown sources are answered but not learned"
+                    );
+                }
+                return;
+            }
             let priority = priority.unwrap_or_else(|| prflx_priority(0, 1));
             self.remote_candidates
                 .push(Candidate::peer_reflexive(source, source, 1, priority));
@@ -1027,5 +1070,118 @@ impl IceAgent {
             self.state = state;
             self.events.push_back(IceEvent::StateChanged(state));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOCAL: &str = "198.51.100.2:5004";
+
+    fn creds(ufrag: &str) -> Credentials {
+        Credentials {
+            ufrag: ufrag.into(),
+            pwd: format!("{ufrag}-password-of-22ch"),
+        }
+    }
+
+    fn controlled_agent(cap: Option<usize>) -> IceAgent {
+        let mut config = AgentConfig::full(IceRole::Controlled, creds("bbbb"));
+        if let Some(cap) = cap {
+            config.max_peer_reflexive_candidates = cap;
+        }
+        let mut agent = IceAgent::new(config);
+        agent.add_local_candidate(Candidate::host(LOCAL.parse().unwrap(), 1, 65_535));
+        agent.set_remote_credentials(creds("aaaa"));
+        agent
+    }
+
+    /// A genuine check from the controlling peer `aaaa` to `bbbb`.
+    fn genuine_check() -> Vec<u8> {
+        StunMessage::binding(MessageClass::Request, TransactionId::random())
+            .with(Attribute::Username("bbbb:aaaa".into()))
+            .with(Attribute::Priority(prflx_priority(65_535, 1)))
+            .with(Attribute::IceControlling(99))
+            .encode(Some(creds("bbbb").pwd.as_bytes()), true)
+    }
+
+    fn source(index: usize) -> SocketAddr {
+        SocketAddr::new(
+            std::net::IpAddr::from([203, 0, 113, (index / 200) as u8 + 1]),
+            40_000 + index as u16,
+        )
+    }
+
+    fn prflx_count(agent: &IceAgent) -> usize {
+        agent
+            .remote_candidates
+            .iter()
+            .filter(|c| c.kind == CandidateKind::PeerReflexive)
+            .count()
+    }
+
+    /// Feed one genuine check from each of `sources` distinct addresses;
+    /// return how many were answered with a success response.
+    fn spray(agent: &mut IceAgent, sources: usize) -> usize {
+        let now = Instant::now();
+        let local: SocketAddr = LOCAL.parse().unwrap();
+        for index in 0..sources {
+            agent
+                .handle_packet(now, local, source(index), &genuine_check())
+                .expect("genuine check parses");
+        }
+        let mut answered = 0;
+        while let Some(transmit) = agent.poll_transmit() {
+            if parse(&transmit.payload).map(|m| m.class) == Ok(MessageClass::SuccessResponse) {
+                answered += 1;
+            }
+        }
+        answered
+    }
+
+    #[test]
+    fn peer_reflexive_learning_stops_at_the_configured_cap() {
+        let mut agent = controlled_agent(Some(4));
+        assert_eq!(
+            spray(&mut agent, 4 + 5),
+            9,
+            "every authentic check is answered"
+        );
+        assert_eq!(prflx_count(&agent), 4);
+        assert_eq!(agent.pairs.len(), 4);
+        assert!(agent.prflx_cap_logged);
+    }
+
+    #[test]
+    fn the_default_cap_bounds_a_spray_from_many_sources() {
+        let mut agent = controlled_agent(None);
+        let sources = DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES + 200;
+        assert_eq!(spray(&mut agent, sources), sources);
+        assert_eq!(prflx_count(&agent), DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES);
+    }
+
+    #[test]
+    fn signaled_candidates_do_not_count_against_the_cap_and_restart_resets_it() {
+        let mut agent = controlled_agent(Some(2));
+        agent.add_remote_candidate(Candidate::host("198.51.100.1:5004".parse().unwrap(), 1, 1));
+        spray(&mut agent, 10);
+        assert_eq!(prflx_count(&agent), 2);
+        assert_eq!(agent.remote_candidates.len(), 3);
+
+        agent.restart(creds("bbbb"));
+        agent.set_remote_credentials(creds("aaaa"));
+        assert!(!agent.prflx_cap_logged);
+        spray(&mut agent, 10);
+        assert_eq!(prflx_count(&agent), 2);
+    }
+
+    #[test]
+    fn a_zero_cap_disables_peer_reflexive_learning() {
+        let mut agent = controlled_agent(Some(0));
+        assert_eq!(spray(&mut agent, 3), 3);
+        assert_eq!(prflx_count(&agent), 0);
+        assert!(agent.pairs.is_empty());
+        assert!(agent.triggered.is_empty());
     }
 }

@@ -4,6 +4,15 @@
 //! verifies FINGERPRINT during parse (it is syntactic); MESSAGE-INTEGRITY
 //! verification is a separate call because it needs a password the caller
 //! resolves from the USERNAME, per the RFC 8489 §9.2.4 ordering.
+//!
+//! Only attributes the integrity HMAC covers are honoured. RFC 8489 §14.5
+//! and §14.6 require a receiver to ignore everything that follows
+//! MESSAGE-INTEGRITY (except MESSAGE-INTEGRITY-SHA256 and FINGERPRINT) and
+//! everything that follows MESSAGE-INTEGRITY-SHA256 (except FINGERPRINT).
+//! [`parse`] enforces that, so an on-path party cannot append USE-CANDIDATE,
+//! PRIORITY, ICE-CONTROLLING/CONTROLLED, USERNAME or an address to a genuine
+//! check and have it read as authenticated. FINGERPRINT must be the last
+//! attribute; anything after it makes the message malformed.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
@@ -21,6 +30,7 @@ const ATTR_USERNAME: u16 = 0x0006;
 const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
 const ATTR_ERROR_CODE: u16 = 0x0009;
 const ATTR_UNKNOWN_ATTRIBUTES: u16 = 0x000A;
+const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const ATTR_PRIORITY: u16 = 0x0024;
 const ATTR_USE_CANDIDATE: u16 = 0x0025;
@@ -253,6 +263,10 @@ fn encode_xor_addr(addr: &SocketAddr, txn: &TransactionId) -> Vec<u8> {
 /// FINGERPRINT, when present, was already verified by [`parse`]; integrity
 /// is verified separately with [`ParsedMessage::verify_integrity`] once the
 /// caller has resolved the password for the USERNAME.
+///
+/// Every field reflects only attributes that precede MESSAGE-INTEGRITY (or
+/// MESSAGE-INTEGRITY-SHA256), i.e. the span the HMAC covers. Attributes that
+/// follow it are ignored, as RFC 8489 §14.5/§14.6 require.
 #[derive(Debug)]
 pub struct ParsedMessage<'a> {
     raw: &'a [u8],
@@ -274,7 +288,9 @@ pub struct ParsedMessage<'a> {
     pub xor_mapped_address: Option<SocketAddr>,
     /// ERROR-CODE, when present.
     pub error: Option<(u16, String)>,
-    /// Whether MESSAGE-INTEGRITY was present.
+    /// Whether MESSAGE-INTEGRITY was present (and not preceded by
+    /// MESSAGE-INTEGRITY-SHA256, which would put it outside the honoured
+    /// span).
     pub has_integrity: bool,
     integrity_offset: Option<usize>,
 }
@@ -326,18 +342,57 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
 
     let mut cursor = HEADER_LEN;
     let mut fingerprint_offset: Option<usize> = None;
+    // RFC 8489 §14.5/§14.6: once MESSAGE-INTEGRITY (or
+    // MESSAGE-INTEGRITY-SHA256) has been seen, nothing that follows is
+    // covered by the HMAC, so nothing that follows may be honoured. The one
+    // exception is FINGERPRINT, which is itself verified below.
+    let mut past_integrity = false;
+    let mut past_integrity_sha256 = false;
     while cursor + 4 <= data.len() {
         let attr_type = u16::from_be_bytes([data[cursor], data[cursor + 1]]);
         let attr_len = u16::from_be_bytes([data[cursor + 2], data[cursor + 3]]) as usize;
         let value_start = cursor + 4;
         let value_end = value_start + attr_len;
-        if value_end > data.len() {
+        // Attributes are padded to a 32-bit boundary (RFC 8489 §14); the
+        // padded end must still lie inside the datagram.
+        let padded_end = value_end + (4 - attr_len % 4) % 4;
+        if padded_end > data.len() {
             return Err(StunError::Malformed("attribute overruns datagram"));
         }
         if fingerprint_offset.is_some() {
             return Err(StunError::Malformed("attribute after FINGERPRINT"));
         }
         let value = &data[value_start..value_end];
+        cursor = padded_end;
+
+        if attr_type == ATTR_FINGERPRINT {
+            if attr_len != 4 {
+                return Err(StunError::Malformed("FINGERPRINT length"));
+            }
+            let advertised = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
+            let computed = crc32(&data[..value_start - 4]) ^ FINGERPRINT_XOR;
+            if advertised != computed {
+                return Err(StunError::FingerprintMismatch);
+            }
+            fingerprint_offset = Some(value_start - 4);
+            continue;
+        }
+        if past_integrity_sha256 {
+            // Only FINGERPRINT may follow MESSAGE-INTEGRITY-SHA256 — not
+            // even MESSAGE-INTEGRITY (RFC 8489 §14.6).
+            continue;
+        }
+        if attr_type == ATTR_MESSAGE_INTEGRITY_SHA256 {
+            // Not verified by this codec (ICE uses MESSAGE-INTEGRITY), but
+            // it still ends the span whose attributes may be honoured.
+            past_integrity_sha256 = true;
+            continue;
+        }
+        if past_integrity {
+            // Outside the HMAC: an on-path party could have added it.
+            continue;
+        }
+
         match attr_type {
             ATTR_USERNAME => message.username = std::str::from_utf8(value).ok(),
             ATTR_PRIORITY => {
@@ -368,34 +423,17 @@ pub fn parse(data: &[u8]) -> Result<ParsedMessage<'_>, StunError> {
                     attr_type == ATTR_XOR_MAPPED_ADDRESS,
                 );
             }
-            ATTR_ERROR_CODE => {
-                if attr_len >= 4 {
-                    let code = u16::from(value[2]) * 100 + u16::from(value[3]);
-                    let reason = String::from_utf8_lossy(&value[4..]).into_owned();
-                    message.error = Some((code, reason));
-                }
-            }
+            ATTR_ERROR_CODE => message.error = decode_error_code(value),
             ATTR_MESSAGE_INTEGRITY => {
                 if attr_len != 20 {
                     return Err(StunError::Malformed("MESSAGE-INTEGRITY length"));
                 }
                 message.has_integrity = true;
-                message.integrity_offset = Some(cursor);
-            }
-            ATTR_FINGERPRINT => {
-                if attr_len != 4 {
-                    return Err(StunError::Malformed("FINGERPRINT length"));
-                }
-                let advertised = u32::from_be_bytes([value[0], value[1], value[2], value[3]]);
-                let computed = crc32(&data[..cursor]) ^ FINGERPRINT_XOR;
-                if advertised != computed {
-                    return Err(StunError::FingerprintMismatch);
-                }
-                fingerprint_offset = Some(cursor);
+                message.integrity_offset = Some(value_start - 4);
+                past_integrity = true;
             }
             _ => {}
         }
-        cursor = value_end + (4 - attr_len % 4) % 4;
     }
     Ok(message)
 }
@@ -420,6 +458,24 @@ impl ParsedMessage<'_> {
         let expected = &self.raw[offset + 4..offset + 24];
         mac.verify_slice(expected).is_ok()
     }
+}
+
+/// ERROR-CODE (RFC 8489 §14.8): 21 reserved bits, a 3-bit class (3-6) and
+/// a number (0-99), then a reason phrase. A value outside those ranges is
+/// dropped rather than folded into some other code: class 3 with number
+/// 187 must not read as 487.
+fn decode_error_code(value: &[u8]) -> Option<(u16, String)> {
+    if value.len() < 4 {
+        return None;
+    }
+    let class = value[2] & 0x07;
+    let number = value[3];
+    if !(3..=6).contains(&class) || number >= 100 {
+        return None;
+    }
+    let code = u16::from(class) * 100 + u16::from(number);
+    let reason = String::from_utf8_lossy(&value[4..]).into_owned();
+    Some((code, reason))
 }
 
 fn decode_addr(value: &[u8], txn: &TransactionId, xored: bool) -> Option<SocketAddr> {
@@ -593,6 +649,224 @@ mod tests {
             .encode(Some(b"pw"), true);
         let parsed = parse(&encoded).expect("parse");
         assert_eq!(parsed.error, Some((487, "Role Conflict".into())));
+    }
+
+    const PWD: &[u8] = b"the-short-term-password";
+
+    /// Append one attribute (padded) and rewrite the header length, the way
+    /// an on-path party would tamper with a captured datagram.
+    fn append_attribute(wire: &mut Vec<u8>, attr_type: u16, value: &[u8]) {
+        wire.extend_from_slice(&attr_type.to_be_bytes());
+        wire.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        wire.extend_from_slice(value);
+        wire.extend_from_slice(&[0_u8; 3][..(4 - value.len() % 4) % 4]);
+        let length = (wire.len() - HEADER_LEN) as u16;
+        wire[2..4].copy_from_slice(&length.to_be_bytes());
+    }
+
+    /// Append a correct FINGERPRINT. Anyone can compute one: it is a CRC.
+    fn append_fingerprint(wire: &mut Vec<u8>) {
+        let length = (wire.len() - HEADER_LEN + 8) as u16;
+        wire[2..4].copy_from_slice(&length.to_be_bytes());
+        let crc = crc32(wire) ^ FINGERPRINT_XOR;
+        wire.extend_from_slice(&ATTR_FINGERPRINT.to_be_bytes());
+        wire.extend_from_slice(&4_u16.to_be_bytes());
+        wire.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn genuine_check() -> Vec<u8> {
+        StunMessage::binding(MessageClass::Request, TransactionId::random())
+            .with(Attribute::Username("abcd:efgh".into()))
+            .with(Attribute::Priority(1234))
+            .with(Attribute::IceControlled(7))
+            .encode(Some(PWD), false)
+    }
+
+    /// The F6 repro: a genuine check, USE-CANDIDATE appended after
+    /// MESSAGE-INTEGRITY by someone without the key, header length fixed.
+    #[test]
+    fn use_candidate_appended_after_message_integrity_is_ignored() {
+        let mut wire = genuine_check();
+        let original = parse(&wire).expect("genuine check parses");
+        assert!(!original.use_candidate);
+        assert!(original.verify_integrity(PWD));
+
+        append_attribute(&mut wire, ATTR_USE_CANDIDATE, &[]);
+        let tampered = parse(&wire).expect("trailing attributes are ignored, not fatal");
+        assert!(
+            !tampered.use_candidate,
+            "USE-CANDIDATE outside the HMAC must not be honoured"
+        );
+        // The HMAC still covers exactly what it covered before.
+        assert!(tampered.verify_integrity(PWD));
+    }
+
+    #[test]
+    fn every_attribute_after_integrity_is_ignored_and_fingerprint_still_verifies() {
+        let mut wire = genuine_check();
+        let txn = parse(&wire).unwrap().transaction_id;
+        append_attribute(&mut wire, ATTR_USE_CANDIDATE, &[]);
+        append_attribute(&mut wire, ATTR_PRIORITY, &0xFFFF_FFFF_u32.to_be_bytes());
+        append_attribute(&mut wire, ATTR_ICE_CONTROLLING, &u64::MAX.to_be_bytes());
+        append_attribute(&mut wire, ATTR_ICE_CONTROLLED, &u64::MAX.to_be_bytes());
+        append_attribute(&mut wire, ATTR_USERNAME, b"evil:evil");
+        let evil: SocketAddr = "192.0.2.66:6666".parse().unwrap();
+        append_attribute(
+            &mut wire,
+            ATTR_XOR_MAPPED_ADDRESS,
+            &encode_xor_addr(&evil, &txn),
+        );
+        append_attribute(&mut wire, ATTR_ERROR_CODE, &[0, 0, 4, 87]);
+        // A second MESSAGE-INTEGRITY with junk: only the first one counts.
+        append_attribute(&mut wire, ATTR_MESSAGE_INTEGRITY, &[0xAB; 20]);
+        append_fingerprint(&mut wire);
+
+        let parsed = parse(&wire).expect("a correct FINGERPRINT still verifies");
+        assert_eq!(parsed.username, Some("abcd:efgh"));
+        assert_eq!(parsed.priority, Some(1234));
+        assert!(!parsed.use_candidate);
+        assert_eq!(parsed.controlling, None);
+        assert_eq!(parsed.controlled, Some(7));
+        assert_eq!(parsed.xor_mapped_address, None);
+        assert_eq!(parsed.error, None);
+        assert!(parsed.has_integrity);
+        assert!(parsed.verify_integrity(PWD));
+    }
+
+    #[test]
+    fn a_tampered_fingerprint_after_ignored_attributes_is_still_rejected() {
+        let mut wire = genuine_check();
+        append_attribute(&mut wire, ATTR_USE_CANDIDATE, &[]);
+        append_fingerprint(&mut wire);
+        let last = wire.len() - 1;
+        wire[last] ^= 0x01;
+        assert_eq!(parse(&wire).unwrap_err(), StunError::FingerprintMismatch);
+    }
+
+    #[test]
+    fn attributes_after_message_integrity_sha256_are_ignored() {
+        // MESSAGE-INTEGRITY, then MESSAGE-INTEGRITY-SHA256, then something
+        // else: only FINGERPRINT may follow the SHA-256 variant.
+        let mut wire = genuine_check();
+        append_attribute(&mut wire, ATTR_MESSAGE_INTEGRITY_SHA256, &[0x11; 32]);
+        append_attribute(&mut wire, ATTR_USE_CANDIDATE, &[]);
+        append_fingerprint(&mut wire);
+        let parsed = parse(&wire).expect("parse");
+        assert!(!parsed.use_candidate);
+        assert!(parsed.verify_integrity(PWD));
+    }
+
+    #[test]
+    fn message_integrity_after_message_integrity_sha256_is_ignored() {
+        // RFC 8489 §14.6: MESSAGE-INTEGRITY may not follow the SHA-256
+        // variant, so a request ordered that way carries no integrity this
+        // codec honours, and fails closed.
+        let txn = TransactionId::random();
+        let mut wire = StunMessage::binding(MessageClass::Request, txn)
+            .with(Attribute::Username("abcd:efgh".into()))
+            .encode(None, false);
+        append_attribute(&mut wire, ATTR_MESSAGE_INTEGRITY_SHA256, &[0x22; 32]);
+        append_attribute(&mut wire, ATTR_USE_CANDIDATE, &[]);
+        // A MESSAGE-INTEGRITY that would otherwise verify.
+        let offset = wire.len();
+        let length = (offset - HEADER_LEN + 24) as u16;
+        wire[2..4].copy_from_slice(&length.to_be_bytes());
+        let mut mac = Hmac::<Sha1>::new_from_slice(PWD).unwrap();
+        mac.update(&wire);
+        let tag = mac.finalize().into_bytes();
+        append_attribute(&mut wire, ATTR_MESSAGE_INTEGRITY, &tag);
+
+        let parsed = parse(&wire).expect("parse");
+        assert!(!parsed.use_candidate);
+        assert!(!parsed.has_integrity);
+        assert!(!parsed.verify_integrity(PWD));
+    }
+
+    #[test]
+    fn fingerprint_that_is_not_last_is_rejected() {
+        let mut wire = StunMessage::binding(MessageClass::Request, TransactionId::random())
+            .with(Attribute::Username("abcd:efgh".into()))
+            .encode(Some(PWD), false);
+        // A FINGERPRINT whose CRC is correct for the final header length,
+        // followed by one more attribute: still rejected (RFC 8489 §14.7).
+        let trailer = b"trailer!";
+        let final_length = (wire.len() - HEADER_LEN + 8 + 4 + trailer.len()) as u16;
+        wire[2..4].copy_from_slice(&final_length.to_be_bytes());
+        let crc = crc32(&wire) ^ FINGERPRINT_XOR;
+        wire.extend_from_slice(&ATTR_FINGERPRINT.to_be_bytes());
+        wire.extend_from_slice(&4_u16.to_be_bytes());
+        wire.extend_from_slice(&crc.to_be_bytes());
+        append_attribute(&mut wire, ATTR_SOFTWARE, trailer);
+        assert_eq!(usize::from(final_length) + HEADER_LEN, wire.len());
+        assert_eq!(
+            parse(&wire).unwrap_err(),
+            StunError::Malformed("attribute after FINGERPRINT")
+        );
+
+        // Appending after an ordinary FINGERPRINT also fails: the CRC no
+        // longer matches the rewritten header length.
+        let mut wire = StunMessage::binding(MessageClass::Request, TransactionId::random())
+            .with(Attribute::Username("abcd:efgh".into()))
+            .encode(Some(PWD), true);
+        assert!(parse(&wire).is_ok());
+        append_attribute(&mut wire, ATTR_USE_CANDIDATE, &[]);
+        assert!(parse(&wire).is_err());
+    }
+
+    #[test]
+    fn out_of_range_error_codes_are_dropped_not_folded() {
+        assert_eq!(
+            decode_error_code(&[0, 0, 4, 87, b'x']),
+            Some((487, "x".into()))
+        );
+        // Reserved bits above the class are ignored.
+        assert_eq!(
+            decode_error_code(&[0xFF, 0xFF, 0xFC, 87]),
+            Some((487, String::new()))
+        );
+        // Class 3, number 187 would have read as 487 before.
+        assert_eq!(decode_error_code(&[0, 0, 3, 187]), None);
+        assert_eq!(decode_error_code(&[0, 0, 7, 0]), None);
+        assert_eq!(decode_error_code(&[0, 0, 2, 0]), None);
+        assert_eq!(decode_error_code(&[0, 0, 4]), None);
+    }
+
+    #[test]
+    fn an_attribute_overrunning_the_datagram_is_malformed() {
+        let mut wire = genuine_check();
+        // Claim the first attribute (USERNAME) is longer than the datagram.
+        wire[HEADER_LEN + 2..HEADER_LEN + 4].copy_from_slice(&0xFFFF_u16.to_be_bytes());
+        assert_eq!(
+            parse(&wire).unwrap_err(),
+            StunError::Malformed("attribute overruns datagram")
+        );
+    }
+
+    /// Every single-byte mutation and every truncation of a real request
+    /// parses or errors; none panics (no get-before-check on wire data).
+    #[test]
+    fn mutated_and_truncated_requests_never_panic() {
+        let mut mutated = RFC5769_REQUEST.to_vec();
+        for index in 0..mutated.len() {
+            let original = mutated[index];
+            for byte in [0x00, 0x01, 0x03, 0x7F, 0x80, 0xFE, 0xFF] {
+                mutated[index] = byte;
+                if let Ok(message) = parse(&mutated) {
+                    let _ = message.verify_integrity(RFC5769_PASSWORD);
+                }
+            }
+            mutated[index] = original;
+        }
+        for end in 0..RFC5769_REQUEST.len() {
+            let mut truncated = RFC5769_REQUEST[..end].to_vec();
+            if truncated.len() >= HEADER_LEN {
+                let length = (truncated.len() - HEADER_LEN) as u16;
+                truncated[2..4].copy_from_slice(&length.to_be_bytes());
+            }
+            if let Ok(message) = parse(&truncated) {
+                let _ = message.verify_integrity(RFC5769_PASSWORD);
+            }
+        }
     }
 
     #[test]
