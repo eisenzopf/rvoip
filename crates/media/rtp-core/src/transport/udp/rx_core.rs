@@ -29,6 +29,9 @@ pub(in crate::transport::udp) struct RxConfig {
     pub(in crate::transport::udp) srtp_recv: Arc<SrtpRecvShared>,
     pub(in crate::transport::udp) secure_media_required: Arc<AtomicBool>,
     pub(in crate::transport::udp) dtmf_seen: Arc<DashMap<(SocketAddr, u32, u32), Instant>>,
+    /// Telephone-event packets the broadcast path kept out of
+    /// `MediaReceived`, for the session to account (see `telephone_events`).
+    pub(in crate::transport::udp) telephone_events: Arc<TelephoneEventLedger>,
     pub(in crate::transport::udp) symmetric_rtp_policy: SymmetricRtpPolicy,
     pub(in crate::transport::udp) symmetric_rtp_counters: Arc<SymmetricRtpCounters>,
     pub(in crate::transport::udp) symmetric_rtp_latched: Arc<AtomicBool>,
@@ -165,6 +168,7 @@ impl RxCore {
             srtp_recv,
             secure_media_required,
             dtmf_seen,
+            telephone_events,
             symmetric_rtp_counters,
             symmetric_rtp_latched,
             symmetric_rtp_generation,
@@ -426,19 +430,6 @@ impl RxCore {
                 return;
             }
             let payload = &data[bounds.payload.clone()];
-            if bounds.header.payload_type == 101 && payload.len() >= 4 {
-                // DTMF stays on the broadcast path.
-                if let Some(dtmf) = rfc4733_event(
-                    payload,
-                    bounds.header.timestamp,
-                    bounds.header.ssrc,
-                    addr,
-                    dtmf_seen,
-                ) {
-                    publish_dtmf(event_tx, dtmf);
-                }
-                return;
-            }
             let packet = InlineRtpPacket {
                 payload_type: bounds.header.payload_type,
                 sequence_number: bounds.header.sequence_number,
@@ -449,6 +440,22 @@ impl RxCore {
                 payload,
                 source: addr,
             };
+            if is_telephone_event(packet.payload_type, payload.len()) {
+                // The DTMF event stays on the broadcast path; the session
+                // accounts the packet's sequence number (RFC 4733 §2.1),
+                // and its payload goes no further.
+                if let Some(dtmf) = rfc4733_event(
+                    payload,
+                    bounds.header.timestamp,
+                    bounds.header.ssrc,
+                    addr,
+                    dtmf_seen,
+                ) {
+                    publish_dtmf(event_tx, dtmf);
+                }
+                rx.ingress.on_telephone_event(&packet, now);
+                return;
+            }
             rx.ingress.on_rtp(&packet, now);
             rx.rearm(now);
             return;
@@ -548,8 +555,17 @@ impl RxCore {
                 // doesn't have to re-parse and doesn't try to feed the bytes
                 // to a PCMU/PCMA/Opus decoder. Oversized payloads are
                 // tolerated per RFC 4733's forward-compat clause (read only
-                // first 4 bytes).
-                if packet.header.payload_type == 101 && packet.payload.len() >= 4 {
+                // first 4 bytes). The packet's sequence number belongs to the
+                // stream (RFC 4733 §2.1), so it is recorded, before the event
+                // is published, for the session to account in arrival order.
+                if is_telephone_event(packet.header.payload_type, packet.payload.len()) {
+                    telephone_events.record(TelephoneEventPacket {
+                        ssrc: packet.header.ssrc,
+                        sequence_number: packet.header.sequence_number,
+                        wire_size: 12 + packet.payload.len() + usize::from(packet.padding_size),
+                        source: addr,
+                        arrival: Instant::now(),
+                    });
                     if let Some(dtmf) = rfc4733_event(
                         &packet.payload,
                         packet.header.timestamp,
@@ -583,6 +599,7 @@ impl RxCore {
                     // Still send the event but ignore errors if no one is listening
                     let _ = event_tx.send(event);
                 }
+                telephone_events.media_published();
             }
             Err(e) => {
                 *malformed_rtp_drop_count = malformed_rtp_drop_count.saturating_add(1);
