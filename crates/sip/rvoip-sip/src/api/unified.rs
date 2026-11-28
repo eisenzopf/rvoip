@@ -94,7 +94,7 @@ pub use rvoip_media_core::relay::controller::{
 };
 pub use rvoip_rtp_core::executor::{MediaExecutorConfig, MediaExecutorMode};
 pub use rvoip_rtp_core::task_runtime::{MediaLanes, MediaRuntimeConfig};
-pub use rvoip_rtp_core::transport::SymmetricRtpPolicy;
+pub use rvoip_rtp_core::transport::{SymmetricRtpLatchPolicy, SymmetricRtpPolicy};
 pub use rvoip_rtp_core::{RtpSessionBufferConfig, RtpTransportBufferConfig};
 pub use rvoip_sip_core::validation::UasCapabilities;
 pub use rvoip_sip_dialog::api::RelUsage;
@@ -651,6 +651,7 @@ impl SessionCleanupConfig {
 pub struct SipRuntimeConfig {
     nat: SipNatConfig,
     sdes_base64_mode: SdesBase64Mode,
+    symmetric_rtp_latch: SymmetricRtpLatchPolicy,
 }
 
 impl SipRuntimeConfig {
@@ -666,6 +667,24 @@ impl SipRuntimeConfig {
     pub const fn with_sdes_base64_mode(mut self, mode: SdesBase64Mode) -> Self {
         self.sdes_base64_mode = mode;
         self
+    }
+
+    /// Choose which inbound sources may set a call's initial symmetric-RTP
+    /// latch (where outbound media goes). The default,
+    /// [`SymmetricRtpLatchPolicy::NatAware`], latches the SDP-signalled
+    /// address, SRTP-authenticated sources and, for plain RTP, NAT'd peers
+    /// that signal a private address (after a short probation), and refuses a
+    /// first packet from anywhere else. [`SymmetricRtpLatchPolicy::Any`]
+    /// restores the legacy first-packet-wins behaviour, for example for
+    /// asymmetric-media carriers that cannot use SRTP.
+    pub const fn with_symmetric_rtp_latch_policy(mut self, latch: SymmetricRtpLatchPolicy) -> Self {
+        self.symmetric_rtp_latch = latch;
+        self
+    }
+
+    /// Return the configured symmetric-RTP latch policy.
+    pub const fn symmetric_rtp_latch_policy(self) -> SymmetricRtpLatchPolicy {
+        self.symmetric_rtp_latch
     }
 
     /// Return the configured SIP/RTP NAT policy.
@@ -11281,6 +11300,7 @@ impl UnifiedCoordinator {
         runtime: SipRuntimeConfig,
     ) -> Result<Arc<Self>> {
         let nat = runtime.nat();
+        let symmetric_rtp_latch = runtime.symmetric_rtp_latch_policy();
         let sdes_base64_mode = runtime.sdes_base64_mode();
         // Treat an explicitly absent policy as the safe default too. Verbatim
         // tracing requires `trace_passthrough_for_development` or an explicit
@@ -11527,9 +11547,13 @@ impl UnifiedCoordinator {
             config.trace_redaction.clone(),
         ));
 
-        let media_controller =
-            Self::create_media_controller(&config, global_coordinator.clone(), nat.symmetric_rtp)
-                .await?;
+        let media_controller = Self::create_media_controller(
+            &config,
+            global_coordinator.clone(),
+            nat.symmetric_rtp,
+            symmetric_rtp_latch,
+        )
+        .await?;
         let mut media_adapter_inner = MediaAdapter::new(
             media_controller,
             store.clone(),
@@ -15315,6 +15339,7 @@ impl UnifiedCoordinator {
         config: &Config,
         global_coordinator: Arc<GlobalEventCoordinator>,
         symmetric_rtp_policy: SymmetricRtpPolicy,
+        symmetric_rtp_latch: SymmetricRtpLatchPolicy,
     ) -> Result<Arc<rvoip_media_core::relay::controller::MediaSessionController>> {
         use rvoip_media_core::relay::controller::MediaSessionController;
 
@@ -15333,7 +15358,8 @@ impl UnifiedCoordinator {
                 config.media_port_end,
                 media_controller_config,
             )
-            .with_symmetric_rtp_policy(symmetric_rtp_policy),
+            .with_symmetric_rtp_policy(symmetric_rtp_policy)
+            .with_symmetric_rtp_latch_policy(symmetric_rtp_latch),
         );
 
         // Create and set up the event hub

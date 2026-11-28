@@ -558,6 +558,17 @@ fn candidate_rtp_index(state: Option<&RtpStreamState>, seq: u16) -> RtpIndexCand
     }
 }
 
+/// An authenticated inbound SRTP packet's replay-window update, held back
+/// until the receive path accepts the packet (see
+/// [`SrtpContext::unprotect_uncommitted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SrtpInboundCommit {
+    ssrc: u32,
+    roc: u32,
+    sequence: u16,
+    index: u64,
+}
+
 fn commit_rtp_index(state: &mut RtpStreamState, roc: u32, seq: u16, index: u64) {
     if state.replay.highest.is_none_or(|highest| index > highest) {
         state.roc = roc;
@@ -1072,6 +1083,22 @@ impl SrtpContext {
     /// Unprotect an RTP packet (SRTP decryption)
     /// The input data should include the authentication tag if used
     pub fn unprotect(&mut self, data: &[u8]) -> Result<crate::packet::RtpPacket, crate::Error> {
+        let (packet, commit) = self.unprotect_uncommitted(data)?;
+        self.commit_inbound(commit)?;
+        Ok(packet)
+    }
+
+    /// [`Self::unprotect`] without the commit: the packet is authenticated,
+    /// decrypted and checked against the replay window, but the window and
+    /// rollover counter are left untouched. The caller decides whether to
+    /// accept the packet (its source check) and then calls
+    /// [`Self::commit_inbound`] with the returned record, or drops it, in
+    /// which case it leaves no trace: a replayed copy from the wrong source
+    /// cannot consume the genuine packet's index.
+    pub(crate) fn unprotect_uncommitted(
+        &mut self,
+        data: &[u8],
+    ) -> Result<(crate::packet::RtpPacket, SrtpInboundCommit), crate::Error> {
         // Check if SRTP is enabled
         if !self.enabled {
             return Err(crate::Error::InvalidState(
@@ -1089,24 +1116,55 @@ impl SrtpContext {
         let packet = self
             .inbound_crypto
             .decrypt_rtp_with_roc(data, candidate.roc)?;
+        let commit = self.inbound_replay_check(ssrc, seq, candidate)?;
+        Ok((packet, commit))
+    }
+
+    /// The ROC-zero guard and the side-effect-free replay check of an
+    /// authenticated packet, yielding its commit record.
+    fn inbound_replay_check(
+        &self,
+        ssrc: u32,
+        seq: u16,
+        candidate: RtpIndexCandidate,
+    ) -> Result<SrtpInboundCommit, crate::Error> {
         if candidate.before_roc_zero {
             return Err(crate::Error::SrtpError(
                 "SRTP packet maps before ROC zero".to_string(),
             ));
         }
-        let roc = candidate.roc;
-        let packet_index = candidate.index;
         if self
             .inbound_state(ssrc)
-            .is_some_and(|state| !state.replay.accepts(packet_index))
+            .is_some_and(|state| !state.replay.accepts(candidate.index))
         {
             return Err(crate::Error::SrtpError(
                 "SRTP packet is a duplicate or outside the replay window".to_string(),
             ));
         }
-        let state = self.inbound_state_mut(ssrc);
-        commit_rtp_index(state, roc, seq, packet_index);
-        Ok(packet)
+        Ok(SrtpInboundCommit {
+            ssrc,
+            roc: candidate.roc,
+            sequence: seq,
+            index: candidate.index,
+        })
+    }
+
+    /// Commit a packet [`Self::unprotect_uncommitted`] (or its in-place twin)
+    /// authenticated: advance the replay window and rollover counter. The
+    /// replay check runs again, so a record can be committed only once and
+    /// never after a newer packet pushed its index out of the window.
+    pub(crate) fn commit_inbound(&mut self, commit: SrtpInboundCommit) -> Result<(), crate::Error> {
+        if self
+            .inbound_state(commit.ssrc)
+            .is_some_and(|state| !state.replay.accepts(commit.index))
+        {
+            return Err(crate::Error::SrtpError(
+                "SRTP packet is a duplicate or outside the replay window".to_string(),
+            ));
+        }
+        let state = self.inbound_state_mut(commit.ssrc);
+        commit_rtp_index(state, commit.roc, commit.sequence, commit.index);
+        Ok(())
     }
 
     /// In-place twin of [`Self::unprotect`] for the executor v2 inline receive
@@ -1114,10 +1172,22 @@ impl SrtpContext {
     /// decrypted where it lies, and the result points into it. ROC estimation,
     /// authentication before any state change, the ROC-zero guard, the replay
     /// window and the commit are the same steps in the same order.
+    #[cfg(test)]
     pub(crate) fn unprotect_in_place(
         &mut self,
         data: &mut [u8],
     ) -> Result<crate::packet::rtp::RtpPacketBounds, crate::Error> {
+        let (bounds, commit) = self.unprotect_in_place_uncommitted(data)?;
+        self.commit_inbound(commit)?;
+        Ok(bounds)
+    }
+
+    /// In-place twin of [`Self::unprotect_uncommitted`]: authenticated,
+    /// decrypted in place and replay-checked, with nothing committed.
+    pub(crate) fn unprotect_in_place_uncommitted(
+        &mut self,
+        data: &mut [u8],
+    ) -> Result<(crate::packet::rtp::RtpPacketBounds, SrtpInboundCommit), crate::Error> {
         if !self.enabled {
             return Err(crate::Error::InvalidState(
                 "disabled SRTP context cannot accept RTP as plaintext".to_string(),
@@ -1137,24 +1207,8 @@ impl SrtpContext {
                 .inbound_crypto
                 .decrypt_rtp_in_place_with_roc(data, candidate.roc)?,
         };
-        if candidate.before_roc_zero {
-            return Err(crate::Error::SrtpError(
-                "SRTP packet maps before ROC zero".to_string(),
-            ));
-        }
-        let roc = candidate.roc;
-        let packet_index = candidate.index;
-        if self
-            .inbound_state(ssrc)
-            .is_some_and(|state| !state.replay.accepts(packet_index))
-        {
-            return Err(crate::Error::SrtpError(
-                "SRTP packet is a duplicate or outside the replay window".to_string(),
-            ));
-        }
-        let state = self.inbound_state_mut(ssrc);
-        commit_rtp_index(state, roc, seq, packet_index);
-        Ok(packet)
+        let commit = self.inbound_replay_check(ssrc, seq, candidate)?;
+        Ok((packet, commit))
     }
 
     /// Protect an RTCP packet (SRTCP encryption)
@@ -1992,6 +2046,37 @@ mod tests {
         assert_eq!(restored.payload, original.payload);
         assert_eq!(restored.padding_size, 4);
         assert_eq!(restored.serialize().unwrap(), plaintext);
+    }
+
+    /// An authenticated packet the receive path does not accept
+    /// (its source check failed) leaves the replay window untouched, so the
+    /// genuine copy is still accepted; a commit record applies only once.
+    #[test]
+    fn uncommitted_unprotect_leaves_no_replay_state_until_committed() {
+        let (mut sender, mut receiver) = contexts();
+        let first = protect_bytes(&mut sender, &packet(0x600d, 10));
+        let second = protect_bytes(&mut sender, &packet(0x600d, 11));
+
+        // A replayed copy is authenticated and dropped uncommitted.
+        let (_, dropped) = receiver.unprotect_uncommitted(&first).unwrap();
+        let mut in_place = first.to_vec();
+        let (_, dropped_in_place) = receiver
+            .unprotect_in_place_uncommitted(&mut in_place)
+            .unwrap();
+        assert_eq!(dropped, dropped_in_place);
+        assert_eq!(inbound_state_snapshot(&receiver, 0x600d), None);
+
+        // The genuine copy is still accepted and committed.
+        let (genuine, commit) = receiver.unprotect_uncommitted(&first).unwrap();
+        assert_eq!(genuine.header.sequence_number, 10);
+        receiver.commit_inbound(commit).unwrap();
+        assert!(receiver.commit_inbound(commit).is_err(), "commits once");
+        assert!(
+            receiver.unprotect_uncommitted(&first).is_err(),
+            "now a replay"
+        );
+        assert!(receiver.commit_inbound(dropped).is_err());
+        receiver.unprotect(&second).unwrap();
     }
 
     #[test]

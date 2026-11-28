@@ -42,7 +42,7 @@ use crate::types::{AudioFrame, DialogId, MediaDirection, MediaSessionId};
 use rvoip_rtp_core as rtp_core;
 use rvoip_rtp_core::transport::{
     AllocationStrategy, GlobalPortAllocator, PortAllocator, PortAllocatorConfig,
-    SessionPortReservation, SymmetricRtpPolicy,
+    SessionPortReservation, SymmetricRtpLatchPolicy, SymmetricRtpPolicy,
 };
 use rvoip_rtp_core::{
     RtpPacket, RtpSession, RtpSessionBufferConfig, RtpSessionConfig, RtpTransportBufferConfig,
@@ -1855,6 +1855,11 @@ pub struct MediaSessionController {
     /// configured through a controller builder instead of adding a field to
     /// the public `MediaSessionControllerConfig` struct.
     symmetric_rtp_policy: SymmetricRtpPolicy,
+
+    /// Which inbound sources may set the initial symmetric-RTP latch on
+    /// sessions created by this controller (see
+    /// [`Self::with_symmetric_rtp_latch_policy`]).
+    symmetric_rtp_latch_policy: SymmetricRtpLatchPolicy,
 }
 
 impl MediaSessionController {
@@ -2004,6 +2009,7 @@ impl MediaSessionController {
             rtp_session_buffer_config,
             rtp_transport_buffer_config,
             symmetric_rtp_policy: SymmetricRtpPolicy::default(),
+            symmetric_rtp_latch_policy: SymmetricRtpLatchPolicy::default(),
         }
     }
 
@@ -2011,6 +2017,17 @@ impl MediaSessionController {
     /// controller.
     pub fn with_symmetric_rtp_policy(mut self, policy: SymmetricRtpPolicy) -> Self {
         self.symmetric_rtp_policy = policy;
+        self
+    }
+
+    /// Choose which inbound sources may set the initial symmetric-RTP latch
+    /// on sessions created by this controller. The default,
+    /// [`SymmetricRtpLatchPolicy::NatAware`], refuses a first packet from an
+    /// unsignalled source unless it is authenticated SRTP or the peer is
+    /// evidently behind NAT; [`SymmetricRtpLatchPolicy::Any`] restores the
+    /// legacy first-packet-wins behaviour.
+    pub fn with_symmetric_rtp_latch_policy(mut self, latch: SymmetricRtpLatchPolicy) -> Self {
+        self.symmetric_rtp_latch_policy = latch;
         self
     }
 
@@ -2355,6 +2372,7 @@ impl MediaSessionController {
             rtp_session_buffer_config: RtpSessionBufferConfig::default(),
             rtp_transport_buffer_config: RtpTransportBufferConfig::default(),
             symmetric_rtp_policy: SymmetricRtpPolicy::default(),
+            symmetric_rtp_latch_policy: SymmetricRtpLatchPolicy::default(),
         })
     }
 
@@ -2467,6 +2485,7 @@ impl MediaSessionController {
             };
             match created {
                 Ok(rtp_session) => {
+                    rtp_session.set_symmetric_rtp_latch_policy(self.symmetric_rtp_latch_policy);
                     diagnostics::record_rtp_session_new(session_started.elapsed());
                     created_session = Some((local_rtp_addr, rtp_session, reservation_guard));
                     break;

@@ -25,7 +25,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::symmetric::{SymmetricRtpDecision, SymmetricRtpLearner};
+use arc_swap::ArcSwapOption;
+
+use super::symmetric::{LatchPolicyCell, SymmetricRtpDecision, SymmetricRtpLearner};
 use super::SymmetricRtpPolicy;
 use crate::hot_state::{gate, HotHandle, HotSlab, NEVER_SEEN};
 
@@ -170,24 +172,32 @@ impl RxHot {
     /// packet the remembered latched SSRC becomes its SSRC, which is what
     /// the admission stores.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
         &mut self,
         bell: u64,
         generation: &AtomicU64,
+        signalled: &ArcSwapOption<SocketAddr>,
+        latch: &LatchPolicyCell,
         source: SocketAddr,
         ssrc: u32,
         sequence: u16,
+        authenticated: bool,
         now: Instant,
     ) -> RxHotVerdict {
         self.entry_op(|entry| {
             if gate(&mut entry.bell_generation, bell) {
                 let current = generation.load(Ordering::Acquire);
                 if current != entry.observed_generation {
-                    entry.learner.reset();
+                    entry
+                        .learner
+                        .reset(signalled.load().as_deref().copied(), latch.load());
                     entry.observed_generation = current;
                 }
             }
-            let decision = entry.learner.observe(source, ssrc, sequence, now);
+            let decision = entry
+                .learner
+                .observe(source, ssrc, sequence, authenticated, now);
             let latched_ssrc_known = entry.latched_ssrc == u64::from(ssrc);
             if matches!(
                 decision,
@@ -300,6 +310,8 @@ mod tests {
         ];
         for lane in [true, false] {
             let generation = AtomicU64::new(3);
+            let signalled = ArcSwapOption::from(Some(std::sync::Arc::new(addr(20_000))));
+            let latch = LatchPolicyCell::default();
             let bell = crate::hot_state::HotDoorbell::new();
             let mut hot = if lane {
                 RxHot::new(policy)
@@ -308,6 +320,7 @@ mod tests {
             };
             assert_eq!(hot.on_lane(), lane);
             let mut plain = SymmetricRtpLearner::new(policy);
+            plain.reset(signalled.load().as_deref().copied(), latch.load());
             let mut plain_observed = generation.load(Ordering::Acquire);
             let mut stored_ssrc = NEVER_SEEN;
             for (index, &(source, ssrc, sequence, reset)) in script.iter().enumerate() {
@@ -318,11 +331,21 @@ mod tests {
                 let now = start + Duration::from_millis(index as u64 * 20);
                 let current = generation.load(Ordering::Acquire);
                 if current != plain_observed {
-                    plain.reset();
+                    plain.reset(signalled.load().as_deref().copied(), latch.load());
                     plain_observed = current;
                 }
-                let expected = plain.observe(source, ssrc, sequence, now);
-                let got = hot.observe(bell.read(), &generation, source, ssrc, sequence, now);
+                let expected = plain.observe(source, ssrc, sequence, false, now);
+                let got = hot.observe(
+                    bell.read(),
+                    &generation,
+                    &signalled,
+                    &latch,
+                    source,
+                    ssrc,
+                    sequence,
+                    false,
+                    now,
+                );
                 assert_eq!(got.decision, expected, "lane={lane} packet {index}");
                 assert_eq!(
                     got.latched_ssrc_known,
