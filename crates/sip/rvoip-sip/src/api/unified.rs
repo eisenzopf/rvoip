@@ -2313,6 +2313,19 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
+    /// Whether an inbound REFER that the application neither accepts nor
+    /// rejects within a short decision window (500 ms) is answered
+    /// `202 Accepted`.
+    ///
+    /// Default: `false`: such a REFER is answered `603 Decline`. An
+    /// application accepts a transfer by handling
+    /// [`Event::ReferReceived`](crate::api::events::Event::ReferReceived)
+    /// and calling `accept_refer`, or by returning `true` from a
+    /// `CallbackPeer` `on_refer_received` hook. Set to `true` to restore the
+    /// earlier behaviour of accepting every undecided REFER. Accepting a
+    /// REFER never places the referenced call by itself.
+    pub auto_accept_unanswered_refer: bool,
+
     /// Maximum seconds a locally-initiated setup teardown state may wait for
     /// its matching dialog event before rvoip-sip synthesizes the existing
     /// `DialogTimeout` transition and releases local resources.
@@ -3704,6 +3717,10 @@ impl std::fmt::Debug for Config {
                 &self.fast_auto_accept_incoming_calls,
             )
             .field(
+                "auto_accept_unanswered_refer",
+                &self.auto_accept_unanswered_refer,
+            )
+            .field(
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
             )
@@ -3953,6 +3970,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -4105,6 +4123,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -5221,6 +5240,14 @@ impl Config {
     /// this option sends the final answer before app callbacks run.
     pub fn with_fast_auto_accept_incoming_calls(mut self, enabled: bool) -> Self {
         self.fast_auto_accept_incoming_calls = enabled;
+        self
+    }
+
+    /// Answer an inbound REFER that the application leaves undecided with
+    /// `202 Accepted` (`true`) or `603 Decline` (`false`, the default). See
+    /// [`Config::auto_accept_unanswered_refer`].
+    pub fn with_auto_accept_unanswered_refer(mut self, enabled: bool) -> Self {
+        self.auto_accept_unanswered_refer = enabled;
         self
     }
 
@@ -11718,6 +11745,7 @@ impl UnifiedCoordinator {
         let server_overload_retry_after_secs = config.server_overload_retry_after_secs;
         let server_call_admission_lock_free = config.server_call_admission_lock_free;
         let inbound_session_history = config.inbound_session_history;
+        let auto_accept_unanswered_refer = config.auto_accept_unanswered_refer;
         let inline_incoming_call_dispatch = config.session_inline_incoming_call_dispatch;
         let pending_exact_responses = Arc::new(PendingExactResponseRegistry::default());
         pending_exact_responses.attach_session_store(&store);
@@ -11835,6 +11863,7 @@ impl UnifiedCoordinator {
             )
             .with_server_call_admission_lock_free(server_call_admission_lock_free)
             .with_inbound_session_history(inbound_session_history)
+            .with_auto_accept_unanswered_refer(auto_accept_unanswered_refer)
             .with_inline_incoming_call_dispatch(inline_incoming_call_dispatch)
             .with_causal_dialog_ingress(causal_dialog_ingress);
 

@@ -13,8 +13,9 @@
 //! 3. On `on_incoming`, the agent accepts the customer's INVITE and
 //!    immediately blind-transfers via `session.refer(target).send()`
 //!    — the SessionHandle is captured from `call.accept().await?`.
-//! 4. The customer's UA follows the REFER and ends up talking to the
-//!    colleague.
+//! 4. The customer's UA answers the REFER with 202 Accepted because its
+//!    `Config` sets `auto_accept_unanswered_refer`; without that opt-in an
+//!    undecided REFER is declined with 603.
 //!
 //! Wired in-process: mock registrar (raw UDP) + customer
 //! (`UnifiedCoordinator`) + agent (`CallbackPeerBuilder`) + colleague
@@ -184,7 +185,12 @@ async fn main() -> rvoip_sip::Result<()> {
     println!("[agent] callback peer on 127.0.0.1:{AGENT_PORT}");
 
     // ── Customer (UAC) ─────────────────────────────────────────────
-    let customer = UnifiedCoordinator::new(Config::local("customer", CUSTOMER_PORT)).await?;
+    // The customer does not decide on the agent's REFER itself, so it opts in
+    // to answering an undecided REFER with 202 Accepted.
+    let customer = UnifiedCoordinator::new(
+        Config::local("customer", CUSTOMER_PORT).with_auto_accept_unanswered_refer(true),
+    )
+    .await?;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     println!("[cust] INVITE to sip:agent@127.0.0.1:{AGENT_PORT}");
@@ -197,8 +203,7 @@ async fn main() -> rvoip_sip::Result<()> {
         .await?;
 
     // Give the agent time to accept and dispatch the REFER. The
-    // customer's state machine handles the inbound REFER and emits
-    // a fresh INVITE to the colleague URI automatically.
+    // customer's stack answers the inbound REFER with 202 Accepted.
     tokio::time::sleep(Duration::from_secs(3)).await;
     println!("[cust] customer session is {}", call_id.0);
 
