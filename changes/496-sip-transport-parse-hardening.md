@@ -2,12 +2,12 @@
 section: Changed
 breaking: false
 ---
-SIP TCP and TLS connections now buffer at most 64 KiB for a single inbound
-message (start line, headers and body), the same ceiling UDP datagrams and
-WebSocket messages already have. A connection whose next message declares or
-reaches a larger size is closed and its receive buffer released; other
-connections are unaffected. This is a changed default: the previous ceiling
-was the framing limit of 64 KiB of headers plus a 16 MiB body. Set the limit
+SIP TCP and TLS connections now buffer at most 1 MiB for a single inbound
+message (start line, headers and body). A connection whose next message
+declares or reaches a larger size is closed and its receive buffer released;
+other connections are unaffected. This is a changed default: the previous
+ceiling was the framing limit of 64 KiB of headers plus a 16 MiB body. UDP
+datagrams and WebSocket messages keep their own 64 KiB limits. Set the limit
 with `Config::with_sip_stream_max_message_bytes`, or per transport with
 `TcpFlowConfig::with_max_message_bytes` and
 `TlsFlowConfig::with_max_message_bytes`; pass

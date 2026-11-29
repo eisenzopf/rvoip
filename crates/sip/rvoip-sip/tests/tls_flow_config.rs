@@ -140,7 +140,7 @@ async fn sip_tls_flow_ingress_hook_answers_on_the_tls_listener() {
 }
 
 #[test]
-fn stream_message_limit_defaults_to_64_kib_and_sets_tcp_and_tls_together() {
+fn stream_message_limit_defaults_to_1_mib_and_sets_tcp_and_tls_together() {
     let config = Config::local("alice", 5060);
     assert_eq!(
         config.sip_tcp_flow.max_message_bytes,
@@ -152,7 +152,7 @@ fn stream_message_limit_defaults_to_64_kib_and_sets_tcp_and_tls_together() {
     );
     assert_eq!(
         rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
-        64 * 1024
+        1024 * 1024
     );
 
     let tuned = Config::local("alice", 5060)

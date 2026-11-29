@@ -783,6 +783,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_default_limit_admits_large_bodies_and_refuses_over_one_mib() {
+        // No body bytes are sent: the declared Content-Length alone decides.
+        let (connection, _peer) = buffered_test_connection().await;
+        let large = minimal_request(b"Content-Length: 200000", b"");
+        let mut buffer = BytesMut::from(large.as_slice());
+        assert!(connection.try_parse_message(&mut buffer).unwrap().is_none());
+        assert!(!connection.is_closed());
+
+        let (connection, _peer) = buffered_test_connection().await;
+        let over = minimal_request(
+            format!(
+                "Content-Length: {}",
+                crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+            )
+            .as_bytes(),
+            b"",
+        );
+        let mut buffer = BytesMut::from(over.as_slice());
+        assert!(matches!(
+            connection.try_parse_message(&mut buffer),
+            Err(Error::MessageTooLarge(needed))
+                if needed > crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+        ));
+        assert!(buffer.is_empty());
+        assert!(connection.is_closed());
+    }
+
+    #[tokio::test]
     async fn tcp_refuses_messages_over_the_connection_limit_and_releases_the_buffer() {
         let (connection, _peer) = buffered_test_connection().await;
         assert_eq!(

@@ -66,8 +66,9 @@ pub(crate) async fn connect_stream_from(
 
 /// Default largest inbound SIP message, in bytes (start line, headers and
 /// body), that one TCP or TLS connection buffers while it waits for the
-/// message to arrive in full. It is the same 64 KiB ceiling that a UDP
-/// datagram and the WebSocket transport already have.
+/// message to arrive in full: 1 MiB, enough for large multipart and XML
+/// bodies. UDP datagrams and WebSocket messages keep their own 64 KiB
+/// limits.
 ///
 /// A connection whose next message is declared or found to be larger is
 /// closed and its receive buffer released. Change the limit per transport
@@ -75,7 +76,7 @@ pub(crate) async fn connect_stream_from(
 /// [`TlsFlowConfig::with_max_message_bytes`](tls::TlsFlowConfig::with_max_message_bytes).
 /// [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores the earlier
 /// framing-only ceiling.
-pub const DEFAULT_MAX_STREAM_MESSAGE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_MAX_STREAM_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Check the message at the front of a stream receive buffer against a
 /// connection's size limit. `buffered` is the number of bytes held; it

@@ -44,7 +44,7 @@ pub struct TcpFlowConfig {
     /// A connection whose next message is declared or found to be larger is
     /// closed and its receive buffer released. Default:
     /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
-    /// (64 KiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
+    /// (1 MiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
     /// the earlier framing-only ceiling.
     pub max_message_bytes: usize,
 }

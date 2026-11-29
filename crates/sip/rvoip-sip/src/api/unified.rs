@@ -2678,7 +2678,7 @@ pub struct Config {
     ///
     /// [`max_message_bytes`](rvoip_sip_transport::TcpFlowConfig::max_message_bytes)
     /// bounds how much one connection buffers for a single inbound message
-    /// (default 64 KiB); [`Config::with_sip_stream_max_message_bytes`] sets
+    /// (default 1 MiB); [`Config::with_sip_stream_max_message_bytes`] sets
     /// it together with the TLS equivalent in [`Config::sip_tls_flow`].
     pub sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig,
 
@@ -5822,10 +5822,10 @@ impl Config {
     /// released. Sets `max_message_bytes` on both [`Config::sip_tcp_flow`]
     /// and [`Config::sip_tls_flow`], keeping their other settings. Default:
     /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
-    /// (64 KiB); pass
+    /// (1 MiB); pass
     /// [`MAX_SIP_MESSAGE_BYTES`](rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES)
     /// for the earlier framing-only ceiling. UDP datagrams and WebSocket
-    /// messages have their own 64 KiB ceilings and are not affected.
+    /// messages keep their own 64 KiB limits and are not affected.
     pub fn with_sip_stream_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
         self.sip_tcp_flow = self.sip_tcp_flow.with_max_message_bytes(max_message_bytes);
         self.sip_tls_flow = self.sip_tls_flow.with_max_message_bytes(max_message_bytes);
