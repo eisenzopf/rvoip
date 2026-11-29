@@ -144,4 +144,67 @@ mod tests {
         let connection = connection::DtlsConnection::new_for_test(DtlsConfig::default());
         assert_eq!(connection.state(), connection::ConnectionState::New);
     }
+
+    /// A ClientHello body that ends right after an empty cipher-suite list.
+    /// The first byte is the handshake type; the rest is the message body.
+    /// It used to panic in `ClientHello::parse` when the compression-method
+    /// length was read past the end of the buffer.
+    const TRUNCATED_CLIENT_HELLO: &[u8] =
+        include_bytes!("../../tests/fixtures/dtls/clienthello_ends_after_cipher_suites.bin");
+
+    /// Wrap a handshake body in a handshake header and a DTLS 1.2 record.
+    fn handshake_record(msg_type: u8, body: &[u8]) -> Vec<u8> {
+        let body_len = (body.len() as u32).to_be_bytes();
+        let mut handshake = vec![msg_type];
+        handshake.extend_from_slice(&body_len[1..]); // length
+        handshake.extend_from_slice(&[0, 0]); // message_seq
+        handshake.extend_from_slice(&[0, 0, 0]); // fragment_offset
+        handshake.extend_from_slice(&body_len[1..]); // fragment_length
+        handshake.extend_from_slice(body);
+
+        let mut record = vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[tokio::test]
+    async fn connection_rejects_truncated_client_hello_without_panicking() {
+        let (msg_type, body) = TRUNCATED_CLIENT_HELLO
+            .split_first()
+            .expect("fixture is not empty");
+        let packet = handshake_record(*msg_type, body);
+
+        let config = DtlsConfig {
+            role: DtlsRole::Server,
+            ..DtlsConfig::default()
+        };
+        let mut connection = connection::DtlsConnection::new_for_test(config);
+
+        let error = connection
+            .process_packet(&packet)
+            .await
+            .expect_err("a truncated ClientHello must be rejected");
+        assert!(
+            matches!(error, crate::Error::PacketTooShort),
+            "the parse itself must fail, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_survives_every_prefix_of_a_client_hello_record() {
+        let hello = message::handshake::ClientHello::with_defaults(DtlsVersion::Dtls12)
+            .serialize()
+            .expect("default ClientHello serializes");
+        let config = DtlsConfig {
+            role: DtlsRole::Server,
+            ..DtlsConfig::default()
+        };
+
+        for len in 0..hello.len() {
+            let packet = handshake_record(1, &hello[..len]);
+            let mut connection = connection::DtlsConnection::new_for_test(config.clone());
+            let _ = connection.process_packet(&packet).await;
+        }
+    }
 }

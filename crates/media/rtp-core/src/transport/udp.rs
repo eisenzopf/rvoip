@@ -352,6 +352,10 @@ mod callback_rx;
 /// The receive loop's call state and per-datagram step.
 mod rx_core;
 use rx_core::{RxConfig, RxCore};
+/// Telephone-event packets kept in arrival order for the session (#366).
+mod telephone_events;
+use telephone_events::TelephoneEventLedger;
+pub(crate) use telephone_events::{TelephoneEventCursor, TelephoneEventPacket};
 
 #[cfg(test)]
 thread_local! {
@@ -765,6 +769,14 @@ fn admit_symmetric_rtp(
     }
 }
 
+/// Whether an RTP packet is an RFC 4733 telephone event: payload type 101
+/// (the receive loop's telephone-event payload type) with at least the
+/// four-octet event block. A shorter body is not an event and stays media.
+#[inline]
+fn is_telephone_event(payload_type: u8, payload_len: usize) -> bool {
+    payload_type == 101 && payload_len >= 4
+}
+
 /// Decode an RFC 4733 telephone-event body (the first four octets of
 /// `payload`; RFC 4733 lets a sender append more) into a typed DTMF event,
 /// with the RFC 4733 §2.5.1.3 retransmit dedup: a sender emits up to three
@@ -1099,6 +1111,11 @@ pub struct UdpRtpTransport {
     /// peers must each fire independently.
     dtmf_seen: Arc<DashMap<(SocketAddr, u32, u32), Instant>>,
 
+    /// The telephone-event packets the broadcast receive path took off the
+    /// media stream, in arrival order, for the session to account their
+    /// sequence numbers (RFC 4733 §2.1). See [`TelephoneEventLedger`].
+    telephone_events: Arc<TelephoneEventLedger>,
+
     /// Sender half of the channel a DTLS-SRTP handshake reads from, when
     /// one is in progress. `None` means datagrams classified as DTLS by
     /// [`classify_rtp_mux_packet`] are just dropped (the pre-DTLS-SRTP
@@ -1308,6 +1325,7 @@ impl UdpRtpTransport {
             dtmf_seen: Arc::new(DashMap::with_shard_amount(
                 crate::session::PER_SESSION_MAP_SHARDS,
             )),
+            telephone_events: Arc::new(TelephoneEventLedger::new()),
             #[cfg(feature = "dtls-webrtc")]
             dtls_tx: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(feature = "dtls-webrtc")]
@@ -1339,6 +1357,13 @@ impl UdpRtpTransport {
         F::Output: Send + 'static,
     {
         spawn_memory_tracked_on(&self.media_runtime, kind, future)
+    }
+
+    /// The session receive task's reader of the telephone-event packets
+    /// that the broadcast path keeps out of `RtpEvent::MediaReceived`. Take
+    /// it right after subscribing to the transport broadcast.
+    pub(crate) fn telephone_event_cursor(&self) -> TelephoneEventCursor {
+        self.telephone_events.cursor()
     }
 
     /// Executor v2: whether no inline ingress has been offered yet.
@@ -1379,6 +1404,7 @@ impl UdpRtpTransport {
             srtp_recv: self.srtp_recv.clone(),
             secure_media_required: self.secure_media_required.clone(),
             dtmf_seen: self.dtmf_seen.clone(),
+            telephone_events: self.telephone_events.clone(),
             symmetric_rtp_policy: self.symmetric_rtp_policy,
             symmetric_rtp_counters: self.symmetric_rtp_counters.clone(),
             symmetric_rtp_latched: self.symmetric_rtp_latched.clone(),

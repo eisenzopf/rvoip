@@ -153,9 +153,19 @@ impl DtlsConnection {
     async fn start_handshake_process(&mut self) -> Result<()> {
         // Clone values needed for the handshake task
         let role = self.config.role;
-        let transport = self.transport.as_ref().unwrap().clone();
-        let remote_addr = self.remote_addr.unwrap();
-        let handshake_complete_tx = self.handshake_complete_tx.take().unwrap();
+        let transport = self.transport.clone().ok_or_else(|| {
+            crate::error::Error::InvalidState(
+                "Cannot start handshake: no transport configured".to_string(),
+            )
+        })?;
+        let remote_addr = self.remote_addr.ok_or_else(|| {
+            crate::error::Error::InvalidState(
+                "Cannot start handshake: no remote address".to_string(),
+            )
+        })?;
+        let handshake_complete_tx = self.handshake_complete_tx.take().ok_or_else(|| {
+            crate::error::Error::InvalidState("Handshake has already been started".to_string())
+        })?;
         let _srtp_profiles = self.config.srtp_profiles.clone();
         let _local_cert = self.local_cert.clone();
         let version = self.config.version;
