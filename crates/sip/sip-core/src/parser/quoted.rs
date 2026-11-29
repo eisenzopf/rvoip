@@ -134,11 +134,16 @@ pub fn ctext(input: &[u8]) -> ParseResult<'_, &[u8]> {
 
 /// Maximum nesting depth accepted for a `comment` (RFC 3261 §25.1).
 ///
-/// The grammar is recursive, so without a bound a single header such as
-/// `Server: ((((...` with a few thousand parentheses (folded across
-/// continuation lines to get past per-line framing limits) recurses until
-/// the worker thread's stack overflows and the process aborts. Real-world
-/// comments nest one or two levels; 32 is far above any legitimate use.
+/// The `comment` rule is recursive, and each nesting level costs a stack
+/// frame, so the parser caps the depth instead of letting it grow with the
+/// message size. Comments in real `Server`, `User-Agent` and `Retry-After`
+/// values nest one or two levels; 32 leaves a wide margin. A deeper comment
+/// is a parse error (`ErrorKind::TooLarge`), so the header is handled like
+/// any other header that does not match its grammar.
+///
+/// This is a constant rather than a configuration option because it bounds
+/// parser recursion rather than expressing a policy: valid headers never come
+/// near it.
 pub const MAX_COMMENT_DEPTH: usize = 32;
 
 // comment = LPAREN *(ctext / quoted-pair / comment) RPAREN
@@ -205,8 +210,8 @@ mod tests {
 
     #[test]
     fn test_comment_deep_unbalanced_nesting_does_not_overflow_stack() {
-        // Security pass 2026-11-24 F1: ~6,000 unbalanced parens used to
-        // overflow a 2 MiB worker stack. Run on a deliberately small stack.
+        // Unbalanced input far past the depth limit must fail without
+        // deep recursion. Run on a deliberately small stack.
         let handle = std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
