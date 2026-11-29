@@ -142,26 +142,9 @@ pub struct AgentConfig {
     pub keepalive_interval: Duration,
     /// Silence on consent checks after which the peer is presumed gone.
     pub consent_expiry: Duration,
-    /// Most peer-reflexive remote candidates the agent learns from inbound
-    /// checks (RFC 8445 §7.3.1.3). The agent is single-stream and
-    /// single-component, so this is the cap per component.
-    ///
-    /// Every authenticated check from a new source address would otherwise
-    /// add a candidate and re-run pairing, so a replayed check sprayed from
-    /// spoofed sources grows memory and CPU without bound. Once the cap is
-    /// reached, checks from further unknown sources are still answered but
-    /// learn nothing: no candidate, no pair, no triggered check, no
-    /// nomination. Candidates signaled in SDP do not count against it, and
-    /// [`IceAgent::restart`] resets it. `0` disables peer-reflexive learning.
-    ///
-    /// Default [`DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES`] (64). A genuine peer
-    /// yields one prflx candidate per NAT mapping it checks from, which is a
-    /// handful in practice; and at most 64 pairs are kept anyway, so
-    /// candidates beyond that could never all be paired.
-    pub max_peer_reflexive_candidates: usize,
 }
 
-/// Default for [`AgentConfig::max_peer_reflexive_candidates`]: matches the
+/// Default for [`IceAgent::set_max_peer_reflexive_candidates`]: matches the
 /// pair-table ceiling, far above what a genuine peer produces.
 pub const DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES: usize = 64;
 
@@ -181,7 +164,6 @@ impl AgentConfig {
             nomination_delay: Duration::from_millis(150),
             keepalive_interval: Duration::from_secs(15),
             consent_expiry: Duration::from_secs(30),
-            max_peer_reflexive_candidates: DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
         }
     }
 
@@ -275,6 +257,10 @@ pub struct IceAgent {
     /// The prflx cap has been logged since the last restart; the log is
     /// once per agent, not once per packet.
     prflx_cap_logged: bool,
+    /// See [`IceAgent::set_max_peer_reflexive_candidates`]. Held on the
+    /// agent rather than in [`AgentConfig`] so adding it is not a breaking
+    /// change to that exhaustive struct.
+    max_peer_reflexive_candidates: usize,
 }
 
 impl IceAgent {
@@ -306,6 +292,7 @@ impl IceAgent {
             consent_expired: false,
             early_checks: Vec::new(),
             prflx_cap_logged: false,
+            max_peer_reflexive_candidates: DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
             config,
         }
     }
@@ -326,6 +313,35 @@ impl IceAgent {
     #[must_use]
     pub const fn state(&self) -> IceState {
         self.state
+    }
+
+    /// Cap the peer-reflexive remote candidates the agent learns from
+    /// inbound checks (RFC 8445 §7.3.1.3). The agent is single-stream and
+    /// single-component, so this is the cap per component.
+    ///
+    /// Every authenticated check from a new source address would otherwise
+    /// add a candidate and re-run pairing, so a replayed check sprayed from
+    /// spoofed sources grows memory and CPU without bound. Once the cap is
+    /// reached, checks from further unknown sources are still answered but
+    /// learn nothing: no candidate, no pair, no triggered check, no
+    /// nomination, and one debug log per agent rather than one per packet.
+    /// Candidates signaled in SDP do not count against it. [`Self::restart`]
+    /// forgets the learned candidates (and re-arms the log) but keeps the
+    /// cap. `0` disables peer-reflexive learning.
+    ///
+    /// Default [`DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES`] (64). A genuine peer
+    /// yields one prflx candidate per NAT mapping it checks from, which is a
+    /// handful in practice; and at most 64 pairs are kept anyway, so
+    /// candidates beyond that could never all be paired.
+    pub fn set_max_peer_reflexive_candidates(&mut self, max: usize) {
+        self.max_peer_reflexive_candidates = max;
+    }
+
+    /// The current peer-reflexive candidate cap; see
+    /// [`Self::set_max_peer_reflexive_candidates`].
+    #[must_use]
+    pub const fn max_peer_reflexive_candidates(&self) -> usize {
+        self.max_peer_reflexive_candidates
     }
 
     /// The nominated (local socket, remote address), once selected.
@@ -573,11 +589,11 @@ impl IceAgent {
                 .iter()
                 .filter(|c| c.kind == CandidateKind::PeerReflexive)
                 .count();
-            if learned >= self.config.max_peer_reflexive_candidates {
+            if learned >= self.max_peer_reflexive_candidates {
                 if !self.prflx_cap_logged {
                     self.prflx_cap_logged = true;
                     tracing::debug!(
-                        cap = self.config.max_peer_reflexive_candidates,
+                        cap = self.max_peer_reflexive_candidates,
                         "ICE peer-reflexive candidate cap reached; checks from further \
                          unknown sources are answered but not learned"
                     );
@@ -1087,11 +1103,14 @@ mod tests {
     }
 
     fn controlled_agent(cap: Option<usize>) -> IceAgent {
-        let mut config = AgentConfig::full(IceRole::Controlled, creds("bbbb"));
+        let mut agent = IceAgent::new(AgentConfig::full(IceRole::Controlled, creds("bbbb")));
+        assert_eq!(
+            agent.max_peer_reflexive_candidates(),
+            DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES
+        );
         if let Some(cap) = cap {
-            config.max_peer_reflexive_candidates = cap;
+            agent.set_max_peer_reflexive_candidates(cap);
         }
-        let mut agent = IceAgent::new(config);
         agent.add_local_candidate(Candidate::host(LOCAL.parse().unwrap(), 1, 65_535));
         agent.set_remote_credentials(creds("aaaa"));
         agent
@@ -1172,6 +1191,11 @@ mod tests {
         agent.restart(creds("bbbb"));
         agent.set_remote_credentials(creds("aaaa"));
         assert!(!agent.prflx_cap_logged);
+        assert_eq!(
+            agent.max_peer_reflexive_candidates(),
+            2,
+            "restart keeps the cap"
+        );
         spray(&mut agent, 10);
         assert_eq!(prflx_count(&agent), 2);
     }
