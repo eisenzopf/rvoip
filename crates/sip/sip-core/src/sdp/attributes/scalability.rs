@@ -8,6 +8,17 @@
 
 use crate::error::{Error, Result};
 
+/// Parses an all-digit layer count from SDP text. The digits come from the
+/// wire, so a value that does not fit in u32 is a parse error, not a panic.
+fn parse_layer_count(digits: &str, which: &str) -> Result<u32> {
+    digits.parse::<u32>().map_err(|_| {
+        Error::SdpParsingError(format!(
+            "{} layer count out of range in scalability mode: {}",
+            which, digits
+        ))
+    })
+}
+
 /// Parses scalability mode for AV1, H.264, and VP9: `a=fmtp:<payload> scalability-mode=<mode>`
 /// This is for Scalable Video Coding (SVC) scenarios, often used with simulcast
 ///
@@ -15,15 +26,6 @@ use crate::error::{Error, Result};
 /// - L1T2: Spatial layer 1, temporal layer 2
 /// - S2T3: Simulcast with 2 streams, 3 temporal layers
 /// - K1: Key frame dependence mode
-fn parse_layer_count(digits: &str, what: &str) -> Result<u32> {
-    digits.parse::<u32>().map_err(|_| {
-        Error::SdpParsingError(format!(
-            "Invalid {} layer count in scalability mode: {}",
-            what, digits
-        ))
-    })
-}
-
 pub fn parse_scalability_mode(
     mode: &str,
 ) -> Result<(String, Option<u32>, Option<u32>, Option<String>)> {
@@ -316,5 +318,23 @@ mod tests {
             parse_scalability_mode("LxT3").is_err(),
             "Non-numeric spatial layer should be rejected"
         );
+    }
+
+    #[test]
+    fn overflowing_layer_counts_are_errors() {
+        let too_big = "99999999999999999999999";
+        // Spatial layers before a T marker.
+        assert!(parse_scalability_mode(&format!("L{too_big}T3")).is_err());
+        // Temporal layers after a T marker, with and without trailing extra.
+        assert!(parse_scalability_mode(&format!("L2T{too_big}")).is_err());
+        assert!(parse_scalability_mode(&format!("L2T{too_big}h")).is_err());
+        // Spatial layers with no T marker.
+        assert!(parse_scalability_mode(&format!("S{too_big}")).is_err());
+        // u32::MAX still fits; one more does not.
+        assert_eq!(
+            parse_scalability_mode("L4294967295T1").unwrap().1,
+            Some(u32::MAX)
+        );
+        assert!(parse_scalability_mode("L4294967296T1").is_err());
     }
 }
