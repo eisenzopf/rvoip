@@ -2,9 +2,9 @@
 //!
 //! This module contains the extension types used in DTLS.
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use std::io::Cursor;
+use bytes::{BufMut, Bytes, BytesMut};
 
+use super::reader::Reader;
 use crate::dtls::Result;
 use crate::error::Error;
 
@@ -226,23 +226,14 @@ impl Extension {
 
     /// Parse an extension from bytes
     pub fn parse(data: &[u8]) -> Result<(Self, usize)> {
-        if data.len() < 4 {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Extension type (2 bytes)
-        let typ = cursor.get_u16();
+        let typ = reader.u16()?;
 
-        // Extension length (2 bytes)
-        let length = cursor.get_u16() as usize;
-
-        if data.len() < 4 + length {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let ext_data = &data[4..4 + length];
+        // Extension length (2 bytes) and data
+        let ext_data = reader.vec_u16()?;
+        let length = ext_data.len();
 
         let extension = match ExtensionType::from(typ) {
             ExtensionType::UseSrtp => {
@@ -381,14 +372,10 @@ impl UseSrtpExtension {
 
     /// Parse a Use SRTP extension from bytes
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() < 3 {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Profiles length (2 bytes)
-        let profiles_len = cursor.get_u16() as usize;
+        let profiles_len = usize::from(reader.u16()?);
 
         if profiles_len == 0 {
             return Err(crate::error::Error::InvalidPacket(
@@ -401,36 +388,17 @@ impl UseSrtpExtension {
             ));
         }
 
-        if data.len() < 3 + profiles_len {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
         // Profiles
-        let mut profiles = Vec::with_capacity(profiles_len / 2);
-        for _ in 0..(profiles_len / 2) {
-            let profile_id = cursor.get_u16();
-            profiles.push(SrtpProtectionProfile::from(profile_id));
-        }
+        let profiles = reader
+            .bytes(profiles_len)?
+            .chunks_exact(2)
+            .map(|id| SrtpProtectionProfile::from(u16::from_be_bytes([id[0], id[1]])))
+            .collect();
 
-        // MKI length (1 byte)
-        let mki_len = cursor.get_u8() as usize;
+        // MKI length (1 byte) and value
+        let mki = Bytes::copy_from_slice(reader.vec_u8()?);
 
-        if data.len() < 3 + profiles_len + mki_len {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-        if data.len() != 3 + profiles_len + mki_len {
-            return Err(crate::error::Error::InvalidPacket(
-                "use_srtp extension has trailing bytes".to_string(),
-            ));
-        }
-
-        // MKI value
-        let mki = if mki_len > 0 {
-            let offset = 3 + profiles_len;
-            Bytes::copy_from_slice(&data[offset..offset + mki_len])
-        } else {
-            Bytes::new()
-        };
+        reader.expect_end("use_srtp extension")?;
 
         Ok(Self { profiles, mki })
     }

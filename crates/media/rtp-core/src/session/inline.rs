@@ -11,8 +11,10 @@
 //! `PacketReceived` — or publishes `PacketReceived` exactly as v1 does when
 //! no sink is installed or the sink demoted itself.
 //!
-//! DTMF, STUN and transport errors still reach the v1 receive task through
-//! the transport broadcast. Multiplexed RTCP does too, unless
+//! DTMF events, STUN and transport errors still reach the v1 receive task
+//! through the transport broadcast; the sequence numbers of telephone-event
+//! packets are accounted here (`on_telephone_event`), since they share the
+//! media's sequence space. Multiplexed RTCP does too, unless
 //! [`MediaExecutorConfig::owner_rtcp`] hands it to
 //! [`InlineSessionIngress`]'s `on_rtcp`, which runs the session task's RTCP
 //! handling (`RtcpIngress::process`) on the socket owner.
@@ -161,9 +163,11 @@ impl InlineSessionIngress {
         }
     }
 
-    /// The v1 `MediaReceived` accounting, field for field. Returns whether
-    /// this packet created the stream.
-    fn account(&mut self, packet: &InlineRtpPacket<'_>, now: Instant) -> bool {
+    /// The v1 `MediaReceived` accounting, field for field (for a telephone
+    /// event, `media == false`: the v1 receive task's telephone-event
+    /// accounting, without a jitter sample). Returns whether this packet
+    /// created the stream.
+    fn account(&mut self, packet: &InlineRtpPacket<'_>, now: Instant, media: bool) -> bool {
         let ssrc = packet.ssrc;
         // The jitter-reset generation, read before the stream is touched
         // (see `receive_accounting`).
@@ -190,12 +194,16 @@ impl InlineSessionIngress {
 
         let before = entry.get_stats();
         debug_assert!(!entry.has_jitter_buffer(), "session streams are unbuffered");
-        entry.account_packet_at(
-            packet.sequence_number,
-            packet.timestamp,
-            packet.accounted_size(),
-            now,
-        );
+        if media {
+            entry.account_packet_at(
+                packet.sequence_number,
+                packet.timestamp,
+                packet.accounted_size(),
+                now,
+            );
+        } else {
+            entry.account_telephone_event_at(packet.sequence_number, packet.accounted_size(), now);
+        }
         let after = entry.get_stats();
         let jitter_ms = entry.get_jitter_ms();
         drop(entry);
@@ -246,7 +254,7 @@ impl InlineSessionIngress {
 impl InlineRtpIngress for InlineSessionIngress {
     fn on_rtp(&mut self, packet: &InlineRtpPacket<'_>, now: Instant) {
         self.poll_sink_slot();
-        let is_new_stream = self.account(packet, now);
+        let is_new_stream = self.account(packet, now, true);
         if is_new_stream {
             let _ = self
                 .event_tx
@@ -279,6 +287,17 @@ impl InlineRtpIngress for InlineSessionIngress {
                 self.apply(verdict, Some(packet));
             }
             None => self.publish(packet.to_packet()),
+        }
+    }
+
+    /// The sequence accounting of a telephone event (issue #366). Nothing is
+    /// published or handed to the sink: the event reached consumers as
+    /// `DtmfReceived` through the transport broadcast.
+    fn on_telephone_event(&mut self, packet: &InlineRtpPacket<'_>, now: Instant) {
+        if self.account(packet, now, false) {
+            let _ = self
+                .event_tx
+                .send(RtpSessionEvent::NewStreamDetected { ssrc: packet.ssrc });
         }
     }
 
@@ -1551,6 +1570,207 @@ mod tests {
                 >= before.rtcp_sync_sends + before.rtcp_sync_deferred + 4
         );
         assert!(after.rtcp_lane_tasks >= before.rtcp_lane_tasks + 2);
+    }
+
+    /// One datagram of the issue #366 tests: PCMU audio, or an RFC 4733
+    /// telephone event for digit 5 (`end` sets the `E` bit).
+    #[derive(Clone, Copy, Debug)]
+    enum Wire {
+        Audio(u16),
+        Dtmf(u16, bool),
+    }
+
+    /// Every packet of one tone shares the event's start timestamp (RFC 4733
+    /// §2.5.1.1); the duration grows.
+    fn telephone_event_packet(seq: u16, end: bool) -> RtpPacket {
+        let volume = 10;
+        let flags = if end { 0x80 | volume } else { volume };
+        let [high, low] = (160 * (seq % 64)).to_be_bytes();
+        RtpPacket::new(
+            RtpHeader::new(101, seq, 0x0001_0000, REMOTE_SSRC),
+            Bytes::from(vec![5, flags, high, low]),
+        )
+    }
+
+    async fn send_wire(peer: &UdpSocket, destination: SocketAddr, wire: &[Wire]) {
+        for datagram in wire {
+            let packet = match *datagram {
+                Wire::Audio(seq) => media_packet(seq),
+                Wire::Dtmf(seq, end) => telephone_event_packet(seq, end),
+            };
+            peer.send_to(&packet.serialize().unwrap(), destination)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// What a telephone-event run left: the media published, the DTMF
+    /// events delivered (`end_of_event` per event) and the statistics.
+    #[derive(Debug, PartialEq, Eq)]
+    struct TelephoneEventRun {
+        observed: Observed,
+        dtmf: Vec<bool>,
+    }
+
+    /// Send `wire` (ending with audio) to a session in `mode`, wait for every
+    /// audio packet to be published and `dtmf_events` DTMF events to be
+    /// delivered, and report what consumers observed.
+    async fn run_telephone_events(
+        mode: MediaExecutorMode,
+        wire: &[Wire],
+        dtmf_events: usize,
+    ) -> TelephoneEventRun {
+        assert!(matches!(wire.last(), Some(Wire::Audio(_))));
+        let mut session = session_in(mode).await;
+        let mut events = session.subscribe();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = session.local_addr().unwrap();
+        send_wire(&peer, destination, wire).await;
+        let audio = wire
+            .iter()
+            .filter(|datagram| matches!(datagram, Wire::Audio(_)))
+            .count();
+        let mut published = Vec::new();
+        let mut dtmf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while published.len() < audio || dtmf.len() < dtmf_events {
+                match events.recv().await.unwrap() {
+                    RtpSessionEvent::PacketReceived(packet) => {
+                        assert_eq!(packet, media_packet(packet.header.sequence_number));
+                        published.push(packet.header.sequence_number);
+                    }
+                    RtpSessionEvent::DtmfReceived {
+                        event,
+                        end_of_event,
+                        ssrc,
+                        ..
+                    } => {
+                        assert_eq!((event, ssrc), (5, REMOTE_SSRC));
+                        dtmf.push(end_of_event);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for audio and DTMF events");
+        // No telephone-event packet is published as media.
+        assert_nothing_more_published(&mut events).await;
+        let observed = observe(&session, published).await;
+        session.close().await.unwrap();
+        TelephoneEventRun { observed, dtmf }
+    }
+
+    /// Issue #366: telephone events interleaved with audio in one sequence
+    /// space count as received, not as loss, on both executors. Two of the
+    /// three end-of-event packets are suppressed retransmits that publish no
+    /// event; they are received packets all the same.
+    #[tokio::test]
+    async fn interleaved_telephone_events_are_received_not_lost() {
+        let wire = [
+            Wire::Audio(100),
+            Wire::Dtmf(101, false),
+            Wire::Dtmf(102, false),
+            Wire::Dtmf(103, true),
+            Wire::Dtmf(104, true),
+            Wire::Dtmf(105, true),
+            Wire::Audio(106),
+            Wire::Dtmf(107, false),
+            Wire::Audio(108),
+            Wire::Audio(109),
+        ];
+        // Events: 101, 102, the first end packet 103, and 107.
+        let v1 = run_telephone_events(MediaExecutorMode::V1, &wire, 4).await;
+        let v2 = run_telephone_events(MediaExecutorMode::V2, &wire, 4).await;
+        assert_eq!(v1, v2);
+        assert_eq!(v2.observed.published, [100, 106, 108, 109]);
+        assert_eq!(v2.dtmf, [false, false, true, false]);
+        let bytes = 4 * (12 + 160) + 6 * (12 + 4);
+        // (received, bytes, lost, duplicated, out of order)
+        assert_eq!(v2.observed.session, (10, bytes, 0, 0, 0));
+        // (highest, received, lost, duplicates, out of order)
+        assert_eq!(v2.observed.stream, (109, 10, 0, 0, 0));
+    }
+
+    /// Real loss is still counted, whichever packet type went missing
+    /// (RFC 3550 §6.4.1: expected minus received).
+    #[tokio::test]
+    async fn lost_audio_and_lost_telephone_events_are_both_counted() {
+        // 202 (a telephone event) and 204 (audio) never arrive.
+        let wire = [
+            Wire::Audio(200),
+            Wire::Dtmf(201, false),
+            Wire::Dtmf(203, true),
+            Wire::Audio(205),
+            Wire::Audio(206),
+        ];
+        let v1 = run_telephone_events(MediaExecutorMode::V1, &wire, 2).await;
+        let v2 = run_telephone_events(MediaExecutorMode::V2, &wire, 2).await;
+        assert_eq!(v1, v2);
+        assert_eq!(v2.observed.session.0, 5);
+        assert_eq!(v2.observed.session.2, 2, "202 and 204 are lost");
+        assert_eq!(v2.observed.stream.2, 2);
+    }
+
+    /// A reordered telephone event fills its gap and counts as out of
+    /// order, a repeated one as a duplicate, and audio duplicates are still
+    /// delivered and counted.
+    #[tokio::test]
+    async fn reordered_and_duplicate_telephone_events_are_tracked() {
+        let wire = [
+            Wire::Audio(300),
+            Wire::Dtmf(302, false),
+            Wire::Dtmf(301, false),
+            Wire::Dtmf(302, false),
+            Wire::Audio(303),
+            Wire::Audio(303),
+            Wire::Audio(304),
+        ];
+        let v1 = run_telephone_events(MediaExecutorMode::V1, &wire, 3).await;
+        let v2 = run_telephone_events(MediaExecutorMode::V2, &wire, 3).await;
+        assert_eq!(v1, v2);
+        assert_eq!(v2.observed.published, [300, 303, 303, 304]);
+        // (received, bytes, lost, duplicated, out of order)
+        let bytes = 4 * (12 + 160) + 3 * (12 + 4);
+        assert_eq!(v2.observed.session, (7, bytes, 0, 2, 1));
+        assert_eq!(v2.observed.stream, (304, 7, 0, 2, 1));
+    }
+
+    /// With an inline sink installed, telephone events are accounted on the
+    /// socket owner and never reach the sink (which would reject their
+    /// payload as audio).
+    #[tokio::test]
+    async fn telephone_events_are_accounted_inline_without_reaching_the_sink() {
+        let mut session = session_in(MediaExecutorMode::V2).await;
+        let (sink, seen, _dropped) = recording_sink(None, Vec::new());
+        assert!(session.install_inline_media_sink(sink).is_ok());
+        let mut events = session.subscribe();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = session.local_addr().unwrap();
+        send_wire(
+            &peer,
+            destination,
+            &[
+                Wire::Audio(1),
+                Wire::Dtmf(2, false),
+                Wire::Dtmf(3, true),
+                Wire::Audio(4),
+            ],
+        )
+        .await;
+        wait_for(|| seen.lock().len() == 2).await;
+        assert_eq!(*seen.lock(), [1, 4]);
+        assert_nothing_more_published(&mut events).await;
+        let stats = session.get_stats();
+        assert_eq!(
+            (
+                stats.packets_received,
+                stats.packets_lost,
+                stats.packets_out_of_order
+            ),
+            (4, 0, 0)
+        );
+        session.close().await.unwrap();
     }
 
     #[tokio::test]

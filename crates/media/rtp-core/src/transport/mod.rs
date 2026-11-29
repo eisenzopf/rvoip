@@ -174,7 +174,10 @@ pub use security_transport::SecurityRtpTransport;
 pub use symmetric::{SymmetricRtpDiagnostics, SymmetricRtpLatchPolicy, SymmetricRtpPolicy};
 pub use tcp::TcpRtpTransport;
 pub use udp::{set_diagnostics as set_udp_diagnostics, SrtpContextRollback, UdpRtpTransport};
-pub(crate) use udp::{RemotePeerAddrs, TxDestCache, TxPayload, MAX_TX_BATCH};
+pub(crate) use udp::{
+    RemotePeerAddrs, TelephoneEventCursor, TelephoneEventPacket, TxDestCache, TxPayload,
+    MAX_TX_BATCH,
+};
 pub(crate) use validation::bind_media_udp_socket;
 pub use validation::{PlatformSocketStrategy, PlatformType, RtpSocketValidator};
 

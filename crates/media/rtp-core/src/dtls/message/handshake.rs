@@ -2,11 +2,11 @@
 //!
 //! This module contains the different handshake message types used in DTLS.
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use rand::RngExt;
-use std::io::Cursor;
 
 use super::extension::Extension;
+use super::reader::Reader;
 use crate::dtls::DtlsVersion;
 use crate::dtls::Result;
 
@@ -137,29 +137,22 @@ impl HandshakeHeader {
 
     /// Parse a handshake header from bytes
     pub fn parse(data: &[u8]) -> Result<(Self, usize)> {
-        if data.len() < 12 {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Message type (1 byte)
-        let msg_type = HandshakeType::from(cursor.get_u8());
+        let msg_type = HandshakeType::from(reader.u8()?);
 
         // Length (3 bytes)
-        let length =
-            (cursor.get_u8() as u32) << 16 | (cursor.get_u8() as u32) << 8 | cursor.get_u8() as u32;
+        let length = reader.u24()?;
 
         // Message sequence (2 bytes)
-        let message_seq = cursor.get_u16();
+        let message_seq = reader.u16()?;
 
         // Fragment offset (3 bytes)
-        let fragment_offset =
-            (cursor.get_u8() as u32) << 16 | (cursor.get_u8() as u32) << 8 | cursor.get_u8() as u32;
+        let fragment_offset = reader.u24()?;
 
         // Fragment length (3 bytes)
-        let fragment_length =
-            (cursor.get_u8() as u32) << 16 | (cursor.get_u8() as u32) << 8 | cursor.get_u8() as u32;
+        let fragment_length = reader.u24()?;
 
         let header = Self {
             msg_type,
@@ -463,105 +456,38 @@ impl ClientHello {
 
     /// Parse a ClientHello message from bytes
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() < 38 {
-            // Minimum: version(2) + random(32) + session_id_len(1) + cookie_len(1) + cipher_suites_len(2)
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Protocol version (2 bytes)
-        let version = cursor.get_u16();
+        let version = reader.u16()?;
 
         // Random (32 bytes)
-        let mut random = [0u8; 32];
-        cursor.copy_to_slice(&mut random);
+        let random = reader.array::<32>()?;
 
-        // Session ID length (1 byte) and data
-        let session_id_len = cursor.get_u8() as usize;
-        if data.len() < 35 + session_id_len {
-            return Err(crate::error::Error::PacketTooShort);
-        }
+        // Session ID: opaque<0..32>
+        let session_id = Bytes::copy_from_slice(reader.vec_u8()?);
 
-        let session_id = if session_id_len > 0 {
-            let mut session_id_data = vec![0u8; session_id_len];
-            cursor.copy_to_slice(&mut session_id_data);
-            Bytes::from(session_id_data)
-        } else {
-            Bytes::new()
-        };
+        // Cookie: opaque<0..2^8-1> (DTLS only)
+        let cookie = Bytes::copy_from_slice(reader.vec_u8()?);
 
-        // Cookie length (1 byte) and data
-        let cookie_len = cursor.get_u8() as usize;
-        if data.len() < 36 + session_id_len + cookie_len {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let cookie = if cookie_len > 0 {
-            let mut cookie_data = vec![0u8; cookie_len];
-            cursor.copy_to_slice(&mut cookie_data);
-            Bytes::from(cookie_data)
-        } else {
-            Bytes::new()
-        };
-
-        // Cipher suites length (2 bytes) and data
-        let cipher_suites_len = cursor.get_u16() as usize;
+        // Cipher suites: CipherSuite<2..2^16-2>
+        let cipher_suites_len = usize::from(reader.u16()?);
         if cipher_suites_len % 2 != 0 {
             return Err(crate::error::Error::InvalidPacket(
                 "Cipher suites length must be a multiple of 2".to_string(),
             ));
         }
+        let cipher_suites = reader
+            .bytes(cipher_suites_len)?
+            .chunks_exact(2)
+            .map(|suite| u16::from_be_bytes([suite[0], suite[1]]))
+            .collect();
 
-        if data.len() < 38 + session_id_len + cookie_len + cipher_suites_len {
-            return Err(crate::error::Error::PacketTooShort);
-        }
+        // Compression methods: opaque<1..2^8-1>
+        let compression_methods = reader.vec_u8()?.to_vec();
 
-        let mut cipher_suites = Vec::with_capacity(cipher_suites_len / 2);
-        for _ in 0..(cipher_suites_len / 2) {
-            cipher_suites.push(cursor.get_u16());
-        }
-
-        // Compression methods length (1 byte) and data
-        let compression_methods_len = cursor.get_u8() as usize;
-        if data.len()
-            < 39 + session_id_len + cookie_len + cipher_suites_len + compression_methods_len
-        {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut compression_methods = Vec::with_capacity(compression_methods_len);
-        for _ in 0..compression_methods_len {
-            compression_methods.push(cursor.get_u8());
-        }
-
-        // Extensions length (2 bytes) and data
-        let mut extensions = Vec::new();
-
-        if cursor.position() < data.len() as u64 {
-            let extensions_len = cursor.get_u16() as usize;
-            let extensions_end = cursor.position() as usize + extensions_len;
-
-            if extensions_end > data.len() {
-                return Err(crate::error::Error::PacketTooShort);
-            }
-
-            while cursor.position() < extensions_end as u64 {
-                let (extension, _) = Extension::parse(&data[cursor.position() as usize..])?;
-                extensions.push(extension);
-
-                // Skip over the parsed extension
-                let (_parsed_type, parsed_len) = {
-                    let ext_start = cursor.position() as usize;
-                    let mut temp_cursor = Cursor::new(&data[ext_start..]);
-                    let typ = temp_cursor.get_u16();
-                    let len = temp_cursor.get_u16() as usize;
-                    (typ, len)
-                };
-
-                cursor.set_position(cursor.position() + 4 + parsed_len as u64);
-            }
-        }
+        // Optional extensions block
+        let extensions = parse_extensions_block(&mut reader, "ClientHello")?;
 
         Ok(Self {
             version,
@@ -573,6 +499,29 @@ impl ClientHello {
             extensions,
         })
     }
+}
+
+/// Parse the optional `extensions` block that ends a ClientHello or
+/// ServerHello. Each extension is parsed inside the block's declared length,
+/// and nothing may follow the block.
+fn parse_extensions_block(reader: &mut Reader<'_>, message: &str) -> Result<Vec<Extension>> {
+    let mut extensions = Vec::new();
+    if reader.is_empty() {
+        return Ok(extensions);
+    }
+
+    let mut block = reader.vec_u16()?;
+    reader.expect_end(message)?;
+
+    while !block.is_empty() {
+        let (extension, consumed) = Extension::parse(block)?;
+        extensions.push(extension);
+        block = block
+            .get(consumed..)
+            .ok_or(crate::error::Error::PacketTooShort)?;
+    }
+
+    Ok(extensions)
 }
 
 /// ServerHello message
@@ -677,68 +626,25 @@ impl ServerHello {
 
     /// Parse a ServerHello message from bytes
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() < 38 {
-            // Minimum: version(2) + random(32) + session_id_len(1) + cipher_suite(2) + compression(1)
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Protocol version (2 bytes)
-        let version = cursor.get_u16();
+        let version = reader.u16()?;
 
         // Random (32 bytes)
-        let mut random = [0u8; 32];
-        cursor.copy_to_slice(&mut random);
+        let random = reader.array::<32>()?;
 
-        // Session ID length (1 byte) and data
-        let session_id_len = cursor.get_u8() as usize;
-        if data.len() < 35 + session_id_len + 3 {
-            // +3 for cipher_suite and compression
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let session_id = if session_id_len > 0 {
-            let mut session_id_data = vec![0u8; session_id_len];
-            cursor.copy_to_slice(&mut session_id_data);
-            Bytes::from(session_id_data)
-        } else {
-            Bytes::new()
-        };
+        // Session ID: opaque<0..32>
+        let session_id = Bytes::copy_from_slice(reader.vec_u8()?);
 
         // Cipher suite (2 bytes)
-        let cipher_suite = cursor.get_u16();
+        let cipher_suite = reader.u16()?;
 
         // Compression method (1 byte)
-        let compression_method = cursor.get_u8();
+        let compression_method = reader.u8()?;
 
-        // Extensions length (2 bytes) and data
-        let mut extensions = Vec::new();
-
-        if cursor.position() < data.len() as u64 {
-            let extensions_len = cursor.get_u16() as usize;
-            let extensions_end = cursor.position() as usize + extensions_len;
-
-            if extensions_end > data.len() {
-                return Err(crate::error::Error::PacketTooShort);
-            }
-
-            while cursor.position() < extensions_end as u64 {
-                let (extension, _) = Extension::parse(&data[cursor.position() as usize..])?;
-                extensions.push(extension);
-
-                // Skip over the parsed extension
-                let (_parsed_type, parsed_len) = {
-                    let ext_start = cursor.position() as usize;
-                    let mut temp_cursor = Cursor::new(&data[ext_start..]);
-                    let typ = temp_cursor.get_u16();
-                    let len = temp_cursor.get_u16() as usize;
-                    (typ, len)
-                };
-
-                cursor.set_position(cursor.position() + 4 + parsed_len as u64);
-            }
-        }
+        // Optional extensions block
+        let extensions = parse_extensions_block(&mut reader, "ServerHello")?;
 
         Ok(Self {
             version,
@@ -788,29 +694,15 @@ impl HelloVerifyRequest {
 
     /// Parse a HelloVerifyRequest message from bytes
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() < 3 {
-            // Minimum: version(2) + cookie_len(1)
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Protocol version (2 bytes)
-        let version = cursor.get_u16();
+        let version = reader.u16()?;
 
-        // Cookie length (1 byte) and data
-        let cookie_len = cursor.get_u8() as usize;
-        if data.len() < 3 + cookie_len {
-            return Err(crate::error::Error::PacketTooShort);
-        }
+        // Cookie: opaque<0..2^8-1>
+        let cookie = Bytes::copy_from_slice(reader.vec_u8()?);
 
-        let cookie = if cookie_len > 0 {
-            let mut cookie_data = vec![0u8; cookie_len];
-            cursor.copy_to_slice(&mut cookie_data);
-            Bytes::from(cookie_data)
-        } else {
-            Bytes::new()
-        };
+        reader.expect_end("HelloVerifyRequest")?;
 
         Ok(Self { version, cookie })
     }
@@ -915,16 +807,15 @@ impl ServerKeyExchange {
     }
 
     /// Parse a ServerKeyExchange message from bytes
+    ///
+    /// The signature is optional, but when any bytes follow the public key
+    /// they must form a complete `SignatureAndHashAlgorithm` plus
+    /// `opaque signature<0..2^16-1>`; a truncated signature is an error.
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.len() < 4 {
-            // Minimum: curve_type(1) + named_curve(2) + pubkey_len(1)
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        let mut cursor = Cursor::new(data);
+        let mut reader = Reader::new(data);
 
         // Curve type (1 byte)
-        let curve_type = cursor.get_u8();
+        let curve_type = reader.u8()?;
         if curve_type != 3 {
             // Only named_curve = 3 is supported
             return Err(crate::error::Error::UnsupportedFeature(format!(
@@ -934,7 +825,7 @@ impl ServerKeyExchange {
         }
 
         // Named curve (2 bytes)
-        let named_curve = cursor.get_u16();
+        let named_curve = reader.u16()?;
         if named_curve != 23 {
             // Only secp256r1 = 23 is supported
             return Err(crate::error::Error::UnsupportedFeature(format!(
@@ -943,40 +834,27 @@ impl ServerKeyExchange {
             )));
         }
 
-        // Public key length (1 byte)
-        let public_key_length = cursor.get_u8();
+        // Public key: opaque<1..2^8-1> in SEC1 format
+        let public_key = reader.vec_u8()?;
+        let public_key_length = public_key.len() as u8;
+        let public_key = Bytes::copy_from_slice(public_key);
 
-        // Check if we have enough data for the public key
-        if data.len() < 4 + public_key_length as usize {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        // Public key data
-        let mut public_key = vec![0u8; public_key_length as usize];
-        cursor.copy_to_slice(&mut public_key);
-        let public_key = Bytes::from(public_key);
-
-        // Check if there's signature data
+        // Optional signature
         let mut signature_algorithm = None;
         let mut signature_length = None;
         let mut signature = None;
 
-        if cursor.position() < data.len() as u64 && data.len() - cursor.position() as usize >= 4 {
+        if !reader.is_empty() {
             // Signature algorithm (2 bytes)
-            signature_algorithm = Some(cursor.get_u16());
+            signature_algorithm = Some(reader.u16()?);
 
-            // Signature length (2 bytes)
-            let sig_len = cursor.get_u16();
-            signature_length = Some(sig_len);
-
-            // Check if we have enough data for the signature
-            if data.len() - cursor.position() as usize >= sig_len as usize {
-                // Signature data
-                let mut sig_data = vec![0u8; sig_len as usize];
-                cursor.copy_to_slice(&mut sig_data);
-                signature = Some(Bytes::from(sig_data));
-            }
+            // Signature length (2 bytes) and data
+            let sig = reader.vec_u16()?;
+            signature_length = Some(sig.len() as u16);
+            signature = Some(Bytes::copy_from_slice(sig));
         }
+
+        reader.expect_end("ServerKeyExchange")?;
 
         Ok(Self {
             curve_type,
@@ -1061,27 +939,18 @@ impl ClientKeyExchange {
 
     /// Parse a ClientKeyExchange message from bytes
     pub fn parse(data: &[u8]) -> Result<Self> {
-        if data.is_empty() {
-            return Err(crate::error::Error::PacketTooShort);
-        }
+        let mut reader = Reader::new(data);
 
-        let mut cursor = Cursor::new(data);
+        // For ECDHE the body is the public key: opaque<1..2^8-1>
+        let exchange_data = reader.vec_u8()?;
+        let public_key_length = exchange_data.len() as u8;
+        let exchange_data = Bytes::copy_from_slice(exchange_data);
 
-        // For ECDHE, first byte is the public key length
-        let public_key_length = cursor.get_u8();
-
-        // Check if we have enough data for the public key
-        if data.len() < 1 + public_key_length as usize {
-            return Err(crate::error::Error::PacketTooShort);
-        }
-
-        // Public key data
-        let mut exchange_data = vec![0u8; public_key_length as usize];
-        cursor.copy_to_slice(&mut exchange_data);
+        reader.expect_end("ClientKeyExchange")?;
 
         Ok(Self {
             public_key_length,
-            exchange_data: Bytes::from(exchange_data),
+            exchange_data,
         })
     }
 }
