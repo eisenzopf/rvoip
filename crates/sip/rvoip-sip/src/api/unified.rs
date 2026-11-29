@@ -671,12 +671,18 @@ impl SipRuntimeConfig {
 
     /// Choose which inbound sources may set a call's initial symmetric-RTP
     /// latch (where outbound media goes). The default,
-    /// [`SymmetricRtpLatchPolicy::NatAware`], latches the SDP-signalled
-    /// address, SRTP-authenticated sources and, for plain RTP, NAT'd peers
-    /// that signal a private address (after a short probation), and refuses a
-    /// first packet from anywhere else. [`SymmetricRtpLatchPolicy::Any`]
-    /// restores the legacy first-packet-wins behaviour, for example for
-    /// asymmetric-media carriers that cannot use SRTP.
+    /// [`SymmetricRtpLatchPolicy::LearnAtSetup`], latches the SDP-signalled
+    /// address and SRTP-authenticated sources at once, and plain RTP from
+    /// any other source only after a short same-SSRC probation, so one
+    /// spoofed packet cannot capture the call. It learns only at call setup
+    /// and after the SDP address changes; once latched, other sources are
+    /// refused, and the SDP address reclaims a latch learned elsewhere.
+    /// Unencrypted RTP can still lose the setup-time race to an off-path
+    /// sender that completes probation first; SRTP or ICE closes that.
+    /// [`SymmetricRtpLatchPolicy::NatAware`] is the stricter opt-in (plain
+    /// RTP from another IP only when the SDP address is private, CGNAT,
+    /// link-local or unspecified), and [`SymmetricRtpLatchPolicy::Any`]
+    /// restores the legacy first-packet-wins behaviour.
     pub const fn with_symmetric_rtp_latch_policy(mut self, latch: SymmetricRtpLatchPolicy) -> Self {
         self.symmetric_rtp_latch = latch;
         self

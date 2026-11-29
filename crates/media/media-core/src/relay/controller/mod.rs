@@ -2022,10 +2022,14 @@ impl MediaSessionController {
 
     /// Choose which inbound sources may set the initial symmetric-RTP latch
     /// on sessions created by this controller. The default,
-    /// [`SymmetricRtpLatchPolicy::NatAware`], refuses a first packet from an
-    /// unsignalled source unless it is authenticated SRTP or the peer is
-    /// evidently behind NAT; [`SymmetricRtpLatchPolicy::Any`] restores the
-    /// legacy first-packet-wins behaviour.
+    /// [`SymmetricRtpLatchPolicy::LearnAtSetup`], latches an unsignalled
+    /// plain-RTP source only after a same-SSRC probation, and only while
+    /// nothing is latched (call setup, or after the signalled address
+    /// changes); authenticated SRTP latches at once.
+    /// [`SymmetricRtpLatchPolicy::NatAware`] is stricter (another IP only
+    /// when the peer is evidently behind NAT), and
+    /// [`SymmetricRtpLatchPolicy::Any`] restores the legacy first-packet-wins
+    /// behaviour.
     pub fn with_symmetric_rtp_latch_policy(mut self, latch: SymmetricRtpLatchPolicy) -> Self {
         self.symmetric_rtp_latch_policy = latch;
         self

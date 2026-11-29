@@ -726,7 +726,8 @@ fn observe_symmetric_rtp(
 ///   RTP IP or the remote RTCP IP (signalled, or learned by symmetric RTCP);
 ///   [`SymmetricRtpLatchPolicy::Any`] keeps accepting every source here.
 /// - Not latched: [`SymmetricRtpLatchPolicy::Any`] accepts every source, as
-///   does [`SymmetricRtpLatchPolicy::NatAware`] while nothing is signalled;
+///   do [`SymmetricRtpLatchPolicy::LearnAtSetup`] and
+///   [`SymmetricRtpLatchPolicy::NatAware`] while nothing is signalled;
 ///   otherwise the signalled RTP or RTCP IP (or the pre-latch destination),
 ///   or, when the policy admits authenticated sources, a datagram that passed
 ///   SRTCP authentication (`authenticated`).
@@ -760,7 +761,7 @@ pub(crate) fn rtcp_source_admitted(
     match latch {
         SymmetricRtpLatchPolicy::Any => true,
         // Nothing signalled: nothing to prefer (as for RTP).
-        SymmetricRtpLatchPolicy::NatAware
+        SymmetricRtpLatchPolicy::LearnAtSetup | SymmetricRtpLatchPolicy::NatAware
             if signalled_rtp.is_none() && remote_rtcp.is_none() && remote_rtp.is_none() =>
         {
             true
@@ -773,6 +774,7 @@ pub(crate) fn rtcp_source_admitted(
                     && matches!(
                         latch,
                         SymmetricRtpLatchPolicy::SignalledOrAuthenticated
+                            | SymmetricRtpLatchPolicy::LearnAtSetup
                             | SymmetricRtpLatchPolicy::NatAware
                     ))
         }
@@ -785,7 +787,9 @@ pub(crate) fn rtcp_admits_authenticated(latch: SymmetricRtpLatchPolicy, latched:
     !latched
         && matches!(
             latch,
-            SymmetricRtpLatchPolicy::SignalledOrAuthenticated | SymmetricRtpLatchPolicy::NatAware
+            SymmetricRtpLatchPolicy::SignalledOrAuthenticated
+                | SymmetricRtpLatchPolicy::LearnAtSetup
+                | SymmetricRtpLatchPolicy::NatAware
         )
 }
 
@@ -1855,7 +1859,8 @@ impl UdpRtpTransport {
     }
 
     /// Choose which inbound sources may set the initial symmetric-RTP latch
-    /// (default [`SymmetricRtpLatchPolicy::NatAware`];
+    /// (default [`SymmetricRtpLatchPolicy::LearnAtSetup`];
+    /// [`SymmetricRtpLatchPolicy::NatAware`] is stricter for plain RTP, and
     /// [`SymmetricRtpLatchPolicy::Any`] restores the legacy first-packet-wins
     /// behaviour). Set it before media flows: an established latch is kept,
     /// and the policy applies from the next latch generation (the next
@@ -5360,6 +5365,82 @@ mod tests {
         let byte1 = e_bit | (volume & 0b0011_1111);
         let dur = duration.to_be_bytes();
         Bytes::copy_from_slice(&[event_code, byte1, dur[0], dur[1]])
+    }
+
+    /// Telephone-event accounting (#492) runs only for admitted packets: an
+    /// RFC 4733 packet the symmetric-RTP source check holds in probation or
+    /// refuses is neither published as DTMF nor recorded for the session's
+    /// stream statistics, while the signalled peer's packets are both.
+    #[tokio::test]
+    async fn refused_telephone_events_are_not_accounted() {
+        let attacker = match tokio::net::UdpSocket::bind("127.0.0.2:0").await {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("skipping: cannot bind 127.0.0.2 ({error})");
+                return;
+            }
+        };
+        let transport = UdpRtpTransport::new(RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some("dtmf-source-check".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        })
+        .await
+        .unwrap();
+        let local = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        transport.set_remote_rtp_addr(peer_addr).await;
+        let mut cursor = transport.telephone_event_cursor();
+        let mut events = transport.subscribe();
+        // Distinct timestamps, so RFC 4733 retransmit dedup keeps each one.
+        let event = |seq: u16, ssrc: u32| {
+            RtpPacket::new(
+                RtpHeader::new(101, seq, 8_000 * u32::from(seq), ssrc),
+                rfc4733_payload(5, true, 10, 800),
+            )
+            .serialize()
+            .unwrap()
+        };
+        let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+
+        // Before the latch (held in probation), the signalled peer (latches),
+        // then a sequence-plausible run after the latch (refused).
+        attacker.send_to(&event(1, 0x0bad), local).await.unwrap();
+        pause(30).await;
+        for seq in 10..13u16 {
+            peer.send_to(&event(seq, 0x600d), local).await.unwrap();
+            pause(5).await;
+        }
+        for seq in 13..20u16 {
+            attacker.send_to(&event(seq, 0x600d), local).await.unwrap();
+            pause(2).await;
+        }
+        pause(150).await;
+
+        let accounted: Vec<(SocketAddr, u16)> = cursor
+            .take_ready()
+            .iter()
+            .map(|packet| (packet.source, packet.sequence_number))
+            .collect();
+        assert_eq!(
+            accounted,
+            (10..13u16).map(|seq| (peer_addr, seq)).collect::<Vec<_>>()
+        );
+        let mut dtmf_sources = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let RtpEvent::DtmfEvent { source, .. } = event {
+                dtmf_sources.push(source);
+            }
+        }
+        assert_eq!(dtmf_sources, vec![peer_addr; 3]);
+        let diagnostics = transport.symmetric_rtp_diagnostics();
+        assert_eq!(diagnostics.probation_packets, 1);
+        assert_eq!(diagnostics.rejected_packets, 7);
     }
 
     /// RFC 4733 §2.5.1.3 retransmit dedup. Sender emits three identical

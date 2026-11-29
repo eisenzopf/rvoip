@@ -1,9 +1,12 @@
 //! Symmetric-RTP latch policy over real UDP sockets.
 //!
-//! - Latch hijack at call setup: a packet from an unsignalled source that
-//!   arrives before the real peer must not capture outbound media or lock the
-//!   real peer out, and a re-INVITE must not reopen that window.
-//! - NAT'd peers still work under the default policy, plain RTP and SRTP.
+//! - Latch hijack at call setup: a packet (or a run shorter than probation)
+//!   from an unsignalled source that arrives before the real peer must not
+//!   capture outbound media or lock the real peer out; once latched, no
+//!   other source is learned until the signalled address changes, and a
+//!   re-INVITE that repeats the address must not reopen that window.
+//! - NAT'd peers still work under the default policy, plain RTP and SRTP,
+//!   whatever address they signal.
 //! - SRTP replay state is committed only after the source check, so a
 //!   replayed copy from the wrong source neither starves the stream nor
 //!   redirects it.
@@ -72,8 +75,12 @@ async fn transport(latch: SymmetricRtpLatchPolicy, rtcp_mux: bool) -> UdpRtpTran
             .unwrap();
     assert_eq!(
         transport.symmetric_rtp_latch_policy(),
-        SymmetricRtpLatchPolicy::NatAware,
+        SymmetricRtpLatchPolicy::LearnAtSetup,
         "the default"
+    );
+    assert_eq!(
+        SymmetricRtpLatchPolicy::default(),
+        SymmetricRtpLatchPolicy::LearnAtSetup
     );
     transport.set_symmetric_rtp_latch_policy(latch);
     transport
@@ -180,16 +187,103 @@ async fn recv_datagram(socket: &UdpSocket) -> Vec<u8> {
     buffer
 }
 
-/// The security repro: an off-path attacker on another IP sends one packet
-/// to the media port before the signalled peer. Before the fix the attacker
-/// was delivered, became the outbound destination, and all 50 of the real
-/// peer's packets were rejected.
+/// The security repro (F4), under the DEFAULT policy: an off-path attacker
+/// on another IP sends to the media port before the signalled peer. Before
+/// the fix its first packet was delivered, became the outbound destination,
+/// and all 50 of the real peer's packets were rejected.
+///
+/// What the default blocks, each case on a fresh transport:
+/// - one spoofed packet, and a spoofed run one packet short of probation,
+///   never capture the call: nothing of the attacker's is delivered and the
+///   real peer's first packet latches;
+/// - once latched on the real peer the learning window is closed: a later
+///   sequence-plausible run from the attacker, the peer's SSRC included, is
+///   refused.
+///
+/// The strict `NatAware` policy refuses the attacker's packets outright
+/// (rejected rather than held in probation).
 #[tokio::test]
 async fn an_unsignalled_first_packet_does_not_capture_the_call() {
+    let probation = SymmetricRtpPolicy::default().probation_packets;
+    for (latch, pre_latch_run) in [
+        (SymmetricRtpLatchPolicy::default(), 1u8),
+        (SymmetricRtpLatchPolicy::default(), probation - 1),
+        (SymmetricRtpLatchPolicy::NatAware, 1),
+    ] {
+        let Some(attacker) = other_ip().await else {
+            return;
+        };
+        let transport = transport(latch, true).await;
+        let local = transport.local_rtp_addr().unwrap();
+        let real = loopback().await;
+        let real_addr = real.local_addr().unwrap();
+        let attacker_addr = attacker.local_addr().unwrap();
+        transport.set_remote_rtp_addr(real_addr).await;
+        let mut events = transport.subscribe();
+
+        for seq in 1..=u16::from(pre_latch_run) {
+            attacker
+                .send_to(&wire(ATTACKER_SSRC, seq), local)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            transport.remote_rtp_addr().await,
+            Some(real_addr),
+            "{latch:?} run {pre_latch_run}: the attacker never became the destination"
+        );
+        for seq in 100..150u16 {
+            real.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // After the latch: a sequence-plausible run longer than probation,
+        // with the real peer's SSRC, is refused.
+        for seq in 150..158u16 {
+            attacker
+                .send_to(&wire(REAL_SSRC, seq), local)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        settle().await;
+
+        let delivered = drain_media(&mut events);
+        assert!(
+            from(&delivered, attacker_addr).is_empty(),
+            "{latch:?} run {pre_latch_run}: {delivered:?}"
+        );
+        assert_eq!(
+            from(&delivered, real_addr),
+            (100..150).collect::<Vec<_>>(),
+            "{latch:?} run {pre_latch_run}: every packet of the real peer is delivered"
+        );
+        assert_eq!(transport.remote_rtp_addr().await, Some(real_addr));
+        let diagnostics = transport.symmetric_rtp_diagnostics();
+        assert!(diagnostics.destination_learned);
+        assert_eq!(diagnostics.accepted_rebindings, 0);
+        let (held, refused) = if latch == SymmetricRtpLatchPolicy::NatAware {
+            (0, u64::from(pre_latch_run))
+        } else {
+            (u64::from(pre_latch_run), 0)
+        };
+        assert_eq!(diagnostics.probation_packets, held, "{latch:?}");
+        assert_eq!(diagnostics.rejected_packets, refused + 8, "{latch:?}");
+    }
+}
+
+/// The residual setup race the default leaves to SRTP or ICE, bounded: an
+/// off-path attacker that completes probation before the real peer's first
+/// packet wins the latch for that moment, but the real peer's first packet
+/// from the exact signalled address reclaims it, every packet of the real
+/// peer is delivered, and the attacker is refused from then on.
+#[tokio::test]
+async fn the_signalled_address_reclaims_a_latch_won_by_a_probation_run() {
     let Some(attacker) = other_ip().await else {
         return;
     };
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
+    let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
     let local = transport.local_rtp_addr().unwrap();
     let real = loopback().await;
     let real_addr = real.local_addr().unwrap();
@@ -197,36 +291,94 @@ async fn an_unsignalled_first_packet_does_not_capture_the_call() {
     transport.set_remote_rtp_addr(real_addr).await;
     let mut events = transport.subscribe();
 
-    attacker
-        .send_to(&wire(ATTACKER_SSRC, 1), local)
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    for seq in 100..150u16 {
+    let probation = u16::from(SymmetricRtpPolicy::default().probation_packets);
+    for seq in 1..=probation {
+        attacker
+            .send_to(&wire(ATTACKER_SSRC, seq), local)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    settle().await;
+    assert_eq!(transport.remote_rtp_addr().await, Some(attacker_addr));
+
+    for seq in 100..120u16 {
         real.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    // Later attacker traffic, a sequence-plausible run included, is refused.
-    for seq in 2..10u16 {
+    for seq in probation + 1..probation + 10 {
         attacker
-            .send_to(&wire(REAL_SSRC, seq + 150), local)
+            .send_to(&wire(ATTACKER_SSRC, seq), local)
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     settle().await;
 
     let delivered = drain_media(&mut events);
-    assert!(from(&delivered, attacker_addr).is_empty(), "{delivered:?}");
     assert_eq!(
-        from(&delivered, real_addr),
-        (100..150).collect::<Vec<_>>(),
-        "every packet of the real peer is delivered"
+        from(&delivered, attacker_addr),
+        vec![probation],
+        "only the packet that completed probation got through"
     );
+    assert_eq!(from(&delivered, real_addr), (100..120).collect::<Vec<_>>());
     assert_eq!(transport.remote_rtp_addr().await, Some(real_addr));
-    let diagnostics = transport.symmetric_rtp_diagnostics();
-    assert!(diagnostics.destination_learned);
-    assert_eq!(diagnostics.accepted_rebindings, 0);
-    assert_eq!(diagnostics.rejected_packets, 9);
+}
+
+/// Once latched, learning stays closed until the signalled address really
+/// changes: a source on another IP (the peer "moving", or an attacker) is
+/// not learned even after the latched source falls silent, and a re-INVITE
+/// repeating the address does not reopen learning. A re-INVITE naming a new
+/// address does, and the new source latches after probation.
+#[tokio::test]
+async fn a_source_change_after_the_latch_is_learned_only_after_a_signalled_change() {
+    let Some(moved) = other_ip().await else {
+        return;
+    };
+    let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
+    let local = transport.local_rtp_addr().unwrap();
+    let real = loopback().await;
+    let real_addr = real.local_addr().unwrap();
+    let moved_addr = moved.local_addr().unwrap();
+    transport.set_remote_rtp_addr(real_addr).await;
+    let mut events = transport.subscribe();
+
+    for seq in 1..=5u16 {
+        real.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    settle().await;
+    assert_eq!(transport.remote_rtp_addr().await, Some(real_addr));
+
+    // The latched source falls silent; the same stream continues from
+    // another IP, before and after a re-INVITE that repeats the address.
+    for seq in 6..=15u16 {
+        moved.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    transport.set_remote_rtp_addr(real_addr).await;
+    for seq in 16..=25u16 {
+        moved.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    settle().await;
+    let delivered = drain_media(&mut events);
+    assert!(from(&delivered, moved_addr).is_empty(), "{delivered:?}");
+    assert_eq!(from(&delivered, real_addr), (1..=5).collect::<Vec<_>>());
+    assert_eq!(transport.remote_rtp_addr().await, Some(real_addr));
+
+    // Signalling names a new (public) address: learning reopens, and the
+    // new source latches after probation.
+    let renegotiated: SocketAddr = "198.51.100.9:4000".parse().unwrap();
+    transport.set_remote_rtp_addr(renegotiated).await;
+    for seq in 26..=35u16 {
+        moved.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    settle().await;
+    let delivered = drain_media(&mut events);
+    assert_eq!(from(&delivered, moved_addr), (28..=35).collect::<Vec<_>>());
+    assert_eq!(transport.remote_rtp_addr().await, Some(moved_addr));
 }
 
 /// The same race from another port of the peer's own IP: the attacker's
@@ -234,7 +386,7 @@ async fn an_unsignalled_first_packet_does_not_capture_the_call() {
 /// attacker is never delivered.
 #[tokio::test]
 async fn a_same_ip_first_packet_does_not_capture_the_call() {
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
+    let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
     let local = transport.local_rtp_addr().unwrap();
     let real = loopback().await;
     let attacker = loopback().await;
@@ -262,38 +414,44 @@ async fn a_same_ip_first_packet_does_not_capture_the_call() {
 /// The coordinator's symmetric-NAT case under the DEFAULT policy, plain RTP:
 /// the peer signalled a private address and sends from a different IP and
 /// port. After the probation run its media is delivered, outbound media goes
-/// to its real NAT'd source, and that source receives it.
+/// to its real NAT'd source, and that source receives it. The strict
+/// `NatAware` policy keeps this path (the signalled address is private).
 #[tokio::test]
 async fn a_symmetric_nat_peer_with_plain_rtp_works_under_the_default() {
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
-    let local = transport.local_rtp_addr().unwrap();
-    let signalled: SocketAddr = "10.255.0.1:4000".parse().unwrap();
-    let nat = loopback().await;
-    let nat_addr = nat.local_addr().unwrap();
-    assert_ne!(nat_addr.ip(), signalled.ip());
-    assert_ne!(nat_addr.port(), signalled.port());
-    transport.set_remote_rtp_addr(signalled).await;
-    let mut events = transport.subscribe();
+    for latch in [
+        SymmetricRtpLatchPolicy::default(),
+        SymmetricRtpLatchPolicy::NatAware,
+    ] {
+        let transport = transport(latch, true).await;
+        let local = transport.local_rtp_addr().unwrap();
+        let signalled: SocketAddr = "10.255.0.1:4000".parse().unwrap();
+        let nat = loopback().await;
+        let nat_addr = nat.local_addr().unwrap();
+        assert_ne!(nat_addr.ip(), signalled.ip());
+        assert_ne!(nat_addr.port(), signalled.port());
+        transport.set_remote_rtp_addr(signalled).await;
+        let mut events = transport.subscribe();
 
-    for seq in 1..=20u16 {
-        nat.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        for seq in 1..=20u16 {
+            nat.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        settle().await;
+
+        // Inbound: the first two packets were probation; the rest flow.
+        let delivered = drain_media(&mut events);
+        assert_eq!(from(&delivered, nat_addr), (3..=20).collect::<Vec<_>>());
+        assert_eq!(transport.remote_rtp_addr().await, Some(nat_addr));
+
+        // Outbound: to the latched NAT'd source, which receives it.
+        let destination = transport.remote_rtp_addr().await.unwrap();
+        transport
+            .send_rtp(&rtp(0x0000_0001, 7), destination)
+            .await
+            .unwrap();
+        let received = RtpPacket::parse(&recv_datagram(&nat).await).unwrap();
+        assert_eq!(received.header.sequence_number, 7);
     }
-    settle().await;
-
-    // Inbound: the first two packets were probation; the rest flow.
-    let delivered = drain_media(&mut events);
-    assert_eq!(from(&delivered, nat_addr), (3..=20).collect::<Vec<_>>());
-    assert_eq!(transport.remote_rtp_addr().await, Some(nat_addr));
-
-    // Outbound: to the latched NAT'd source, which receives it.
-    let destination = transport.remote_rtp_addr().await.unwrap();
-    transport
-        .send_rtp(&rtp(0x0000_0001, 7), destination)
-        .await
-        .unwrap();
-    let received = RtpPacket::parse(&recv_datagram(&nat).await).unwrap();
-    assert_eq!(received.header.sequence_number, 7);
 }
 
 /// The symmetric-NAT case under the DEFAULT policy with SRTP: the peer
@@ -302,7 +460,7 @@ async fn a_symmetric_nat_peer_with_plain_rtp_works_under_the_default() {
 /// SRTP reaches its NAT'd source and decrypts there.
 #[tokio::test]
 async fn a_symmetric_nat_peer_with_srtp_works_under_the_default() {
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
+    let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
     let local = transport.local_rtp_addr().unwrap();
     let (mut peer_send, our_recv) = srtp_pair(0x31);
     let (our_send, mut peer_recv) = srtp_pair(0x47);
@@ -339,13 +497,18 @@ async fn a_symmetric_nat_peer_with_srtp_works_under_the_default() {
 }
 
 /// Plain RTP from an unsignalled IP when the peer signalled a public
-/// address is refused by the default (it could be anyone), and latched by
-/// the legacy option one setting away.
+/// address: the default latches it after the probation run (the first two
+/// packets are held), the strict `NatAware` policy refuses it (it could be
+/// anyone), and the legacy `Any` latches its first packet.
 #[tokio::test]
-async fn plain_rtp_from_another_ip_than_a_public_sdp_address_needs_the_legacy_option() {
-    for (latch, expect_latched) in [
-        (SymmetricRtpLatchPolicy::NatAware, false),
-        (SymmetricRtpLatchPolicy::Any, true),
+async fn plain_rtp_from_another_ip_than_a_public_sdp_address_latches_after_probation() {
+    for (latch, expected) in [
+        (
+            SymmetricRtpLatchPolicy::default(),
+            (3..=10).collect::<Vec<u16>>(),
+        ),
+        (SymmetricRtpLatchPolicy::NatAware, Vec::new()),
+        (SymmetricRtpLatchPolicy::Any, (1..=10).collect()),
     ] {
         let transport = transport(latch, true).await;
         let local = transport.local_rtp_addr().unwrap();
@@ -356,17 +519,18 @@ async fn plain_rtp_from_another_ip_than_a_public_sdp_address_needs_the_legacy_op
         let mut events = transport.subscribe();
         for seq in 1..=10u16 {
             peer.send_to(&wire(REAL_SSRC, seq), local).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         settle().await;
         let delivered = drain_media(&mut events);
-        assert_eq!(
-            from(&delivered, peer_addr).len(),
-            if expect_latched { 10 } else { 0 },
-            "{latch:?}"
-        );
+        assert_eq!(from(&delivered, peer_addr), expected, "{latch:?}");
         assert_eq!(
             transport.remote_rtp_addr().await,
-            Some(if expect_latched { peer_addr } else { signalled }),
+            Some(if expected.is_empty() {
+                signalled
+            } else {
+                peer_addr
+            }),
             "{latch:?}"
         );
     }
@@ -381,7 +545,7 @@ async fn a_reinvite_does_not_reopen_the_latch_window() {
     let Some(attacker) = other_ip().await else {
         return;
     };
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
+    let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
     let local = transport.local_rtp_addr().unwrap();
     let signalled: SocketAddr = "10.255.0.1:4000".parse().unwrap();
     let nat = loopback().await;
@@ -438,7 +602,7 @@ async fn a_reinvite_does_not_reopen_the_latch_window() {
 async fn replayed_srtp_from_another_source_neither_starves_nor_redirects() {
     let attackers = [Some(loopback().await), other_ip().await];
     for attacker in attackers.into_iter().flatten() {
-        let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
+        let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
         let local = transport.local_rtp_addr().unwrap();
         let (mut peer_send, our_recv) = srtp_pair(0x52);
         let (our_send, _) = srtp_pair(0x63);
@@ -492,7 +656,7 @@ async fn an_off_path_rtcp_bye_on_the_rtcp_port_is_ignored() {
     let Some(attacker) = other_ip().await else {
         return;
     };
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, false).await;
+    let transport = transport(SymmetricRtpLatchPolicy::default(), false).await;
     let rtcp_port = transport.local_rtcp_socket_addr().unwrap();
     let peer_rtp = loopback().await;
     let peer_rtcp = loopback().await;
@@ -545,7 +709,7 @@ async fn an_off_path_multiplexed_rtcp_bye_before_the_latch_is_ignored() {
     let Some(attacker) = other_ip().await else {
         return;
     };
-    let transport = transport(SymmetricRtpLatchPolicy::NatAware, true).await;
+    let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
     let local = transport.local_rtp_addr().unwrap();
     let peer = loopback().await;
     transport

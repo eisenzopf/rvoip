@@ -655,6 +655,11 @@ fn runtime_config_carries_the_symmetric_rtp_latch_policy() {
     let runtime = SipRuntimeConfig::default();
     assert_eq!(
         runtime.symmetric_rtp_latch_policy(),
+        SymmetricRtpLatchPolicy::LearnAtSetup
+    );
+    let strict = runtime.with_symmetric_rtp_latch_policy(SymmetricRtpLatchPolicy::NatAware);
+    assert_eq!(
+        strict.symmetric_rtp_latch_policy(),
         SymmetricRtpLatchPolicy::NatAware
     );
     let legacy = runtime.with_symmetric_rtp_latch_policy(SymmetricRtpLatchPolicy::Any);
