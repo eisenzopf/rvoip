@@ -23,6 +23,17 @@ type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha384 = Hmac<Sha384>;
 
+/// AES block size, which is also the CBC IV size.
+const AES_BLOCK_SIZE: usize = 16;
+
+fn key_length_error() -> crate::error::Error {
+    crate::error::Error::CryptoError("key length does not match the cipher".to_string())
+}
+
+fn iv_length_error() -> crate::error::Error {
+    crate::error::Error::CryptoError("IV length does not match the cipher".to_string())
+}
+
 /// DTLS cipher suite identifiers
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
@@ -357,8 +368,7 @@ impl AeadImpl {
 impl Encryptor for AeadImpl {
     fn encrypt(&self, plaintext: &[u8], additional_data: &[u8]) -> Result<Bytes> {
         // Create a nonce from the IV
-        let nonce =
-            <&Nonce<Aes128Gcm>>::try_from(&self.iv[..]).expect("iv length matches the cipher");
+        let nonce = <&Nonce<Aes128Gcm>>::try_from(&self.iv[..]).map_err(|_| iv_length_error())?;
 
         // Encrypt the data based on cipher type
         match self.cipher_type {
@@ -401,7 +411,7 @@ impl Encryptor for AeadImpl {
                 let ciphertext = cipher
                     .encrypt(
                         <&Nonce<Aes256Gcm>>::try_from(&self.iv[..])
-                            .expect("iv length matches the cipher"),
+                            .map_err(|_| iv_length_error())?,
                         payload,
                     )
                     .map_err(|e| {
@@ -440,7 +450,7 @@ impl Decryptor for AeadImpl {
                 let plaintext = cipher
                     .decrypt(
                         <&Nonce<Aes128Gcm>>::try_from(&self.iv[..])
-                            .expect("iv length matches the cipher"),
+                            .map_err(|_| iv_length_error())?,
                         payload,
                     )
                     .map_err(|e| {
@@ -467,7 +477,7 @@ impl Decryptor for AeadImpl {
                 let plaintext = cipher
                     .decrypt(
                         <&Nonce<Aes256Gcm>>::try_from(&self.iv[..])
-                            .expect("iv length matches the cipher"),
+                            .map_err(|_| iv_length_error())?,
                         payload,
                     )
                     .map_err(|e| {
@@ -582,6 +592,10 @@ impl BlockCipherImpl {
 
 impl Encryptor for BlockCipherImpl {
     fn encrypt(&self, plaintext: &[u8], additional_data: &[u8]) -> Result<Bytes> {
+        if self.iv.len() != AES_BLOCK_SIZE {
+            return Err(iv_length_error());
+        }
+
         // First compute the MAC over the additional data and plaintext
         let mut mac_input = BytesMut::with_capacity(additional_data.len() + plaintext.len());
         mac_input.extend_from_slice(additional_data);
@@ -605,7 +619,7 @@ impl Encryptor for BlockCipherImpl {
         let encrypted = match self.cipher_type {
             CipherType::Aes128Cbc => {
                 let key =
-                    <&Key<Aes128>>::try_from(&self.key[..]).expect("key length matches the cipher");
+                    <&Key<Aes128>>::try_from(&self.key[..]).map_err(|_| key_length_error())?;
                 let cipher = Aes128::new(key);
 
                 // Implement CBC mode encryption
@@ -635,7 +649,7 @@ impl Encryptor for BlockCipherImpl {
             }
             CipherType::Aes256Cbc => {
                 let key =
-                    <&Key<Aes256>>::try_from(&self.key[..]).expect("key length matches the cipher");
+                    <&Key<Aes256>>::try_from(&self.key[..]).map_err(|_| key_length_error())?;
                 let cipher = Aes256::new(key);
 
                 // Implement CBC mode encryption (same as above)
@@ -677,10 +691,14 @@ impl Encryptor for BlockCipherImpl {
 
 impl Decryptor for BlockCipherImpl {
     fn decrypt(&self, ciphertext: &[u8], additional_data: &[u8]) -> Result<Bytes> {
-        // Make sure ciphertext is a multiple of the block size
-        if ciphertext.len() % 16 != 0 {
+        if self.iv.len() != AES_BLOCK_SIZE {
+            return Err(iv_length_error());
+        }
+
+        // Make sure ciphertext is a non-empty multiple of the block size
+        if ciphertext.is_empty() || ciphertext.len() % AES_BLOCK_SIZE != 0 {
             return Err(crate::error::Error::InvalidPacket(
-                "Ciphertext length is not a multiple of block size".to_string(),
+                "Ciphertext length is not a non-zero multiple of block size".to_string(),
             ));
         }
 
@@ -688,7 +706,7 @@ impl Decryptor for BlockCipherImpl {
         let decrypted = match self.cipher_type {
             CipherType::Aes128Cbc => {
                 let key =
-                    <&Key<Aes128>>::try_from(&self.key[..]).expect("key length matches the cipher");
+                    <&Key<Aes128>>::try_from(&self.key[..]).map_err(|_| key_length_error())?;
                 let cipher = Aes128::new(key);
 
                 // Implement CBC mode decryption
@@ -721,7 +739,7 @@ impl Decryptor for BlockCipherImpl {
             }
             CipherType::Aes256Cbc => {
                 let key =
-                    <&Key<Aes256>>::try_from(&self.key[..]).expect("key length matches the cipher");
+                    <&Key<Aes256>>::try_from(&self.key[..]).map_err(|_| key_length_error())?;
                 let cipher = Aes256::new(key);
 
                 // Implement CBC mode decryption (same as above)
@@ -761,7 +779,11 @@ impl Decryptor for BlockCipherImpl {
         };
 
         // Remove padding
-        let padding_value = decrypted[decrypted.len() - 1];
+        let Some(&padding_value) = decrypted.last() else {
+            return Err(crate::error::Error::InvalidPacket(
+                "Empty ciphertext".to_string(),
+            ));
+        };
         let padding_len = padding_value as usize + 1;
 
         if padding_len > decrypted.len() {
@@ -781,7 +803,12 @@ impl Decryptor for BlockCipherImpl {
 
         // Extract plaintext and MAC
         let mac_size = self.mac_algorithm.hash_size();
-        let plaintext_len = decrypted.len() - padding_len - mac_size;
+        let plaintext_len = decrypted
+            .len()
+            .checked_sub(padding_len + mac_size)
+            .ok_or_else(|| {
+                crate::error::Error::InvalidPacket("Record too short for its MAC".to_string())
+            })?;
 
         let plaintext = &decrypted[..plaintext_len];
         let received_mac = &decrypted[plaintext_len..plaintext_len + mac_size];
@@ -837,6 +864,68 @@ mod tests {
         assert_eq!(cipher.key_size(), 32);
         assert_eq!(cipher.iv_size(), 16);
         assert!(!cipher.is_gcm());
+    }
+
+    fn cbc_sha1(iv_len: usize) -> BlockCipherImpl {
+        BlockCipherImpl::new(
+            Bytes::from_static(&[0x11; 16]),
+            Bytes::from(vec![0x22; iv_len]),
+            CipherType::Aes128Cbc,
+            Bytes::from_static(&[0x33; 20]),
+            MacAlgorithm::HmacSha1,
+        )
+    }
+
+    #[test]
+    fn cbc_decrypt_rejects_empty_ciphertext() {
+        assert!(cbc_sha1(16).decrypt(&[], &[]).is_err());
+    }
+
+    #[test]
+    fn cbc_decrypt_rejects_a_record_shorter_than_its_mac() {
+        // One block that decrypts to all zeros: valid one-byte padding, but
+        // only 15 bytes are left for a 20-byte HMAC-SHA1.
+        let cipher = cbc_sha1(16);
+        let key = <&Key<Aes128>>::try_from(&cipher.key[..]).unwrap();
+        let mut block = [0u8; 16];
+        block.copy_from_slice(&cipher.iv);
+        Aes128::new(key).encrypt_block((&mut block).into());
+
+        assert!(cipher.decrypt(&block, &[]).is_err());
+    }
+
+    #[test]
+    fn cbc_round_trip_still_works() {
+        let cipher = cbc_sha1(16);
+        let sealed = cipher.encrypt(b"hello", b"aad").unwrap();
+        assert_eq!(&cipher.decrypt(&sealed, b"aad").unwrap()[..], b"hello");
+    }
+
+    #[test]
+    fn wrong_key_or_iv_lengths_are_errors_not_panics() {
+        let short_iv = cbc_sha1(8);
+        assert!(short_iv.encrypt(b"x", &[]).is_err());
+        assert!(short_iv.decrypt(&[0u8; 32], &[]).is_err());
+
+        let short_key = BlockCipherImpl::new(
+            Bytes::from_static(&[0x11; 7]),
+            Bytes::from_static(&[0x22; 16]),
+            CipherType::Aes128Cbc,
+            Bytes::from_static(&[0x33; 20]),
+            MacAlgorithm::HmacSha1,
+        );
+        assert!(short_key.encrypt(b"x", &[]).is_err());
+        assert!(short_key.decrypt(&[0u8; 32], &[]).is_err());
+
+        for cipher_type in [CipherType::Aes128Gcm, CipherType::Aes256Gcm] {
+            let aead = AeadImpl::new(
+                Bytes::from(vec![0x44; cipher_type.key_size()]),
+                Bytes::from_static(&[0x55; 5]),
+                cipher_type,
+            );
+            assert!(aead.encrypt(b"x", &[]).is_err());
+            assert!(aead.decrypt(&[0u8; 32], &[]).is_err());
+        }
     }
 
     #[test]
