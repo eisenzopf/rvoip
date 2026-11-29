@@ -5,6 +5,7 @@
 pub mod content;
 pub mod extension;
 pub mod handshake;
+pub(crate) mod reader;
 
 // Re-export common types for convenience
 pub use content::ContentMessage;

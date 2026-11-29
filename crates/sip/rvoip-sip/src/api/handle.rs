@@ -1355,7 +1355,10 @@ impl SessionHandle {
         let call_id = self.call_id.clone();
         let send_handle = lifecycle_handle.clone();
         let mut send_cancellation = cancellation;
-        let (send_tx, mut send_rx) = AudioSender::channel(AUDIO_SEND_PENDING_FRAMES);
+        let (send_tx, mut send_rx) = AudioSender::channel(
+            AUDIO_SEND_PENDING_FRAMES,
+            self.coordinator.audio_send_timeout(),
+        );
         let send_failure = send_tx.failure_slot();
         let mut send_generation = send_rx.generation_changes();
         tokio::spawn(async move {
