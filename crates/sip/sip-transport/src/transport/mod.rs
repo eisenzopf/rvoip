@@ -64,6 +64,46 @@ pub(crate) async fn connect_stream_from(
     socket.connect(remote).await
 }
 
+/// Default largest inbound SIP message, in bytes (start line, headers and
+/// body), that one TCP or TLS connection buffers while it waits for the
+/// message to arrive in full. It is the same 64 KiB ceiling that a UDP
+/// datagram and the WebSocket transport already have.
+///
+/// A connection whose next message is declared or found to be larger is
+/// closed and its receive buffer released. Change the limit per transport
+/// with [`TcpFlowConfig::with_max_message_bytes`] or
+/// [`TlsFlowConfig::with_max_message_bytes`](tls::TlsFlowConfig::with_max_message_bytes).
+/// [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores the earlier
+/// framing-only ceiling.
+pub const DEFAULT_MAX_STREAM_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Check the message at the front of a stream receive buffer against a
+/// connection's size limit. `buffered` is the number of bytes held; it
+/// matters only while the header section is still incomplete. Once headers
+/// are complete the declared `Content-Length` decides, so an oversized body
+/// is refused before it is buffered.
+pub(crate) fn enforce_stream_message_limit(
+    status: rvoip_sip_core::framing::SipFrameStatus,
+    buffered: usize,
+    max_message_bytes: usize,
+) -> Result<()> {
+    use rvoip_sip_core::framing::SipFrameStatus;
+    let needed = match status {
+        SipFrameStatus::Complete(frame) => frame.total_bytes,
+        SipFrameStatus::Incomplete {
+            required_total: Some(total),
+        } => total,
+        SipFrameStatus::Incomplete {
+            required_total: None,
+        } => buffered,
+    };
+    if needed > max_message_bytes {
+        Err(Error::MessageTooLarge(needed))
+    } else {
+        Ok(())
+    }
+}
+
 /// Return a log-safe method label without reflecting extension method text.
 pub(crate) fn safe_method_label(method: &Method) -> &'static str {
     match method {

@@ -414,6 +414,14 @@ pub struct TlsFlowConfig {
     /// unspecified (`0.0.0.0` / `::`) or of a different address family than
     /// the destination. Default: `false` (the kernel picks the source).
     pub bind_outbound_to_local_ip: bool,
+    /// Largest inbound SIP message, in bytes (start line, headers and body),
+    /// that one connection buffers while waiting for it to arrive in full.
+    /// A connection whose next message is declared or found to be larger is
+    /// closed and its receive buffer released. Default:
+    /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
+    /// (64 KiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
+    /// the earlier framing-only ceiling.
+    pub max_message_bytes: usize,
     counters: Arc<TlsFlowCounters>,
 }
 
@@ -425,6 +433,7 @@ impl Default for TlsFlowConfig {
             tcp_nodelay: true,
             ingress_admission: None,
             bind_outbound_to_local_ip: false,
+            max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
             counters: Arc::default(),
         }
     }
@@ -460,6 +469,13 @@ impl TlsFlowConfig {
     /// [`TlsFlowConfig::bind_outbound_to_local_ip`].
     pub fn with_bind_outbound_to_local_ip(mut self, enabled: bool) -> Self {
         self.bind_outbound_to_local_ip = enabled;
+        self
+    }
+
+    /// Set the largest inbound SIP message one connection buffers. See
+    /// [`TlsFlowConfig::max_message_bytes`].
+    pub fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.max_message_bytes = max_message_bytes;
         self
     }
 
@@ -1494,7 +1510,7 @@ impl TlsTransport {
                             }
                             None => {}
                         }
-                        match try_parse_tls_frame(&mut buffer) {
+                        match try_parse_tls_frame(&mut buffer, flow.max_message_bytes) {
                             Ok(Some(TlsFrame::MalformedRequest(request))) => {
                                 let message = rvoip_sip_core::Message::Request(request.clone());
                                 if !flow.admit_ingress(&message, remote_addr, &tx_for_pong) {
@@ -2252,6 +2268,16 @@ mod auth_boundary_tests {
         assert!(flow.tcp_nodelay);
         assert!(flow.ingress_admission.is_none());
         assert!(!flow.bind_outbound_to_local_ip);
+        assert_eq!(
+            flow.max_message_bytes,
+            crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+        );
+        assert_eq!(
+            TlsFlowConfig::default()
+                .with_max_message_bytes(4096)
+                .max_message_bytes,
+            4096
+        );
         assert_eq!(flow.stats(), TlsFlowStats::default());
 
         let lifecycle =
@@ -2826,6 +2852,86 @@ mod auth_boundary_tests {
         assert_eq!(stats.ingress_responded, 1);
         assert_eq!(stats.ingress_absorbed, 1);
         assert_eq!(stats.ingress_responses_dropped, 0);
+
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    /// A TLS connection whose message exceeds the configured limit is closed;
+    /// the listener keeps serving the next connection.
+    #[tokio::test]
+    async fn over_limit_message_closes_tls_flow_and_listener_keeps_serving() {
+        let (_directory, cert_path, key_path) = write_test_certificate();
+        let client_config = TlsClientConfig {
+            extra_ca_path: Some(cert_path.clone()),
+            ..TlsClientConfig::default()
+        };
+        let (server, mut server_events) = TlsTransport::bind_with_role_and_flow_config(
+            "127.0.0.1:0".parse().unwrap(),
+            &cert_path,
+            &key_path,
+            None,
+            None,
+            client_config.clone(),
+            TlsServerClientAuthConfig::default(),
+            TlsRole::ServerOnly,
+            HandshakeAdmissionConfig::default(),
+            TlsFlowConfig::default().with_max_message_bytes(2048),
+        )
+        .await
+        .unwrap();
+        let destination = server.local_addr().unwrap();
+        let (client, mut client_events) =
+            TlsTransport::client_only("127.0.0.1:0".parse().unwrap(), None, client_config)
+                .await
+                .unwrap();
+        let route = TransportRoute::new(destination)
+            .with_transport_type(TransportType::Tls)
+            .with_authority(TransportAuthority::dns("localhost").unwrap());
+
+        let oversized = options_request("tls-over-limit").with_body(vec![b'x'; 4096]);
+        client
+            .send_message_on_route(Message::Request(oversized), route.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client_events.recv().await {
+                    Some(TransportEvent::ConnectionClosed { remote_addr, .. })
+                        if remote_addr == destination =>
+                    {
+                        break
+                    }
+                    Some(_) => continue,
+                    None => panic!("client event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("server must close the over-limit flow");
+
+        client
+            .send_message_on_route(Message::Request(options_request("tls-within-limit")), route)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server_events.recv().await {
+                    Some(TransportEvent::MessageReceived {
+                        message: Message::Request(request),
+                        ..
+                    }) => break request,
+                    Some(_) => continue,
+                    None => panic!("server event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("a message within the limit must be delivered");
+        assert_eq!(
+            received.call_id().map(|call_id| call_id.as_str()),
+            Some("tls-within-limit")
+        );
 
         client.close().await.unwrap();
         server.close().await.unwrap();
@@ -3948,7 +4054,7 @@ enum TlsFrame {
 /// [`try_parse_tls_frame`] for tests that expect a parsed message.
 #[cfg(test)]
 fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Message, bytes::Bytes)>> {
-    match try_parse_tls_frame(buffer)? {
+    match try_parse_tls_frame(buffer, crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES)? {
         Some(TlsFrame::Message(message, raw_bytes)) => Ok(Some((message, raw_bytes))),
         Some(TlsFrame::MalformedRequest(_)) => Err(Error::ParseError(
             "SIP parser rejected framed TLS message".to_string(),
@@ -3957,14 +4063,16 @@ fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Messag
     }
 }
 
-fn try_parse_tls_frame(buffer: &mut BytesMut) -> Result<Option<TlsFrame>> {
+fn try_parse_tls_frame(
+    buffer: &mut BytesMut,
+    max_message_bytes: usize,
+) -> Result<Option<TlsFrame>> {
     if buffer.is_empty() {
         return Ok(None);
     }
 
-    let frame = match inspect_sip_frame_with_policy(buffer, SipFramingPolicy::Stream) {
-        Ok(SipFrameStatus::Incomplete { .. }) => return Ok(None),
-        Ok(SipFrameStatus::Complete(frame)) => frame,
+    let status = match inspect_sip_frame_with_policy(buffer, SipFramingPolicy::Stream) {
+        Ok(status) => status,
         Err(error) => {
             warn!(
                 error_class = error.class(),
@@ -3972,6 +4080,20 @@ fn try_parse_tls_frame(buffer: &mut BytesMut) -> Result<Option<TlsFrame>> {
             );
             return Err(Error::ParseError(error.to_string()));
         }
+    };
+    if let Err(error) =
+        crate::transport::enforce_stream_message_limit(status, buffer.len(), max_message_bytes)
+    {
+        *buffer = BytesMut::new();
+        warn!(
+            max_message_bytes,
+            "Closing SIP TLS connection: inbound message exceeds the size limit"
+        );
+        return Err(error);
+    }
+    let frame = match status {
+        SipFrameStatus::Incomplete { .. } => return Ok(None),
+        SipFrameStatus::Complete(frame) => frame,
     };
 
     // Snapshot the wire bytes BEFORE parsing so we can hand them
@@ -4109,5 +4231,34 @@ mod inbound_framing_tests {
             Error::ParseError(detail) if detail.contains("body-too-large")
         ));
         assert_eq!(buffer.as_ref(), huge);
+    }
+
+    #[test]
+    fn tls_refuses_messages_over_the_connection_limit_and_releases_the_buffer() {
+        let declared = minimal_request(b"Content-Length: 2048", b"");
+        let mut buffer = BytesMut::from(declared.as_slice());
+        assert!(matches!(
+            try_parse_tls_frame(&mut buffer, 1024),
+            Err(Error::MessageTooLarge(needed)) if needed > 1024
+        ));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), 0);
+
+        let mut partial = b"OPTIONS sip:service.example SIP/2.0\r\n".to_vec();
+        while partial.len() <= 1024 {
+            partial.extend_from_slice(b"X-Filler: 0123456789abcdef\r\n");
+        }
+        let mut buffer = BytesMut::from(partial.as_slice());
+        assert!(matches!(
+            try_parse_tls_frame(&mut buffer, 1024),
+            Err(Error::MessageTooLarge(_))
+        ));
+
+        let small = minimal_request(b"Content-Length: 4", b"body");
+        let mut buffer = BytesMut::from(small.as_slice());
+        assert!(matches!(
+            try_parse_tls_frame(&mut buffer, 1024),
+            Ok(Some(TlsFrame::Message(..)))
+        ));
     }
 }

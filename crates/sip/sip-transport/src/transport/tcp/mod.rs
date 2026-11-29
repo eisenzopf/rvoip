@@ -26,7 +26,7 @@ use tracing::{debug, error, info, trace, warn};
 const DEFAULT_CHANNEL_CAPACITY: usize = 1000;
 
 /// Per-flow behaviour of a [`TcpTransport`]'s connections.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TcpFlowConfig {
     /// Bind every dialed TCP socket to the transport's local IP address
@@ -39,6 +39,23 @@ pub struct TcpFlowConfig {
     /// different address family. Default: `false` (the kernel picks the
     /// source).
     pub bind_outbound_to_local_ip: bool,
+    /// Largest inbound SIP message, in bytes (start line, headers and body),
+    /// that one connection buffers while waiting for it to arrive in full.
+    /// A connection whose next message is declared or found to be larger is
+    /// closed and its receive buffer released. Default:
+    /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
+    /// (64 KiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
+    /// the earlier framing-only ceiling.
+    pub max_message_bytes: usize,
+}
+
+impl Default for TcpFlowConfig {
+    fn default() -> Self {
+        Self {
+            bind_outbound_to_local_ip: false,
+            max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+        }
+    }
 }
 
 impl TcpFlowConfig {
@@ -46,6 +63,13 @@ impl TcpFlowConfig {
     /// [`TcpFlowConfig::bind_outbound_to_local_ip`].
     pub fn with_bind_outbound_to_local_ip(mut self, enabled: bool) -> Self {
         self.bind_outbound_to_local_ip = enabled;
+        self
+    }
+
+    /// Set the largest inbound SIP message one connection buffers. See
+    /// [`TcpFlowConfig::max_message_bytes`].
+    pub fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.max_message_bytes = max_message_bytes;
         self
     }
 }
@@ -158,6 +182,7 @@ impl TcpTransport {
             .await
             .clone()
             .expect("listener is present before accept supervision starts");
+        let max_message_bytes = self.inner.flow.max_message_bytes;
 
         let _ = self
             .inner
@@ -179,7 +204,7 @@ impl TcpTransport {
 
                             // Create a connection object
                             let connection = match TcpConnection::from_stream(stream, peer_addr) {
-                                Ok(conn) => conn,
+                                Ok(conn) => conn.with_max_message_bytes(max_message_bytes),
                                 Err(e) => {
                                     error!("Failed to create connection from stream: {}", e);
                                     if let Some(inner) = weak_inner.upgrade() {
@@ -467,6 +492,7 @@ impl TcpTransport {
                                 .flow
                                 .bind_outbound_to_local_ip
                                 .then(|| inner.local_addr.ip());
+                            let max_message_bytes = inner.flow.max_message_bytes;
                             drop(inner);
                             if let Some(connection) = pool.get_connection(&addr).await {
                                 return Ok(connection);
@@ -480,7 +506,8 @@ impl TcpTransport {
                             .await
                             .map_err(|_| Error::ConnectionTimeout(addr))?
                             .map_err(|e| Error::ConnectFailed(addr, e))?;
-                            let connection = TcpConnection::from_stream(stream, addr)?;
+                            let connection = TcpConnection::from_stream(stream, addr)?
+                                .with_max_message_bytes(max_message_bytes);
                             let Some(inner) = weak_inner.upgrade() else {
                                 let _ = connection.close().await;
                                 return Err(Error::TransportClosed);
@@ -1327,5 +1354,96 @@ mod tests {
         );
 
         client.close().await.unwrap();
+    }
+
+    #[test]
+    fn flow_config_message_limit_defaults_and_is_configurable() {
+        assert_eq!(
+            TcpFlowConfig::default().max_message_bytes,
+            crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+        );
+        assert_eq!(
+            TcpFlowConfig::default()
+                .with_max_message_bytes(4096)
+                .max_message_bytes,
+            4096
+        );
+    }
+
+    fn options_with_content_length(call_id: &str, content_length: usize) -> Vec<u8> {
+        format!(
+            "OPTIONS sip:service.example SIP/2.0\r\n\
+             Via: SIP/2.0/TCP 127.0.0.1:5070;branch=z9hG4bK-{call_id}\r\n\
+             From: <sip:a@example.com>;tag=1\r\nTo: <sip:b@example.com>\r\n\
+             Call-ID: {call_id}\r\nCSeq: 1 OPTIONS\r\nMax-Forwards: 70\r\n\
+             Content-Length: {content_length}\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// A connection whose message exceeds the configured limit is closed;
+    /// the listener keeps serving later connections.
+    #[tokio::test]
+    async fn over_limit_message_closes_connection_and_listener_keeps_serving() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (server, mut server_rx) = TcpTransport::bind_with_flow_config(
+            "127.0.0.1:0".parse().unwrap(),
+            Some(16),
+            None,
+            None,
+            TcpFlowConfig::default().with_max_message_bytes(2048),
+        )
+        .await
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        // Headers declare a body larger than the limit: refused before the
+        // body is buffered.
+        let mut oversized = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        oversized
+            .write_all(&options_with_content_length("over-limit", 8192))
+            .await
+            .unwrap();
+        let mut sink = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), oversized.read(&mut sink))
+            .await
+            .expect("over-limit connection must be closed");
+        assert!(matches!(read, Ok(0) | Err(_)), "unexpected read {read:?}");
+
+        // A header section that alone exceeds the limit is refused too.
+        let mut long_headers = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        let mut partial = b"OPTIONS sip:service.example SIP/2.0\r\n".to_vec();
+        while partial.len() <= 4096 {
+            partial.extend_from_slice(b"X-Filler: 0123456789abcdef0123456789abcdef\r\n");
+        }
+        let _ = long_headers.write_all(&partial).await;
+        let read = tokio::time::timeout(Duration::from_secs(5), long_headers.read(&mut sink))
+            .await
+            .expect("over-limit header section must close the connection");
+        assert!(matches!(read, Ok(0) | Err(_)), "unexpected read {read:?}");
+
+        // Within the limit, a later connection is still served.
+        let mut valid = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        let mut message = options_with_content_length("within-limit", 4);
+        message.extend_from_slice(b"body");
+        valid.write_all(&message).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match server_rx.recv().await {
+                    Some(TransportEvent::MessageReceived { message, .. }) => break message,
+                    Some(_) => continue,
+                    None => panic!("server event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("message within the limit must be delivered");
+        let Message::Request(request) = received else {
+            panic!("request expected");
+        };
+        assert_eq!(request.body(), b"body");
+
+        server.close().await.unwrap();
     }
 }

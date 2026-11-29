@@ -1,5 +1,8 @@
 use crate::error::{Error, Result};
-use crate::transport::{next_transport_flow_id, validate_typed_outbound_message, TransportFlowId};
+use crate::transport::{
+    enforce_stream_message_limit, next_transport_flow_id, validate_typed_outbound_message,
+    TransportFlowId,
+};
 use bytes::{Buf, BufMut, BytesMut};
 use rvoip_sip_core::framing::{inspect_sip_frame_with_policy, SipFrameStatus, SipFramingPolicy};
 use rvoip_sip_core::{parse_message, Message};
@@ -86,6 +89,8 @@ pub struct TcpConnection {
     close_signal: watch::Sender<bool>,
     /// Buffer for receiving data
     recv_buffer: Mutex<BytesMut>,
+    /// Largest inbound SIP message this connection buffers.
+    max_message_bytes: usize,
 }
 
 impl TcpConnection {
@@ -110,7 +115,23 @@ impl TcpConnection {
             closed: AtomicBool::new(false),
             close_signal: watch::channel(false).0,
             recv_buffer: Mutex::new(BytesMut::with_capacity(INITIAL_BUFFER_SIZE)),
+            max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
         })
+    }
+
+    /// Set the largest inbound SIP message, in bytes (start line, headers and
+    /// body), that this connection buffers while waiting for it in full. A
+    /// larger message closes the connection and releases its receive buffer.
+    /// Default:
+    /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES).
+    pub fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.max_message_bytes = max_message_bytes;
+        self
+    }
+
+    /// The largest inbound SIP message this connection buffers.
+    pub fn max_message_bytes(&self) -> usize {
+        self.max_message_bytes
     }
 
     /// Returns the peer address of the connection
@@ -309,9 +330,8 @@ impl TcpConnection {
             return Ok(None);
         }
 
-        let frame = match inspect_sip_frame_with_policy(buffer, SipFramingPolicy::Stream) {
-            Ok(SipFrameStatus::Incomplete { .. }) => return Ok(None),
-            Ok(SipFrameStatus::Complete(frame)) => frame,
+        let status = match inspect_sip_frame_with_policy(buffer, SipFramingPolicy::Stream) {
+            Ok(status) => status,
             Err(error) => {
                 self.closed.store(true, Ordering::Relaxed);
                 warn!(
@@ -320,6 +340,21 @@ impl TcpConnection {
                 );
                 return Err(Error::ParseError(error.to_string()));
             }
+        };
+        if let Err(error) =
+            enforce_stream_message_limit(status, buffer.len(), self.max_message_bytes)
+        {
+            self.closed.store(true, Ordering::Relaxed);
+            *buffer = BytesMut::new();
+            warn!(
+                max_message_bytes = self.max_message_bytes,
+                "Closing SIP TCP connection: inbound message exceeds the size limit"
+            );
+            return Err(error);
+        }
+        let frame = match status {
+            SipFrameStatus::Incomplete { .. } => return Ok(None),
+            SipFrameStatus::Complete(frame) => frame,
         };
         let message_slice = &buffer[..frame.total_bytes];
         let raw_bytes = bytes::Bytes::copy_from_slice(message_slice);
@@ -745,6 +780,54 @@ mod tests {
         ));
         assert_eq!(buffer.as_ref(), huge);
         assert!(connection.is_closed());
+    }
+
+    #[tokio::test]
+    async fn tcp_refuses_messages_over_the_connection_limit_and_releases_the_buffer() {
+        let (connection, _peer) = buffered_test_connection().await;
+        assert_eq!(
+            connection.max_message_bytes(),
+            crate::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+        );
+        let connection = connection.with_max_message_bytes(1024);
+
+        // Declared Content-Length over the limit: refused once the headers
+        // are complete, before any body bytes arrive.
+        let declared = minimal_request(b"Content-Length: 2048", b"");
+        let mut buffer = BytesMut::from(declared.as_slice());
+        let error = connection.try_parse_message(&mut buffer).unwrap_err();
+        assert!(matches!(error, Error::MessageTooLarge(needed) if needed > 1024));
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.capacity(), 0);
+        assert!(connection.is_closed());
+
+        // Header section alone over the limit.
+        let (connection, _peer) = buffered_test_connection().await;
+        let connection = connection.with_max_message_bytes(1024);
+        let mut partial = b"OPTIONS sip:service.example SIP/2.0\r\n".to_vec();
+        while partial.len() <= 1024 {
+            partial.extend_from_slice(b"X-Filler: 0123456789abcdef\r\n");
+        }
+        let mut buffer = BytesMut::from(partial.as_slice());
+        let error = connection.try_parse_message(&mut buffer).unwrap_err();
+        assert!(matches!(error, Error::MessageTooLarge(_)));
+        assert!(connection.is_closed());
+
+        // A message at the limit still parses.
+        let (connection, _peer) = buffered_test_connection().await;
+        // Three placeholder digits, so the real three-digit length keeps the
+        // header the same size.
+        let template = minimal_request(b"Content-Length: 000", b"");
+        let body_len = 1024 - template.len();
+        assert!((100..1000).contains(&body_len));
+        let header = format!("Content-Length: {body_len}");
+        let body = vec![b'x'; body_len];
+        let at_limit = minimal_request(header.as_bytes(), &body);
+        assert_eq!(at_limit.len(), 1024);
+        let connection = connection.with_max_message_bytes(1024);
+        let mut buffer = BytesMut::from(at_limit.as_slice());
+        assert!(connection.try_parse_message(&mut buffer).unwrap().is_some());
+        assert!(!connection.is_closed());
     }
 
     /// RFC 5626 §3.5.1: a bare `\r\n` at buffer offset 0 is a keep-alive
