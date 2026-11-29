@@ -2983,7 +2983,8 @@ impl RtpSession {
     /// The default is 101, the conventional dynamic payload type for RFC
     /// 4733 events. The signalling layer sets the payload type SDP
     /// negotiated for `telephone-event`, which may be any dynamic one, or
-    /// `None` when the session negotiated no telephone-event. A packet on any
+    /// `None` when no payload type may be decoded as telephone-event (for
+    /// example when 101 carries a negotiated codec). A packet on any
     /// other payload type, 101 included, is delivered as
     /// [`RtpSessionEvent::PacketReceived`] like every other payload type.
     /// Telephone events on the set payload type are counted in the stream

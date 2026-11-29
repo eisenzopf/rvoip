@@ -12,19 +12,17 @@ across a timestamp wrap is the real step. A sequence-number jump backwards
 beyond the reorder window is confirmed by a second consecutive packet, after
 which the buffer resynchronizes on the new numbering (RFC 3550 §A.1).
 
-RFC 4733 telephone-event (DTMF) is now decoded only on the payload type
-negotiated for it. `UdpRtpTransport` and `RtpSession` gain
+The RTP payload type decoded as RFC 4733 telephone-event (DTMF) is now
+configurable. `UdpRtpTransport` and `RtpSession` gain
 `set_telephone_event_payload_type(Option<u8>)` and
-`telephone_event_payload_type()`; packets on any other payload type, 101
-included, are delivered as media like any payload type that was not
-negotiated, and telephone events on the set payload type are still counted in
-the stream statistics. The `rvoip-rtp-core` default stays 101. In
-`rvoip-media-core`, a session now decodes telephone-event on the payload type
-recorded with `MediaConfig::with_telephone_event` (which `rvoip-sip` sets from
-the SDP answer, so a payload type other than 101 now works) and on none when
-no format is recorded. This changes the default for `MediaSessionController`
-users that never record a format: payload type 101 is no longer DTMF for
-them. To keep the previous behaviour, record
-`TelephoneEventFormat { payload_type: 101, clock_rate: 8000 }` with
-`MediaConfig::with_telephone_event`, or call
-`RtpSession::set_telephone_event_payload_type(Some(101))`.
+`telephone_event_payload_type()`; the `rvoip-rtp-core` default stays 101.
+`rvoip-media-core` sets it per session from its negotiated media: the
+telephone-event payload type recorded with `MediaConfig::with_telephone_event`
+(which `rvoip-sip` sets from the SDP answer) when there is one, otherwise 101
+as before, except when 101 carries the session's negotiated audio codec.
+Telephone events on a negotiated payload type other than 101 are now decoded
+as DTMF, and payload type 101 carrying a negotiated codec is now delivered as
+that codec's media instead of being decoded as DTMF. Opus and AMR accept 101
+as their dynamic payload type. Telephone events on the decoded payload type
+are still counted in the stream statistics. Sessions that negotiate
+telephone-event on 101, or none, are unchanged.

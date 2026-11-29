@@ -1357,8 +1357,9 @@ impl UdpRtpTransport {
     ///
     /// The default is 101, the conventional dynamic payload type for RFC
     /// 4733 events. A signalling layer sets the payload type SDP negotiated
-    /// for `telephone-event`, which may be any dynamic one, or `None` when
-    /// the session negotiated no telephone-event. A packet on any other
+    /// for `telephone-event`, which may be any dynamic one, or `None` when no
+    /// payload type may be decoded as telephone-event (for example when 101
+    /// carries a negotiated codec). A packet on any other
     /// payload type, 101 included, is delivered as `RtpEvent::MediaReceived`
     /// like every other payload type. A value of 128 or more decodes nothing,
     /// like `None`. Takes effect from the next received packet.

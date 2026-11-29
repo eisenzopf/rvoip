@@ -150,7 +150,7 @@ fn validate_codec_shape(codec: &NegotiatedAudioCodec) -> Result<()> {
     }
 
     if codec.name.eq_ignore_ascii_case("opus") {
-        if codec.payload_type < 96 || codec.payload_type == 101 {
+        if codec.payload_type < 96 {
             return Err(CodecError::InvalidParameters {
                 details: format!(
                     "Opus requires a negotiated dynamic RTP payload type, got {}",
@@ -196,7 +196,7 @@ fn validate_codec_shape(codec: &NegotiatedAudioCodec) -> Result<()> {
         // **This arm must stay immediately before the catch-all below.** That
         // catch-all demands 8000 Hz, and AMR-WB is 16000; reaching it refuses
         // every wideband session with a message about narrowband's rate.
-        if codec.payload_type < 96 || codec.payload_type == 101 {
+        if codec.payload_type < 96 {
             return Err(CodecError::InvalidParameters {
                 details: format!(
                     "{} requires a negotiated dynamic RTP payload type, got {}",
@@ -930,12 +930,14 @@ mod tests {
     #[test]
     #[cfg(feature = "amr-nb")]
     fn amr_requires_a_dynamic_payload_type() {
-        for payload_type in [0u8, 8, 18, 95, 101] {
+        for payload_type in [0u8, 8, 18, 95] {
             let err = resolve_codec(&amr_config("AMR", payload_type, 8_000, ""))
                 .expect_err("a non-dynamic payload type must be refused");
             assert!(err.to_string().contains("dynamic"), "{payload_type}: {err}");
         }
         assert!(resolve_codec(&amr_config("AMR", 96, 8_000, "")).is_ok());
+        // 101 is a dynamic payload type like any other.
+        assert!(resolve_codec(&amr_config("AMR", 101, 8_000, "")).is_ok());
         assert!(resolve_codec(&amr_config("AMR", 127, 8_000, "")).is_ok());
     }
 
@@ -1360,8 +1362,8 @@ mod tests {
 
     #[cfg(feature = "opus")]
     #[test]
-    fn opus_requires_a_dynamic_non_dtmf_payload() {
-        for payload_type in [0, 8, 18, 101] {
+    fn opus_requires_a_dynamic_payload() {
+        for payload_type in [0, 8, 18, 95] {
             let invalid =
                 config("opus").with_negotiated_audio_codec("opus", payload_type, 48_000, 2);
             assert!(matches!(
@@ -1369,6 +1371,9 @@ mod tests {
                 Err(Error::Codec(CodecError::InvalidParameters { .. }))
             ));
         }
+        // 101 is a dynamic payload type like any other.
+        let on_101 = config("opus").with_negotiated_audio_codec("opus", 101, 48_000, 2);
+        assert_eq!(resolve_codec(&on_101).unwrap().payload_type, 101);
     }
 
     #[cfg(not(feature = "opus"))]

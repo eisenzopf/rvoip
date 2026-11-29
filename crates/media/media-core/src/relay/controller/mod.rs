@@ -1700,6 +1700,30 @@ fn deliver_due_audio_frame(
     false
 }
 
+/// The payload type RFC 4733 telephone-event is sent on by convention, and
+/// the one a session decodes as telephone-event when it negotiated none.
+const CONVENTIONAL_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
+
+/// The RTP payload type a session decodes as RFC 4733 telephone-event, given
+/// its configuration and its negotiated audio payload type.
+///
+/// - Telephone-event negotiated ([`MediaConfig::with_telephone_event`]):
+///   its payload type, and no other.
+/// - None negotiated: 101, the conventional payload type, which some peers
+///   send without negotiating it; unless 101 carries the negotiated audio
+///   codec, in which case nothing is decoded as telephone-event and 101 is
+///   that codec's media.
+fn receive_telephone_event_payload_type(
+    config: &MediaConfig,
+    audio_payload_type: u8,
+) -> Option<u8> {
+    match config.telephone_event() {
+        Some(format) => Some(format.payload_type),
+        None if audio_payload_type == CONVENTIONAL_TELEPHONE_EVENT_PAYLOAD_TYPE => None,
+        None => Some(CONVENTIONAL_TELEPHONE_EVENT_PAYLOAD_TYPE),
+    }
+}
+
 /// RFC 4733 DTMF event delivered from media-core to session-core.
 #[derive(Debug, Clone, Copy)]
 pub struct DtmfNotification {
@@ -2539,11 +2563,12 @@ impl MediaSessionController {
             rtp_session.set_rtcp_reduced_minimum(true);
         }
 
-        // RFC 4733 telephone-event is decoded only on the payload type the
-        // session negotiated for it, and not at all when it negotiated none.
-        rtp_session.set_telephone_event_payload_type(
-            config.telephone_event().map(|format| format.payload_type),
-        );
+        // RFC 4733 telephone-event: on the negotiated payload type, else on
+        // 101 unless 101 carries the negotiated audio codec.
+        rtp_session.set_telephone_event_payload_type(receive_telephone_event_payload_type(
+            &config,
+            codec_format.payload_type,
+        ));
 
         // Subscribe to RTP session events before wrapping
         let subscribe_started = Instant::now();
@@ -3242,7 +3267,10 @@ impl MediaSessionController {
         let rtcp_xr_changed = config.rtcp_xr() != old_config.rtcp_xr();
         let rtcp_reduced_minimum_changed =
             config.rtcp_reduced_minimum() != old_config.rtcp_reduced_minimum();
-        let telephone_event_changed = config.telephone_event() != old_config.telephone_event();
+        let telephone_event_payload_type =
+            receive_telephone_event_payload_type(&config, new_format.payload_type);
+        let telephone_event_changed = telephone_event_payload_type
+            != receive_telephone_event_payload_type(&old_config, old_runtime.format.payload_type);
 
         let rtp_session_arc = self
             .rtp_sessions
@@ -3290,9 +3318,7 @@ impl MediaSessionController {
                 rtp_session.set_rtcp_reduced_minimum(config.rtcp_reduced_minimum());
             }
             if telephone_event_changed {
-                rtp_session.set_telephone_event_payload_type(
-                    config.telephone_event().map(|format| format.payload_type),
-                );
+                rtp_session.set_telephone_event_payload_type(telephone_event_payload_type);
             }
             if let Some(remote_addr) = config.remote_addr.filter(|_| remote_changed) {
                 rtp_session.set_remote_addr(remote_addr).await;

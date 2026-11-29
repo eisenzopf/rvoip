@@ -799,9 +799,10 @@ impl TranscodeCounters {
 /// RFC 3389 comfort noise, static payload type 13.
 const COMFORT_NOISE_PAYLOAD_TYPE: u8 = 13;
 
-/// rtp-core's default RFC 4733 telephone-event payload type, assumed for a
-/// decoded `RtpSessionEvent::DtmfReceived` from a leg whose configuration
-/// names no telephone-event format (its RTP session was set up directly).
+/// The conventional RFC 4733 telephone-event payload type, which a leg that
+/// negotiated no telephone-event still decodes (unless 101 is its audio
+/// codec): assumed for a `RtpSessionEvent::DtmfReceived` from a leg whose
+/// configuration names no telephone-event format.
 const RTP_CORE_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
 
 /// The RFC 4733 default telephone-event clock, assumed for a source leg

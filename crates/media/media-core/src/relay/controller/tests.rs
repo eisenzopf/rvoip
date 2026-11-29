@@ -175,8 +175,9 @@ mod tests {
     }
 
     /// RFC 4733 DTMF is decoded only on the payload type the session
-    /// negotiated for telephone-event, and follows a renegotiation; payload
-    /// type 101 is not DTMF unless it is the negotiated one.
+    /// negotiated for telephone-event, and follows a renegotiation; with
+    /// telephone-event negotiated elsewhere, payload type 101 is not DTMF.
+    /// Without one negotiated, 101 is DTMF again.
     #[tokio::test]
     async fn dtmf_is_decoded_only_on_the_negotiated_telephone_event_payload_type() {
         let te = |payload_type| {
@@ -248,40 +249,164 @@ mod tests {
         assert_eq!(next_digit(&mut dtmf_rx, 2_000).await, Some('5'));
         assert_eq!(next_digit(&mut dtmf_rx, 200).await, None);
 
-        // Renegotiated without telephone-event: nothing is DTMF.
+        // Renegotiated without telephone-event: 101 is DTMF, 96 is not.
         let current = controller.get_session_info(&dialog).await.unwrap().config;
         controller
             .update_media(dialog.clone(), current.with_telephone_event(None))
-            .await
-            .unwrap();
-        assert_eq!(session.lock().await.telephone_event_payload_type(), None);
-        send_digit(96, 6).await;
-        send_digit(101, 7).await;
-        assert_eq!(next_digit(&mut dtmf_rx, 300).await, None);
-
-        // Renegotiated on 101.
-        let current = controller.get_session_info(&dialog).await.unwrap().config;
-        controller
-            .update_media(dialog.clone(), current.with_telephone_event(te(101)))
             .await
             .unwrap();
         assert_eq!(
             session.lock().await.telephone_event_payload_type(),
             Some(101)
         );
-        send_digit(101, 8).await;
-        assert_eq!(next_digit(&mut dtmf_rx, 2_000).await, Some('8'));
+        send_digit(96, 6).await;
+        send_digit(101, 7).await;
+        assert_eq!(next_digit(&mut dtmf_rx, 2_000).await, Some('7'));
+        assert_eq!(next_digit(&mut dtmf_rx, 200).await, None);
         controller.stop_media(&dialog).await.unwrap();
+    }
 
-        // A session that negotiated no telephone-event decodes none.
-        let plain = DialogId::new("dtmf-negotiated-pt-none");
-        controller
-            .start_media(plain.clone(), loopback_config())
+    /// One RFC 4733 end-of-event frame for `digit` from `peer` to `port`.
+    async fn send_telephone_event(
+        peer: &tokio::net::UdpSocket,
+        port: u16,
+        payload_type: u8,
+        sequence: u16,
+        digit: u8,
+    ) {
+        let packet = RtpPacket::new_with_payload(
+            payload_type,
+            sequence,
+            u32::from(sequence) * 1_600,
+            0x1357_9bdf,
+            Bytes::from(vec![digit, 0x8a, 0x03, 0x20]),
+        )
+        .serialize()
+        .unwrap();
+        peer.send_to(&packet, format!("127.0.0.1:{port}"))
             .await
             .unwrap();
-        let session = controller.get_rtp_session(&plain).await.unwrap();
-        assert_eq!(session.lock().await.telephone_event_payload_type(), None);
-        controller.stop_media(&plain).await.unwrap();
+    }
+
+    /// A session that negotiated no telephone-event still decodes payload
+    /// type 101 as RFC 4733 DTMF: some peers send it without negotiating it.
+    #[tokio::test]
+    async fn dtmf_on_101_is_decoded_when_no_telephone_event_was_negotiated() {
+        let controller = MediaSessionController::new();
+        let dialog = DialogId::new("dtmf-unnegotiated-101");
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = loopback_config();
+        config.remote_addr = Some(peer.local_addr().unwrap());
+        assert_eq!(config.telephone_event(), None);
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
+        let session = controller.get_rtp_session(&dialog).await.unwrap();
+        assert_eq!(
+            session.lock().await.telephone_event_payload_type(),
+            Some(101)
+        );
+        let (dtmf_tx, mut dtmf_rx) = tokio::sync::mpsc::channel(8);
+        controller
+            .set_dtmf_callback(dialog.clone(), dtmf_tx)
+            .await
+            .unwrap();
+        let port = controller
+            .get_session_info(&dialog)
+            .await
+            .unwrap()
+            .rtp_port
+            .unwrap();
+        send_telephone_event(&peer, port, 101, 1, 9).await;
+        let digit = tokio::time::timeout(std::time::Duration::from_secs(2), dtmf_rx.recv())
+            .await
+            .expect("DTMF on 101 must be delivered")
+            .map(|notification| notification.digit);
+        assert_eq!(digit, Some('9'));
+        controller.stop_media(&dialog).await.unwrap();
+    }
+
+    /// The payload type decoded as telephone-event, for each combination of
+    /// negotiated telephone-event and negotiated audio payload type.
+    #[test]
+    fn telephone_event_payload_type_follows_negotiation() {
+        let te = |payload_type| {
+            Some(TelephoneEventFormat {
+                payload_type,
+                clock_rate: 8_000,
+            })
+        };
+        let none = loopback_config();
+        // Nothing negotiated: the conventional 101.
+        assert_eq!(receive_telephone_event_payload_type(&none, 0), Some(101));
+        // 101 is the negotiated audio codec: nothing is telephone-event.
+        assert_eq!(receive_telephone_event_payload_type(&none, 101), None);
+        // Negotiated telephone-event: only its payload type.
+        let on_96 = loopback_config().with_telephone_event(te(96));
+        assert_eq!(receive_telephone_event_payload_type(&on_96, 0), Some(96));
+        assert_eq!(receive_telephone_event_payload_type(&on_96, 101), Some(96));
+        let on_101 = loopback_config().with_telephone_event(te(101));
+        assert_eq!(receive_telephone_event_payload_type(&on_101, 0), Some(101));
+    }
+
+    /// Payload type 101 negotiated as the audio codec (Opus here), with no
+    /// telephone-event: its packets are media, not DTMF.
+    #[cfg(feature = "opus")]
+    #[tokio::test]
+    async fn payload_type_101_carrying_a_negotiated_codec_is_media() {
+        let controller = MediaSessionController::new();
+        let dialog = DialogId::new("codec-on-101");
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = loopback_config().with_negotiated_audio_codec("opus", 101, 48_000, 2);
+        config.remote_addr = Some(peer.local_addr().unwrap());
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
+        let session = controller.get_rtp_session(&dialog).await.unwrap();
+        let mut events = {
+            let session = session.lock().await;
+            assert_eq!(session.telephone_event_payload_type(), None);
+            session.subscribe()
+        };
+        let (dtmf_tx, mut dtmf_rx) = tokio::sync::mpsc::channel(8);
+        controller
+            .set_dtmf_callback(dialog.clone(), dtmf_tx)
+            .await
+            .unwrap();
+        let port = controller
+            .get_session_info(&dialog)
+            .await
+            .unwrap()
+            .rtp_port
+            .unwrap();
+        // Bytes that would read as an RFC 4733 event if decoded as one. The
+        // packet is received (counted) on either executor, and raises no
+        // DTMF event.
+        send_telephone_event(&peer, port, 101, 1, 5).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while session.lock().await.get_stats().packets_received == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("payload type 101 must be received");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), dtmf_rx.recv())
+                .await
+                .is_err()
+        );
+        loop {
+            match events.try_recv() {
+                Ok(RtpSessionEvent::DtmfReceived { .. }) => {
+                    panic!("payload type 101 carrying the codec was decoded as DTMF")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        controller.stop_media(&dialog).await.unwrap();
     }
 
     fn loopback_config() -> MediaConfig {
