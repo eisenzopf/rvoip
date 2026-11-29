@@ -174,6 +174,116 @@ mod tests {
         assert!(!session.rtcp_reduced_minimum());
     }
 
+    /// RFC 4733 DTMF is decoded only on the payload type the session
+    /// negotiated for telephone-event, and follows a renegotiation; payload
+    /// type 101 is not DTMF unless it is the negotiated one.
+    #[tokio::test]
+    async fn dtmf_is_decoded_only_on_the_negotiated_telephone_event_payload_type() {
+        let te = |payload_type| {
+            Some(TelephoneEventFormat {
+                payload_type,
+                clock_rate: 8_000,
+            })
+        };
+        let controller = MediaSessionController::new();
+        let dialog = DialogId::new("dtmf-negotiated-pt");
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = loopback_config().with_telephone_event(te(96));
+        config.remote_addr = Some(peer.local_addr().unwrap());
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
+        let session = controller.get_rtp_session(&dialog).await.unwrap();
+        assert_eq!(
+            session.lock().await.telephone_event_payload_type(),
+            Some(96)
+        );
+        let (dtmf_tx, mut dtmf_rx) = tokio::sync::mpsc::channel(8);
+        controller
+            .set_dtmf_callback(dialog.clone(), dtmf_tx)
+            .await
+            .unwrap();
+        let port = controller
+            .get_session_info(&dialog)
+            .await
+            .unwrap()
+            .rtp_port
+            .unwrap();
+        let mut sequence = 0u16;
+        let peer_ref = &peer;
+        // One end-of-event frame for `digit`, each at its own timestamp.
+        let mut send_digit = move |payload_type: u8, digit: u8| {
+            sequence += 1;
+            let packet = RtpPacket::new_with_payload(
+                payload_type,
+                sequence,
+                u32::from(sequence) * 1_600,
+                0x2468_ace0,
+                Bytes::from(vec![digit, 0x8a, 0x03, 0x20]),
+            )
+            .serialize()
+            .unwrap();
+            async move {
+                peer_ref
+                    .send_to(&packet, format!("127.0.0.1:{port}"))
+                    .await
+                    .unwrap();
+            }
+        };
+        async fn next_digit(
+            rx: &mut tokio::sync::mpsc::Receiver<DtmfNotification>,
+            millis: u64,
+        ) -> Option<char> {
+            tokio::time::timeout(std::time::Duration::from_millis(millis), rx.recv())
+                .await
+                .ok()
+                .flatten()
+                .map(|notification| notification.digit)
+        }
+
+        // Negotiated on 96: 101 is not DTMF, 96 is.
+        send_digit(101, 1).await;
+        send_digit(96, 5).await;
+        assert_eq!(next_digit(&mut dtmf_rx, 2_000).await, Some('5'));
+        assert_eq!(next_digit(&mut dtmf_rx, 200).await, None);
+
+        // Renegotiated without telephone-event: nothing is DTMF.
+        let current = controller.get_session_info(&dialog).await.unwrap().config;
+        controller
+            .update_media(dialog.clone(), current.with_telephone_event(None))
+            .await
+            .unwrap();
+        assert_eq!(session.lock().await.telephone_event_payload_type(), None);
+        send_digit(96, 6).await;
+        send_digit(101, 7).await;
+        assert_eq!(next_digit(&mut dtmf_rx, 300).await, None);
+
+        // Renegotiated on 101.
+        let current = controller.get_session_info(&dialog).await.unwrap().config;
+        controller
+            .update_media(dialog.clone(), current.with_telephone_event(te(101)))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.lock().await.telephone_event_payload_type(),
+            Some(101)
+        );
+        send_digit(101, 8).await;
+        assert_eq!(next_digit(&mut dtmf_rx, 2_000).await, Some('8'));
+        controller.stop_media(&dialog).await.unwrap();
+
+        // A session that negotiated no telephone-event decodes none.
+        let plain = DialogId::new("dtmf-negotiated-pt-none");
+        controller
+            .start_media(plain.clone(), loopback_config())
+            .await
+            .unwrap();
+        let session = controller.get_rtp_session(&plain).await.unwrap();
+        assert_eq!(session.lock().await.telephone_event_payload_type(), None);
+        controller.stop_media(&plain).await.unwrap();
+    }
+
     fn loopback_config() -> MediaConfig {
         MediaConfig {
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

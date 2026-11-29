@@ -2539,6 +2539,12 @@ impl MediaSessionController {
             rtp_session.set_rtcp_reduced_minimum(true);
         }
 
+        // RFC 4733 telephone-event is decoded only on the payload type the
+        // session negotiated for it, and not at all when it negotiated none.
+        rtp_session.set_telephone_event_payload_type(
+            config.telephone_event().map(|format| format.payload_type),
+        );
+
         // Subscribe to RTP session events before wrapping
         let subscribe_started = Instant::now();
         let rtp_events = rtp_session.subscribe();
@@ -3236,6 +3242,7 @@ impl MediaSessionController {
         let rtcp_xr_changed = config.rtcp_xr() != old_config.rtcp_xr();
         let rtcp_reduced_minimum_changed =
             config.rtcp_reduced_minimum() != old_config.rtcp_reduced_minimum();
+        let telephone_event_changed = config.telephone_event() != old_config.telephone_event();
 
         let rtp_session_arc = self
             .rtp_sessions
@@ -3281,6 +3288,11 @@ impl MediaSessionController {
             }
             if rtcp_reduced_minimum_changed {
                 rtp_session.set_rtcp_reduced_minimum(config.rtcp_reduced_minimum());
+            }
+            if telephone_event_changed {
+                rtp_session.set_telephone_event_payload_type(
+                    config.telephone_event().map(|format| format.payload_type),
+                );
             }
             if let Some(remote_addr) = config.remote_addr.filter(|_| remote_changed) {
                 rtp_session.set_remote_addr(remote_addr).await;

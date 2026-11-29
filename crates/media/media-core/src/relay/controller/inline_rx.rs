@@ -1443,6 +1443,7 @@ mod tests {
         Arc::new(DialogCodecRuntime::new(format).unwrap())
     }
 
+    /// A dialog that negotiated PCMU and RFC 4733 telephone-event on 101.
     fn pcmu_config() -> MediaConfig {
         MediaConfig {
             local_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -1450,6 +1451,10 @@ mod tests {
             preferred_codec: Some("PCMU".to_string()),
             parameters: HashMap::new(),
         }
+        .with_telephone_event(Some(crate::relay::controller::TelephoneEventFormat {
+            payload_type: 101,
+            clock_rate: 8_000,
+        }))
     }
 
     /// The controller maps a lease mirrors, kept so a test can change them.
