@@ -157,9 +157,6 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
         Err(_) => return None, // Invalid path syntax
     };
 
-    // Debug print
-    println!("Parsed path: {:?} from '{}'", segments, path);
-
     // Unwrap request/response if needed
     let mut current = root_value;
 
@@ -266,12 +263,6 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
     while segment_idx < segments.len() {
         let segment = &segments[segment_idx];
 
-        // Debug print
-        println!(
-            "Processing segment {:?} at index {}, current value: {:?}",
-            segment, segment_idx, current
-        );
-
         match segment {
             PathSegment::Field(field_name) => {
                 if let SipValue::Object(obj) = current {
@@ -280,7 +271,6 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
                         current = value;
                     } else {
                         // Field not found
-                        println!("Field '{}' not found in object", field_name);
                         return None;
                     }
                 } else if let SipValue::Array(arr) = current {
@@ -300,18 +290,10 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
                                     {
                                         current = value;
                                     } else {
-                                        println!(
-                                            "Field '{}' not found in array element",
-                                            field_name
-                                        );
                                         return None; // Field not found
                                     }
                                 } else {
                                     // Field access on non-object
-                                    println!(
-                                        "Cannot access field '{}' on non-object array element",
-                                        field_name
-                                    );
                                     return None;
                                 }
                             }
@@ -324,28 +306,18 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
                                 if let Some(value) = find_field_case_insensitive(obj, field_name) {
                                     current = value;
                                 } else {
-                                    println!("Field '{}' not found in array element", field_name);
                                     return None; // Field not found
                                 }
                             } else {
                                 // Field access on non-object
-                                println!(
-                                    "Cannot access field '{}' on non-object array element",
-                                    field_name
-                                );
                                 return None;
                             }
                         }
                     } else {
-                        println!("Cannot access field '{}' on empty array", field_name);
                         return None; // Empty array
                     }
                 } else {
                     // Cannot access field on non-object/non-array
-                    println!(
-                        "Cannot access field '{}' on non-object, non-array value: {:?}",
-                        field_name, current
-                    );
                     return None;
                 }
             }
@@ -362,19 +334,12 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
                         if let Some(value) = arr.get(index) {
                             current = value;
                         } else {
-                            println!(
-                                "Index {} out of bounds for array of length {}",
-                                index,
-                                arr.len()
-                            );
                             return None; // Index out of bounds
                         }
                     } else {
-                        println!("Invalid negative index: {}", idx);
                         return None; // Invalid negative index
                     }
                 } else {
-                    println!("Cannot index non-array value: {:?}", current);
                     return None; // Cannot index non-array
                 }
             }
@@ -424,9 +389,6 @@ pub fn get_path<'a>(root_value: &'a SipValue, path: &str) -> Option<&'a SipValue
             }
         }
     }
-
-    // Debug print the result
-    println!("Final value for path '{}': {:?}", path, current);
 
     Some(current)
 }

@@ -2688,6 +2688,11 @@ pub struct Config {
     /// has no effect when the bind address is unspecified (`0.0.0.0` /
     /// `::`). Default: [`TcpFlowConfig::default`](rvoip_sip_transport::TcpFlowConfig),
     /// the kernel picks the source address.
+    ///
+    /// [`max_message_bytes`](rvoip_sip_transport::TcpFlowConfig::max_message_bytes)
+    /// bounds how much one connection buffers for a single inbound message
+    /// (default 1 MiB); [`Config::with_sip_stream_max_message_bytes`] sets
+    /// it together with the TLS equivalent in [`Config::sip_tls_flow`].
     pub sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig,
 
     /// **Dev only.** When `true`, server certs are accepted without
@@ -5834,6 +5839,23 @@ impl Config {
     pub fn with_sip_bind_outbound_to_local_ip(mut self, enabled: bool) -> Self {
         self.sip_tcp_flow = self.sip_tcp_flow.with_bind_outbound_to_local_ip(enabled);
         self.sip_tls_flow = self.sip_tls_flow.with_bind_outbound_to_local_ip(enabled);
+        self
+    }
+
+    /// Set the largest inbound SIP message, in bytes (start line, headers
+    /// and body), that one SIP TCP or TLS connection buffers while waiting
+    /// for it to arrive in full. A connection whose next message is
+    /// declared or found to be larger is closed and its receive buffer
+    /// released. Sets `max_message_bytes` on both [`Config::sip_tcp_flow`]
+    /// and [`Config::sip_tls_flow`], keeping their other settings. Default:
+    /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
+    /// (1 MiB); pass
+    /// [`MAX_SIP_MESSAGE_BYTES`](rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES)
+    /// for the earlier framing-only ceiling. UDP datagrams and WebSocket
+    /// messages keep their own 64 KiB limits and are not affected.
+    pub fn with_sip_stream_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.sip_tcp_flow = self.sip_tcp_flow.with_max_message_bytes(max_message_bytes);
+        self.sip_tls_flow = self.sip_tls_flow.with_max_message_bytes(max_message_bytes);
         self
     }
 
