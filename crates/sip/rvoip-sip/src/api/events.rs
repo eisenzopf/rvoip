@@ -626,13 +626,17 @@ pub enum Event {
     /// REFER request received
     ///
     /// Callback handlers may accept or reject the REFER through their return
-    /// value. Stream/unified users can call `accept_refer` or `reject_refer`;
-    /// if they do nothing, rvoip-sip preserves the legacy behavior and
-    /// accepts the REFER after a short grace period.
+    /// value. Stream/unified users can call `accept_refer` or `reject_refer`.
+    /// If they do nothing within a short grace period (500 ms), rvoip-sip
+    /// answers `603 Decline`, or `202 Accepted` when
+    /// [`Config::auto_accept_unanswered_refer`](crate::api::unified::Config::auto_accept_unanswered_refer)
+    /// is set.
     ReferReceived {
         /// Session identifier for the dialog that received REFER.
         call_id: CallId,
-        /// Raw `Refer-To` target URI.
+        /// `Refer-To` target URI. For a SIP or SIPS URI, embedded URI
+        /// headers (`?name=value`) are removed except `Replaces`; the
+        /// unmodified header remains available on `request`.
         refer_to: String,
         /// Optional `Referred-By` header value.
         referred_by: Option<String>,

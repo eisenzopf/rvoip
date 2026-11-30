@@ -21,9 +21,9 @@ use rvoip_sip_core::types::TypedHeader;
 use rvoip_sip_core::{parse_message, Message, Method, Request, Uri};
 use rvoip_sip_dialog::transaction::TransactionManager;
 use rvoip_sip_proxy::{
-    ForkMode, ProxyConfig, ProxyRoutingPolicy, ProxyRuntimeOptions, ProxyTarget, RecordRoutePolicy,
-    RedirectDecision, RedirectInfo, RedirectInterceptor, RouteDecision, RouteFn, StatefulProxy,
-    UriRouteDecision, UriRouteFn,
+    ForkMode, PreloadedRouteFn, PreloadedRoutePolicy, ProxyConfig, ProxyRoutingPolicy,
+    ProxyRuntimeOptions, ProxyTarget, RecordRoutePolicy, RedirectDecision, RedirectInfo,
+    RedirectInterceptor, RouteDecision, RouteFn, StatefulProxy, UriRouteDecision, UriRouteFn,
 };
 use rvoip_sip_transport::resolver::{ResolvedTarget, Resolver, ResolverError};
 use rvoip_sip_transport::transport::{TransportRoute, TransportType};
@@ -314,9 +314,12 @@ async fn loose_route_is_preprocessed_then_resolved_with_ordered_failover() {
     let target = ProxyTarget::new(uri("sip:agent@callcenter.example"));
     let route_fn: UriRouteFn = Arc::new(move |_| Some(UriRouteDecision::to(target.clone())));
     let routing = ProxyRoutingPolicy::new(vec![uri("sip:proxy.example:5060;lr")]).unwrap();
+    // This deployment relies on a client-preloaded route set, so it opts in
+    // to following preloaded Routes on initial requests.
     let options = ProxyRuntimeOptions::default()
         .with_resolver(resolver.clone())
         .with_routing_policy(routing)
+        .with_preloaded_route_policy(PreloadedRoutePolicy::Follow)
         .with_advertised_via(TransportType::Tcp, "198.51.100.10:5091".parse().unwrap());
     let harness = Harness::new_uri(route_fn, ProxyConfig::default(), options).await;
     harness.transport.fail_for(first).await;
@@ -723,9 +726,12 @@ async fn strict_router_inbound_recovery_uses_last_route_then_preserves_remaining
     let routing = ProxyRoutingPolicy::new(vec![uri("sip:proxy.example:5060;lr")])
         .unwrap()
         .with_record_route(record_route);
+    // The remaining route set came from an upstream strict router, not from
+    // this proxy, so the deployment opts in to following it.
     let options = ProxyRuntimeOptions::default()
         .with_resolver(resolver)
         .with_routing_policy(routing)
+        .with_preloaded_route_policy(PreloadedRoutePolicy::Follow)
         .with_advertised_via(TransportType::Udp, "198.51.100.10:5080".parse().unwrap());
     let harness = Harness::new_uri(route_fn, ProxyConfig::default(), options).await;
 
@@ -1112,4 +1118,298 @@ async fn consumed_redirect_does_not_compete_with_the_reforked_final_response() {
             Message::Response(response) if response.status() == StatusCode::MovedTemporarily
         ) && route.destination == UAC_ADDR.parse::<SocketAddr>().unwrap()
     }));
+}
+
+// ---------------------------------------------------------------------------
+// Preloaded Route policy on initial requests
+// ---------------------------------------------------------------------------
+
+const APP_TARGET: &str = "sip:agent@192.0.2.50:5070";
+const PRELOADED_ROUTE: &str = "sip:elsewhere.example:5060;lr";
+
+struct PreloadedRouteFixture {
+    harness: Harness,
+    route_calls: Arc<AtomicUsize>,
+    app_addr: SocketAddr,
+    preloaded_addr: SocketAddr,
+}
+
+async fn preloaded_route_fixture(
+    configure: impl FnOnce(ProxyRuntimeOptions) -> ProxyRuntimeOptions,
+) -> PreloadedRouteFixture {
+    let resolver = Arc::new(CannedResolver::default());
+    let app_addr: SocketAddr = "192.0.2.50:5070".parse().unwrap();
+    let preloaded_addr: SocketAddr = "198.51.100.77:5060".parse().unwrap();
+    resolver
+        .set(
+            APP_TARGET,
+            vec![ResolvedTarget::immediate(app_addr, TransportType::Udp)],
+        )
+        .await;
+    resolver
+        .set(
+            PRELOADED_ROUTE,
+            vec![ResolvedTarget::immediate(
+                preloaded_addr,
+                TransportType::Udp,
+            )],
+        )
+        .await;
+    let route_calls = Arc::new(AtomicUsize::new(0));
+    let route_calls_copy = route_calls.clone();
+    let route_fn: UriRouteFn = Arc::new(move |_| {
+        route_calls_copy.fetch_add(1, Ordering::Relaxed);
+        Some(UriRouteDecision::to(ProxyTarget::new(uri(APP_TARGET))))
+    });
+    let record_route = RecordRoutePolicy::new(
+        uri("sip:proxy.example:5060;lr"),
+        uri("sips:proxy.example:5061;lr"),
+    )
+    .unwrap();
+    let routing = ProxyRoutingPolicy::new(vec![uri("sip:proxy.example:5060;lr")])
+        .unwrap()
+        .with_record_route(record_route);
+    let options = configure(
+        ProxyRuntimeOptions::default()
+            .with_resolver(resolver)
+            .with_routing_policy(routing)
+            .with_advertised_via(TransportType::Udp, "198.51.100.10:5080".parse().unwrap()),
+    );
+    let harness = Harness::new_uri(route_fn, ProxyConfig::default(), options).await;
+    PreloadedRouteFixture {
+        harness,
+        route_calls,
+        app_addr,
+        preloaded_addr,
+    }
+}
+
+fn with_route(mut request: Request, value: &str) -> Request {
+    request
+        .headers
+        .push(TypedHeader::Route(Route::from_str(value).unwrap()));
+    request
+}
+
+fn route_header_values(request: &Request) -> Vec<String> {
+    request
+        .headers
+        .iter()
+        .filter_map(|header| match header {
+            TypedHeader::Route(route) => Some(route.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_for_request_to(harness: &Harness, destination: SocketAddr) -> Request {
+    let sent = harness
+        .wait_until(|sent| {
+            request_sends(sent)
+                .iter()
+                .any(|(_, route)| route.destination == destination)
+        })
+        .await;
+    request_sends(&sent)
+        .into_iter()
+        .find(|(_, route)| route.destination == destination)
+        .map(|(request, _)| request.clone())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn preloaded_route_on_initial_request_is_rejected_with_403_by_default() {
+    let fixture = preloaded_route_fixture(|options| options).await;
+    let request = with_route(
+        invite("preloaded-default", APP_TARGET),
+        "<sip:proxy.example:5060;lr>, <sip:elsewhere.example:5060;lr>",
+    );
+    fixture.harness.inject(request).await;
+
+    let sent = fixture
+        .harness
+        .wait_until(|sent| {
+            sent.iter().any(|(message, _)| {
+                matches!(message, Message::Response(response) if response.status() == StatusCode::Forbidden)
+            })
+        })
+        .await;
+    assert_eq!(fixture.route_calls.load(Ordering::Relaxed), 0);
+    assert!(
+        request_sends(&sent).is_empty(),
+        "nothing forwarded: {sent:#?}"
+    );
+}
+
+#[tokio::test]
+async fn preloaded_route_strip_policy_forwards_to_the_route_function_target() {
+    let fixture = preloaded_route_fixture(|options| {
+        options.with_preloaded_route_policy(PreloadedRoutePolicy::Strip)
+    })
+    .await;
+    let request = with_route(
+        invite("preloaded-strip", APP_TARGET),
+        "<sip:elsewhere.example:5060;lr>",
+    );
+    fixture.harness.inject(request).await;
+
+    let forwarded = wait_for_request_to(&fixture.harness, fixture.app_addr).await;
+    assert_eq!(forwarded.uri(), &uri(APP_TARGET));
+    assert!(route_header_values(&forwarded).is_empty());
+    let sent = fixture.harness.transport.sent().await;
+    assert!(!request_sends(&sent)
+        .iter()
+        .any(|(_, route)| route.destination == fixture.preloaded_addr));
+}
+
+#[tokio::test]
+async fn preloaded_route_follow_policy_keeps_previous_loose_routing() {
+    let fixture = preloaded_route_fixture(|options| {
+        options.with_preloaded_route_policy(PreloadedRoutePolicy::Follow)
+    })
+    .await;
+    let request = with_route(
+        invite("preloaded-follow", APP_TARGET),
+        "<sip:elsewhere.example:5060;lr>",
+    );
+    fixture.harness.inject(request).await;
+
+    let forwarded = wait_for_request_to(&fixture.harness, fixture.preloaded_addr).await;
+    assert_eq!(forwarded.uri(), &uri(APP_TARGET));
+    assert_eq!(
+        route_header_values(&forwarded),
+        vec!["<sip:elsewhere.example:5060;lr>".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn preloaded_route_hook_decides_per_request_and_sees_foreign_routes() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_copy = seen.clone();
+    let hook: PreloadedRouteFn = Arc::new(move |request, foreign| {
+        seen_copy
+            .lock()
+            .unwrap()
+            .push(foreign.iter().map(ToString::to_string).collect::<Vec<_>>());
+        if request
+            .call_id()
+            .is_some_and(|id| id.value() == "hook-follow")
+        {
+            PreloadedRoutePolicy::Follow
+        } else {
+            PreloadedRoutePolicy::Reject
+        }
+    });
+    let fixture = preloaded_route_fixture(|options| {
+        options
+            .with_preloaded_route_policy(PreloadedRoutePolicy::Strip)
+            .with_preloaded_route_hook(hook)
+    })
+    .await;
+
+    fixture
+        .harness
+        .inject(with_route(
+            invite("hook-follow", APP_TARGET),
+            "<sip:proxy.example:5060;lr>, <sip:elsewhere.example:5060;lr>",
+        ))
+        .await;
+    wait_for_request_to(&fixture.harness, fixture.preloaded_addr).await;
+
+    fixture
+        .harness
+        .inject(with_route(
+            invite("hook-reject", APP_TARGET),
+            "<sip:elsewhere.example:5060;lr>",
+        ))
+        .await;
+    fixture
+        .harness
+        .wait_until(|sent| {
+            sent.iter().any(|(message, _)| {
+                matches!(message, Message::Response(response) if response.status() == StatusCode::Forbidden)
+            })
+        })
+        .await;
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            vec![PRELOADED_ROUTE.to_string()],
+            vec![PRELOADED_ROUTE.to_string()]
+        ]
+    );
+    assert_eq!(fixture.route_calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn runtime_preloaded_route_policy_setter_restores_follow() {
+    let fixture = preloaded_route_fixture(|options| options).await;
+    fixture
+        .harness
+        .proxy
+        .set_preloaded_route_policy(PreloadedRoutePolicy::Follow);
+    fixture
+        .harness
+        .inject(with_route(
+            invite("runtime-follow", APP_TARGET),
+            "<sip:elsewhere.example:5060;lr>",
+        ))
+        .await;
+    wait_for_request_to(&fixture.harness, fixture.preloaded_addr).await;
+}
+
+#[tokio::test]
+async fn initial_request_routed_through_own_record_route_is_forwarded_by_default() {
+    let fixture = preloaded_route_fixture(|options| options).await;
+    fixture
+        .harness
+        .inject(with_route(
+            invite("own-route", APP_TARGET),
+            "<sip:proxy.example:5060;lr>",
+        ))
+        .await;
+
+    let forwarded = wait_for_request_to(&fixture.harness, fixture.app_addr).await;
+    assert!(route_header_values(&forwarded).is_empty());
+    assert_eq!(fixture.route_calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn in_dialog_request_with_route_set_is_forwarded_by_default() {
+    let fixture = preloaded_route_fixture(|options| options).await;
+    let bye = SimpleRequestBuilder::new(Method::Bye, APP_TARGET)
+        .unwrap()
+        .from("Alice", "sip:alice@uac.example", Some("from-tag"))
+        .to("Agent", APP_TARGET, Some("callee-tag"))
+        .call_id("in-dialog-route")
+        .cseq(2)
+        .header(TypedHeader::Via(
+            Via::new(
+                "SIP",
+                "2.0",
+                "UDP",
+                "10.0.0.5",
+                Some(5060),
+                vec![Param::branch("z9hG4bK-in-dialog-route")],
+            )
+            .unwrap(),
+        ))
+        .max_forwards(70)
+        .header(TypedHeader::ContentLength(ContentLength::new(0)))
+        .build();
+    fixture
+        .harness
+        .inject(with_route(
+            bye,
+            "<sip:proxy.example:5060;lr>, <sip:elsewhere.example:5060;lr>",
+        ))
+        .await;
+
+    let forwarded = wait_for_request_to(&fixture.harness, fixture.preloaded_addr).await;
+    assert_eq!(forwarded.method(), Method::Bye);
+    assert_eq!(
+        route_header_values(&forwarded),
+        vec!["<sip:elsewhere.example:5060;lr>".to_string()]
+    );
 }
