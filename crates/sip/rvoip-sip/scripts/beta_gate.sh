@@ -1717,6 +1717,13 @@ run_dependency_audit() {
 - paths: the same `webauthn-rs` -> `crypto-glue` 0.1.15 -> `elliptic-curve` 0.13 stack; dev-only via the `webrtc` 0.14 dev-dependency -> `dtls` 0.13. rtp-core's DTLS-SRTP (`dtls` 0.17.3) uses the fixed `crypto-bigint` 0.7.
 - reason: the relying party only verifies ECDSA signatures over public data; the dev path never ships.
 - remove when: the same `crypto-glue` release, and the `webrtc` 0.14 dev-dependency moves off `dtls` 0.13.
+
+- advisory: `RUSTSEC-2026-0620`
+- package: `curve25519-dalek` 4.1.3
+- status: accepted, unreachable
+- paths: `rvoip-rtp-core` -> `dtls` 0.17.3 -> `x25519-dalek` 2.0.1; dev-only via the `webrtc` 0.14 dev-dependency -> `dtls` 0.13 -> the same `x25519-dalek`.
+- reason: 4.0.0-4.1.3 use the affected AVX-512 backend only when built with a nightly toolchain on an AVX-512IFMA/VL CPU, and rvoip builds on stable; the only use is x25519 key agreement, whose x-only multiplication is unaffected.
+- remove when: `dtls` ships on `x25519-dalek` / `curve25519-dalek` >= 5.1.
 EOF
   run_gate_continue "dependency advisory audit" env SECURITY_DIR="$security_dir" bash -c '
     set -euo pipefail
@@ -1726,9 +1733,9 @@ EOF
       exit 127
     fi
     set +e
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 > "$SECURITY_DIR/cargo-audit.txt" 2>&1
+    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 > "$SECURITY_DIR/cargo-audit.txt" 2>&1
     audit_status=$?
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --json > "$SECURITY_DIR/cargo-audit.json" 2> "$SECURITY_DIR/cargo-audit-json.stderr"
+    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --json > "$SECURITY_DIR/cargo-audit.json" 2> "$SECURITY_DIR/cargo-audit-json.stderr"
     json_status=$?
     set -e
     {
