@@ -1576,22 +1576,32 @@ mod tests {
     }
 
     /// Every packet of one tone shares the event's start timestamp (RFC 4733
-    /// §2.5.1.1); the duration grows.
-    fn telephone_event_packet(seq: u16, end: bool) -> RtpPacket {
+    /// §2.5.1.1); the duration grows. Sent on `payload_type`.
+    fn telephone_event_packet(payload_type: u8, seq: u16, end: bool) -> RtpPacket {
         let volume = 10;
         let flags = if end { 0x80 | volume } else { volume };
         let [high, low] = (160 * (seq % 64)).to_be_bytes();
         RtpPacket::new(
-            RtpHeader::new(101, seq, 0x0001_0000, REMOTE_SSRC),
+            RtpHeader::new(payload_type, seq, 0x0001_0000, REMOTE_SSRC),
             Bytes::from(vec![5, flags, high, low]),
         )
     }
 
     async fn send_wire(peer: &UdpSocket, destination: SocketAddr, wire: &[Wire]) {
+        send_wire_on(peer, destination, wire, 101).await;
+    }
+
+    /// `send_wire`, with the telephone events on `event_payload_type`.
+    async fn send_wire_on(
+        peer: &UdpSocket,
+        destination: SocketAddr,
+        wire: &[Wire],
+        event_payload_type: u8,
+    ) {
         for datagram in wire {
             let packet = match *datagram {
                 Wire::Audio(seq) => media_packet(seq),
-                Wire::Dtmf(seq, end) => telephone_event_packet(seq, end),
+                Wire::Dtmf(seq, end) => telephone_event_packet(event_payload_type, seq, end),
             };
             peer.send_to(&packet.serialize().unwrap(), destination)
                 .await
@@ -1615,12 +1625,26 @@ mod tests {
         wire: &[Wire],
         dtmf_events: usize,
     ) -> TelephoneEventRun {
+        run_telephone_events_on(mode, wire, dtmf_events, None).await
+    }
+
+    /// `run_telephone_events`, with telephone-event negotiated on
+    /// `event_payload_type` (`None`: the default, 101).
+    async fn run_telephone_events_on(
+        mode: MediaExecutorMode,
+        wire: &[Wire],
+        dtmf_events: usize,
+        event_payload_type: Option<u8>,
+    ) -> TelephoneEventRun {
         assert!(matches!(wire.last(), Some(Wire::Audio(_))));
         let mut session = session_in(mode).await;
+        if let Some(payload_type) = event_payload_type {
+            session.set_telephone_event_payload_type(Some(payload_type));
+        }
         let mut events = session.subscribe();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let destination = session.local_addr().unwrap();
-        send_wire(&peer, destination, wire).await;
+        send_wire_on(&peer, destination, wire, event_payload_type.unwrap_or(101)).await;
         let audio = wire
             .iter()
             .filter(|datagram| matches!(datagram, Wire::Audio(_)))
@@ -1685,6 +1709,80 @@ mod tests {
         assert_eq!(v2.observed.session, (10, bytes, 0, 0, 0));
         // (highest, received, lost, duplicates, out of order)
         assert_eq!(v2.observed.stream, (109, 10, 0, 0, 0));
+    }
+
+    /// Telephone-event negotiated on payload type 96: its events are decoded
+    /// and accounted exactly as on the default 101, on both executors.
+    #[tokio::test]
+    async fn telephone_events_on_a_negotiated_payload_type_are_decoded_and_counted() {
+        let wire = [
+            Wire::Audio(100),
+            Wire::Dtmf(101, false),
+            Wire::Dtmf(102, true),
+            Wire::Dtmf(103, true),
+            Wire::Audio(104),
+            Wire::Audio(105),
+        ];
+        let default = run_telephone_events(MediaExecutorMode::V2, &wire, 2).await;
+        let v1 = run_telephone_events_on(MediaExecutorMode::V1, &wire, 2, Some(96)).await;
+        let v2 = run_telephone_events_on(MediaExecutorMode::V2, &wire, 2, Some(96)).await;
+        assert_eq!(v1, v2);
+        assert_eq!(v2, default);
+        assert_eq!(v2.observed.published, [100, 104, 105]);
+        assert_eq!(v2.dtmf, [false, true]);
+        // (received, bytes, lost, duplicated, out of order)
+        let bytes = 3 * (12 + 160) + 3 * (12 + 4);
+        assert_eq!(v2.observed.session, (6, bytes, 0, 0, 0));
+    }
+
+    /// Payload type 101 is not decoded as telephone-event when it is not the
+    /// negotiated one (another payload type is, or none is): its packets
+    /// are media like any other payload type, and no DTMF event is raised.
+    #[tokio::test]
+    async fn payload_type_101_is_media_unless_negotiated_for_telephone_event() {
+        for mode in [MediaExecutorMode::V1, MediaExecutorMode::V2] {
+            for negotiated in [Some(96), None] {
+                let mut session = session_in(mode).await;
+                session.set_telephone_event_payload_type(negotiated);
+                assert_eq!(session.telephone_event_payload_type(), negotiated);
+                let mut events = session.subscribe();
+                let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let destination = session.local_addr().unwrap();
+                let wire = [
+                    Wire::Audio(1),
+                    Wire::Dtmf(2, false),
+                    Wire::Dtmf(3, true),
+                    Wire::Audio(4),
+                ];
+                send_wire_on(&peer, destination, &wire, 101).await;
+                let mut published = Vec::new();
+                let mut dtmf = 0;
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while published.len() < wire.len() {
+                        match events.recv().await.unwrap() {
+                            RtpSessionEvent::PacketReceived(packet) => {
+                                published.push((
+                                    packet.header.payload_type,
+                                    packet.header.sequence_number,
+                                ));
+                            }
+                            RtpSessionEvent::DtmfReceived { .. } => dtmf += 1,
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("timed out waiting for the packets");
+                assert_eq!(
+                    published,
+                    [(0, 1), (101, 2), (101, 3), (0, 4)],
+                    "{mode:?}, negotiated {negotiated:?}"
+                );
+                assert_eq!(dtmf, 0, "{mode:?}, negotiated {negotiated:?}");
+                assert_eq!(session.get_stats().packets_received, 4);
+                session.close().await.unwrap();
+            }
+        }
     }
 
     /// Real loss is still counted, whichever packet type went missing

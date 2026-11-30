@@ -2976,6 +2976,37 @@ impl RtpSession {
         self.rtcp_reporter.xr_enabled.load(Ordering::Relaxed)
     }
 
+    /// Set the RTP payload type received packets are decoded on as RFC 4733
+    /// telephone-event ([`RtpSessionEvent::DtmfReceived`]), or stop decoding
+    /// them with `None`.
+    ///
+    /// The default is 101, the conventional dynamic payload type for RFC
+    /// 4733 events. The signalling layer sets the payload type SDP
+    /// negotiated for `telephone-event`, which may be any dynamic one, or
+    /// `None` when no payload type may be decoded as telephone-event (for
+    /// example when 101 carries a negotiated codec). A packet on any
+    /// other payload type, 101 included, is delivered as
+    /// [`RtpSessionEvent::PacketReceived`] like every other payload type.
+    /// Telephone events on the set payload type are counted in the stream
+    /// statistics as received packets. A value of 128 or more decodes
+    /// nothing, like `None`. Only a UDP transport decodes telephone events;
+    /// on another transport the call does nothing.
+    pub fn set_telephone_event_payload_type(&self, payload_type: Option<u8>) {
+        if let Some(udp) = self.transport.as_any().downcast_ref::<UdpRtpTransport>() {
+            udp.set_telephone_event_payload_type(payload_type);
+        }
+    }
+
+    /// The RTP payload type received packets are decoded on as RFC 4733
+    /// telephone-event, if any (see
+    /// [`Self::set_telephone_event_payload_type`]).
+    pub fn telephone_event_payload_type(&self) -> Option<u8> {
+        self.transport
+            .as_any()
+            .downcast_ref::<UdpRtpTransport>()
+            .and_then(UdpRtpTransport::telephone_event_payload_type)
+    }
+
     /// The SDES CNAME this session reports: random per session (RFC 7022
     /// §4.2) and stable for its lifetime.
     pub fn cname(&self) -> String {
