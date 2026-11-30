@@ -55,9 +55,14 @@ struct BobReceiver {
 }
 
 async fn boot_bob(port: u16) -> BobReceiver {
-    let bob = CallbackPeer::new(AutoAccept, Config::local("perf-xfer-bob", port))
-        .await
-        .expect("perf bob");
+    // Bob models a transferee that accepts every REFER without an
+    // application decision, so it opts in to answering undecided REFERs 202.
+    let bob = CallbackPeer::new(
+        AutoAccept,
+        Config::local("perf-xfer-bob", port).with_auto_accept_unanswered_refer(true),
+    )
+    .await
+    .expect("perf bob");
     let shutdown = bob.shutdown_handle();
     let task = tokio::spawn(async move {
         let _ = bob.run().await;

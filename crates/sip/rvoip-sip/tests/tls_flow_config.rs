@@ -1,5 +1,6 @@
-//! `Config::sip_tls_flow` reaches the SIP TLS listener, and
-//! `Config::with_sip_bind_outbound_to_local_ip` sets the TCP and TLS flows.
+//! `Config::sip_tls_flow` reaches the SIP TLS listener,
+//! `Config::with_sip_bind_outbound_to_local_ip` sets the TCP and TLS flows, and
+//! `Config::with_sip_stream_max_message_bytes` reaches the SIP TCP listener.
 use rvoip_sip::api::unified::{Config, SipTlsMode};
 use rvoip_sip_core::builder::SimpleResponseBuilder;
 use rvoip_sip_core::{Message, StatusCode};
@@ -134,6 +135,111 @@ async fn sip_tls_flow_ingress_hook_answers_on_the_tls_listener() {
     let stats = flow.stats();
     assert_eq!(stats.ingress_responded, 1);
     assert_eq!(stats.ingress_responses_dropped, 0);
+
+    coordinator.shutdown();
+}
+
+#[test]
+fn stream_message_limit_defaults_to_1_mib_and_sets_tcp_and_tls_together() {
+    let config = Config::local("alice", 5060);
+    assert_eq!(
+        config.sip_tcp_flow.max_message_bytes,
+        rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+    );
+    assert_eq!(
+        config.sip_tls_flow.max_message_bytes,
+        rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES
+    );
+    assert_eq!(
+        rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+        1024 * 1024
+    );
+
+    let tuned = Config::local("alice", 5060)
+        .with_sip_tls_flow(TlsFlowConfig::default().with_tcp_nodelay(false))
+        .with_sip_stream_max_message_bytes(rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES);
+    assert_eq!(
+        tuned.sip_tcp_flow.max_message_bytes,
+        rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES
+    );
+    assert_eq!(
+        tuned.sip_tls_flow.max_message_bytes,
+        rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES
+    );
+    // The convenience setter keeps the flows' other settings.
+    assert!(!tuned.sip_tls_flow.tcp_nodelay);
+}
+
+fn tcp_options(port: u16, call_id: &str, content_length: usize) -> Vec<u8> {
+    format!(
+        "OPTIONS sip:bob@127.0.0.1:{port} SIP/2.0\r\nVia: SIP/2.0/TCP 127.0.0.1:5070;branch=z9hG4bK-{call_id}\r\nMax-Forwards: 70\r\nFrom: <sip:probe@127.0.0.1>;tag=probe\r\nTo: <sip:bob@127.0.0.1:{port}>\r\nCall-ID: {call_id}\r\nCSeq: 1 OPTIONS\r\nContent-Length: {content_length}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// `Config::with_sip_stream_max_message_bytes` reaches the SIP TCP listener:
+/// an over-limit message closes its connection, and a later connection is
+/// still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sip_tcp_listener_closes_over_limit_connection_and_keeps_serving() {
+    use rvoip_sip::api::unified::UnifiedCoordinator;
+    use rvoip_sip::errors::SessionError;
+
+    let (coordinator, port) =
+        free_port::retry_address_in_use("TCP message limit endpoint", || async {
+            let port = probe_udp_port();
+            let config = Config::local("bob", port).with_sip_stream_max_message_bytes(2048);
+            let coordinator = Box::pin(UnifiedCoordinator::new(config)).await?;
+            // A TCP listener that lost its port does not fail the start.
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(_) => Ok((coordinator, port)),
+                Err(_) => {
+                    coordinator.shutdown();
+                    Err(SessionError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::AddrInUse,
+                        "TCP listener port lost",
+                    )))
+                }
+            }
+        })
+        .await;
+
+    let mut oversized = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    oversized
+        .write_all(&tcp_options(port, "tcp-over-limit", 8192))
+        .await
+        .unwrap();
+    let mut sink = [0u8; 256];
+    let read = tokio::time::timeout(DEADLINE, oversized.read(&mut sink))
+        .await
+        .expect("the over-limit connection must be closed");
+    assert!(matches!(read, Ok(0) | Err(_)), "unexpected read {read:?}");
+
+    let mut valid = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    valid
+        .write_all(&tcp_options(port, "tcp-within-limit", 0))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(DEADLINE, async {
+        let mut text = String::new();
+        let mut bytes = vec![0; 8192];
+        loop {
+            let count = valid.read(&mut bytes).await.unwrap();
+            assert!(count > 0, "signaling connection closed");
+            text.push_str(std::str::from_utf8(&bytes[..count]).unwrap());
+            if text.contains("\r\n\r\n") {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("response deadline");
+    assert!(response.starts_with("SIP/2.0 "), "{response}");
+    assert!(response.contains("tcp-within-limit"), "{response}");
 
     coordinator.shutdown();
 }

@@ -563,6 +563,62 @@ async fn process_udp_datagram(
         timing.parse_worker_dequeued_at = Some(now);
     }
 
+    // A panic while parsing one datagram must not end this worker: a dead
+    // worker closes its queue, and the receive loop stops on the next
+    // datagram routed to it. Isolate each datagram and drop the one that
+    // panicked. This only helps where panics unwind; under
+    // `panic = "abort"` the process exits as before.
+    let source = datagram.source;
+    let event = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        udp_datagram_event(datagram)
+    })) {
+        Ok(event) => event,
+        Err(_) => {
+            diagnostics::record_udp_parse_failed();
+            warn!(
+                worker_id,
+                %source,
+                "Dropping UDP datagram: handling it panicked"
+            );
+            return;
+        }
+    };
+
+    match events_tx.try_send(event) {
+        Ok(()) => {}
+        Err(TrySendError::Full(TransportEvent::Error { .. })) => {
+            // Parse diagnostics are lossy by design. They must never occupy
+            // the reserved lifecycle lane or backpressure UDP parsing so a
+            // malformed-datagram flood cannot suppress later valid SIP.
+            trace!("Dropping UDP parse diagnostic under event backpressure");
+        }
+        Err(TrySendError::Full(event)) => {
+            let started = Instant::now();
+            if let Err(e) = events_tx.send(event).await {
+                error!(worker_id, "Error sending UDP transport event: {}", e);
+                return;
+            }
+            diagnostics::record_transport_channel_backpressure(started.elapsed());
+        }
+        Err(TrySendError::Closed(_)) => {
+            debug!(worker_id, "UDP transport event channel closed");
+        }
+    }
+}
+
+/// Datagram prefix that makes [`udp_datagram_event`] panic, so tests can
+/// drive the worker's panic isolation.
+#[cfg(test)]
+const TEST_PANIC_DATAGRAM_PREFIX: &[u8] = b"RVOIP-TEST-PANIC";
+
+/// Frame and parse one datagram into the transport event it produces.
+/// Synchronous so the caller can isolate it with `catch_unwind`.
+fn udp_datagram_event(mut datagram: UdpDatagram) -> TransportEvent {
+    #[cfg(test)]
+    if datagram.packet.starts_with(TEST_PANIC_DATAGRAM_PREFIX) {
+        panic!("test-induced panic while handling a UDP datagram");
+    }
+
     let parse_started = datagram.timing.as_ref().map(|_| Instant::now());
     // RFC 3261 section 18.3 requires bytes beyond an explicit Content-Length
     // to be discarded for message-oriented transports. Snapshot and publish
@@ -595,7 +651,7 @@ async fn process_udp_datagram(
         timing.parse_completed_at = Some(now);
     }
 
-    let event = match parsed {
+    match parsed {
         Ok((message, raw_bytes)) => {
             diagnostics::record_udp_parse_ok();
             diagnostics::record_inbound_message(&message, datagram.source, datagram.local_addr);
@@ -637,27 +693,6 @@ async fn process_udp_datagram(
                     }
                 }
             }
-        }
-    };
-
-    match events_tx.try_send(event) {
-        Ok(()) => {}
-        Err(TrySendError::Full(TransportEvent::Error { .. })) => {
-            // Parse diagnostics are lossy by design. They must never occupy
-            // the reserved lifecycle lane or backpressure UDP parsing so a
-            // malformed-datagram flood cannot suppress later valid SIP.
-            trace!("Dropping UDP parse diagnostic under event backpressure");
-        }
-        Err(TrySendError::Full(event)) => {
-            let started = Instant::now();
-            if let Err(e) = events_tx.send(event).await {
-                error!(worker_id, "Error sending UDP transport event: {}", e);
-                return;
-            }
-            diagnostics::record_transport_channel_backpressure(started.elapsed());
-        }
-        Err(TrySendError::Closed(_)) => {
-            debug!(worker_id, "UDP transport event channel closed");
         }
     }
 }
@@ -1095,6 +1130,67 @@ mod tests {
         .expect("raw datagram timeout")
         .expect("raw datagram receive");
         assert_eq!(&buffer[..received], raw.as_ref());
+        transport.close().await.ok();
+    }
+
+    #[tokio::test]
+    async fn panicking_datagram_is_dropped_and_emits_no_event() {
+        let datagram = UdpDatagram {
+            packet: Bytes::from_static(b"RVOIP-TEST-PANIC"),
+            source: "127.0.0.1:5060".parse().unwrap(),
+            local_addr: "127.0.0.1:5061".parse().unwrap(),
+            timing: None,
+        };
+        let (events_tx, mut events_rx) = mpsc::channel(4);
+
+        process_udp_datagram(0, datagram, &events_tx).await;
+
+        assert!(
+            events_rx.try_recv().is_err(),
+            "a datagram whose handling panicked must produce no event"
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_worker_survives_a_panicking_datagram() {
+        // One worker, so the panicking datagram and the valid one after it
+        // are handled by the same worker.
+        let (transport, mut events) = UdpTransport::bind_with_mtu_socket_options_and_parse_config(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            UDP_SAFE_MAX_BYTES,
+            UdpSocketOptions::default(),
+            Some(UdpParseConfig::new(1, 16)),
+        )
+        .await
+        .expect("bind");
+        let destination = transport.local_addr().unwrap();
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let valid = b"OPTIONS sip:service.example SIP/2.0\r\n\
+Via: SIP/2.0/UDP 127.0.0.1:5070;branch=z9hG4bK-panic-isolation\r\n\
+From: <sip:a@example.com>;tag=1\r\nTo: <sip:b@example.com>\r\n\
+Call-ID: panic-isolation\r\nCSeq: 1 OPTIONS\r\nMax-Forwards: 70\r\n\
+Content-Length: 0\r\n\r\n";
+
+        for round in 0..3 {
+            client
+                .send_to(b"RVOIP-TEST-PANIC", destination)
+                .await
+                .unwrap();
+            client.send_to(valid, destination).await.unwrap();
+            loop {
+                let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("no event after panic in round {round}"))
+                    .expect("event channel open");
+                match event {
+                    TransportEvent::MessageReceived { .. } => break,
+                    TransportEvent::Closed => panic!("UDP transport closed after a panic"),
+                    _ => continue,
+                }
+            }
+        }
+        assert!(!transport.is_closed());
         transport.close().await.ok();
     }
 }

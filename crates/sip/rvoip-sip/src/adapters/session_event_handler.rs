@@ -54,6 +54,45 @@ const STATE_MACHINE_DISPATCH_JOIN_FAILURE: &str =
     "SIP state-machine dispatch task failed (class=join)";
 const REFER_DEFAULT_ACTION_DELAY: Duration = Duration::from_millis(500);
 const REFER_DEFAULT_ACTION_COMPLETION_GRACE: Duration = Duration::from_secs(2);
+/// Final response sent to an inbound REFER that the application neither
+/// accepted nor rejected within [`REFER_DEFAULT_ACTION_DELAY`], unless
+/// `Config::auto_accept_unanswered_refer` is set.
+const UNANSWERED_REFER_DECLINE_STATUS: u16 = 603;
+
+/// Remove URI header components (`?name=value`) from an inbound Refer-To
+/// SIP or SIPS URI so they cannot be carried into a request the application
+/// builds from the target. Only `Replaces` (RFC 3891 attended transfer) is
+/// kept. Other schemes are returned unchanged.
+pub(crate) fn sanitize_refer_to_uri(refer_to: &str) -> String {
+    use std::str::FromStr;
+
+    let is_sip = |text: &str| {
+        let lower = text.trim_start().to_ascii_lowercase();
+        lower.starts_with("sip:") || lower.starts_with("sips:")
+    };
+    match rvoip_sip_core::Uri::from_str(refer_to) {
+        Ok(mut uri) => {
+            if uri.raw_uri.is_some()
+                || !matches!(
+                    uri.scheme,
+                    rvoip_sip_core::types::uri::Scheme::Sip
+                        | rvoip_sip_core::types::uri::Scheme::Sips
+                )
+                || uri.headers.is_empty()
+            {
+                return refer_to.to_string();
+            }
+            uri.headers
+                .retain(|name, _| name.eq_ignore_ascii_case("replaces"));
+            uri.to_string()
+        }
+        // An unparseable SIP URI keeps nothing after the header delimiter.
+        Err(_) if is_sip(refer_to) => refer_to
+            .split_once('?')
+            .map_or_else(|| refer_to.to_string(), |(base, _)| base.to_string()),
+        Err(_) => refer_to.to_string(),
+    }
+}
 
 type StateMachineProcessResult =
     std::result::Result<ProcessEventResult, Box<dyn std::error::Error + Send + Sync>>;
@@ -2049,6 +2088,10 @@ pub struct SessionCrossCrateEventHandler {
     /// Immediately accept inbound calls after the state machine records them.
     fast_auto_accept_incoming_calls: bool,
 
+    /// Answer an inbound REFER the application leaves undecided with
+    /// `202 Accepted` instead of `603 Decline`.
+    auto_accept_unanswered_refer: bool,
+
     /// Config-owned cap for server-side inbound call admission.
     server_call_admission_limit: Option<usize>,
 
@@ -3204,6 +3247,7 @@ impl SessionCrossCrateEventHandler {
             registry,
             incoming_call_tx: None,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             server_call_admission_limit: None,
             server_call_admission_soft_limit: None,
             server_call_admission_pacing_delay_ms: None,
@@ -3248,6 +3292,7 @@ impl SessionCrossCrateEventHandler {
             registry,
             incoming_call_tx: Some(incoming_call_tx),
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             server_call_admission_limit: None,
             server_call_admission_soft_limit: None,
             server_call_admission_pacing_delay_ms: None,
@@ -3342,6 +3387,11 @@ impl SessionCrossCrateEventHandler {
 
     pub(crate) fn with_inbound_session_history(mut self, enabled: bool) -> Self {
         self.inbound_session_history = enabled;
+        self
+    }
+
+    pub(crate) fn with_auto_accept_unanswered_refer(mut self, enabled: bool) -> Self {
+        self.auto_accept_unanswered_refer = enabled;
         self
     }
 
@@ -6684,6 +6734,9 @@ impl SessionCrossCrateEventHandler {
                 "TransferRequested exact session lifetime ended before response ownership was accepted"
             ));
         }
+        // Every consumer below (staged state, the public event and the
+        // default action) sees the same sanitized target.
+        let refer_to = sanitize_refer_to_uri(&refer_to);
 
         self.state_machine
             .stage_transfer_request_exact(
@@ -6726,6 +6779,7 @@ impl SessionCrossCrateEventHandler {
         let refer_to_for_default = refer_to.clone();
         let transfer_type_for_default = transfer_type.clone();
         let transaction_for_default = transaction_id.clone();
+        let auto_accept_unanswered_refer = self.auto_accept_unanswered_refer;
         let hard_timeout = REFER_DEFAULT_ACTION_DELAY
             .saturating_add(self.dialog_adapter.non_invite_transaction_timeout())
             .saturating_add(REFER_DEFAULT_ACTION_COMPLETION_GRACE);
@@ -6781,16 +6835,34 @@ impl SessionCrossCrateEventHandler {
                         return rollback_owned_delayed_signaling(operation, Ok(())).await;
                     }
 
-                    let dispatch = state_machine
-                        .process_event_exact(
-                            &lifecycle_handle,
-                            EventType::TransferRequested {
-                                refer_to: refer_to_for_default,
-                                transfer_type: transfer_type_for_default,
-                                transaction_id: transaction_for_default.clone(),
-                            },
-                        )
-                        .await;
+                    // The application did not decide in time. Decline by
+                    // default; accept only when the configuration opts in.
+                    let dispatch = if auto_accept_unanswered_refer {
+                        state_machine
+                            .process_event_exact(
+                                &lifecycle_handle,
+                                EventType::TransferRequested {
+                                    refer_to: refer_to_for_default,
+                                    transfer_type: transfer_type_for_default,
+                                    transaction_id: transaction_for_default.clone(),
+                                },
+                            )
+                            .await
+                            .map(|_| true)
+                    } else {
+                        state_machine
+                            .decline_unanswered_refer_exact(
+                                &lifecycle_handle,
+                                &transaction_for_default,
+                                UNANSWERED_REFER_DECLINE_STATUS,
+                            )
+                            .await
+                    };
+                    if matches!(dispatch, Ok(false)) {
+                        // An application response retired this transaction
+                        // while the default waited for the session lane.
+                        return rollback_owned_delayed_signaling(operation, Ok(())).await;
+                    }
                     if let Err(error) = dispatch {
                         let disposition =
                             crate::state_machine::actions::exact_sip_response_failure_disposition(
@@ -6800,7 +6872,8 @@ impl SessionCrossCrateEventHandler {
                         tracing::error!(
                             session_id = %lifecycle_handle.session_id(),
                             ?disposition,
-                            "Failed to auto-accept pending TransferRequested: {detail}"
+                            auto_accept_unanswered_refer,
+                            "Failed to answer undecided TransferRequested: {detail}"
                         );
                         if exact_response_failure_processing_ack(
                             "TransferRequested",
@@ -6835,10 +6908,10 @@ impl SessionCrossCrateEventHandler {
                         )
                         .await;
                     }
-                    // SendReferAccepted clears the matching transaction on the
-                    // lane-owned working state; the transition's canonical commit
-                    // is the only writer. No post-transition repair write is
-                    // needed here.
+                    // SendReferAccepted (or the decline path) clears the
+                    // matching transaction on the lane-owned working state;
+                    // that commit is the only writer. No post-transition
+                    // repair write is needed here.
                     commit_owned_delayed_signaling_ack(operation).await
                 },
             )
@@ -10213,5 +10286,66 @@ Content-Length: {}\r\n\r\n\
             truncated: false,
             redacted: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod refer_to_sanitize_tests {
+    use std::str::FromStr;
+
+    use super::sanitize_refer_to_uri;
+
+    fn header_names(uri: &str) -> Vec<String> {
+        let mut names: Vec<_> = rvoip_sip_core::Uri::from_str(uri)
+            .expect("sanitized URI parses")
+            .headers
+            .into_keys()
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn embedded_headers_are_removed_from_sip_refer_to() {
+        let sanitized = sanitize_refer_to_uri("sip:carol@example.com?Subject=hi&Priority=urgent");
+        assert_eq!(sanitized, "sip:carol@example.com");
+
+        let sanitized =
+            sanitize_refer_to_uri("sips:carol@example.com:5061;transport=tls?X-Extra=1");
+        assert_eq!(sanitized, "sips:carol@example.com:5061;transport=tls");
+    }
+
+    #[test]
+    fn replaces_is_the_only_header_kept() {
+        let sanitized = sanitize_refer_to_uri(
+            "sip:carol@example.com;transport=tcp?Accept-Contact=x&Replaces=abc%40host%3Bto-tag%3D1%3Bfrom-tag%3D2&Subject=y",
+        );
+        assert_eq!(header_names(&sanitized), vec!["Replaces".to_string()]);
+        let uri = rvoip_sip_core::Uri::from_str(&sanitized).unwrap();
+        assert_eq!(
+            uri.headers.get("Replaces").map(String::as_str),
+            Some("abc@host;to-tag=1;from-tag=2")
+        );
+        assert_eq!(uri.user.as_deref(), Some("carol"));
+        assert!(sanitized.starts_with("sip:carol@example.com;transport=tcp?"));
+    }
+
+    #[test]
+    fn uris_without_headers_and_other_schemes_are_unchanged() {
+        for unchanged in [
+            "sip:carol@example.com",
+            "sip:carol@192.0.2.10:5070;transport=udp",
+            "tel:+15551234567",
+        ] {
+            assert_eq!(sanitize_refer_to_uri(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn unparseable_sip_uri_loses_everything_after_the_header_delimiter() {
+        assert_eq!(
+            sanitize_refer_to_uri("sip:carol@exa mple.com?Subject=hi"),
+            "sip:carol@exa mple.com"
+        );
     }
 }

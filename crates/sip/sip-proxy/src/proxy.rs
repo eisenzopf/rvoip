@@ -43,7 +43,8 @@ use tracing::{debug, info, trace, warn};
 
 use crate::error::{ProxyBuildError, ProxyError};
 use crate::routing::{
-    self, DefaultProxyResolver, ProxyRoutingPolicy, ProxyTarget, RequestRejection,
+    self, DefaultProxyResolver, PreloadedRouteFn, PreloadedRoutePolicy, ProxyRoutingPolicy,
+    ProxyTarget, RequestRejection,
 };
 
 /// Default Timer C duration — RFC 3261 §16.8 requires "greater than
@@ -327,6 +328,8 @@ pub struct ProxyRuntimeOptions {
     downstream_transaction_capacity: usize,
     branches_per_response_context: usize,
     stateless_response_route_capacity: usize,
+    preloaded_route_policy: PreloadedRoutePolicy,
+    preloaded_route_hook: Option<PreloadedRouteFn>,
 }
 
 impl std::fmt::Debug for ProxyRuntimeOptions {
@@ -356,6 +359,8 @@ impl std::fmt::Debug for ProxyRuntimeOptions {
                 "stateless_response_route_capacity",
                 &self.stateless_response_route_capacity,
             )
+            .field("preloaded_route_policy", &self.preloaded_route_policy)
+            .field("preloaded_route_hook", &self.preloaded_route_hook.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -372,6 +377,8 @@ impl Default for ProxyRuntimeOptions {
             downstream_transaction_capacity: DEFAULT_DOWNSTREAM_TRANSACTION_CAPACITY,
             branches_per_response_context: DEFAULT_BRANCHES_PER_RESPONSE_CONTEXT,
             stateless_response_route_capacity: DEFAULT_STATELESS_RESPONSE_ROUTE_CAPACITY,
+            preloaded_route_policy: PreloadedRoutePolicy::default(),
+            preloaded_route_hook: None,
         }
     }
 }
@@ -430,6 +437,31 @@ impl ProxyRuntimeOptions {
     /// live route that may still own an authenticated response.
     pub fn with_stateless_response_route_capacity(mut self, capacity: usize) -> Self {
         self.stateless_response_route_capacity = capacity;
+        self
+    }
+
+    /// Choose what happens to an initial (out-of-dialog) request that carries
+    /// a preloaded Route: a Route value left after this proxy's own entry is
+    /// removed that identifies neither a configured local URI nor this
+    /// proxy's Record-Route identity.
+    ///
+    /// Default: [`PreloadedRoutePolicy::Reject`], which answers such a
+    /// request with `403 Forbidden` so the route function always owns the
+    /// next hop of a new request. [`PreloadedRoutePolicy::Follow`] restores
+    /// the earlier behaviour of forwarding to the first preloaded Route.
+    /// In-dialog requests (those with a To tag) are never affected.
+    pub fn with_preloaded_route_policy(mut self, policy: PreloadedRoutePolicy) -> Self {
+        self.preloaded_route_policy = policy;
+        self
+    }
+
+    /// Decide the preloaded-Route policy per request. The hook receives the
+    /// request (after Route preprocessing) and its foreign Route URIs, and
+    /// its answer replaces the policy set by
+    /// [`Self::with_preloaded_route_policy`]. It is called only when a
+    /// preloaded Route is present.
+    pub fn with_preloaded_route_hook(mut self, hook: PreloadedRouteFn) -> Self {
+        self.preloaded_route_hook = Some(hook);
         self
     }
 
@@ -985,6 +1017,16 @@ pub struct StatefulProxy {
     /// between forwarding (default) and re-forking to a new target
     /// set. See [`RedirectInterceptor`].
     redirect_interceptor: std::sync::RwLock<Option<Arc<dyn RedirectInterceptor>>>,
+
+    /// Preloaded-Route policy and optional per-request hook. Seeded from
+    /// [`ProxyRuntimeOptions`] and replaceable at runtime.
+    preloaded_route: std::sync::RwLock<PreloadedRouteSettings>,
+}
+
+#[derive(Clone)]
+struct PreloadedRouteSettings {
+    policy: PreloadedRoutePolicy,
+    hook: Option<PreloadedRouteFn>,
 }
 
 impl std::fmt::Debug for StatefulProxy {
@@ -1165,6 +1207,10 @@ impl StatefulProxy {
         options: ProxyRuntimeOptions,
     ) -> Result<Arc<Self>, ProxyBuildError> {
         options.validate(&config)?;
+        let preloaded_route = PreloadedRouteSettings {
+            policy: options.preloaded_route_policy,
+            hook: options.preloaded_route_hook.clone(),
+        };
         let proxy_ingress_rx = tm
             .try_claim_stateful_proxy_ingress(1_024)
             .map_err(|error| ProxyBuildError::Transaction(error.to_string()))?;
@@ -1191,6 +1237,7 @@ impl StatefulProxy {
             ),
             event_tx: broadcast::channel(64).0,
             redirect_interceptor: std::sync::RwLock::new(None),
+            preloaded_route: std::sync::RwLock::new(preloaded_route),
         }))
     }
 
@@ -1202,6 +1249,69 @@ impl StatefulProxy {
             .redirect_interceptor
             .write()
             .expect("redirect_interceptor RwLock poisoned") = interceptor;
+    }
+
+    /// Replace the preloaded-Route policy at runtime. See
+    /// [`ProxyRuntimeOptions::with_preloaded_route_policy`].
+    pub fn set_preloaded_route_policy(&self, policy: PreloadedRoutePolicy) {
+        self.preloaded_route
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .policy = policy;
+    }
+
+    /// Install, replace or remove the per-request preloaded-Route hook at
+    /// runtime. See [`ProxyRuntimeOptions::with_preloaded_route_hook`].
+    pub fn set_preloaded_route_hook(&self, hook: Option<PreloadedRouteFn>) {
+        self.preloaded_route
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hook = hook;
+    }
+
+    /// Apply the preloaded-Route policy to a preprocessed request.
+    ///
+    /// Returns `Ok(true)` when the request may be forwarded (possibly with
+    /// its foreign Route values removed) and `Ok(false)` when the policy
+    /// rejects it.
+    fn apply_preloaded_route_policy(
+        &self,
+        request: &mut Request,
+    ) -> Result<bool, RequestRejection> {
+        let foreign = routing::foreign_preloaded_routes(request, &self.options.routing)?;
+        if foreign.is_empty() {
+            return Ok(true);
+        }
+        let settings = self
+            .preloaded_route
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let policy = match &settings.hook {
+            Some(hook) => hook(request, &foreign),
+            None => settings.policy,
+        };
+        match policy {
+            PreloadedRoutePolicy::Reject => {
+                debug!(
+                    method = %request.method(),
+                    preloaded_routes = foreign.len(),
+                    "proxy: initial request carries a preloaded Route; rejecting by policy"
+                );
+                Ok(false)
+            }
+            PreloadedRoutePolicy::Strip => {
+                let removed =
+                    routing::strip_foreign_preloaded_routes(request, &self.options.routing)?;
+                debug!(
+                    method = %request.method(),
+                    removed,
+                    "proxy: removed preloaded Route values by policy"
+                );
+                Ok(true)
+            }
+            PreloadedRoutePolicy::Follow => Ok(true),
+        }
     }
 
     fn redirect_interceptor(&self) -> Option<Arc<dyn RedirectInterceptor>> {
@@ -1905,6 +2015,19 @@ impl StatefulProxy {
             return Ok(());
         }
         self.preprocess_inbound_maddr(&upstream_tx_id, &mut request);
+        match self.apply_preloaded_route_policy(&mut request) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.respond_locally(&upstream_tx_id, &original_request, StatusCode::Forbidden)
+                    .await?;
+                return Ok(());
+            }
+            Err(rejection) => {
+                self.respond_to_request_rejection(&upstream_tx_id, &original_request, &rejection)
+                    .await?;
+                return Ok(());
+            }
+        }
 
         // RFC 3261 §16.6 step 4 — loop detection. If any branch in
         // the inbound Via stack matches a branch this proxy has
@@ -2121,6 +2244,14 @@ impl StatefulProxy {
             .map_err(request_rejection_error)?;
         routing::preprocess_inbound_route(&mut request, &self.options.routing)
             .map_err(request_rejection_error)?;
+        if !self
+            .apply_preloaded_route_policy(&mut request)
+            .map_err(request_rejection_error)?
+        {
+            return Err(ProxyError::Transport(
+                "stateless request not forwarded: preloaded Route rejected by policy".into(),
+            ));
+        }
         if self.config.enforce_max_forwards {
             self.decrement_max_forwards(&mut request)?;
         }

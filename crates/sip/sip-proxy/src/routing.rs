@@ -139,6 +139,120 @@ impl ProxyRoutingPolicy {
                 || proxy_uri_matches(&record_route.sips_uri, uri)
         })
     }
+
+    fn identifies_this_proxy(&self, uri: &Uri) -> bool {
+        self.is_local_uri(uri) || self.is_record_route_uri(uri)
+    }
+}
+
+/// What the proxy does with an initial (out-of-dialog) request that carries
+/// a *preloaded* Route: a Route value that remains after RFC 3261 §16.4
+/// preprocessing has removed this proxy's own entry, and that identifies
+/// neither a [`ProxyRoutingPolicy::local_uris`] entry nor this proxy's
+/// Record-Route identity.
+///
+/// Such a Route would otherwise become the next hop and take precedence over
+/// the target chosen by the application's route function. Requests that carry
+/// a To tag (in-dialog requests, whose route set comes from Record-Route) are
+/// never affected, and neither are route sets the application supplies on a
+/// [`ProxyTarget`].
+///
+/// Install a policy with
+/// [`ProxyRuntimeOptions::with_preloaded_route_policy`](crate::ProxyRuntimeOptions::with_preloaded_route_policy),
+/// or decide per request with
+/// [`ProxyRuntimeOptions::with_preloaded_route_hook`](crate::ProxyRuntimeOptions::with_preloaded_route_hook).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum PreloadedRoutePolicy {
+    /// Answer the request locally with `403 Forbidden` without consulting the
+    /// route function. This is the default.
+    #[default]
+    Reject,
+    /// Remove the foreign Route values and forward the request to the target
+    /// chosen by the route function.
+    Strip,
+    /// Keep the Route values and forward to the first of them, as RFC 3261
+    /// §16.6 loose routing describes. This was the behaviour before the
+    /// policy existed; choose it for deployments that rely on clients
+    /// preloading a route set (for example an RFC 3608 Service-Route).
+    Follow,
+}
+
+/// Per-request decision for an initial request that carries preloaded Route
+/// values. The second argument lists the foreign Route URIs in order.
+///
+/// When installed, the hook's answer replaces the configured
+/// [`PreloadedRoutePolicy`]. It runs on the proxy event-loop task, so it must
+/// not block.
+pub type PreloadedRouteFn =
+    Arc<dyn Fn(&Request, &[Uri]) -> PreloadedRoutePolicy + Send + Sync + 'static>;
+
+/// Return the preloaded Route URIs of an initial request: the Route values
+/// that identify neither this proxy's local URIs nor its Record-Route
+/// identity. Requests with a To tag return an empty list.
+///
+/// Call this after [`preprocess_inbound_route`].
+pub fn foreign_preloaded_routes(
+    request: &Request,
+    policy: &ProxyRoutingPolicy,
+) -> Result<Vec<Uri>, RequestRejection> {
+    if request_has_to_tag(request) {
+        return Ok(Vec::new());
+    }
+    let mut foreign = Vec::new();
+    for header in &request.headers {
+        if !header.name().wire_eq(&HeaderName::Route) {
+            continue;
+        }
+        let TypedHeader::Route(route) = header else {
+            return Err(RequestRejection::MalformedRoute);
+        };
+        for entry in &route.0 {
+            let uri = route_entry_uri(entry)?;
+            if !policy.identifies_this_proxy(&uri) {
+                foreign.push(uri);
+            }
+        }
+    }
+    Ok(foreign)
+}
+
+/// Remove the preloaded Route values reported by
+/// [`foreign_preloaded_routes`], keeping any value that identifies this
+/// proxy. Returns the number of values removed.
+pub fn strip_foreign_preloaded_routes(
+    request: &mut Request,
+    policy: &ProxyRoutingPolicy,
+) -> Result<usize, RequestRejection> {
+    if request_has_to_tag(request) {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for header in &mut request.headers {
+        if !header.name().wire_eq(&HeaderName::Route) {
+            continue;
+        }
+        let TypedHeader::Route(route) = header else {
+            return Err(RequestRejection::MalformedRoute);
+        };
+        let mut kept = Vec::with_capacity(route.0.len());
+        for entry in route.0.drain(..) {
+            if policy.identifies_this_proxy(&route_entry_uri(&entry)?) {
+                kept.push(entry);
+            } else {
+                removed += 1;
+            }
+        }
+        route.0 = kept;
+    }
+    request
+        .headers
+        .retain(|header| !matches!(header, TypedHeader::Route(route) if route.0.is_empty()));
+    Ok(removed)
+}
+
+fn request_has_to_tag(request: &Request) -> bool {
+    request.to().and_then(|to| to.tag()).is_some()
 }
 
 /// Lazy process-local RFC 3263 resolver used by the compatibility
@@ -1070,5 +1184,150 @@ mod tests {
             TransportType::Tcp,
         ));
         assert_eq!(request.uri(), &uri("sip:service@example.net"));
+    }
+
+    fn to_header(tag: Option<&str>) -> TypedHeader {
+        let mut to = rvoip_sip_core::types::to::To::new(Address::new(uri("sip:bob@example.net")));
+        if let Some(tag) = tag {
+            to.set_tag(tag);
+        }
+        TypedHeader::To(to)
+    }
+
+    fn route_values(request: &Request) -> Vec<String> {
+        request
+            .headers
+            .iter()
+            .filter_map(|header| match header {
+                TypedHeader::Route(route) => Some(route.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn record_routing_policy() -> ProxyRoutingPolicy {
+        ProxyRoutingPolicy::new(vec![uri("sip:proxy.example.com:5060;transport=udp;lr")])
+            .unwrap()
+            .with_record_route(
+                RecordRoutePolicy::new(
+                    uri("sip:rr.proxy.example.com;lr"),
+                    uri("sips:rr.proxy.example.com;lr"),
+                )
+                .unwrap(),
+            )
+    }
+
+    #[test]
+    fn preloaded_route_on_initial_request_is_reported_after_own_route_is_removed() {
+        let policy = record_routing_policy();
+        let mut request = Request::new(Method::Invite, uri("sip:bob@example.net"))
+            .with_header(to_header(None))
+            .with_header(TypedHeader::Route(
+                Route::from_str(
+                    "<sip:proxy.example.com:5060;transport=udp;lr>, <sip:other.example.org;lr>",
+                )
+                .unwrap(),
+            ));
+        preprocess_inbound_route(&mut request, &policy).unwrap();
+
+        assert_eq!(
+            foreign_preloaded_routes(&request, &policy).unwrap(),
+            vec![uri("sip:other.example.org;lr")]
+        );
+    }
+
+    #[test]
+    fn own_and_record_route_values_are_not_preloaded_routes() {
+        let policy = record_routing_policy();
+        let request = Request::new(Method::Invite, uri("sip:bob@example.net"))
+            .with_header(to_header(None))
+            .with_header(TypedHeader::Route(
+                Route::from_str("<sip:rr.proxy.example.com;lr>, <sips:rr.proxy.example.com;lr>")
+                    .unwrap(),
+            ));
+        assert!(foreign_preloaded_routes(&request, &policy)
+            .unwrap()
+            .is_empty());
+
+        let no_route =
+            Request::new(Method::Invite, uri("sip:bob@example.net")).with_header(to_header(None));
+        assert!(foreign_preloaded_routes(&no_route, &policy)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn in_dialog_requests_never_report_preloaded_routes() {
+        let policy = record_routing_policy();
+        let mut request = Request::new(Method::Bye, uri("sip:bob@192.0.2.20"))
+            .with_header(to_header(Some("callee-tag")))
+            .with_header(TypedHeader::Route(
+                Route::from_str("<sip:other.example.org;lr>").unwrap(),
+            ));
+        assert!(foreign_preloaded_routes(&request, &policy)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            strip_foreign_preloaded_routes(&mut request, &policy).unwrap(),
+            0
+        );
+        assert_eq!(route_values(&request), vec!["<sip:other.example.org;lr>"]);
+    }
+
+    #[test]
+    fn strip_removes_only_foreign_route_values() {
+        let policy = record_routing_policy();
+        let mut request = Request::new(Method::Invite, uri("sip:bob@example.net"))
+            .with_header(to_header(None))
+            .with_header(TypedHeader::Route(
+                Route::from_str("<sip:rr.proxy.example.com;lr>, <sip:other.example.org;lr>")
+                    .unwrap(),
+            ))
+            .with_header(TypedHeader::Route(
+                Route::from_str("<sip:third.example.org;lr>").unwrap(),
+            ));
+
+        assert_eq!(
+            strip_foreign_preloaded_routes(&mut request, &policy).unwrap(),
+            2
+        );
+        assert_eq!(
+            route_values(&request),
+            vec!["<sip:rr.proxy.example.com;lr>"]
+        );
+        assert!(foreign_preloaded_routes(&request, &policy)
+            .unwrap()
+            .is_empty());
+
+        let prepared = prepare_target(
+            &request,
+            &ProxyTarget::new(uri("sip:bob@192.0.2.50:5070")),
+            &ProxyRoutingPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(prepared.next_hop_uri, uri("sip:rr.proxy.example.com;lr"));
+
+        let mut only_foreign = Request::new(Method::Invite, uri("sip:bob@example.net"))
+            .with_header(to_header(None))
+            .with_header(TypedHeader::Route(
+                Route::from_str("<sip:other.example.org;lr>").unwrap(),
+            ));
+        strip_foreign_preloaded_routes(&mut only_foreign, &policy).unwrap();
+        assert!(route_values(&only_foreign).is_empty());
+        let prepared = prepare_target(
+            &only_foreign,
+            &ProxyTarget::new(uri("sip:bob@192.0.2.50:5070")),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(prepared.next_hop_uri, uri("sip:bob@192.0.2.50:5070"));
+    }
+
+    #[test]
+    fn preloaded_route_policy_defaults_to_reject() {
+        assert_eq!(
+            PreloadedRoutePolicy::default(),
+            PreloadedRoutePolicy::Reject
+        );
     }
 }

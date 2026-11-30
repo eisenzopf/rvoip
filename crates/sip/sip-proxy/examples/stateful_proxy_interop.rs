@@ -16,8 +16,8 @@ use rvoip_sip_core::types::uri::{Host, Scheme};
 use rvoip_sip_core::{HeaderName, HeaderValue, Message, Method, Request, TypedHeader, Uri};
 use rvoip_sip_dialog::transaction::TransactionManager;
 use rvoip_sip_proxy::{
-    ProxyConfig, ProxyRoutingPolicy, ProxyRuntimeOptions, ProxyTarget, RecordRoutePolicy,
-    RouteDecision, RouteFn, StatefulProxy, UriRouteDecision, UriRouteFn,
+    PreloadedRoutePolicy, ProxyConfig, ProxyRoutingPolicy, ProxyRuntimeOptions, ProxyTarget,
+    RecordRoutePolicy, RouteDecision, RouteFn, StatefulProxy, UriRouteDecision, UriRouteFn,
 };
 use rvoip_sip_transport::resolver::{HickoryResolver, ResolvedTarget, Resolver, ResolverError};
 use rvoip_sip_transport::transport::tls::{
@@ -689,7 +689,19 @@ fn apply_runtime_controls(
     {
         options = options.with_routing_policy(routing_policy(args)?);
     }
+    // The strict and loose routing scenarios send initial requests with a
+    // client-preloaded route set. Only those follow a preloaded Route; every
+    // other request keeps the default policy.
+    options = options
+        .with_preloaded_route_hook(Arc::new(|request, _| preloaded_route_policy_for(request)));
     Ok((config, options))
+}
+
+fn preloaded_route_policy_for(request: &Request) -> PreloadedRoutePolicy {
+    match interop_scenario(request) {
+        Some("route-strict" | "route-loose-record-route") => PreloadedRoutePolicy::Follow,
+        _ => PreloadedRoutePolicy::Reject,
+    }
 }
 
 #[derive(Debug)]
@@ -1454,6 +1466,23 @@ mod tests {
             ));
             assert_eq!(decision.targets, vec![args.aux_targets[0]], "{scenario}");
         }
+    }
+
+    #[test]
+    fn only_route_scenarios_follow_preloaded_routes() {
+        for scenario in ["route-strict", "route-loose-record-route"] {
+            let request = scenario_request(Method::Invite, "sip:service@example.test", scenario);
+            assert_eq!(
+                preloaded_route_policy_for(&request),
+                PreloadedRoutePolicy::Follow,
+                "{scenario}"
+            );
+        }
+        let request = scenario_request(Method::Invite, "sip:service@example.test", "parallel-fork");
+        assert_eq!(
+            preloaded_route_policy_for(&request),
+            PreloadedRoutePolicy::Reject
+        );
     }
 
     #[test]
