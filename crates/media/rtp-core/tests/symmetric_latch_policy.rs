@@ -153,26 +153,24 @@ fn from(delivered: &[(SocketAddr, u16)], source: SocketAddr) -> Vec<u16> {
 }
 
 /// A sender/receiver SRTP context pair for one direction.
-fn srtp_pair(key: u8) -> (SrtpContext, SrtpContext) {
-    let make = || {
-        SrtpContext::new_from_keys(
-            vec![key; 16],
-            vec![key ^ 0xff; 16],
-            vec![key.wrapping_add(1); 14],
-            vec![key.wrapping_add(2); 14],
-            SRTP_AES128_CM_SHA1_80,
-        )
-        .unwrap()
-    };
-    let sender = make();
-    let receiver = SrtpContext::new_from_keys(
-        vec![key ^ 0xff; 16],
-        vec![key; 16],
-        vec![key.wrapping_add(2); 14],
-        vec![key.wrapping_add(1); 14],
+fn srtp_pair() -> (SrtpContext, SrtpContext) {
+    use rand::RngExt;
+    // Fresh key material per pair, generated at run time rather than
+    // hard-coded: both ends of one direction share it, and every pair in a
+    // test differs.
+    let random = |len: usize| -> Vec<u8> { (0..len).map(|_| rand::rng().random()).collect() };
+    let (key_a, key_b) = (random(16), random(16));
+    let (salt_a, salt_b) = (random(14), random(14));
+    let sender = SrtpContext::new_from_keys(
+        key_a.clone(),
+        key_b.clone(),
+        salt_a.clone(),
+        salt_b.clone(),
         SRTP_AES128_CM_SHA1_80,
     )
     .unwrap();
+    let receiver =
+        SrtpContext::new_from_keys(key_b, key_a, salt_b, salt_a, SRTP_AES128_CM_SHA1_80).unwrap();
     (sender, receiver)
 }
 
@@ -462,8 +460,8 @@ async fn a_symmetric_nat_peer_with_plain_rtp_works_under_the_default() {
 async fn a_symmetric_nat_peer_with_srtp_works_under_the_default() {
     let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
     let local = transport.local_rtp_addr().unwrap();
-    let (mut peer_send, our_recv) = srtp_pair(0x31);
-    let (our_send, mut peer_recv) = srtp_pair(0x47);
+    let (mut peer_send, our_recv) = srtp_pair();
+    let (our_send, mut peer_recv) = srtp_pair();
     transport
         .set_srtp_contexts(our_send, our_recv)
         .await
@@ -604,8 +602,8 @@ async fn replayed_srtp_from_another_source_neither_starves_nor_redirects() {
     for attacker in attackers.into_iter().flatten() {
         let transport = transport(SymmetricRtpLatchPolicy::default(), true).await;
         let local = transport.local_rtp_addr().unwrap();
-        let (mut peer_send, our_recv) = srtp_pair(0x52);
-        let (our_send, _) = srtp_pair(0x63);
+        let (mut peer_send, our_recv) = srtp_pair();
+        let (our_send, _) = srtp_pair();
         transport
             .set_srtp_contexts(our_send, our_recv)
             .await
