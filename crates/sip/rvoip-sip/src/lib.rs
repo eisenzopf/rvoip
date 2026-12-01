@@ -628,7 +628,7 @@ pub use api::unified::{
     AudioSource, BridgeError, BridgeHandle, BridgeMode, MediaExecutorConfig, MediaExecutorMode,
     MediaLanes, MediaRuntimeConfig, MediaSessionControllerConfig, Registration, RelUsage,
     RtpSessionBufferConfig, RtpTransportBufferConfig, SessionCleanupConfig, SipNatConfig,
-    SipRuntimeConfig, SymmetricRtpPolicy,
+    SipRuntimeConfig, SubscriptionAdmission, SubscriptionPolicy, SymmetricRtpPolicy,
 };
 pub use api::{
     Config, DtlsActpassAnswerRole, DtlsSetupRole, MediaMode, RegistrationHandle, RegistrationInfo,

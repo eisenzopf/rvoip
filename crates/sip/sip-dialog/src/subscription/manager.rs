@@ -4,19 +4,25 @@
 //! lifecycle, expiry ownership, and NOTIFY processing according to RFC 6665.
 
 use dashmap::DashMap;
+use rvoip_sip_core::types::retry_after::RetryAfter;
 use rvoip_sip_core::{
     builder::SimpleResponseBuilder, HeaderName, Request, Response, StatusCode, TypedHeader,
 };
+use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
 use super::event_package::EventPackage;
+use super::policy::{
+    SubscribeAuthorizer, SubscribeDecision, SubscriptionPolicy,
+    SUBSCRIPTION_CAPACITY_RETRY_AFTER_SECS,
+};
 use crate::dialog::{
     Dialog, DialogId, DialogState, SubscriptionState, SubscriptionTerminationReason,
 };
@@ -332,12 +338,67 @@ impl Drop for SubscriptionExpiryCompletion {
     }
 }
 
+/// One subscription this manager created from an inbound SUBSCRIBE (the
+/// notifier role). Only these are counted against the policy's caps and
+/// removed from the shared stores when they end.
+struct OwnedSubscription {
+    lookup_key: String,
+    source_ip: IpAddr,
+}
+
+/// Capacity accounting for owned subscriptions. One lock covers the check
+/// and the reservation so concurrent SUBSCRIBEs cannot overshoot a cap.
+#[derive(Default)]
+struct OwnedSubscriptions {
+    entries: HashMap<DialogId, OwnedSubscription>,
+    per_source: HashMap<IpAddr, usize>,
+}
+
+enum ReserveError {
+    TotalCap,
+    SourceCap,
+}
+
+impl OwnedSubscriptions {
+    fn try_reserve(
+        &mut self,
+        dialog_id: DialogId,
+        entry: OwnedSubscription,
+        policy: &SubscriptionPolicy,
+    ) -> Result<(), ReserveError> {
+        if self.entries.len() >= policy.max_subscriptions {
+            return Err(ReserveError::TotalCap);
+        }
+        let from_source = self.per_source.get(&entry.source_ip).copied().unwrap_or(0);
+        if from_source >= policy.max_subscriptions_per_source {
+            return Err(ReserveError::SourceCap);
+        }
+        *self.per_source.entry(entry.source_ip).or_insert(0) += 1;
+        self.entries.insert(dialog_id, entry);
+        Ok(())
+    }
+
+    fn release(&mut self, dialog_id: &DialogId) -> Option<OwnedSubscription> {
+        let entry = self.entries.remove(dialog_id)?;
+        if let Some(count) = self.per_source.get_mut(&entry.source_ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.per_source.remove(&entry.source_ip);
+            }
+        }
+        Some(entry)
+    }
+}
+
 struct SubscriptionManagerInner {
     dialogs: Arc<DashMap<DialogId, Dialog>>,
     dialog_lookup: Arc<DashMap<String, DialogId>>,
     expiry_tasks: Arc<SubscriptionExpiryRegistry>,
     event_packages: Arc<DashMap<String, Box<dyn EventPackage>>>,
     event_tx: mpsc::Sender<DialogEvent>,
+    policy: StdRwLock<SubscriptionPolicy>,
+    authorizer: StdRwLock<Option<Arc<dyn SubscribeAuthorizer>>>,
+    owned: StdMutex<OwnedSubscriptions>,
 }
 
 impl Drop for SubscriptionManagerInner {
@@ -347,16 +408,40 @@ impl Drop for SubscriptionManagerInner {
 }
 
 /// Manages SIP event subscriptions
+///
+/// Inbound SUBSCRIBE requests are admitted according to a
+/// [`SubscriptionPolicy`]. The default policy rejects every new subscription
+/// with `403 Forbidden`; see [`Self::set_policy`] and
+/// [`Self::set_subscribe_authorizer`] to opt in. Subscriptions this manager
+/// accepts are removed from the shared dialog stores when they are
+/// unsubscribed, expire or are terminated.
 pub struct SubscriptionManager {
     inner: Arc<SubscriptionManagerInner>,
 }
 
 impl SubscriptionManager {
-    /// Create a new subscription manager with shared dialog stores
+    /// Create a new subscription manager with shared dialog stores and the
+    /// default (reject-all) [`SubscriptionPolicy`].
     pub fn new(
         dialogs: Arc<DashMap<DialogId, Dialog>>,
         dialog_lookup: Arc<DashMap<String, DialogId>>,
         event_tx: mpsc::Sender<DialogEvent>,
+    ) -> Self {
+        Self::with_policy(
+            dialogs,
+            dialog_lookup,
+            event_tx,
+            SubscriptionPolicy::default(),
+        )
+    }
+
+    /// Create a new subscription manager with shared dialog stores and the
+    /// given inbound SUBSCRIBE policy.
+    pub fn with_policy(
+        dialogs: Arc<DashMap<DialogId, Dialog>>,
+        dialog_lookup: Arc<DashMap<String, DialogId>>,
+        event_tx: mpsc::Sender<DialogEvent>,
+        policy: SubscriptionPolicy,
     ) -> Self {
         let mut manager = Self {
             inner: Arc::new(SubscriptionManagerInner {
@@ -365,6 +450,9 @@ impl SubscriptionManager {
                 expiry_tasks: SubscriptionExpiryRegistry::new(),
                 event_packages: Arc::new(DashMap::new()),
                 event_tx,
+                policy: StdRwLock::new(policy),
+                authorizer: StdRwLock::new(None),
+                owned: StdMutex::new(OwnedSubscriptions::default()),
             }),
         };
 
@@ -372,6 +460,71 @@ impl SubscriptionManager {
         manager.register_default_packages();
 
         manager
+    }
+
+    /// Replace the inbound SUBSCRIBE policy. It applies to SUBSCRIBE requests
+    /// handled from now on; existing subscriptions are kept.
+    pub fn set_policy(&self, policy: SubscriptionPolicy) {
+        *self
+            .inner
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// The current inbound SUBSCRIBE policy.
+    pub fn policy(&self) -> SubscriptionPolicy {
+        self.inner
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Install (or with `None`, remove) the application's decision for new
+    /// inbound subscriptions. While installed it decides instead of
+    /// [`SubscriptionPolicy::admission`]; the policy's expiry clamp and
+    /// capacity limits still apply.
+    pub fn set_subscribe_authorizer(&self, authorizer: Option<Arc<dyn SubscribeAuthorizer>>) {
+        *self
+            .inner
+            .authorizer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = authorizer;
+    }
+
+    /// Number of inbound subscriptions this manager currently holds.
+    pub fn active_subscription_count(&self) -> usize {
+        self.owned_lock().entries.len()
+    }
+
+    /// Dialog ids of the inbound subscriptions this manager currently holds.
+    pub fn active_subscriptions(&self) -> Vec<DialogId> {
+        self.owned_lock().entries.keys().cloned().collect()
+    }
+
+    fn owned_lock(&self) -> std::sync::MutexGuard<'_, OwnedSubscriptions> {
+        self.inner
+            .owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn owns(&self, dialog_id: &DialogId) -> bool {
+        self.owned_lock().entries.contains_key(dialog_id)
+    }
+
+    /// Remove an owned subscription from the accounting and the shared
+    /// dialog stores. Subscriptions this manager did not create are left in
+    /// place for their owner.
+    fn release_owned(&self, dialog_id: &DialogId) {
+        let released = self.owned_lock().release(dialog_id);
+        if let Some(entry) = released {
+            self.inner
+                .dialog_lookup
+                .remove_if(&entry.lookup_key, |_, mapped| mapped == dialog_id);
+            self.inner.dialogs.remove(dialog_id);
+        }
     }
 
     /// Register default event packages
@@ -393,10 +546,18 @@ impl SubscriptionManager {
     }
 
     /// Handle incoming SUBSCRIBE request
+    ///
+    /// A SUBSCRIBE whose To tag, Call-ID, From tag and `Event` id match a
+    /// subscription this manager holds refreshes it, or with `Expires: 0`
+    /// removes it. Any other SUBSCRIBE asks for a new subscription, which is
+    /// admitted by the [`SubscriptionPolicy`] (or the installed
+    /// [`SubscribeAuthorizer`]), granted at most
+    /// [`SubscriptionPolicy::max_expires_secs`], and refused with `503` when
+    /// a capacity limit is full.
     pub async fn handle_subscribe(
         &self,
         request: Request,
-        _source: SocketAddr,
+        source: SocketAddr,
         _local_addr: SocketAddr,
     ) -> DialogResult<(Response, Option<DialogId>)> {
         // Extract Event header
@@ -423,12 +584,23 @@ impl SubscriptionManager {
             return Ok((response, None));
         }
 
-        // Get the event package handler
-        let package = self
-            .inner
-            .event_packages
-            .get(&event_package)
-            .ok_or_else(|| DialogError::protocol_error("Event package not found"))?;
+        // Read the package's expiry limits, then release the map guard before
+        // any await point.
+        let (default_expires, min_expires, package_max_expires) = {
+            let package = self
+                .inner
+                .event_packages
+                .get(&event_package)
+                .ok_or_else(|| DialogError::protocol_error("Event package not found"))?;
+            (
+                package.default_expires().as_secs() as u32,
+                package.min_expires().as_secs() as u32,
+                package.max_expires().as_secs() as u32,
+            )
+        };
+
+        let policy = self.policy();
+        let max_expires = package_max_expires.min(policy.effective_max_expires_secs());
 
         // Extract Expires header
         let expires = request
@@ -437,14 +609,35 @@ impl SubscriptionManager {
                 TypedHeader::Expires(e) => Some(e.0),
                 _ => None,
             })
-            .unwrap_or(package.default_expires().as_secs() as u32);
+            .unwrap_or(default_expires);
 
-        // Validate expires against package limits
-        let min_expires = package.min_expires().as_secs() as u32;
-        let max_expires = package.max_expires().as_secs() as u32;
+        // RFC 6665 §4.2.1.2: a SUBSCRIBE inside an existing subscription
+        // refreshes it, or with Expires: 0 removes it. It must never create
+        // a second copy of the subscription state.
+        if let Some(response) = self
+            .refresh_owned_subscription(
+                &request,
+                &event_package,
+                event.id.as_deref(),
+                expires,
+                min_expires,
+                max_expires,
+            )
+            .await?
+        {
+            return Ok((response, None));
+        }
+
+        // RFC 6665 §4.2.1.2: the notifier applies its authorization policy
+        // before it keeps any state for a new subscription.
+        if let Some(rejection) = self
+            .authorize_new_subscription(&request, source, &event_package, &policy)
+            .await
+        {
+            return Ok((rejection, None));
+        }
 
         if expires < min_expires && expires != 0 {
-            // Return 423 Interval Too Brief
             // Return 423 Interval Too Brief
             let response = self
                 .build_response_from_request(StatusCode::IntervalTooBrief, None, &request)
@@ -453,16 +646,20 @@ impl SubscriptionManager {
             return Ok((response, None));
         }
 
-        let adjusted_expires = if expires > max_expires {
-            max_expires
-        } else {
-            expires
-        };
-        drop(package);
+        let local_tag = format!("{:08x}", rand::random::<u32>());
+
+        if expires == 0 {
+            // RFC 6665 §4.2.1.2: Expires: 0 on a new SUBSCRIBE is a one-time
+            // fetch. Nothing outlives the response, so no subscription state
+            // is stored.
+            let response = self.build_ok_with_local_tag(&request, &local_tag, 0);
+            return Ok((response, None));
+        }
+
+        let adjusted_expires = expires.min(max_expires);
 
         // Create subscription dialog
         let dialog_id = DialogId::new();
-        let local_tag = format!("{:08x}", rand::random::<u32>());
 
         // Extract dialog information from request
         let call_id = request
@@ -496,65 +693,62 @@ impl SubscriptionManager {
         dialog.remote_cseq = request.cseq().map(|c| c.seq).unwrap_or(1);
 
         // Set subscription-specific fields
-        dialog.subscription_state = Some(if adjusted_expires > 0 {
-            SubscriptionState::Pending
-        } else {
-            SubscriptionState::Terminated {
-                reason: Some(SubscriptionTerminationReason::ClientRequested),
-            }
-        });
+        dialog.subscription_state = Some(SubscriptionState::Pending);
         dialog.event_package = Some(event_package.clone());
         dialog.event_id = event.id.clone();
 
-        // Store the dialog
-        self.inner.dialogs.insert(dialog_id.clone(), dialog.clone());
-
-        // Add to lookup table. The key includes the subscription's event id
-        // parameter so multiple subscriptions on the same dialog (RFC 6665
-        // §4.5.2) don't clobber each other in the shared lookup map.
+        // The lookup key includes the subscription's event id parameter so
+        // multiple subscriptions on the same dialog (RFC 6665 §4.5.2) don't
+        // clobber each other in the shared lookup map.
         let lookup_key = subscription_lookup_key(
             &dialog.call_id,
             dialog.local_tag.as_deref().unwrap_or(""),
             dialog.remote_tag.as_deref().unwrap_or(""),
             dialog.event_id.as_deref(),
         );
+
+        // Reserve capacity before any shared state is written.
+        let reservation = self.owned_lock().try_reserve(
+            dialog_id.clone(),
+            OwnedSubscription {
+                lookup_key: lookup_key.clone(),
+                source_ip: source.ip(),
+            },
+            &policy,
+        );
+        if let Err(cap) = reservation {
+            debug!(
+                per_source = matches!(cap, ReserveError::SourceCap),
+                "SUBSCRIBE refused: subscription capacity is full"
+            );
+            let response = self
+                .build_response_from_request(StatusCode::ServiceUnavailable, None, &request)
+                .header(TypedHeader::RetryAfter(RetryAfter::new(
+                    SUBSCRIPTION_CAPACITY_RETRY_AFTER_SECS,
+                )))
+                .build();
+            return Ok((response, None));
+        }
+
+        // Store the dialog
+        self.inner.dialogs.insert(dialog_id.clone(), dialog);
         self.inner
             .dialog_lookup
-            .insert(lookup_key.clone(), dialog_id.clone());
+            .insert(lookup_key, dialog_id.clone());
 
-        // Start the exact expiry owner if the subscription is active.
-        if adjusted_expires > 0 {
-            if let Err(error) = self
-                .start_expiry_task(
-                    dialog_id.clone(),
-                    Duration::from_secs(adjusted_expires as u64),
-                )
-                .await
-            {
-                self.inner.dialogs.remove(&dialog_id);
-                self.inner
-                    .dialog_lookup
-                    .remove_if(&lookup_key, |_, mapped| mapped == &dialog_id);
-                return Err(error);
-            }
+        // Start the exact expiry owner.
+        if let Err(error) = self
+            .start_expiry_task(
+                dialog_id.clone(),
+                Duration::from_secs(adjusted_expires as u64),
+            )
+            .await
+        {
+            self.release_owned(&dialog_id);
+            return Err(error);
         }
 
-        // Build 200 OK response
-        // Build 200 OK response
-        let mut response = self
-            .build_response_from_request(StatusCode::Ok, None, &request)
-            .expires(adjusted_expires);
-
-        // Add To tag for dialog creation
-        if let Some(to) = request.to() {
-            response = response.to(
-                to.display_name.as_deref().unwrap_or(""),
-                &to.uri.to_string(),
-                Some(&local_tag),
-            );
-        }
-
-        let response = response.build();
+        let response = self.build_ok_with_local_tag(&request, &local_tag, adjusted_expires);
 
         // This legacy DialogEvent channel is observational only. The caller
         // owns the SUBSCRIBE response and any initial NOTIFY policy; a full or
@@ -569,6 +763,172 @@ impl SubscriptionManager {
             });
 
         Ok((response, Some(dialog_id)))
+    }
+
+    /// Build the 200 OK for a SUBSCRIBE, adding our To tag.
+    fn build_ok_with_local_tag(
+        &self,
+        request: &Request,
+        local_tag: &str,
+        expires: u32,
+    ) -> Response {
+        let mut response = self
+            .build_response_from_request(StatusCode::Ok, None, request)
+            .expires(expires);
+
+        // Add To tag for dialog creation
+        if let Some(to) = request.to() {
+            response = response.to(
+                to.display_name.as_deref().unwrap_or(""),
+                &to.uri.to_string(),
+                Some(local_tag),
+            );
+        }
+
+        response.build()
+    }
+
+    /// Decide whether a new subscription may be created. Returns the
+    /// rejection to send, or `None` to proceed.
+    async fn authorize_new_subscription(
+        &self,
+        request: &Request,
+        source: SocketAddr,
+        event_package: &str,
+        policy: &SubscriptionPolicy,
+    ) -> Option<Response> {
+        let authorizer = self
+            .inner
+            .authorizer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let decision = match authorizer {
+            Some(authorizer) => authorizer.authorize(request, source, event_package).await,
+            None if policy.admission.admits(event_package) => SubscribeDecision::Accept,
+            None => SubscribeDecision::reject(StatusCode::Forbidden),
+        };
+        match decision {
+            SubscribeDecision::Accept => None,
+            SubscribeDecision::Reject { status, headers } => {
+                let status = if status.as_u16() >= 400 {
+                    status
+                } else {
+                    StatusCode::Forbidden
+                };
+                debug!(
+                    status = status.as_u16(),
+                    "SUBSCRIBE refused by subscription policy"
+                );
+                let mut builder = self.build_response_from_request(status, None, request);
+                for header in headers {
+                    builder = builder.header(header);
+                }
+                Some(builder.build())
+            }
+        }
+    }
+
+    /// Refresh or remove a subscription this manager holds when `request` is
+    /// a SUBSCRIBE inside it. Returns `None` when the request does not match
+    /// an owned subscription.
+    async fn refresh_owned_subscription(
+        &self,
+        request: &Request,
+        event_package: &str,
+        event_id: Option<&str>,
+        expires: u32,
+        min_expires: u32,
+        max_expires: u32,
+    ) -> DialogResult<Option<Response>> {
+        let Some(local_tag) = request.to().and_then(|to| to.tag().map(|t| t.to_string())) else {
+            return Ok(None);
+        };
+        let Some(call_id) = request.call_id().map(|c| c.value().to_string()) else {
+            return Ok(None);
+        };
+        let remote_tag = request
+            .from()
+            .and_then(|from| from.tag().map(|t| t.to_string()))
+            .unwrap_or_default();
+        let lookup_key = subscription_lookup_key(&call_id, &local_tag, &remote_tag, event_id);
+        let Some(dialog_id) = self
+            .inner
+            .dialog_lookup
+            .get(&lookup_key)
+            .map(|entry| entry.value().clone())
+        else {
+            return Ok(None);
+        };
+        if !self.owns(&dialog_id) {
+            return Ok(None);
+        }
+        let same_package = self
+            .inner
+            .dialogs
+            .get(&dialog_id)
+            .is_some_and(|dialog| dialog.event_package.as_deref() == Some(event_package));
+        if !same_package {
+            return Ok(None);
+        }
+
+        if expires == 0 {
+            self.terminate_subscription_owned(
+                &dialog_id,
+                Some(SubscriptionTerminationReason::ClientRequested),
+                None,
+            )
+            .await?;
+            let response = self
+                .build_response_from_request(StatusCode::Ok, None, request)
+                .expires(0)
+                .build();
+            return Ok(Some(response));
+        }
+
+        if expires < min_expires {
+            let response = self
+                .build_response_from_request(StatusCode::IntervalTooBrief, None, request)
+                .min_expires(min_expires)
+                .build();
+            return Ok(Some(response));
+        }
+
+        let granted = expires.min(max_expires);
+        if let Some(mut dialog) = self.inner.dialogs.get_mut(&dialog_id) {
+            if let Some(cseq) = request.cseq() {
+                dialog.remote_cseq = cseq.seq;
+            }
+        }
+        if let Err(error) = self
+            .start_expiry_task(dialog_id.clone(), Duration::from_secs(granted as u64))
+            .await
+        {
+            self.release_owned(&dialog_id);
+            return Err(error);
+        }
+        if !self.owns(&dialog_id) {
+            // The previous expiry claimed the subscription while this refresh
+            // waited for it; drop the timer that refresh just armed.
+            self.inner
+                .expiry_tasks
+                .cancel_dialog(&dialog_id)
+                .await
+                .map_err(Self::expiry_error)?;
+            let response = self
+                .build_response_from_request(
+                    StatusCode::CallOrTransactionDoesNotExist,
+                    None,
+                    request,
+                )
+                .build();
+            return Ok(Some(response));
+        }
+        let response = self
+            .build_response_from_request(StatusCode::Ok, None, request)
+            .expires(granted)
+            .build();
+        Ok(Some(response))
     }
 
     /// Handle incoming NOTIFY request
@@ -692,10 +1052,15 @@ impl SubscriptionManager {
         Ok(())
     }
 
+    /// Mark a subscription terminated. A subscription this manager created
+    /// from an inbound SUBSCRIBE is then removed from the shared dialog
+    /// stores and the capacity accounting, so ended subscriptions do not
+    /// accumulate.
     fn mark_subscription_terminated(&self, dialog_id: &DialogId) {
         if let Some(mut dialog) = self.inner.dialogs.get_mut(dialog_id) {
             dialog.state = DialogState::Terminated;
         }
+        self.release_owned(dialog_id);
         debug!("Cleaned up subscription {}", dialog_id);
     }
 
@@ -1057,5 +1422,451 @@ mod tests {
             .close_expiry_tasks()
             .await
             .expect("observer saturation must not block drain");
+    }
+
+    // ---- Inbound SUBSCRIBE admission, limits and cleanup ----
+
+    use crate::subscription::policy::{SubscriptionAdmission, SubscriptionPolicy};
+
+    fn empty_manager(
+        policy: SubscriptionPolicy,
+    ) -> (
+        SubscriptionManager,
+        Arc<DashMap<DialogId, Dialog>>,
+        Arc<DashMap<String, DialogId>>,
+    ) {
+        let dialogs = Arc::new(DashMap::new());
+        let lookup = Arc::new(DashMap::new());
+        let (event_tx, _event_rx) = mpsc::channel(1024);
+        let manager = SubscriptionManager::with_policy(
+            Arc::clone(&dialogs),
+            Arc::clone(&lookup),
+            event_tx,
+            policy,
+        );
+        (manager, dialogs, lookup)
+    }
+
+    fn subscribe(
+        call_id: &str,
+        event: &str,
+        expires: u32,
+        to_tag: Option<&str>,
+    ) -> rvoip_sip_core::Request {
+        rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            rvoip_sip_core::Method::Subscribe,
+            "sip:victim@192.0.2.1",
+        )
+        .unwrap()
+        .from("", "sip:anon@evil.example", Some("from-tag"))
+        .to("", "sip:victim@192.0.2.1", to_tag)
+        .call_id(call_id)
+        .cseq(1)
+        .via(
+            "198.51.100.7:5060",
+            "UDP",
+            Some(&format!("z9hG4bK-{call_id}")),
+        )
+        .event(event)
+        .expires(expires)
+        .build()
+    }
+
+    fn src(ip: &str) -> SocketAddr {
+        format!("{ip}:5060").parse().unwrap()
+    }
+
+    fn local() -> SocketAddr {
+        "192.0.2.1:5060".parse().unwrap()
+    }
+
+    fn response_expires(response: &Response) -> Option<u32> {
+        response.header(&HeaderName::Expires).and_then(|h| match h {
+            TypedHeader::Expires(e) => Some(e.0),
+            _ => None,
+        })
+    }
+
+    fn response_to_tag(response: &Response) -> String {
+        response
+            .to()
+            .and_then(|to| to.tag().map(|t| t.to_string()))
+            .expect("200 OK carries a To tag")
+    }
+
+    fn assert_no_subscription_state(
+        manager: &SubscriptionManager,
+        dialogs: &DashMap<DialogId, Dialog>,
+        lookup: &DashMap<String, DialogId>,
+    ) {
+        assert_eq!(dialogs.len(), 0, "no subscription dialog may remain");
+        assert_eq!(lookup.len(), 0, "no subscription lookup key may remain");
+        assert_eq!(manager.active_subscription_count(), 0);
+        assert!(manager.owned_lock().per_source.is_empty());
+    }
+
+    struct ShortPackage;
+
+    impl EventPackage for ShortPackage {
+        fn name(&self) -> &str {
+            "short"
+        }
+        fn accept_types(&self) -> Vec<rvoip_sip_core::types::content_type::ContentType> {
+            Vec::new()
+        }
+        fn validate_body(&self, _body: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn default_expires(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+        fn min_expires(&self) -> Duration {
+            Duration::from_secs(1)
+        }
+    }
+
+    #[tokio::test]
+    async fn default_policy_rejects_anonymous_subscribe_and_keeps_no_state() {
+        let (manager, dialogs, lookup) = empty_manager(SubscriptionPolicy::default());
+        for i in 0..30 {
+            let event = ["dialog", "presence", "message-summary", "refer"][i % 4];
+            let (response, dialog_id) = manager
+                .handle_subscribe(
+                    subscribe(&format!("flood-{i}"), event, 86400, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status_code(), 403, "event {event}");
+            assert!(dialog_id.is_none());
+        }
+        assert_no_subscription_state(&manager, &dialogs, &lookup);
+        assert_eq!(manager.expiry_task_count(), 0);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn opt_in_admits_only_listed_event_packages() {
+        let (manager, _dialogs, _lookup) =
+            empty_manager(SubscriptionPolicy::default().accept_event_packages(["presence"]));
+        let (accepted, id) = manager
+            .handle_subscribe(
+                subscribe("ok", "presence", 600, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.status_code(), 200);
+        assert!(id.is_some());
+        let (rejected, id) = manager
+            .handle_subscribe(
+                subscribe("no", "dialog", 600, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status_code(), 403);
+        assert!(id.is_none());
+        // Unregistered packages still answer 489.
+        let (bad, _) = manager
+            .handle_subscribe(
+                subscribe("bad", "nope", 600, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status_code(), 489);
+        assert_eq!(manager.active_subscription_count(), 1);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_all_restores_legacy_admission() {
+        let (manager, _dialogs, _lookup) = empty_manager(SubscriptionPolicy::default());
+        manager.set_policy(SubscriptionPolicy::accept_all());
+        assert_eq!(manager.policy().admission, SubscriptionAdmission::AcceptAll);
+        for (i, event) in ["dialog", "presence", "message-summary", "refer"]
+            .iter()
+            .enumerate()
+        {
+            let (response, _) = manager
+                .handle_subscribe(
+                    subscribe(&format!("legacy-{i}"), event, 600, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status_code(), 200, "event {event}");
+        }
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn granted_expires_is_clamped_to_policy_maximum() {
+        let (manager, _dialogs, _lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        let (response, _) = manager
+            .handle_subscribe(
+                subscribe("clamp-1", "presence", 86400, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status_code(), 200);
+        assert_eq!(response_expires(&response), Some(3600));
+
+        manager.set_policy(SubscriptionPolicy::accept_all().with_max_expires_secs(600));
+        let (response, _) = manager
+            .handle_subscribe(
+                subscribe("clamp-2", "presence", 86400, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response_expires(&response), Some(600));
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_source_and_total_caps_answer_503_with_retry_after() {
+        let (manager, _dialogs, _lookup) = empty_manager(
+            SubscriptionPolicy::accept_all()
+                .with_max_subscriptions(3)
+                .with_max_subscriptions_per_source(2),
+        );
+        for i in 0..2 {
+            let (response, _) = manager
+                .handle_subscribe(
+                    subscribe(&format!("a-{i}"), "presence", 600, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status_code(), 200);
+        }
+        let (over_source, id) = manager
+            .handle_subscribe(
+                subscribe("a-2", "presence", 600, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_source.status_code(), 503);
+        assert!(id.is_none());
+        assert!(over_source.header(&HeaderName::RetryAfter).is_some());
+
+        // Another source still fits under the total cap...
+        let (other, _) = manager
+            .handle_subscribe(
+                subscribe("b-0", "presence", 600, None),
+                src("203.0.113.9"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.status_code(), 200);
+        // ...until the total cap is full.
+        let (over_total, _) = manager
+            .handle_subscribe(
+                subscribe("c-0", "presence", 600, None),
+                src("192.0.2.200"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_total.status_code(), 503);
+        assert_eq!(manager.active_subscription_count(), 3);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_and_terminate_cycles_leave_no_state() {
+        let (manager, dialogs, lookup) =
+            empty_manager(SubscriptionPolicy::accept_all().with_max_subscriptions_per_source(4));
+        for i in 0..50 {
+            // Unsubscribe in-dialog with Expires: 0.
+            let call_id = format!("cycle-unsub-{i}");
+            let (ok, id) = manager
+                .handle_subscribe(
+                    subscribe(&call_id, "presence", 600, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status_code(), 200);
+            assert!(id.is_some());
+            let to_tag = response_to_tag(&ok);
+            let (unsub, id) = manager
+                .handle_subscribe(
+                    subscribe(&call_id, "presence", 0, Some(&to_tag)),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unsub.status_code(), 200);
+            assert_eq!(response_expires(&unsub), Some(0));
+            assert!(id.is_none(), "an unsubscribe never creates a dialog");
+
+            // Terminate from the notifier side.
+            let (ok, id) = manager
+                .handle_subscribe(
+                    subscribe(&format!("cycle-term-{i}"), "dialog", 600, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status_code(), 200);
+            manager
+                .terminate_subscription(
+                    &id.unwrap(),
+                    Some(SubscriptionTerminationReason::ServerTerminated(
+                        "test".into(),
+                    )),
+                )
+                .await
+                .unwrap();
+
+            // A one-time fetch keeps nothing.
+            let (fetch, id) = manager
+                .handle_subscribe(
+                    subscribe(&format!("cycle-fetch-{i}"), "presence", 0, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(fetch.status_code(), 200);
+            assert!(id.is_none());
+        }
+        assert_no_subscription_state(&manager, &dialogs, &lookup);
+        wait_for_no_expiry_tasks(&manager).await;
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_dialog_refresh_reuses_subscription_and_reclamps() {
+        let (manager, dialogs, lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        let (ok, id) = manager
+            .handle_subscribe(
+                subscribe("refresh", "presence", 600, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        let id = id.unwrap();
+        let to_tag = response_to_tag(&ok);
+        let (refresh, refresh_id) = manager
+            .handle_subscribe(
+                subscribe("refresh", "presence", 86400, Some(&to_tag)),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refresh.status_code(), 200);
+        assert_eq!(response_expires(&refresh), Some(3600));
+        assert!(refresh_id.is_none());
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(lookup.len(), 1);
+        assert_eq!(manager.active_subscriptions(), vec![id]);
+        assert_eq!(manager.expiry_task_count(), 1);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_subscription_is_removed_from_shared_stores() {
+        let (mut manager, dialogs, lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        manager.register_event_package(Box::new(ShortPackage));
+        for i in 0..5 {
+            let (ok, _) = manager
+                .handle_subscribe(
+                    subscribe(&format!("expire-{i}"), "short", 1, None),
+                    src("198.51.100.7"),
+                    local(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status_code(), 200);
+        }
+        assert_eq!(manager.active_subscription_count(), 5);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.active_subscription_count() != 0 || !dialogs.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expired subscriptions must be released");
+        assert_no_subscription_state(&manager, &dialogs, &lookup);
+        wait_for_no_expiry_tasks(&manager).await;
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn authorizer_decides_instead_of_static_admission() {
+        use crate::subscription::policy::{SubscribeAuthorizer, SubscribeDecision};
+
+        struct OnlyTrusted;
+
+        #[async_trait::async_trait]
+        impl SubscribeAuthorizer for OnlyTrusted {
+            async fn authorize(
+                &self,
+                _request: &Request,
+                source: SocketAddr,
+                _event_package: &str,
+            ) -> SubscribeDecision {
+                if source.ip().to_string() == "203.0.113.9" {
+                    SubscribeDecision::Accept
+                } else {
+                    SubscribeDecision::reject(StatusCode::Unauthorized)
+                }
+            }
+        }
+
+        let (manager, _dialogs, _lookup) = empty_manager(SubscriptionPolicy::default());
+        manager.set_subscribe_authorizer(Some(Arc::new(OnlyTrusted)));
+        let (trusted, _) = manager
+            .handle_subscribe(
+                subscribe("trusted", "presence", 600, None),
+                src("203.0.113.9"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(trusted.status_code(), 200);
+        let (other, id) = manager
+            .handle_subscribe(
+                subscribe("other", "presence", 600, None),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.status_code(), 401);
+        assert!(id.is_none());
+
+        manager.set_subscribe_authorizer(None);
+        let (fallback, _) = manager
+            .handle_subscribe(
+                subscribe("fallback", "presence", 600, None),
+                src("203.0.113.9"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback.status_code(), 403);
+        manager.close_expiry_tasks().await.unwrap();
     }
 }

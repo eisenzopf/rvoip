@@ -19,13 +19,20 @@ use tokio::sync::mpsc;
 use rvoip_sip_dialog::{
     dialog::{Dialog, DialogId},
     events::DialogEvent,
-    subscription::SubscriptionManager,
+    subscription::{SubscriptionManager, SubscriptionPolicy},
 };
 
 use rvoip_sip_core::builder::headers::event::EventBuilderExt;
 use rvoip_sip_core::builder::SimpleRequestBuilder;
 use rvoip_sip_core::types::event::EventType;
 use rvoip_sip_core::{Method, Request};
+
+/// These tests exercise subscription mechanics, so they opt in to the
+/// legacy accept-all admission; the default policy rejects new
+/// subscriptions (see `subscribe_admission_policy.rs`).
+fn accept_all_policy() -> SubscriptionPolicy {
+    SubscriptionPolicy::accept_all()
+}
 
 const CALL_ID: &str = "shared-call@multi.example";
 const FROM_TAG: &str = "from-tag-abc";
@@ -48,7 +55,12 @@ async fn two_subscriptions_with_different_event_ids_coexist_in_dialog_lookup() {
     let (event_tx, _event_rx) = mpsc::channel(100);
     let dialogs: Arc<DashMap<DialogId, Dialog>> = Arc::new(DashMap::new());
     let dialog_lookup: Arc<DashMap<String, DialogId>> = Arc::new(DashMap::new());
-    let manager = SubscriptionManager::new(dialogs.clone(), dialog_lookup.clone(), event_tx);
+    let manager = SubscriptionManager::with_policy(
+        dialogs.clone(),
+        dialog_lookup.clone(),
+        event_tx,
+        accept_all_policy(),
+    );
 
     let source: SocketAddr = "192.168.1.100:5060".parse().unwrap();
     let local: SocketAddr = "192.168.1.200:5060".parse().unwrap();
@@ -106,7 +118,12 @@ async fn inbound_notify_disambiguates_by_event_id_when_call_id_and_tags_match() 
     let (event_tx, mut event_rx) = mpsc::channel(100);
     let dialogs: Arc<DashMap<DialogId, Dialog>> = Arc::new(DashMap::new());
     let dialog_lookup: Arc<DashMap<String, DialogId>> = Arc::new(DashMap::new());
-    let manager = SubscriptionManager::new(dialogs.clone(), dialog_lookup.clone(), event_tx);
+    let manager = SubscriptionManager::with_policy(
+        dialogs.clone(),
+        dialog_lookup.clone(),
+        event_tx,
+        accept_all_policy(),
+    );
 
     // Two subscriber-side dialogs that differ only in `event_id`. We
     // populate the lookup map and the dialog store directly, mimicking
