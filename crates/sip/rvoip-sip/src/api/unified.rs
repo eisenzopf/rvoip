@@ -3088,6 +3088,21 @@ pub struct Config {
     /// layout): ICE v1 traverses one component.
     pub ice: crate::adapters::ice_adapter::SipIcePolicy,
 
+    /// Most peer-reflexive candidates each call's ICE agent learns from
+    /// inbound connectivity checks (RFC 8445 §7.3.1.3), per component.
+    ///
+    /// Each authenticated check from a new source address would otherwise
+    /// add a candidate, so checks replayed from many spoofed sources could
+    /// grow memory without bound. Past the cap, checks from further unknown
+    /// sources are still answered but learn nothing. `0` disables
+    /// peer-reflexive learning. Ignored when [`Config::ice`] is `Disabled`,
+    /// and by `Lite`, which learns no candidates.
+    ///
+    /// Default: 64 ([`rvoip_ice_core::DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES`]),
+    /// the agent's pair-table size and far above the handful a genuine peer
+    /// produces.
+    pub ice_max_peer_reflexive_candidates: usize,
+
     /// Refuse to fall back to plaintext RTP when SRTP can't be
     /// negotiated.
     ///
@@ -3801,6 +3816,10 @@ impl std::fmt::Debug for Config {
             .field("dtls_setup_role", &self.dtls_setup_role)
             .field("dtls_actpass_answer_role", &self.dtls_actpass_answer_role)
             .field("ice", &self.ice)
+            .field(
+                "ice_max_peer_reflexive_candidates",
+                &self.ice_max_peer_reflexive_candidates,
+            )
             .field("srtp_required", &self.srtp_required)
             .field("amr_dtx", &self.amr_dtx)
             .field("amr_auto_cmr", &self.amr_auto_cmr)
@@ -3967,6 +3986,8 @@ impl Config {
             // smoothing should say so.
             playout: None,
             ice: crate::adapters::ice_adapter::SipIcePolicy::Disabled,
+            ice_max_peer_reflexive_candidates:
+                rvoip_ice_core::DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
             bind_addr: SocketAddr::new(ip, port),
             sip_advertised_addr: None,
             state_table_path: None,
@@ -4120,6 +4141,8 @@ impl Config {
             // smoothing should say so.
             playout: None,
             ice: crate::adapters::ice_adapter::SipIcePolicy::Disabled,
+            ice_max_peer_reflexive_candidates:
+                rvoip_ice_core::DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
             bind_addr: SocketAddr::new(ip, port),
             sip_advertised_addr: None,
             state_table_path: None,
@@ -6853,6 +6876,31 @@ mod config_tests {
             .shutdown_gracefully(Some(Duration::ZERO))
             .await
             .unwrap();
+        coordinator.global_coordinator.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configured_ice_prflx_cap_reaches_the_media_adapter() {
+        let mut config = Config::local("ice-prflx-cap", 0);
+        assert_eq!(
+            config.ice_max_peer_reflexive_candidates,
+            rvoip_ice_core::DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES
+        );
+        config.ice = crate::adapters::ice_adapter::SipIcePolicy::Full;
+        config.ice_max_peer_reflexive_candidates = 7;
+        let coordinator = UnifiedCoordinator::new(config)
+            .await
+            .expect("start ice prflx cap fixture");
+        assert_eq!(
+            coordinator
+                .media_adapter
+                .ice_max_peer_reflexive_candidates(),
+            7
+        );
+        coordinator
+            .shutdown_gracefully(Some(Duration::ZERO))
+            .await
+            .expect("shutdown ice prflx cap fixture");
         coordinator.global_coordinator.shutdown().await.unwrap();
     }
 
@@ -11646,6 +11694,8 @@ impl UnifiedCoordinator {
             config.rtcp_reduced_minimum_interval,
         );
         media_adapter_inner.set_ice_policy(config.ice);
+        media_adapter_inner
+            .set_ice_max_peer_reflexive_candidates(config.ice_max_peer_reflexive_candidates);
         // Apply RFC 4568 SDES-SRTP policy from Config (Step 2B.1).
         media_adapter_inner.set_srtp_policy(
             config.offer_srtp,
