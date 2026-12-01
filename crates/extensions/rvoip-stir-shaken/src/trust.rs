@@ -19,23 +19,62 @@ use rustls_pki_types::{CertificateDer, TrustAnchor};
 
 /// A collection of trusted STI-CA root certificates in DER form.
 ///
-/// An empty store disables chain validation (the verifier falls back
-/// to the legacy "trust whatever the resolver returned" behaviour);
-/// applications opt in by installing at least one anchor.
+/// The verifier fails closed: with an empty store (the default) every
+/// PASSporT is rejected as `BadChain`, because nothing can be checked
+/// against an anchor. Install at least one anchor to verify calls.
+///
+/// The old "trust whatever certificate the resolver returned"
+/// behaviour is still available, explicitly, through
+/// [`TrustStore::danger_accept_any_certificate`]. With it, anyone who
+/// can serve a self-signed certificate at the `info=` URL gets their
+/// PASSporT reported as valid, at any attestation level.
 #[derive(Clone, Default)]
 pub struct TrustStore {
     anchors_der: Vec<Vec<u8>>,
+    /// Set only by [`TrustStore::danger_accept_any_certificate`].
+    accept_any_certificate: bool,
 }
 
 impl TrustStore {
-    /// Empty store — chain validation is skipped.
+    /// Empty store. A verifier configured with it rejects every
+    /// PASSporT (`BadChain`) until anchors are added.
     pub fn empty() -> Self {
         Self::default()
     }
 
+    /// **Dangerous, for tests and for callers that run their own chain
+    /// validation.** A store with no anchors that tells the verifier to
+    /// skip chain validation and the SHAKEN certificate-profile checks,
+    /// and accept whatever certificate the `info=` URL served. This is
+    /// how an empty store behaved before verification failed closed.
+    ///
+    /// Any party able to serve a self-signed certificate can then get a
+    /// PASSporT reported as `Valid`, with any attestation level. Do not
+    /// use it on a path that makes trust decisions.
+    ///
+    /// Anchors added later with [`add_der`](Self::add_der) or
+    /// [`add_pem`](Self::add_pem) switch full validation back on: a
+    /// store that has anchors always validates against them.
+    pub fn danger_accept_any_certificate() -> Self {
+        Self {
+            anchors_der: Vec::new(),
+            accept_any_certificate: true,
+        }
+    }
+
+    /// True when this store was built with
+    /// [`danger_accept_any_certificate`](Self::danger_accept_any_certificate)
+    /// and has no anchors, so the verifier will skip chain validation.
+    pub fn accepts_any_certificate(&self) -> bool {
+        self.accept_any_certificate && self.anchors_der.is_empty()
+    }
+
     /// Build a store from DER-encoded root certificates.
     pub fn from_der_certs(anchors_der: Vec<Vec<u8>>) -> Self {
-        Self { anchors_der }
+        Self {
+            anchors_der,
+            accept_any_certificate: false,
+        }
     }
 
     /// Parse one or more `-----BEGIN CERTIFICATE-----` PEM blocks
@@ -67,8 +106,9 @@ impl TrustStore {
         self.anchors_der.push(der);
     }
 
-    /// True if no anchors are configured. Verifier treats this as
-    /// "skip chain validation, preserve legacy behaviour."
+    /// True if no anchors are configured. The verifier then rejects
+    /// every PASSporT, unless the store came from
+    /// [`danger_accept_any_certificate`](Self::danger_accept_any_certificate).
     pub fn is_empty(&self) -> bool {
         self.anchors_der.is_empty()
     }
@@ -99,6 +139,7 @@ impl std::fmt::Debug for TrustStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrustStore")
             .field("anchor_count", &self.anchors_der.len())
+            .field("accepts_any_certificate", &self.accepts_any_certificate())
             .finish()
     }
 }
@@ -141,6 +182,22 @@ mod tests {
         let store = TrustStore::empty();
         assert!(store.is_empty());
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn default_store_does_not_accept_any_certificate() {
+        assert!(!TrustStore::default().accepts_any_certificate());
+        assert!(!TrustStore::empty().accepts_any_certificate());
+        assert!(!TrustStore::from_der_certs(vec![vec![1]]).accepts_any_certificate());
+    }
+
+    #[test]
+    fn danger_store_stops_accepting_any_once_anchored() {
+        let mut store = TrustStore::danger_accept_any_certificate();
+        assert!(store.accepts_any_certificate());
+        assert!(store.is_empty());
+        store.add_der(vec![1, 2, 3]);
+        assert!(!store.accepts_any_certificate());
     }
 
     #[test]
