@@ -1866,9 +1866,18 @@ impl DialogManager {
         // Create dialog event channel for subscription manager
         let (event_tx, _) = mpsc::channel(100);
 
-        // Create subscription manager with shared stores
-        let subscription_manager =
-            SubscriptionManager::new(dialogs.clone(), dialog_lookup.clone(), event_tx);
+        // Create subscription manager with shared stores and the configured
+        // inbound SUBSCRIBE policy (the safe default when unconfigured).
+        let subscription_policy = initial_config
+            .as_ref()
+            .map(|config| config.dialog_config().subscription_policy.clone())
+            .unwrap_or_default();
+        let subscription_manager = SubscriptionManager::with_policy(
+            dialogs.clone(),
+            dialog_lookup.clone(),
+            event_tx,
+            subscription_policy,
+        );
 
         let manager = Self {
             transaction_manager,
@@ -4117,6 +4126,9 @@ impl DialogManager {
             "Setting unified configuration to {:?} mode",
             Self::config_mode_name(&config)
         );
+        if let Some(subscription_manager) = &self.subscription_manager {
+            subscription_manager.set_policy(config.dialog_config().subscription_policy.clone());
+        }
         if let Ok(mut guard) = self.config.write() {
             *guard = Some(config);
         }
