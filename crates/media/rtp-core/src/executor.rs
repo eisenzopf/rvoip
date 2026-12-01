@@ -1346,6 +1346,14 @@ pub trait InlineMediaSink: Send + 'static {
 /// of publishing `RtpEvent::MediaReceived` on the transport broadcast.
 pub(crate) trait InlineRtpIngress: Send + 'static {
     fn on_rtp(&mut self, packet: &InlineRtpPacket<'_>, now: Instant);
+
+    /// One RFC 4733 telephone-event packet, after the transport published
+    /// its `RtpEvent::DtmfEvent` (or suppressed it as an end-of-event
+    /// retransmit). It shares the SSRC's sequence space with the media (RFC
+    /// 4733 §2.1), so the session accounts its sequence number; its payload
+    /// is not media and goes no further. The default ignores it.
+    fn on_telephone_event(&mut self, _packet: &InlineRtpPacket<'_>, _now: Instant) {}
+
     fn next_deadline(&mut self, now: Instant) -> Option<Instant>;
     fn on_deadline(&mut self, now: Instant);
 

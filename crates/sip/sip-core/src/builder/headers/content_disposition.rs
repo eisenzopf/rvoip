@@ -1,6 +1,5 @@
 use super::HeaderSetter;
 use crate::types::content_disposition::{ContentDisposition, DispositionType};
-use crate::types::header::TypedHeaderTrait;
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -394,18 +393,6 @@ where
             disposition_type: DispositionType::Session,
             params,
         };
-
-        // Debug print
-        eprintln!("Setting ContentDisposition header: {:?}", header_value);
-
-        // Try to convert it to a header and back to see if conversion is working
-        let header = header_value.to_header();
-        eprintln!("Created header: {:?}", header);
-
-        match ContentDisposition::from_header(&header) {
-            Ok(cd) => eprintln!("Converted back to ContentDisposition: {:?}", cd),
-            Err(e) => eprintln!("Failed to convert back: {:?}", e),
-        }
 
         self.set_header(header_value)
     }

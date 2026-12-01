@@ -31,7 +31,7 @@ pub use transport::ws::WebSocketTransport;
 pub use transport::{
     transport_authority_for_request, HandshakeAdmissionConfig, TlsPeerIdentity, Transport,
     TransportAuthority, TransportConnectionMetadata, TransportEvent, TransportFlowId,
-    TransportReceiveTiming, TransportRoute,
+    TransportReceiveTiming, TransportRoute, DEFAULT_MAX_STREAM_MESSAGE_BYTES,
 };
 
 // Simplified helper functions

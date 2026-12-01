@@ -2880,6 +2880,45 @@ impl StateMachine {
                     "No pending REFER transaction for session {session_id}"
                 ))
             })?;
+        self.reject_pending_refer_under_lane(handle, transaction_id, status_code)
+            .await
+    }
+
+    /// Reject the inbound REFER `transaction_id` only while it is still the
+    /// session's pending REFER. Returns `Ok(false)` without sending anything
+    /// when another response already retired it (or a newer REFER replaced
+    /// it), so a delayed default can never answer the wrong transaction.
+    pub(crate) async fn decline_unanswered_refer_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        transaction_id: &str,
+        status_code: u16,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let _state_machine_lane = self.acquire_state_machine_lane_exact(handle).await?;
+        if self
+            .store
+            .get_session_snapshot_exact(handle)?
+            .refer_transaction_id
+            .as_deref()
+            != Some(transaction_id)
+        {
+            return Ok(false);
+        }
+        self.reject_pending_refer_under_lane(handle, transaction_id.to_string(), status_code)
+            .await
+            .map(|()| true)
+    }
+
+    /// Send the final response for a pending inbound REFER and clear its
+    /// staged transfer state. The caller holds the session's state-machine
+    /// lane.
+    async fn reject_pending_refer_under_lane(
+        &self,
+        handle: &SessionRegistryHandle,
+        transaction_id: String,
+        status_code: u16,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let session_id = handle.session_id();
         let terminal = actions::send_exact_refer_final_response(
             session_id,
             &transaction_id,

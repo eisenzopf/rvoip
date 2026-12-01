@@ -73,6 +73,19 @@ ignore = [
     # elliptic-curve 0.13 stack, and the webrtc 0.14 dev-dependency moves off
     # dtls 0.13 (or is dropped).
     "RUSTSEC-2026-0387",
+    # `curve25519-dalek` 4.1.3, RUSTSEC-2026-0620 (incorrect results from the
+    # AVX-512 backend for scalar multiplication on attacker-chosen Edwards or
+    # Ristretto points).
+    # Normal path: rvoip-rtp-core -> dtls 0.17.3 -> x25519-dalek 2.0.1 ->
+    # curve25519-dalek 4.1.3. Dev-only path: the `webrtc` 0.14 dev-dependency
+    # -> dtls 0.13 -> the same x25519-dalek 2.0.1. Nothing else depends on it.
+    # Unreachable: 4.0.0-4.1.3 select the AVX-512 backend only when compiled
+    # with a nightly toolchain on an AVX-512IFMA/VL CPU, and rvoip builds on
+    # stable. The only use is x25519 key agreement, whose x-only
+    # multiplication the advisory lists as unaffected.
+    # Remove when: dtls ships on x25519-dalek / curve25519-dalek >= 5.1, so
+    # the workspace can resolve to the fixed release.
+    "RUSTSEC-2026-0620",
 ]
 
 # License compliance — permissive default; revisit when shipping

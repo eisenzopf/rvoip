@@ -8778,6 +8778,33 @@ mod sdp_format_tests {
         );
     }
 
+    #[test]
+    fn inbound_offer_preflight_rejects_repeat_interval_overflow() {
+        // The input that used to panic (sip-core
+        // tests/fixtures/sdp-r-overflow.bin): an r= repeat interval too large
+        // for u64. The offer must now be rejected with a 488-class error.
+        use rvoip_media_core::relay::controller::MediaSessionController;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let adapter = MediaAdapter::new(
+            Arc::new(MediaSessionController::new()),
+            Arc::new(SessionStore::new()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            16_000,
+            16_100,
+        );
+        let offer = build_srtp_answer(None);
+        assert!(adapter.validate_inbound_sdp_offer(&offer).is_ok());
+
+        let repeat = format!("r={}6", "3".repeat(92));
+        let malformed = offer.replacen("t=0 0\r\n", &format!("t=0 0\r\n{repeat}\r\n"), 1);
+        assert_ne!(malformed, offer, "the r= line must be inserted after t=");
+        assert!(adapter.validate_inbound_sdp_offer(&malformed).is_err());
+        let overflowing =
+            offer.replacen("t=0 0\r\n", "t=0 0\r\nr=99999999999999999999999 1 0\r\n", 1);
+        assert!(adapter.validate_inbound_sdp_offer(&overflowing).is_err());
+    }
+
     #[cfg(feature = "perf-tests")]
     #[test]
     fn deleted_adapter_mappings_keep_zero_compatibility_diagnostics() {
