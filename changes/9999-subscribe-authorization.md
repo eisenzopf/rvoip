@@ -2,6 +2,13 @@
 section: Security
 breaking: false
 ---
+**Behaviour change: inbound SUBSCRIBE is now refused (`403 Forbidden`) by
+default.** To restore the previous behaviour, set
+`SubscriptionPolicy::accept_all()` (add `.with_max_expires_secs(86400)` for the
+old one-day maximum) with `Config::with_sip_subscription_policy` (`rvoip-sip`)
+or `DialogConfig::with_subscription_policy` (`rvoip-sip-dialog`), or opt in per
+event package with `SubscriptionPolicy::default().accept_event_packages(["presence"])`.
+
 Inbound SUBSCRIBE requests are now admitted by a policy, and the subscriptions
 they create are freed when they end. Before, any party that could reach a
 `UnifiedCoordinator` (or a `rvoip-sip-dialog` `SubscriptionManager`) got
@@ -19,11 +26,5 @@ IP, answering `503` with `Retry-After` beyond a cap. An in-dialog SUBSCRIBE now
 refreshes the existing subscription, and `Expires: 0` removes it; neither
 creates a second dialog. Applications can decide each request with
 `SubscriptionManager::set_subscribe_authorizer`. REFER transfers (RFC 3515
-implicit subscriptions) and outbound subscriptions are unchanged.
-
-This changes default behaviour, not the API: an application that accepted
-inbound subscriptions without configuring anything now refuses them. To keep
-accepting them, opt in per event package with
-`SubscriptionPolicy::default().accept_event_packages(["presence"])`, or restore
-the previous admission with `SubscriptionPolicy::accept_all()` (add
-`.with_max_expires_secs(86400)` for the old one-day maximum).
+implicit subscriptions) and outbound subscriptions are unchanged. The API is
+unchanged; only the default admission differs.
