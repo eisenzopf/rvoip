@@ -30,7 +30,7 @@ use crate::error::Error;
 use crate::packet::{RtpHeader, RtpPacket};
 use crate::transport::{
     RemotePeerAddrs, RtpTransport, RtpTransportBufferConfig, RtpTransportConfig,
-    SymmetricRtpPolicy, UdpRtpTransport,
+    SymmetricRtpPolicy, TelephoneEventCursor, TelephoneEventPacket, UdpRtpTransport,
 };
 use crate::{Result, RtpSsrc, RtpTimestamp};
 
@@ -165,6 +165,69 @@ fn take_rtcp_report_blocks(
         .take(31)
         .map(|mut stream| stream.take_report_block())
         .collect()
+}
+
+/// The v1 receive task's accounting for the telephone-event packets its
+/// transport kept off the media stream that arrived before the next media
+/// packet it has not read (issue #366): the `MediaReceived` arm's stream and
+/// session statistics, without a jitter sample and without publishing a
+/// packet. Their events reach consumers as `DtmfReceived`.
+fn account_telephone_events(
+    cursor: Option<&mut TelephoneEventCursor>,
+    streams: &SsrcMap<RtpStream>,
+    received_sender_reports: &SsrcMap<ReceivedSenderReport>,
+    clock_rate: &AtomicU32,
+    stats: &parking_lot::Mutex<RtpSessionStats>,
+    event_tx: &broadcast::Sender<RtpSessionEvent>,
+) {
+    let Some(cursor) = cursor else {
+        return;
+    };
+    for &TelephoneEventPacket {
+        ssrc,
+        sequence_number,
+        wire_size,
+        source,
+        arrival,
+    } in cursor.take_ready()
+    {
+        let mut created = false;
+        let mut entry = streams.entry(ssrc).or_insert_with(|| {
+            created = true;
+            info!("New RTP stream detected with SSRC={:08x}", ssrc);
+            let mut stream = RtpStream::new(ssrc, clock_rate.load(Ordering::Relaxed));
+            if let Some(sender_report) = received_sender_reports.get(&ssrc) {
+                stream.update_last_sr_info(sender_report.lsr, sender_report.received_at);
+            }
+            stream
+        });
+        let before = entry.get_stats();
+        entry.account_telephone_event_at(sequence_number, wire_size, arrival);
+        let after = entry.get_stats();
+        drop(entry);
+
+        let mut session_stats = stats.lock();
+        session_stats.packets_received += 1;
+        session_stats.bytes_received += wire_size as u64;
+        session_stats.packets_lost = session_stats
+            .packets_lost
+            .saturating_sub(before.packets_lost)
+            .saturating_add(after.packets_lost);
+        session_stats.packets_duplicated = session_stats
+            .packets_duplicated
+            .saturating_sub(before.duplicates)
+            .saturating_add(after.duplicates);
+        session_stats.packets_out_of_order = session_stats
+            .packets_out_of_order
+            .saturating_sub(before.packets_out_of_order)
+            .saturating_add(after.packets_out_of_order);
+        session_stats.remote_addr = Some(source);
+        drop(session_stats);
+
+        if created {
+            let _ = event_tx.send(RtpSessionEvent::NewStreamDetected { ssrc });
+        }
+    }
 }
 
 fn compact_ntp_rtt_ms(last_sender_report: u32, delay_since_last_report: u32) -> Option<f64> {
@@ -1902,6 +1965,13 @@ impl RtpSession {
 
         // Subscribe to transport events to handle RTCP packets
         let mut transport_events = recv_transport.subscribe();
+        // The telephone-event packets a UDP transport keeps off the media
+        // stream, accounted in arrival order between the media packets read
+        // here (issue #366).
+        let mut telephone_events = recv_transport
+            .as_any()
+            .downcast_ref::<UdpRtpTransport>()
+            .map(UdpRtpTransport::telephone_event_cursor);
 
         let recv_task = spawn_memory_tracked("rtp_core.rtp_session.recv_task", async move {
             // IMPORTANT: Only handle events from transport, no direct packet reception
@@ -1927,6 +1997,20 @@ impl RtpSession {
                     }) => {
                         // Handle RTP packets received via transport events
                         // This is the ONLY path for RTP packets to avoid race conditions
+
+                        // Telephone events that arrived before this packet
+                        // come first.
+                        account_telephone_events(
+                            telephone_events.as_mut(),
+                            &streams_map,
+                            &received_sender_reports,
+                            &clock_rate,
+                            &stats_recv,
+                            &event_tx_recv,
+                        );
+                        if let Some(cursor) = telephone_events.as_mut() {
+                            cursor.media_read();
+                        }
 
                         // Reconstruct minimal RTP header for processing
                         let header = RtpHeader {
@@ -2051,6 +2135,17 @@ impl RtpSession {
                         ssrc,
                         ..
                     }) => {
+                        // This event's packet, and any telephone events
+                        // after it with no media packet in between, are
+                        // accounted now.
+                        account_telephone_events(
+                            telephone_events.as_mut(),
+                            &streams_map,
+                            &received_sender_reports,
+                            &clock_rate,
+                            &stats_recv,
+                            &event_tx_recv,
+                        );
                         // RFC 4733: forward as a typed session event so
                         // media-core's RTP handler can bubble the digit
                         // up to session-core without re-parsing the
@@ -2065,6 +2160,11 @@ impl RtpSession {
                         });
                     }
                     Err(e) => {
+                        if matches!(e, broadcast::error::RecvError::Lagged(_)) {
+                            if let Some(cursor) = telephone_events.as_mut() {
+                                cursor.lagged(transport_events.len());
+                            }
+                        }
                         debug!("Transport event channel error: {}", e);
                     }
                 }
@@ -2874,6 +2974,37 @@ impl RtpSession {
     /// Whether periodic reports carry RFC 3611 VoIP-metrics XR blocks.
     pub fn rtcp_xr_enabled(&self) -> bool {
         self.rtcp_reporter.xr_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Set the RTP payload type received packets are decoded on as RFC 4733
+    /// telephone-event ([`RtpSessionEvent::DtmfReceived`]), or stop decoding
+    /// them with `None`.
+    ///
+    /// The default is 101, the conventional dynamic payload type for RFC
+    /// 4733 events. The signalling layer sets the payload type SDP
+    /// negotiated for `telephone-event`, which may be any dynamic one, or
+    /// `None` when no payload type may be decoded as telephone-event (for
+    /// example when 101 carries a negotiated codec). A packet on any
+    /// other payload type, 101 included, is delivered as
+    /// [`RtpSessionEvent::PacketReceived`] like every other payload type.
+    /// Telephone events on the set payload type are counted in the stream
+    /// statistics as received packets. A value of 128 or more decodes
+    /// nothing, like `None`. Only a UDP transport decodes telephone events;
+    /// on another transport the call does nothing.
+    pub fn set_telephone_event_payload_type(&self, payload_type: Option<u8>) {
+        if let Some(udp) = self.transport.as_any().downcast_ref::<UdpRtpTransport>() {
+            udp.set_telephone_event_payload_type(payload_type);
+        }
+    }
+
+    /// The RTP payload type received packets are decoded on as RFC 4733
+    /// telephone-event, if any (see
+    /// [`Self::set_telephone_event_payload_type`]).
+    pub fn telephone_event_payload_type(&self) -> Option<u8> {
+        self.transport
+            .as_any()
+            .downcast_ref::<UdpRtpTransport>()
+            .and_then(UdpRtpTransport::telephone_event_payload_type)
     }
 
     /// The SDES CNAME this session reports: random per session (RFC 7022

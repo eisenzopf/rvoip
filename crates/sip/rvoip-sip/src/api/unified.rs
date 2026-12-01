@@ -2314,6 +2314,19 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
+    /// Whether an inbound REFER that the application neither accepts nor
+    /// rejects within a short decision window (500 ms) is answered
+    /// `202 Accepted`.
+    ///
+    /// Default: `false`: such a REFER is answered `603 Decline`. An
+    /// application accepts a transfer by handling
+    /// [`Event::ReferReceived`](crate::api::events::Event::ReferReceived)
+    /// and calling `accept_refer`, or by returning `true` from a
+    /// `CallbackPeer` `on_refer_received` hook. Set to `true` to restore the
+    /// earlier behaviour of accepting every undecided REFER. Accepting a
+    /// REFER never places the referenced call by itself.
+    pub auto_accept_unanswered_refer: bool,
+
     /// Maximum seconds a locally-initiated setup teardown state may wait for
     /// its matching dialog event before rvoip-sip synthesizes the existing
     /// `DialogTimeout` transition and releases local resources.
@@ -2690,6 +2703,11 @@ pub struct Config {
     /// has no effect when the bind address is unspecified (`0.0.0.0` /
     /// `::`). Default: [`TcpFlowConfig::default`](rvoip_sip_transport::TcpFlowConfig),
     /// the kernel picks the source address.
+    ///
+    /// [`max_message_bytes`](rvoip_sip_transport::TcpFlowConfig::max_message_bytes)
+    /// bounds how much one connection buffers for a single inbound message
+    /// (default 1 MiB); [`Config::with_sip_stream_max_message_bytes`] sets
+    /// it together with the TLS equivalent in [`Config::sip_tls_flow`].
     pub sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig,
 
     /// **Dev only.** When `true`, server certs are accepted without
@@ -2846,6 +2864,34 @@ pub struct Config {
     /// report `has_quality_measurement() == true` and the orchestrator emits
     /// `Event::MediaQuality` for SIP connections.
     pub media_quality_interval: Option<Duration>,
+
+    /// How long [`AudioSender::send`](crate::api::audio::AudioSender::send)
+    /// (and so `EndpointAudioSender::send`) waits for room when a call's
+    /// outbound audio queue is full.
+    ///
+    /// Each call's outbound audio passes through a bounded queue to its
+    /// media pump: nine pending frames plus the one being sent, 200 ms of
+    /// 20 ms audio. A producer faster than real time (TTS, a file reader)
+    /// fills it; `send` then waits for the pump to take a frame instead of
+    /// failing. If the queue is still full when this wait ends, that one
+    /// frame is refused with [`SessionError::Timeout`] and the stream stays
+    /// open, so the application can retry or drop it. A media failure or
+    /// hang-up still ends the stream at once, whatever this is set to.
+    /// [`AudioSender::send_timeout`](crate::api::audio::AudioSender::send_timeout)
+    /// overrides the wait per call.
+    ///
+    /// `Duration::ZERO` never waits: a full queue refuses the frame at once,
+    /// still without closing the stream.
+    ///
+    /// Default: 60 ms, three 20 ms frame periods. The pump is not paced; it
+    /// hands each frame to the transport as soon as it has one, so in a
+    /// healthy call a full queue frees a slot within one scheduler turn and
+    /// the wait is far shorter than this. A wait of three frame periods
+    /// rides out a busy runtime or a brief transport stall without the
+    /// application seeing an error, while a pump that is stuck for longer is
+    /// reported before a real-time producer falls more than three frames
+    /// behind its own clock.
+    pub audio_send_timeout: Duration,
 
     /// Send and receive RTCP on a separate port for peers that decline
     /// RTP/RTCP multiplexing.
@@ -3691,6 +3737,10 @@ impl std::fmt::Debug for Config {
                 &self.fast_auto_accept_incoming_calls,
             )
             .field(
+                "auto_accept_unanswered_refer",
+                &self.auto_accept_unanswered_refer,
+            )
+            .field(
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
             )
@@ -3779,6 +3829,7 @@ impl std::fmt::Debug for Config {
             .field("media_mode", &self.media_mode)
             .field("rtcp_mux_required", &self.rtcp_mux_required)
             .field("media_quality_interval", &self.media_quality_interval)
+            .field("audio_send_timeout", &self.audio_send_timeout)
             .field("media_session_capacity", &self.media_session_capacity)
             .field("stun_configured", &self.stun_server.is_some())
             .field("offered_codec_count", &self.offered_codecs.len())
@@ -3940,6 +3991,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -3989,6 +4041,7 @@ impl Config {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             media_quality_interval: None,
+            audio_send_timeout: Self::DEFAULT_AUDIO_SEND_TIMEOUT,
             rtcp_non_mux: false,
             rtcp_xr_voip_metrics: false,
             rtcp_reduced_minimum_interval: false,
@@ -4092,6 +4145,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -4141,6 +4195,7 @@ impl Config {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             media_quality_interval: None,
+            audio_send_timeout: Self::DEFAULT_AUDIO_SEND_TIMEOUT,
             rtcp_non_mux: false,
             rtcp_xr_voip_metrics: false,
             rtcp_reduced_minimum_interval: false,
@@ -5211,6 +5266,14 @@ impl Config {
         self
     }
 
+    /// Answer an inbound REFER that the application leaves undecided with
+    /// `202 Accepted` (`true`) or `603 Decline` (`false`, the default). See
+    /// [`Config::auto_accept_unanswered_refer`].
+    pub fn with_auto_accept_unanswered_refer(mut self, enabled: bool) -> Self {
+        self.auto_accept_unanswered_refer = enabled;
+        self
+    }
+
     /// Set the watchdog timeout for setup teardown states.
     ///
     /// The watchdog only fires if a session is still in the same setup state
@@ -5283,6 +5346,16 @@ impl Config {
     /// [`Config::media_quality_interval`].
     pub fn with_media_quality_interval(mut self, interval: Duration) -> Self {
         self.media_quality_interval = Some(interval);
+        self
+    }
+
+    /// Default for [`Config::audio_send_timeout`]: three 20 ms frame periods.
+    pub const DEFAULT_AUDIO_SEND_TIMEOUT: Duration = Duration::from_millis(60);
+
+    /// Set how long an audio send waits for room in a full outbound queue.
+    /// See [`Config::audio_send_timeout`].
+    pub fn with_audio_send_timeout(mut self, timeout: Duration) -> Self {
+        self.audio_send_timeout = timeout;
         self
     }
 
@@ -5784,6 +5857,23 @@ impl Config {
     pub fn with_sip_bind_outbound_to_local_ip(mut self, enabled: bool) -> Self {
         self.sip_tcp_flow = self.sip_tcp_flow.with_bind_outbound_to_local_ip(enabled);
         self.sip_tls_flow = self.sip_tls_flow.with_bind_outbound_to_local_ip(enabled);
+        self
+    }
+
+    /// Set the largest inbound SIP message, in bytes (start line, headers
+    /// and body), that one SIP TCP or TLS connection buffers while waiting
+    /// for it to arrive in full. A connection whose next message is
+    /// declared or found to be larger is closed and its receive buffer
+    /// released. Sets `max_message_bytes` on both [`Config::sip_tcp_flow`]
+    /// and [`Config::sip_tls_flow`], keeping their other settings. Default:
+    /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
+    /// (1 MiB); pass
+    /// [`MAX_SIP_MESSAGE_BYTES`](rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES)
+    /// for the earlier framing-only ceiling. UDP datagrams and WebSocket
+    /// messages keep their own 64 KiB limits and are not affected.
+    pub fn with_sip_stream_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.sip_tcp_flow = self.sip_tcp_flow.with_max_message_bytes(max_message_bytes);
+        self.sip_tls_flow = self.sip_tls_flow.with_max_message_bytes(max_message_bytes);
         self
     }
 
@@ -10505,6 +10595,12 @@ impl UnifiedCoordinator {
         }
     }
 
+    /// [`Config::audio_send_timeout`] for the audio streams this
+    /// coordinator opens.
+    pub(crate) fn audio_send_timeout(&self) -> Duration {
+        self.config.audio_send_timeout
+    }
+
     /// SIP_API_DESIGN_2 Phase C — read-only access to
     /// [`Config::local_uri`] for builder surfaces that need to
     /// pre-populate the `From` URI when the caller passes `None`.
@@ -11696,6 +11792,7 @@ impl UnifiedCoordinator {
         let server_overload_retry_after_secs = config.server_overload_retry_after_secs;
         let server_call_admission_lock_free = config.server_call_admission_lock_free;
         let inbound_session_history = config.inbound_session_history;
+        let auto_accept_unanswered_refer = config.auto_accept_unanswered_refer;
         let inline_incoming_call_dispatch = config.session_inline_incoming_call_dispatch;
         let pending_exact_responses = Arc::new(PendingExactResponseRegistry::default());
         pending_exact_responses.attach_session_store(&store);
@@ -11813,6 +11910,7 @@ impl UnifiedCoordinator {
             )
             .with_server_call_admission_lock_free(server_call_admission_lock_free)
             .with_inbound_session_history(inbound_session_history)
+            .with_auto_accept_unanswered_refer(auto_accept_unanswered_refer)
             .with_inline_incoming_call_dispatch(inline_incoming_call_dispatch)
             .with_causal_dialog_ingress(causal_dialog_ingress);
 

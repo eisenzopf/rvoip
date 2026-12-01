@@ -11,7 +11,7 @@ routing), §3.3 builder lifecycle, RFC 3515 blind transfer.
 | Inbound call routes through CallHandler | `CallbackPeerBuilder::new(cfg).on_incoming(fn)` |
 | Accept the inbound | `incoming.accept().await` |
 | Blind transfer (RFC 3515 REFER) | `coord.refer(&call_id, target_uri).send()` |
-| Customer follows the REFER | Handled internally by the customer's state machine — no extra application code |
+| Customer accepts the REFER | `Config::with_auto_accept_unanswered_refer(true)` answers the undecided REFER with 202; without it the stack declines with 603 |
 
 ## Run
 

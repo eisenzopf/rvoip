@@ -179,6 +179,38 @@ impl RtpStream {
         wire_size: usize,
         now: Instant,
     ) -> bool {
+        self.account_at(seq, Some(timestamp), wire_size, now)
+    }
+
+    /// Accounting for one received RFC 4733 telephone-event packet. Returns
+    /// whether this was the stream's first packet.
+    ///
+    /// Telephone events share the SSRC's sequence space with its audio (RFC
+    /// 4733 §2.1, RFC 3550 §5.1), so the packet counts as received and its
+    /// sequence number takes part in loss, duplicate and reorder accounting
+    /// exactly like a media packet's. It is not a jitter sample: every packet
+    /// of an event carries the event's start timestamp (RFC 4733 §2.5.1.1),
+    /// so its transit time would grow by one packet interval per packet and
+    /// read as jitter (RFC 3550 §6.4.1 assumes the timestamp advances with
+    /// the sampling clock).
+    pub(crate) fn account_telephone_event_at(
+        &mut self,
+        seq: RtpSequenceNumber,
+        wire_size: usize,
+        now: Instant,
+    ) -> bool {
+        self.account_at(seq, None, wire_size, now)
+    }
+
+    /// [`Self::account_packet_at`]; `media_timestamp` is `None` for a packet
+    /// that is not a jitter sample.
+    fn account_at(
+        &mut self,
+        seq: RtpSequenceNumber,
+        media_timestamp: Option<u32>,
+        wire_size: usize,
+        now: Instant,
+    ) -> bool {
         self.last_packet_time = now;
 
         // Update basic stats
@@ -216,9 +248,11 @@ impl RtpStream {
         self.packets_lost = loss_stats.packets_lost;
         self.duplicates = loss_stats.duplicates;
         self.reordered = loss_stats.reordered;
-        self.jitter = self
-            .jitter_estimator
-            .update_with_sequence(seq, timestamp, now);
+        if let Some(timestamp) = media_timestamp {
+            self.jitter = self
+                .jitter_estimator
+                .update_with_sequence(seq, timestamp, now);
+        }
         self.initialized = true;
         is_first_packet
     }
@@ -563,6 +597,138 @@ mod tests {
         let second = stream.take_report_block();
         assert_eq!(second.fraction_lost, 0);
         assert_eq!(second.cumulative_lost, 1);
+    }
+
+    /// One received datagram of a test stream: audio carries an advancing
+    /// media timestamp, a telephone event only its sequence number.
+    #[derive(Clone, Copy)]
+    enum Rx {
+        Audio(RtpSequenceNumber),
+        Dtmf(RtpSequenceNumber),
+    }
+
+    /// Feed `datagrams` 20 ms apart, as their wire sizes (12-byte header
+    /// plus 160 bytes of PCMU, or 4 bytes of RFC 4733 event).
+    fn feed(stream: &mut RtpStream, start: Instant, datagrams: &[Rx]) {
+        for (index, datagram) in datagrams.iter().enumerate() {
+            let now = start + Duration::from_millis(index as u64 * 20);
+            match *datagram {
+                Rx::Audio(seq) => {
+                    stream.account_packet_at(seq, u32::from(seq) * 160, 12 + 160, now);
+                }
+                Rx::Dtmf(seq) => {
+                    stream.account_telephone_event_at(seq, 12 + 4, now);
+                }
+            }
+        }
+    }
+
+    /// Issue #366: telephone events interleaved with audio in one sequence
+    /// space are received packets, not gaps.
+    #[test]
+    fn interleaved_telephone_events_are_received_not_lost() {
+        let mut stream = RtpStream::new(0x12345678, 8000);
+        feed(
+            &mut stream,
+            Instant::now(),
+            &[
+                Rx::Audio(100),
+                Rx::Dtmf(101),
+                Rx::Dtmf(102),
+                Rx::Dtmf(103),
+                Rx::Audio(104),
+                Rx::Audio(105),
+                Rx::Dtmf(106),
+                Rx::Audio(107),
+            ],
+        );
+        let stats = stream.get_stats();
+        assert_eq!(stats.packets_lost, 0);
+        assert_eq!(stats.packets_received, 8, "DTMF packets count as received");
+        assert_eq!(stats.bytes_received, 4 * (12 + 160) + 4 * (12 + 4));
+        assert_eq!(stats.duplicates, 0);
+        assert_eq!(stats.packets_out_of_order, 0);
+        assert_eq!(stats.highest_seq, 107);
+        assert_eq!(stream.take_report_block().cumulative_lost, 0);
+    }
+
+    /// Real loss is counted in the shared sequence space whichever packet
+    /// type went missing (RFC 3550 §6.4.1: expected minus received).
+    #[test]
+    fn lost_audio_and_lost_telephone_events_both_count() {
+        let mut stream = RtpStream::new(0x12345678, 8000);
+        // 202 (DTMF) and 204 (audio) never arrive.
+        feed(
+            &mut stream,
+            Instant::now(),
+            &[
+                Rx::Audio(200),
+                Rx::Dtmf(201),
+                Rx::Dtmf(203),
+                Rx::Audio(205),
+                Rx::Audio(206),
+            ],
+        );
+        let stats = stream.get_stats();
+        assert_eq!(stats.packets_lost, 2);
+        assert_eq!(stats.packets_received, 5);
+        assert_eq!(stream.take_report_block().cumulative_lost, 2);
+    }
+
+    /// A reordered telephone event fills its gap and counts as out of order;
+    /// a repeated one is a duplicate, as for audio.
+    #[test]
+    fn reordered_and_duplicate_telephone_events_are_tracked() {
+        let mut stream = RtpStream::new(0x12345678, 8000);
+        feed(
+            &mut stream,
+            Instant::now(),
+            &[
+                Rx::Audio(300),
+                Rx::Dtmf(302),
+                Rx::Dtmf(301),
+                Rx::Dtmf(302),
+                Rx::Audio(303),
+                Rx::Audio(303),
+            ],
+        );
+        let stats = stream.get_stats();
+        assert_eq!(stats.packets_lost, 0, "the late 301 fills its gap");
+        assert_eq!(stats.packets_out_of_order, 1);
+        assert_eq!(stats.duplicates, 2);
+        assert_eq!(stats.packets_received, 6);
+    }
+
+    /// Telephone events are not jitter samples: their repeated event
+    /// timestamp would read as jitter. Interleaving them leaves the estimate
+    /// exactly where the audio alone puts it.
+    #[test]
+    fn telephone_events_do_not_feed_jitter() {
+        let start = Instant::now();
+        let mut with_events = RtpStream::new(0x12345678, 8000);
+        feed(
+            &mut with_events,
+            start,
+            &[
+                Rx::Audio(400),
+                Rx::Dtmf(401),
+                Rx::Dtmf(402),
+                Rx::Dtmf(403),
+                Rx::Audio(404),
+                Rx::Audio(405),
+            ],
+        );
+        let mut audio_only = RtpStream::new(0x12345678, 8000);
+        for (index, seq) in [(0_u64, 400_u16), (4, 404), (5, 405)] {
+            audio_only.account_packet_at(
+                seq,
+                u32::from(seq) * 160,
+                12 + 160,
+                start + Duration::from_millis(index * 20),
+            );
+        }
+        assert_eq!(with_events.get_jitter_ms(), audio_only.get_jitter_ms());
+        assert_eq!(with_events.get_jitter_ms(), 0.0);
     }
 
     #[test]

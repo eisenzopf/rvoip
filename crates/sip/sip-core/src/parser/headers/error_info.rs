@@ -173,13 +173,10 @@ fn create_safe_uri(uri_str: &str) -> Result<Uri, CrateError> {
             // Maybe use all_consuming here? But parse_uri might not be designed for that.
             Ok(uri)
         }
-        Err(e) => {
-            // If nom parsing fails, create a custom URI to preserve the string
-            // but log the error. This mimics the previous behavior somewhat.
-            eprintln!(
-                "Error-Info: Failed to parse URI '{}' with nom parser: {:?}. Storing as raw.",
-                uri_str, e
-            );
+        Err(_) => {
+            // If nom parsing fails, create a custom URI to preserve the string.
+            // The rejected text is not logged.
+            tracing::debug!("Error-Info URI did not parse; storing it as a raw URI");
             Ok(Uri::custom(uri_str.to_string()))
         }
     }
