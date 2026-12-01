@@ -682,7 +682,7 @@ mod tests {
             .encode(Some(PWD), false)
     }
 
-    /// The F6 repro: a genuine check, USE-CANDIDATE appended after
+    /// Regression: a genuine check with USE-CANDIDATE appended after
     /// MESSAGE-INTEGRITY by someone without the key, header length fixed.
     #[test]
     fn use_candidate_appended_after_message_integrity_is_ignored() {

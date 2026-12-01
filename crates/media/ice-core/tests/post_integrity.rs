@@ -1,11 +1,9 @@
 //! Regression tests: attributes appended after MESSAGE-INTEGRITY must not
 //! drive ICE decisions (RFC 8489 §14.5).
 //!
-//! An on-path party that captures a genuine connectivity check cannot forge
-//! the HMAC, but it can append attributes after MESSAGE-INTEGRITY, fix the
-//! header length, recompute FINGERPRINT (a CRC) and resend the datagram from
-//! its own address. Before the fix the codec honoured an appended
-//! USE-CANDIDATE, so an ICE-lite agent selected the attacker's address.
+//! Attributes that follow MESSAGE-INTEGRITY are not covered by the HMAC, so
+//! the codec must ignore them (apart from FINGERPRINT). These tests check that
+//! such attributes cannot drive nomination or candidate selection.
 
 use rvoip_ice_core::stun::{parse, Attribute, MessageClass, StunMessage, TransactionId};
 use rvoip_ice_core::{AgentConfig, Candidate, Credentials, IceAgent, IceEvent, IceRole, IceState};
@@ -94,8 +92,8 @@ fn drain_events(agent: &mut IceAgent) -> Vec<IceEvent> {
     std::iter::from_fn(|| agent.poll_event()).collect()
 }
 
-/// Model of the security-pass repro: `use_candidate=true integrity_ok=true`
-/// on the tampered datagram was the bug.
+/// Regression: reporting `use_candidate=true integrity_ok=true` for the
+/// tampered datagram was the bug.
 #[test]
 fn the_codec_ignores_use_candidate_appended_after_integrity() {
     let pwd = creds("srvr").pwd;
