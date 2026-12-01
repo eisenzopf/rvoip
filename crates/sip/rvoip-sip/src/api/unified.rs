@@ -2313,6 +2313,19 @@ pub struct Config {
     /// final response path.
     pub fast_auto_accept_incoming_calls: bool,
 
+    /// Whether an inbound REFER that the application neither accepts nor
+    /// rejects within a short decision window (500 ms) is answered
+    /// `202 Accepted`.
+    ///
+    /// Default: `false`: such a REFER is answered `603 Decline`. An
+    /// application accepts a transfer by handling
+    /// [`Event::ReferReceived`](crate::api::events::Event::ReferReceived)
+    /// and calling `accept_refer`, or by returning `true` from a
+    /// `CallbackPeer` `on_refer_received` hook. Set to `true` to restore the
+    /// earlier behaviour of accepting every undecided REFER. Accepting a
+    /// REFER never places the referenced call by itself.
+    pub auto_accept_unanswered_refer: bool,
+
     /// Maximum seconds a locally-initiated setup teardown state may wait for
     /// its matching dialog event before rvoip-sip synthesizes the existing
     /// `DialogTimeout` transition and releases local resources.
@@ -2675,6 +2688,11 @@ pub struct Config {
     /// has no effect when the bind address is unspecified (`0.0.0.0` /
     /// `::`). Default: [`TcpFlowConfig::default`](rvoip_sip_transport::TcpFlowConfig),
     /// the kernel picks the source address.
+    ///
+    /// [`max_message_bytes`](rvoip_sip_transport::TcpFlowConfig::max_message_bytes)
+    /// bounds how much one connection buffers for a single inbound message
+    /// (default 1 MiB); [`Config::with_sip_stream_max_message_bytes`] sets
+    /// it together with the TLS equivalent in [`Config::sip_tls_flow`].
     pub sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig,
 
     /// **Dev only.** When `true`, server certs are accepted without
@@ -3704,6 +3722,10 @@ impl std::fmt::Debug for Config {
                 &self.fast_auto_accept_incoming_calls,
             )
             .field(
+                "auto_accept_unanswered_refer",
+                &self.auto_accept_unanswered_refer,
+            )
+            .field(
                 "setup_teardown_timeout_secs",
                 &self.setup_teardown_timeout_secs,
             )
@@ -3953,6 +3975,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -4105,6 +4128,7 @@ impl Config {
             auto_180_ringing: true,
             auto_100_trying: true,
             fast_auto_accept_incoming_calls: false,
+            auto_accept_unanswered_refer: false,
             setup_teardown_timeout_secs: Self::DEFAULT_SETUP_TEARDOWN_TIMEOUT_SECS,
             active_call_no_media_timeout_secs: 0,
             active_call_media_idle_timeout_secs: 0,
@@ -5224,6 +5248,14 @@ impl Config {
         self
     }
 
+    /// Answer an inbound REFER that the application leaves undecided with
+    /// `202 Accepted` (`true`) or `603 Decline` (`false`, the default). See
+    /// [`Config::auto_accept_unanswered_refer`].
+    pub fn with_auto_accept_unanswered_refer(mut self, enabled: bool) -> Self {
+        self.auto_accept_unanswered_refer = enabled;
+        self
+    }
+
     /// Set the watchdog timeout for setup teardown states.
     ///
     /// The watchdog only fires if a session is still in the same setup state
@@ -5807,6 +5839,23 @@ impl Config {
     pub fn with_sip_bind_outbound_to_local_ip(mut self, enabled: bool) -> Self {
         self.sip_tcp_flow = self.sip_tcp_flow.with_bind_outbound_to_local_ip(enabled);
         self.sip_tls_flow = self.sip_tls_flow.with_bind_outbound_to_local_ip(enabled);
+        self
+    }
+
+    /// Set the largest inbound SIP message, in bytes (start line, headers
+    /// and body), that one SIP TCP or TLS connection buffers while waiting
+    /// for it to arrive in full. A connection whose next message is
+    /// declared or found to be larger is closed and its receive buffer
+    /// released. Sets `max_message_bytes` on both [`Config::sip_tcp_flow`]
+    /// and [`Config::sip_tls_flow`], keeping their other settings. Default:
+    /// [`DEFAULT_MAX_STREAM_MESSAGE_BYTES`](rvoip_sip_transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES)
+    /// (1 MiB); pass
+    /// [`MAX_SIP_MESSAGE_BYTES`](rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES)
+    /// for the earlier framing-only ceiling. UDP datagrams and WebSocket
+    /// messages keep their own 64 KiB limits and are not affected.
+    pub fn with_sip_stream_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
+        self.sip_tcp_flow = self.sip_tcp_flow.with_max_message_bytes(max_message_bytes);
+        self.sip_tls_flow = self.sip_tls_flow.with_max_message_bytes(max_message_bytes);
         self
     }
 
@@ -11718,6 +11767,7 @@ impl UnifiedCoordinator {
         let server_overload_retry_after_secs = config.server_overload_retry_after_secs;
         let server_call_admission_lock_free = config.server_call_admission_lock_free;
         let inbound_session_history = config.inbound_session_history;
+        let auto_accept_unanswered_refer = config.auto_accept_unanswered_refer;
         let inline_incoming_call_dispatch = config.session_inline_incoming_call_dispatch;
         let pending_exact_responses = Arc::new(PendingExactResponseRegistry::default());
         pending_exact_responses.attach_session_store(&store);
@@ -11835,6 +11885,7 @@ impl UnifiedCoordinator {
             )
             .with_server_call_admission_lock_free(server_call_admission_lock_free)
             .with_inbound_session_history(inbound_session_history)
+            .with_auto_accept_unanswered_refer(auto_accept_unanswered_refer)
             .with_inline_incoming_call_dispatch(inline_incoming_call_dispatch)
             .with_causal_dialog_ingress(causal_dialog_ingress);
 

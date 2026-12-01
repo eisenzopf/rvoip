@@ -28,6 +28,23 @@ pub const DEFAULT_MAX_OUT_OF_ORDER: usize = 100;
 /// Default playout delay in milliseconds
 pub const DEFAULT_PLAYOUT_DELAY_MS: u32 = 60;
 
+/// Signed distance from `reference` to `seq` in the 16-bit RTP sequence
+/// space (RFC 3550 §A.1, RFC 1982 serial-number arithmetic): positive when
+/// `seq` is newer, negative when it is older. Defined for every pair of
+/// values, including across 65535 -> 0.
+#[inline]
+fn seq_offset(seq: RtpSequenceNumber, reference: RtpSequenceNumber) -> i16 {
+    seq.wrapping_sub(reference) as i16
+}
+
+/// Distance between two RTP timestamps in timestamp units, the shorter way
+/// round the 32-bit space (RFC 1982). Defined for every pair of values,
+/// including across `u32::MAX` -> 0.
+#[inline]
+fn timestamp_distance(a: u32, b: u32) -> u32 {
+    (a.wrapping_sub(b) as i32).unsigned_abs()
+}
+
 /// Adaptive jitter buffer configuration
 #[derive(Debug, Clone)]
 pub struct JitterBufferConfig {
@@ -178,6 +195,11 @@ pub struct AdaptiveJitterBuffer {
 
     /// Playout delay in timestamp units
     playout_delay: u32,
+
+    /// The sequence number that, if it arrives next, confirms a jump of the
+    /// stream's sequence numbers (RFC 3550 §A.1 `bad_seq`): set by a packet
+    /// too far behind the playout point to be a reordered one.
+    resync_seq: Option<RtpSequenceNumber>,
 }
 
 impl AdaptiveJitterBuffer {
@@ -226,7 +248,17 @@ impl AdaptiveJitterBuffer {
             waiting_packets: 0,
             initial_seq: None,
             playout_delay,
+            resync_seq: None,
         }
+    }
+
+    /// The buffered sequence number that comes first in serial order
+    /// relative to `reference` (the oldest packet, across a wrap too).
+    fn earliest_buffered(&self, reference: RtpSequenceNumber) -> Option<RtpSequenceNumber> {
+        self.packets
+            .keys()
+            .map(|&key| key as RtpSequenceNumber)
+            .min_by_key(|&seq| seq_offset(seq, reference))
     }
 
     /// Create a new jitter buffer with global buffer management
@@ -285,52 +317,48 @@ impl AdaptiveJitterBuffer {
             return false;
         }
 
-        // Check if packet is too old
+        // Check if packet is too old. Positions compare in serial order (RFC
+        // 1982), so a packet just before a 65535 -> 0 wrap is older than one
+        // just after it. A packet behind the next expected one is a reordered
+        // packet while it is within `max_out_of_order`; further behind it is
+        // late, unless it is the second of two consecutive packets that far
+        // out: then the sender's sequence numbers jumped (RFC 3550 §A.1) and
+        // the buffer resynchronizes on the new numbering.
         if let Some(next_seq) = self.next_seq {
-            // Out of order packets (lower seq) are allowed as long as they're still in play range
-            // We don't want to reject packets just because they arrived out of order
-            let is_late = if next_seq > seq {
-                // Packet has lower seq than next expected, but it might be valid
-                // Calculate how far behind it is - with handling for wraparound
-                let diff = if next_seq - seq < 0x8000 {
-                    // Normal case - packet is just behind the next expected
-                    next_seq - seq
+            let behind = -i32::from(seq_offset(seq, next_seq));
+            if behind > 0 && behind as usize > self.config.max_out_of_order {
+                if self.resync_seq == Some(seq) {
+                    debug!(
+                        "Sequence jump confirmed: next_seq={}, seq={}; resynchronizing",
+                        next_seq, seq
+                    );
+                    self.resync(seq);
                 } else {
-                    // Wraparound case - next_seq is near 0, seq is near 65535
-                    // This is not a "late" packet, it's actually ahead
-                    0
-                };
-
-                // Only consider it late if it's significantly behind what we've already played
-                // Allow a reasonable replay window
-                usize::from(diff) > self.config.max_out_of_order
+                    trace!(
+                        "Packet too late: seq={}, next_seq={}, behind={}",
+                        seq,
+                        next_seq,
+                        behind
+                    );
+                    self.resync_seq = Some(seq.wrapping_add(1));
+                    self.stats.packets_too_late += 1;
+                    return false;
+                }
             } else {
-                // Packet is ahead of or equal to next expected seq
-                false
-            };
-
-            if is_late {
-                trace!(
-                    "Packet too late: seq={}, next_seq={}, diff={}",
-                    seq,
-                    next_seq,
-                    if next_seq > seq { next_seq - seq } else { 0 }
-                );
-                self.stats.packets_too_late += 1;
-                return false;
+                self.resync_seq = None;
             }
         }
 
         // Update highest sequence seen with wraparound handling
         let highest_seq = self.highest_seq as u16;
-        if seq.wrapping_sub(highest_seq) < 0x8000 {
+        if seq_offset(seq, highest_seq) > 0 {
             // This sequence is newer than highest
-            if self.seq_cycles > 0 && seq < 0x1000 && highest_seq > 0xf000 {
+            if seq < highest_seq {
                 // Wraparound occurred
                 debug!("Sequence wraparound detected: {} -> {}", highest_seq, seq);
-                self.seq_cycles += 1;
+                self.seq_cycles = self.seq_cycles.wrapping_add(1);
             }
-            self.highest_seq = ((self.seq_cycles as u32) << 16) | (seq as u32);
+            self.highest_seq = (u32::from(self.seq_cycles) << 16) | u32::from(seq);
             trace!("Updated highest sequence to {}", seq);
         }
 
@@ -343,9 +371,11 @@ impl AdaptiveJitterBuffer {
             );
             self.stats.packets_overflow += 1;
 
-            // Drop oldest packet
-            if let Some((&oldest_seq, _)) = self.packets.iter().next() {
-                self.packets.remove(&oldest_seq);
+            // Drop the oldest packet in serial order, not the numerically
+            // lowest one (across a wrap that would be the newest).
+            let reference = self.next_seq.unwrap_or(seq);
+            if let Some(oldest_seq) = self.earliest_buffered(reference) {
+                self.packets.remove(&u32::from(oldest_seq));
             }
         }
 
@@ -353,8 +383,8 @@ impl AdaptiveJitterBuffer {
         if let Some(last_time) = self.last_playout_time {
             if let Some(last_ts) = self.last_timestamp {
                 let arrival_diff = now.duration_since(last_time).as_secs_f64();
-                let ts_diff =
-                    ((ts as i32 - last_ts as i32).abs() as f64) / (self.config.clock_rate as f64);
+                let ts_diff = f64::from(timestamp_distance(ts, last_ts))
+                    / f64::from(self.config.clock_rate.max(1));
 
                 // RFC 3550 jitter calculation
                 let d = (arrival_diff - ts_diff).abs();
@@ -385,6 +415,20 @@ impl AdaptiveJitterBuffer {
         true
     }
 
+    /// Start over on a new sequence numbering at `seq` (a confirmed jump):
+    /// packets buffered under the old numbering cannot be ordered against
+    /// the new one and are dropped, and the timestamp jump that usually comes
+    /// with it is not a jitter sample.
+    fn resync(&mut self, seq: RtpSequenceNumber) {
+        self.packets.clear();
+        self.stats.buffered_packets = 0;
+        self.stats.discontinuities += 1;
+        self.next_seq = Some(seq);
+        self.highest_seq = (u32::from(self.seq_cycles) << 16) | u32::from(seq);
+        self.last_timestamp = None;
+        self.resync_seq = None;
+    }
+
     /// Get the next packet for playout
     ///
     /// This follows the playout schedule and returns packets in the correct
@@ -397,30 +441,22 @@ impl AdaptiveJitterBuffer {
             return None;
         }
 
-        // Always check for a better (lower) sequence number to start with
-        // This ensures we deliver packets in order even when they arrive out of order
-        let lowest_seq = self.packets.keys().copied().min();
-
-        if let Some(lowest) = lowest_seq {
-            if self.next_seq.is_none() {
-                // Initialize next_seq if it's not set
-                self.next_seq = Some(lowest as u16);
-            } else if lowest < self.next_seq.unwrap() as u32 {
-                // Found a packet with lower sequence number than expected
-
-                // Special case for sequence wraparound:
-                // If lowest is very low (close to 0) and next_seq is very high (close to 65535),
-                // this is likely a wraparound condition. In this case, don't reset next_seq.
-                let next_seq = self.next_seq.unwrap();
-                if !(lowest < 1000 && next_seq > 60000) {
-                    self.next_seq = Some(lowest as u16);
-                }
-            }
+        // Always check for an earlier sequence number to start with, so packets
+        // that arrived out of order are still delivered in order. Earlier is
+        // serial order (RFC 1982), so a buffer straddling 65535 -> 0 plays
+        // 65535 before 0.
+        let reference = match self.next_seq {
+            Some(next_seq) => next_seq,
+            // Initialize next_seq if it's not set
+            None => *self.packets.keys().next()? as RtpSequenceNumber,
+        };
+        let earliest = self.earliest_buffered(reference)?;
+        let next_seq = if seq_offset(earliest, reference) < 0 {
+            earliest
         } else {
-            return None;
-        }
-
-        let next_seq = self.next_seq.unwrap();
+            reference
+        };
+        self.next_seq = Some(next_seq);
         let next_seq_u32 = next_seq as u32;
 
         trace!("Getting next packet, expecting seq={}", next_seq);
@@ -547,7 +583,7 @@ impl AdaptiveJitterBuffer {
             .min(self.config.max_size_ms);
 
         // Only change if significant difference (>10ms)
-        if (new_size as i32 - self.buffer_size_ms as i32).abs() > 10 {
+        if new_size.abs_diff(self.buffer_size_ms) > 10 {
             debug!(
                 "Adapting jitter buffer size: {}ms -> {}ms (jitter: {:.2}ms)",
                 self.buffer_size_ms, new_size, jitter_ms
@@ -594,6 +630,7 @@ impl AdaptiveJitterBuffer {
         self.avg_delay = 0.0;
         self.waiting_packets = 0;
         self.initial_seq = None;
+        self.resync_seq = None;
 
         // Reset stats
         self.stats = JitterBufferStats {
@@ -835,5 +872,147 @@ mod tests {
             1,
             "Fourth packet should have seq=1"
         );
+    }
+
+    fn play_all(jitter: &mut AdaptiveJitterBuffer) -> Vec<RtpSequenceNumber> {
+        std::iter::from_fn(|| jitter.get_next_packet())
+            .map(|packet| packet.header.sequence_number)
+            .collect()
+    }
+
+    #[test]
+    fn serial_helpers_are_defined_for_every_value() {
+        assert_eq!(seq_offset(0, 65535), 1);
+        assert_eq!(seq_offset(65535, 0), -1);
+        assert_eq!(seq_offset(0x8000, 0), i16::MIN);
+        assert_eq!(timestamp_distance(0, u32::MAX), 1);
+        assert_eq!(timestamp_distance(u32::MAX, 0), 1);
+        assert_eq!(timestamp_distance(0x8000_0000, 0x7FFF_FF60), 160);
+        assert_eq!(timestamp_distance(0x8000_0000, 0), 1 << 31);
+        assert_eq!(timestamp_distance(0, 0x8000_0000), 1 << 31);
+    }
+
+    /// A packet from just before the 65535 -> 0 wrap that arrives after the
+    /// first packet is older than it and plays first.
+    #[test]
+    fn reordering_across_the_sequence_wrap_plays_in_serial_order() {
+        let mut jitter = AdaptiveJitterBuffer::new(JitterBufferConfig::default());
+        assert!(jitter.add_packet(create_test_packet(0, 320)));
+        assert!(jitter.add_packet(create_test_packet(65535, 160)));
+        assert!(jitter.add_packet(create_test_packet(1, 480)));
+        assert!(jitter.add_packet(create_test_packet(65534, 0)));
+        assert_eq!(play_all(&mut jitter), [65534, 65535, 0, 1]);
+        assert_eq!(jitter.get_stats().packets_too_late, 0);
+    }
+
+    /// A full buffer straddling the wrap drops its oldest packet (65533),
+    /// not the numerically lowest one (0, the newest but one).
+    #[test]
+    fn overflow_across_the_sequence_wrap_drops_the_oldest_packet() {
+        let mut jitter = AdaptiveJitterBuffer::new(JitterBufferConfig {
+            max_out_of_order: 4,
+            ..Default::default()
+        });
+        for (seq, ts) in [(65533, 0), (65534, 160), (65535, 320), (0, 480), (1, 640)] {
+            assert!(jitter.add_packet(create_test_packet(seq, ts)));
+        }
+        assert_eq!(jitter.get_stats().packets_overflow, 1);
+        assert_eq!(play_all(&mut jitter), [65534, 65535, 0, 1]);
+    }
+
+    /// Late detection compares across the wrap: with playout at 10, packet
+    /// 65500 is 46 behind, not 65490 ahead.
+    #[test]
+    fn a_packet_behind_the_playout_point_across_the_wrap_is_late() {
+        let mut jitter = AdaptiveJitterBuffer::new(JitterBufferConfig {
+            max_out_of_order: 20,
+            ..Default::default()
+        });
+        for seq in 0..10u16 {
+            assert!(jitter.add_packet(create_test_packet(seq, u32::from(seq) * 160)));
+        }
+        assert_eq!(play_all(&mut jitter), (0..10).collect::<Vec<_>>());
+        assert!(!jitter.add_packet(create_test_packet(65500, 0)));
+        assert_eq!(jitter.get_stats().packets_too_late, 1);
+        // Within the reorder window it is still accepted.
+        assert!(jitter.add_packet(create_test_packet(65530, 0)));
+        assert!(jitter.add_packet(create_test_packet(10, 1600)));
+        assert_eq!(play_all(&mut jitter), [65530, 10]);
+    }
+
+    /// The jitter estimate across a timestamp wrap (u32::MAX -> 0) and across
+    /// the i32 boundary is the 160-tick step, not a 2^32-scale distance.
+    #[test]
+    fn jitter_estimate_follows_timestamp_wraparound() {
+        for start in [u32::MAX - 159, 0x7FFF_FF60, u32::MAX - 79] {
+            let mut jitter = AdaptiveJitterBuffer::new(JitterBufferConfig::default());
+            for step in 0..4u16 {
+                let ts = start.wrapping_add(u32::from(step) * 160);
+                assert!(jitter.add_packet(create_test_packet(step, ts)));
+            }
+            let jitter_ms = jitter.get_jitter_ms();
+            // Three 20 ms steps arriving back to back: a few milliseconds.
+            assert!(
+                jitter_ms.is_finite() && jitter_ms < 20.0,
+                "start={start:#x}: jitter {jitter_ms} ms"
+            );
+        }
+    }
+
+    /// A forward jump is a gap the playout skips; a backward jump beyond the
+    /// reorder window is confirmed by a second consecutive packet and the
+    /// buffer resynchronizes on the new numbering.
+    #[test]
+    fn extreme_sequence_jumps_recover() {
+        let mut jitter = AdaptiveJitterBuffer::new(JitterBufferConfig::default());
+        assert!(jitter.add_packet(create_test_packet(100, 0)));
+        assert!(jitter.add_packet(create_test_packet(30_100, 160)));
+        assert_eq!(play_all(&mut jitter), [100, 30_100]);
+
+        // 10_000 is 20_101 behind 30_101 in serial order: one such packet is
+        // dropped as late, the next one confirms the jump.
+        assert!(!jitter.add_packet(create_test_packet(10_000, 0x8000_0000)));
+        assert_eq!(jitter.get_stats().packets_too_late, 1);
+        assert!(jitter.add_packet(create_test_packet(10_001, 0x8000_00A0)));
+        assert!(jitter.add_packet(create_test_packet(10_002, 0x8000_0140)));
+        assert_eq!(play_all(&mut jitter), [10_001, 10_002]);
+
+        // A lone stray packet far behind does not move playout.
+        assert!(!jitter.add_packet(create_test_packet(1, 0)));
+        assert!(jitter.add_packet(create_test_packet(10_003, 0x8000_01E0)));
+        assert_eq!(play_all(&mut jitter), [10_003]);
+        assert_eq!(jitter.get_stats().packets_too_late, 2);
+    }
+
+    /// Every pairing of extreme sequence numbers and timestamps, in both
+    /// orders, adds and plays without an arithmetic overflow. The test
+    /// profile builds with overflow checks on, so any overflow panics here.
+    #[test]
+    fn extreme_sequence_and_timestamp_values_never_panic() {
+        const SEQS: [u16; 6] = [0, 1, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF];
+        const TIMESTAMPS: [u32; 6] = [0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX];
+        let pairs = SEQS
+            .into_iter()
+            .flat_map(|a| SEQS.into_iter().map(move |b| (a, b)));
+        for (seq_a, seq_b) in pairs {
+            let timestamps = TIMESTAMPS
+                .into_iter()
+                .flat_map(|a| TIMESTAMPS.into_iter().map(move |b| (a, b)));
+            for (ts_a, ts_b) in timestamps {
+                for max_out_of_order in [0, 1, DEFAULT_MAX_OUT_OF_ORDER] {
+                    let mut jitter = AdaptiveJitterBuffer::new(JitterBufferConfig {
+                        max_out_of_order,
+                        ..Default::default()
+                    });
+                    jitter.add_packet(create_test_packet(seq_a, ts_a));
+                    jitter.add_packet(create_test_packet(seq_b, ts_b));
+                    jitter.add_packet(create_test_packet(seq_b.wrapping_add(1), ts_b));
+                    let _ = jitter.get_next_packet();
+                    jitter.add_packet(create_test_packet(seq_a.wrapping_sub(1), ts_a));
+                    let _ = play_all(&mut jitter);
+                    assert!(jitter.get_jitter_ms().is_finite());
+                }
+            }
+        }
     }
 }

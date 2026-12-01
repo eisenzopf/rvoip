@@ -186,7 +186,7 @@ impl Contact {
             // RFC allows empty Contact header, but usually implies registration removal.
             // Representing as empty Params list might be okay, or maybe a dedicated Empty variant?
             // Sticking with empty Params for now.
-            println!("Warning: Creating Contact with empty parameter list.");
+            tracing::debug!("Creating a Contact header with an empty parameter list");
         }
         Self(vec![ContactValue::Params(params)])
     }

@@ -440,7 +440,7 @@ impl RxCore {
                 payload,
                 source: addr,
             };
-            if is_telephone_event(packet.payload_type, payload.len()) {
+            if telephone_events.is_telephone_event(packet.payload_type, payload.len()) {
                 // The DTMF event stays on the broadcast path; the session
                 // accounts the packet's sequence number (RFC 4733 §2.1),
                 // and its payload goes no further.
@@ -558,7 +558,9 @@ impl RxCore {
                 // first 4 bytes). The packet's sequence number belongs to the
                 // stream (RFC 4733 §2.1), so it is recorded, before the event
                 // is published, for the session to account in arrival order.
-                if is_telephone_event(packet.header.payload_type, packet.payload.len()) {
+                if telephone_events
+                    .is_telephone_event(packet.header.payload_type, packet.payload.len())
+                {
                     telephone_events.record(TelephoneEventPacket {
                         ssrc: packet.header.ssrc,
                         sequence_number: packet.header.sequence_number,

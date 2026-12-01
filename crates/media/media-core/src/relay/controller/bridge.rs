@@ -799,8 +799,10 @@ impl TranscodeCounters {
 /// RFC 3389 comfort noise, static payload type 13.
 const COMFORT_NOISE_PAYLOAD_TYPE: u8 = 13;
 
-/// The payload type rtp-core decodes as RFC 4733 telephone-event and hands
-/// to sessions as `RtpSessionEvent::DtmfReceived` rather than as a packet.
+/// The conventional RFC 4733 telephone-event payload type, which a leg that
+/// negotiated no telephone-event still decodes (unless 101 is its audio
+/// codec): assumed for a `RtpSessionEvent::DtmfReceived` from a leg whose
+/// configuration names no telephone-event format.
 const RTP_CORE_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
 
 /// The RFC 4733 default telephone-event clock, assumed for a source leg
@@ -1186,9 +1188,10 @@ async fn forward_rtp_transcode(
                     }
                 }
             }
-            // rtp-core turns RFC 4733 packets on payload type 101 into
-            // decoded events (dropping repeated end-of-event frames) instead
-            // of `PacketReceived`; rebuild each one for the destination.
+            // rtp-core turns RFC 4733 packets on the source leg's negotiated
+            // telephone-event payload type into decoded events (dropping
+            // repeated end-of-event frames) instead of `PacketReceived`;
+            // rebuild each one for the destination.
             Ok(RtpSessionEvent::DtmfReceived {
                 event,
                 end_of_event,
@@ -1203,9 +1206,8 @@ async fn forward_rtp_transcode(
                 let ts0 = direction
                     .as_mut()
                     .map_or(timestamp, |state| *state.src_ts0.get_or_insert(timestamp));
-                let src_format = leg_telephone_event(&sessions, &src)
-                    .filter(|format| format.payload_type == RTP_CORE_TELEPHONE_EVENT_PAYLOAD_TYPE)
-                    .unwrap_or(TelephoneEventFormat {
+                let src_format =
+                    leg_telephone_event(&sessions, &src).unwrap_or(TelephoneEventFormat {
                         payload_type: RTP_CORE_TELEPHONE_EVENT_PAYLOAD_TYPE,
                         clock_rate: DEFAULT_TELEPHONE_EVENT_CLOCK_RATE,
                     });

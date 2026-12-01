@@ -66,6 +66,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|_| "timed out waiting for attended-transfer REFER".to_string())??;
     println!("[ALICE] Got REFER to {refer_to}");
     println!("[ALICE] Replaces = {replaces:?}");
+    // Accept the REFER explicitly; an undecided REFER is declined.
+    bob_leg.accept_refer().await?;
 
     // Place the replacing INVITE while the original Bob leg is still up. Hanging
     // up first races Bob's consultation teardown and can leave Charlie answered
