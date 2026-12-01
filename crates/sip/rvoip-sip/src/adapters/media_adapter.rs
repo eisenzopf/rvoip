@@ -2608,6 +2608,19 @@ impl MediaAdapter {
         self.ice_policy = policy;
     }
 
+    /// Cap the peer-reflexive candidates each session's ICE agent learns.
+    /// Called by `UnifiedCoordinator` from
+    /// [`Config::ice_max_peer_reflexive_candidates`](crate::api::unified::Config::ice_max_peer_reflexive_candidates).
+    pub fn set_ice_max_peer_reflexive_candidates(&mut self, max: usize) {
+        self.ice.set_max_peer_reflexive_candidates(max);
+    }
+
+    /// The peer-reflexive candidate cap new ICE agents get.
+    #[cfg(test)]
+    pub(crate) fn ice_max_peer_reflexive_candidates(&self) -> usize {
+        self.ice.max_peer_reflexive_candidates()
+    }
+
     /// Configure how inbound SDES inline keys handle trailing Base64 padding.
     pub fn set_sdes_base64_mode(&mut self, mode: SdesBase64Mode) {
         self.sdes_base64_mode = mode;

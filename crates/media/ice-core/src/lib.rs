@@ -21,5 +21,8 @@ pub mod agent;
 pub mod candidate;
 pub mod stun;
 
-pub use agent::{AgentConfig, Credentials, IceAgent, IceEvent, IceRole, IceState, Transmit};
+pub use agent::{
+    AgentConfig, Credentials, IceAgent, IceEvent, IceRole, IceState, Transmit,
+    DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
+};
 pub use candidate::{Candidate, CandidateKind};
