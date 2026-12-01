@@ -17,6 +17,13 @@
 //! // proxy now forwards INVITEs from the bound port to the route_fn target.
 //! ```
 //!
+//! An initial request that carries a preloaded Route (a Route value that
+//! does not name this proxy) is answered `403 Forbidden` by default, so the
+//! route function always chooses the next hop of a new request. Call
+//! [`StatefulProxy::set_preloaded_route_policy`] on [`ProxyCoordinator::proxy`]
+//! to choose another [`rvoip_sip_proxy::PreloadedRoutePolicy`], for example
+//! `Follow` to forward to the first preloaded Route as before.
+//!
 //! Mixed-mode (proxy + dialog UA on the same coordinator) is out of
 //! scope: a `ProxyCoordinator` owns the primary `TransactionEvent`
 //! stream of its `TransactionManager`. To run both a proxy and a UA

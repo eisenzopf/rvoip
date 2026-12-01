@@ -8,6 +8,17 @@
 
 use crate::error::{Error, Result};
 
+/// Parses an all-digit layer count from SDP text. The digits come from the
+/// wire, so a value that does not fit in u32 is a parse error, not a panic.
+fn parse_layer_count(digits: &str, which: &str) -> Result<u32> {
+    digits.parse::<u32>().map_err(|_| {
+        Error::SdpParsingError(format!(
+            "{} layer count out of range in scalability mode: {}",
+            which, digits
+        ))
+    })
+}
+
 /// Parses scalability mode for AV1, H.264, and VP9: `a=fmtp:<payload> scalability-mode=<mode>`
 /// This is for Scalable Video Coding (SVC) scenarios, often used with simulcast
 ///
@@ -83,7 +94,7 @@ pub fn parse_scalability_mode(
                     spatial_part
                 )));
             }
-            spatial_layers = Some(spatial_part.parse::<u32>().unwrap());
+            spatial_layers = Some(parse_layer_count(spatial_part, "spatial")?);
         }
 
         // Temporal part must not be empty
@@ -108,7 +119,7 @@ pub fn parse_scalability_mode(
             ));
         }
 
-        temporal_layers = Some(numeric_part.parse::<u32>().unwrap());
+        temporal_layers = Some(parse_layer_count(numeric_part, "temporal")?);
 
         // Any remaining content is treated as extra information
         if numeric_end < temporal_and_extra.len() {
@@ -118,7 +129,7 @@ pub fn parse_scalability_mode(
         // No 'T' marker found - should be just spatial layers or invalid
         if rest.chars().all(|c| c.is_ascii_digit()) {
             // Just a number, must be spatial layers
-            spatial_layers = Some(rest.parse::<u32>().unwrap());
+            spatial_layers = Some(parse_layer_count(rest, "spatial")?);
         } else {
             // Non-numeric content is not valid
             return Err(Error::SdpParsingError(format!(
@@ -307,5 +318,23 @@ mod tests {
             parse_scalability_mode("LxT3").is_err(),
             "Non-numeric spatial layer should be rejected"
         );
+    }
+
+    #[test]
+    fn overflowing_layer_counts_are_errors() {
+        let too_big = "99999999999999999999999";
+        // Spatial layers before a T marker.
+        assert!(parse_scalability_mode(&format!("L{too_big}T3")).is_err());
+        // Temporal layers after a T marker, with and without trailing extra.
+        assert!(parse_scalability_mode(&format!("L2T{too_big}")).is_err());
+        assert!(parse_scalability_mode(&format!("L2T{too_big}h")).is_err());
+        // Spatial layers with no T marker.
+        assert!(parse_scalability_mode(&format!("S{too_big}")).is_err());
+        // u32::MAX still fits; one more does not.
+        assert_eq!(
+            parse_scalability_mode("L4294967295T1").unwrap().1,
+            Some(u32::MAX)
+        );
+        assert!(parse_scalability_mode("L4294967296T1").is_err());
     }
 }

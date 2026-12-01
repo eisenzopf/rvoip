@@ -41,6 +41,6 @@ pub use proxy::{
     UriRouteDecision, UriRouteFn,
 };
 pub use routing::{
-    DefaultProxyResolver, PreparedTarget, ProxyRoutingPolicy, ProxyTarget, RecordRoutePolicy,
-    RequestRejection, RoutingPolicyError,
+    DefaultProxyResolver, PreloadedRouteFn, PreloadedRoutePolicy, PreparedTarget,
+    ProxyRoutingPolicy, ProxyTarget, RecordRoutePolicy, RequestRejection, RoutingPolicyError,
 };

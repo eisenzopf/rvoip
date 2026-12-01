@@ -109,29 +109,48 @@ fn parse_time_with_unit_nom(input: &str) -> IResult<&str, u64> {
         return Ok((input, value));
     }
 
-    // Parse numeric part followed by unit
-    let (input, numeric_part) = digit1(input)?;
-    let num_value = numeric_part.parse::<u64>().unwrap();
+    // Parse numeric part followed by unit. `parse_numeric_time` fails on a
+    // digit run only when it does not fit in u64, so this must be an error,
+    // never an unwrap: the digits come straight from the wire.
+    let (rest, numeric_part) = digit1(input)?;
+    let num_value = numeric_part.parse::<u64>().map_err(|_| {
+        nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TooLarge,
+        ))
+    })?;
 
     // Get the unit (single character)
-    let (input, unit) =
-        recognize(take_while1(|c: char| matches!(c, 's' | 'm' | 'h' | 'd'))).parse(input)?;
+    let (rest, unit) =
+        recognize(take_while1(|c: char| matches!(c, 's' | 'm' | 'h' | 'd'))).parse(rest)?;
 
     // Convert to seconds based on unit
-    let seconds = match unit {
-        "s" => num_value,
-        "m" => num_value * 60,
-        "h" => num_value * 60 * 60,
-        "d" => num_value * 60 * 60 * 24,
-        _ => {
-            return Err(nom::Err::Error(nom::error::Error::new(
-                input,
-                nom::error::ErrorKind::Tag,
-            )))
-        }
-    };
+    let seconds = scale_by_unit(num_value, unit).ok_or_else(|| {
+        nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::TooLarge,
+        ))
+    })?;
 
-    Ok((input, seconds))
+    Ok((rest, seconds))
+}
+
+/// Seconds per SDP typed-time unit (RFC 8866 §5.10), or `None` for anything
+/// other than `d`, `h`, `m` or `s`.
+fn unit_multiplier(unit: &str) -> Option<u64> {
+    match unit {
+        "s" => Some(1),
+        "m" => Some(60),
+        "h" => Some(60 * 60),
+        "d" => Some(60 * 60 * 24),
+        _ => None,
+    }
+}
+
+/// Converts `value` in `unit` to seconds. `None` for an unknown unit or a
+/// result that does not fit in u64.
+fn scale_by_unit(value: u64, unit: &str) -> Option<u64> {
+    value.checked_mul(unit_multiplier(unit)?)
 }
 
 /// Parse a time value with a unit (e.g., "1d" for 1 day)
@@ -208,22 +227,16 @@ pub fn parse_time_with_unit(value: &str) -> Result<u64> {
     };
 
     let unit = &value[unit_pos..];
+    if unit_multiplier(unit).is_none() {
+        return Err(Error::SdpParsingError(format!(
+            "Invalid time unit: {}",
+            unit
+        )));
+    }
 
     // Convert to seconds based on unit
-    let seconds = match unit {
-        "s" => time_value,
-        "m" => time_value * 60,
-        "h" => time_value * 60 * 60,
-        "d" => time_value * 60 * 60 * 24,
-        _ => {
-            return Err(Error::SdpParsingError(format!(
-                "Invalid time unit: {}",
-                unit
-            )))
-        }
-    };
-
-    Ok(seconds)
+    scale_by_unit(time_value, unit)
+        .ok_or_else(|| Error::SdpParsingError(format!("Time value out of range: {}", value)))
 }
 
 /// Parse a time description using nom (internal implementation)
@@ -467,4 +480,52 @@ pub fn parse_repeat_time_line(value: &str) -> Result<RepeatTime> {
         active_duration,
         offsets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOO_BIG: &str = "99999999999999999999999";
+
+    #[test]
+    fn repeat_time_with_overflowing_interval_is_an_error() {
+        assert!(parse_repeat_time_line(&format!("r={TOO_BIG} 1 0")).is_err());
+        assert!(parse_repeat_time_line(&format!("{TOO_BIG} 1 0")).is_err());
+        assert!(parse_repeat_time_line(&format!("7d {TOO_BIG} 0")).is_err());
+        assert!(parse_repeat_time_line(&format!("7d 1h 0 {TOO_BIG}")).is_err());
+    }
+
+    #[test]
+    fn overflowing_time_value_is_an_error() {
+        assert!(parse_time_with_unit(TOO_BIG).is_err());
+        for unit in ["s", "m", "h", "d"] {
+            assert!(parse_time_with_unit(&format!("{TOO_BIG}{unit}")).is_err());
+        }
+        // u64::MAX itself still fits.
+        assert_eq!(
+            parse_time_with_unit("18446744073709551615").unwrap(),
+            u64::MAX
+        );
+        assert!(parse_time_with_unit("18446744073709551616").is_err());
+    }
+
+    #[test]
+    fn unit_scaling_is_checked() {
+        assert_eq!(scale_by_unit(2, "s"), Some(2));
+        assert_eq!(scale_by_unit(2, "m"), Some(120));
+        assert_eq!(scale_by_unit(2, "h"), Some(7_200));
+        assert_eq!(scale_by_unit(2, "d"), Some(172_800));
+        assert_eq!(scale_by_unit(u64::MAX, "s"), Some(u64::MAX));
+        assert_eq!(scale_by_unit(u64::MAX, "m"), None);
+        assert_eq!(scale_by_unit(u64::MAX / 60, "h"), None);
+        assert_eq!(scale_by_unit(u64::MAX / 86_400 + 1, "d"), None);
+        assert_eq!(scale_by_unit(1, "w"), None);
+    }
+
+    #[test]
+    fn overflowing_unit_value_in_nom_path_is_an_error() {
+        assert!(parse_time_with_unit_nom(&format!("{TOO_BIG}d")).is_err());
+        assert!(parse_time_with_unit_nom(TOO_BIG).is_err());
+    }
 }

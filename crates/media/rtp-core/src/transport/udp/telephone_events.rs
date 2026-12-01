@@ -24,12 +24,25 @@
 //! Executor v2's inline path does not use this: the socket owner hands a
 //! telephone-event packet to the session's inline ingress
 //! (`InlineRtpIngress::on_telephone_event`), in order, itself.
+//!
+//! The ledger also holds which payload type is telephone-event on this
+//! transport ([`TelephoneEventLedger::is_telephone_event`]): 101 until the
+//! signalling layer sets the negotiated one, or none.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The payload type decoded as telephone-event until the signalling layer
+/// sets the negotiated one: the conventional dynamic payload type for RFC
+/// 4733 events, and the one this transport always used.
+pub(crate) const DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE: u8 = 101;
+
+/// [`TelephoneEventLedger::payload_type`] when no payload type is
+/// telephone-event (outside the 7-bit RTP payload type range).
+const NO_TELEPHONE_EVENT: u8 = u8::MAX;
 
 /// Records held for a receive task that has fallen behind. More than a
 /// default broadcast channel holds; past it the oldest record is dropped
@@ -58,8 +71,11 @@ struct Pending {
 
 /// Per transport: written by its RTP receive loop, read by the session's
 /// receive task through a [`TelephoneEventCursor`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct TelephoneEventLedger {
+    /// The RTP payload type decoded as telephone-event on this transport, or
+    /// [`NO_TELEPHONE_EVENT`]. Read once per received RTP packet.
+    payload_type: AtomicU8,
     /// A cursor exists; until then nothing is recorded.
     enabled: AtomicBool,
     /// `MediaReceived` events the receive loop has published. Written only
@@ -71,9 +87,48 @@ pub(crate) struct TelephoneEventLedger {
     pending: parking_lot::Mutex<VecDeque<Pending>>,
 }
 
+impl Default for TelephoneEventLedger {
+    fn default() -> Self {
+        Self {
+            payload_type: AtomicU8::new(DEFAULT_TELEPHONE_EVENT_PAYLOAD_TYPE),
+            enabled: AtomicBool::new(false),
+            media_published: AtomicU64::new(0),
+            pending_len: AtomicUsize::new(0),
+            pending: parking_lot::Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
 impl TelephoneEventLedger {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// The payload type decoded as telephone-event, if any.
+    pub(crate) fn payload_type(&self) -> Option<u8> {
+        let payload_type = self.payload_type.load(Ordering::Relaxed);
+        (payload_type != NO_TELEPHONE_EVENT).then_some(payload_type)
+    }
+
+    /// Decode telephone-event on `payload_type` from now on, or on no
+    /// payload type with `None`. A value outside the 7-bit RTP payload type
+    /// range matches no packet, like `None`.
+    pub(crate) fn set_payload_type(&self, payload_type: Option<u8>) {
+        let stored = payload_type
+            .filter(|payload_type| *payload_type < 128)
+            .unwrap_or(NO_TELEPHONE_EVENT);
+        self.payload_type.store(stored, Ordering::Relaxed);
+    }
+
+    /// Whether an RTP packet is an RFC 4733 telephone event: it carries the
+    /// payload type this transport decodes as telephone-event, with at least
+    /// the four-octet event block. A shorter body, or any other payload type
+    /// (101 included, when it is not the telephone-event one), is not an
+    /// event and stays media, like any payload type that was not negotiated.
+    #[inline]
+    pub(crate) fn is_telephone_event(&self, payload_type: u8, payload_len: usize) -> bool {
+        let configured = self.payload_type.load(Ordering::Relaxed);
+        configured != NO_TELEPHONE_EVENT && payload_type == configured && payload_len >= 4
     }
 
     /// The receive loop published one `MediaReceived` event. Called after
@@ -186,6 +241,30 @@ mod tests {
 
     fn sequences(ready: &[TelephoneEventPacket]) -> Vec<u16> {
         ready.iter().map(|packet| packet.sequence_number).collect()
+    }
+
+    /// Telephone-event is payload type 101 until set; it then follows the
+    /// negotiated payload type, or matches nothing.
+    #[test]
+    fn telephone_event_payload_type_follows_the_setting() {
+        let ledger = TelephoneEventLedger::new();
+        assert_eq!(ledger.payload_type(), Some(101));
+        assert!(ledger.is_telephone_event(101, 4));
+        assert!(!ledger.is_telephone_event(101, 3));
+        assert!(!ledger.is_telephone_event(96, 4));
+
+        ledger.set_payload_type(Some(96));
+        assert_eq!(ledger.payload_type(), Some(96));
+        assert!(ledger.is_telephone_event(96, 4));
+        assert!(!ledger.is_telephone_event(101, 4));
+
+        ledger.set_payload_type(None);
+        assert_eq!(ledger.payload_type(), None);
+        assert!((0..=u8::MAX).all(|pt| !ledger.is_telephone_event(pt, 4)));
+
+        ledger.set_payload_type(Some(200));
+        assert_eq!(ledger.payload_type(), None);
+        assert!((0..=u8::MAX).all(|pt| !ledger.is_telephone_event(pt, 4)));
     }
 
     /// Nothing is recorded, so nothing accumulates, while no session reads.

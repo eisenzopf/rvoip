@@ -862,14 +862,6 @@ fn admit_symmetric_rtp(
     }
 }
 
-/// Whether an RTP packet is an RFC 4733 telephone event: payload type 101
-/// (the receive loop's telephone-event payload type) with at least the
-/// four-octet event block. A shorter body is not an event and stays media.
-#[inline]
-fn is_telephone_event(payload_type: u8, payload_len: usize) -> bool {
-    payload_type == 101 && payload_len >= 4
-}
-
 /// Decode an RFC 4733 telephone-event body (the first four octets of
 /// `payload`; RFC 4733 lets a sender append more) into a typed DTMF event,
 /// with the RFC 4733 §2.5.1.3 retransmit dedup: a sender emits up to three
@@ -1462,6 +1454,29 @@ impl UdpRtpTransport {
         F::Output: Send + 'static,
     {
         spawn_memory_tracked_on(&self.media_runtime, kind, future)
+    }
+
+    /// Set the RTP payload type received packets are decoded on as RFC 4733
+    /// telephone-event (`RtpEvent::DtmfEvent`), or stop decoding them with
+    /// `None`.
+    ///
+    /// The default is 101, the conventional dynamic payload type for RFC
+    /// 4733 events. A signalling layer sets the payload type SDP negotiated
+    /// for `telephone-event`, which may be any dynamic one, or `None` when no
+    /// payload type may be decoded as telephone-event (for example when 101
+    /// carries a negotiated codec). A packet on any other
+    /// payload type, 101 included, is delivered as `RtpEvent::MediaReceived`
+    /// like every other payload type. A value of 128 or more decodes nothing,
+    /// like `None`. Takes effect from the next received packet.
+    pub fn set_telephone_event_payload_type(&self, payload_type: Option<u8>) {
+        self.telephone_events.set_payload_type(payload_type);
+    }
+
+    /// The RTP payload type received packets are decoded on as RFC 4733
+    /// telephone-event, if any (see
+    /// [`Self::set_telephone_event_payload_type`]).
+    pub fn telephone_event_payload_type(&self) -> Option<u8> {
+        self.telephone_events.payload_type()
     }
 
     /// The session receive task's reader of the telephone-event packets
@@ -4155,6 +4170,77 @@ mod tests {
                 assert_eq!(ssrc, 0x12345678);
             }
             other => panic!("expected DtmfEvent, got {other:?}"),
+        }
+    }
+
+    /// Telephone-event is decoded only on the payload type set for it: on
+    /// 96 once set, with 101 then delivered as media like any other payload
+    /// type, and on none at all once cleared.
+    #[tokio::test]
+    async fn telephone_event_follows_the_negotiated_payload_type() {
+        let config = |session_id: &str| RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some(session_id.to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let sender = UdpRtpTransport::new(config("te-pt-sender")).await.unwrap();
+        let receiver = UdpRtpTransport::new(config("te-pt-receiver"))
+            .await
+            .unwrap();
+        assert_eq!(receiver.telephone_event_payload_type(), Some(101));
+        let mut events = receiver.subscribe();
+        let destination = receiver.local_rtp_addr().unwrap();
+        let payload = Bytes::from_static(&[0x05, 0x0A, 0x00, 0xA0]);
+        let mut seq = 0u16;
+        let mut send = |payload_type: u8| {
+            seq += 1;
+            RtpPacket::new(
+                RtpHeader::new(payload_type, seq, 0x1000, 0x1234_5678),
+                payload.clone(),
+            )
+        };
+        async fn next(events: &mut broadcast::Receiver<RtpEvent>) -> RtpEvent {
+            tokio::time::timeout(tokio::time::Duration::from_millis(500), events.recv())
+                .await
+                .expect("event must arrive")
+                .expect("broadcast channel open")
+        }
+
+        receiver.set_telephone_event_payload_type(Some(96));
+        assert_eq!(receiver.telephone_event_payload_type(), Some(96));
+        sender.send_rtp(&send(96), destination).await.unwrap();
+        assert!(matches!(
+            next(&mut events).await,
+            RtpEvent::DtmfEvent { event: 5, .. }
+        ));
+        sender.send_rtp(&send(101), destination).await.unwrap();
+        match next(&mut events).await {
+            RtpEvent::MediaReceived {
+                payload_type,
+                payload: received,
+                ..
+            } => {
+                assert_eq!(payload_type, 101);
+                assert_eq!(received, payload);
+            }
+            other => panic!("expected MediaReceived for payload type 101, got {other:?}"),
+        }
+
+        receiver.set_telephone_event_payload_type(None);
+        assert_eq!(receiver.telephone_event_payload_type(), None);
+        for payload_type in [96, 101] {
+            sender
+                .send_rtp(&send(payload_type), destination)
+                .await
+                .unwrap();
+            assert!(matches!(
+                next(&mut events).await,
+                RtpEvent::MediaReceived { payload_type: received, .. } if received == payload_type
+            ));
         }
     }
 
