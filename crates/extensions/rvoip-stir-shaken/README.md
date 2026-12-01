@@ -10,6 +10,21 @@ unified real-time-communications stack). Published so the
 feature — see the [workspace README](https://github.com/eisenzopf/rvoip) and
 `docs/INTERFACE_DESIGN.md` for how it fits into the architecture.
 
+## Security defaults
+
+- `ShakenVerifier` fails closed. With no STI-CA trust anchors it rejects
+  every PASSporT (`BadChain`) without fetching anything. Install anchors
+  with `ShakenVerifierConfig::with_trust_anchors(TrustStore::from_pem_bundle(..)?)`.
+  `ShakenVerifierConfig::danger_accept_any_certificate()` restores the old
+  behaviour of trusting any certificate; use it only in tests.
+- `ReqwestCertResolver` fetches `https://` only, refuses loopback, private,
+  link-local and other non-public addresses (checked when it connects, so
+  DNS rebinding does not get around it), follows no redirects, and aborts a
+  body over 256 KiB while reading it. Timeouts are 2 s to connect and 5 s in
+  total. Each limit has a builder method (`with_max_bytes`, `with_timeout`,
+  `with_connect_timeout`, `with_max_redirects`, `with_allowed_hosts`,
+  `danger_allow_non_public_addresses`).
+
 ## License
 
 Licensed under the MIT License — see [LICENSE](https://github.com/eisenzopf/rvoip/blob/main/LICENSE).

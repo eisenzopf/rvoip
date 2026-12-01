@@ -3,7 +3,8 @@
 //! external SHAKEN material is required.
 //!
 //! Tests cover:
-//! 1. Empty TrustStore → legacy passthrough.
+//! 1. Empty TrustStore → fails closed (BadChain); the explicit
+//!    `danger_accept_any_certificate` opt-in → legacy passthrough.
 //! 2. Valid 2-level chain + SPC TNAuthList → Valid.
 //! 3. Untrusted root → BadChain.
 //! 4. Expired leaf → BadChain.
@@ -91,21 +92,63 @@ async fn sign_and_verify(
     verifier.verify(&raw_bytes, &identity, &request).await
 }
 
-// ---------- 1. No anchors → legacy passthrough ----------
+// ---------- 1. No anchors → fail closed; explicit opt-in → passthrough ----------
 
 #[tokio::test]
-async fn empty_trust_store_preserves_legacy_behaviour() {
-    // Leaf with no TNAuthList and no anchors — should still Valid,
-    // because chain + profile checks are skipped entirely.
+async fn empty_trust_store_fails_closed() {
+    // A leaf that chains to nothing the verifier trusts, signed with a
+    // genuine signature: without anchors it must not verify.
     let pki = TestPki::build(&LeafSpec {
         tnauth_entries: vec![],
         ..LeafSpec::default()
     });
-    let outcome =
-        sign_and_verify(&pki, ShakenVerifierConfig::default(), ORIG_TN, DEST_TN, "A").await;
+    for config in [
+        ShakenVerifierConfig::default(),
+        ShakenVerifierConfig::default().with_trust_anchors(TrustStore::empty()),
+    ] {
+        let outcome = sign_and_verify(&pki, config, ORIG_TN, DEST_TN, "A").await;
+        assert!(
+            matches!(outcome, VerificationOutcome::BadChain { ref reason } if reason.contains("trust anchors")),
+            "expected BadChain (no anchors), got {:?}",
+            outcome
+        );
+    }
+}
+
+#[tokio::test]
+async fn danger_accept_any_certificate_restores_legacy_passthrough() {
+    // Leaf with no TNAuthList and no anchors — Valid only with the
+    // explicit opt-in, because chain + profile checks are skipped.
+    let pki = TestPki::build(&LeafSpec {
+        tnauth_entries: vec![],
+        ..LeafSpec::default()
+    });
+    for config in [
+        ShakenVerifierConfig::default().danger_accept_any_certificate(),
+        ShakenVerifierConfig::default()
+            .with_trust_anchors(TrustStore::danger_accept_any_certificate()),
+    ] {
+        let outcome = sign_and_verify(&pki, config, ORIG_TN, DEST_TN, "A").await;
+        assert!(
+            matches!(outcome, VerificationOutcome::Valid { .. }),
+            "expected Valid (legacy passthrough), got {:?}",
+            outcome
+        );
+    }
+}
+
+#[tokio::test]
+async fn anchors_added_to_a_danger_store_are_enforced() {
+    // The opt-in only applies while the store has no anchors.
+    let pki_a = TestPki::build(&LeafSpec::default());
+    let pki_b = TestPki::build(&LeafSpec::default());
+    let mut store = TrustStore::danger_accept_any_certificate();
+    store.add_der(pki_b.root_der());
+    let config = ShakenVerifierConfig::default().with_trust_anchors(store);
+    let outcome = sign_and_verify(&pki_a, config, ORIG_TN, DEST_TN, "A").await;
     assert!(
-        matches!(outcome, VerificationOutcome::Valid { .. }),
-        "expected Valid (legacy passthrough), got {:?}",
+        matches!(outcome, VerificationOutcome::BadChain { .. }),
+        "expected BadChain (untrusted root), got {:?}",
         outcome
     );
 }

@@ -5,28 +5,36 @@
 //! parsed `Identity:` header, this verifier:
 //!
 //! 1. Splits the compact-form PASSporT JWT into header / payload /
-//!    signature segments.
-//! 2. Resolves the certificate via the configured
-//!    [`CertResolver`] (default: HTTPS fetch with size cap). The
+//!    signature segments, and checks `alg=ES256` and `ppt=shaken`.
+//! 2. Runs the cheap checks that need no network: the `info=` URL
+//!    parses, the PASSporT `orig` / `dest` claims match the SIP
+//!    `From` / `To` URIs, and `iat` is within the configured
+//!    freshness window (default ±60 s per ATIS-1000074 §5.3.1).
+//!    These run before any fetch, so a stale or mismatched PASSporT
+//!    never makes the verifier fetch the URL it names.
+//! 3. Fails closed when no STI-CA trust anchors are configured
+//!    (`BadChain`), again before any fetch. See [`TrustStore`].
+//! 4. Resolves the certificate via the configured
+//!    [`CertResolver`] (default: [`ReqwestCertResolver`](crate::ReqwestCertResolver),
+//!    an HTTPS fetch that refuses non-public addresses, does not follow
+//!    redirects, and streams the body under a size cap). The
 //!    response may be a single DER cert or a PEM bundle (leaf
 //!    first, intermediates next), matching the SHAKEN STI-CA
 //!    convention.
-//! 3. (Optional) Validates the chain against an application-supplied
-//!    [`TrustStore`] (STI-CA roots per ATIS-1000080). Skipped when
-//!    the store is empty — preserves prior behaviour for callers
-//!    that haven't opted into chain validation.
-//! 4. (Optional) Enforces the SHAKEN leaf-cert profile per RFC 8226:
+//! 5. Validates the chain against the application-supplied
+//!    [`TrustStore`] (STI-CA roots per ATIS-1000080).
+//! 6. Enforces the SHAKEN leaf-cert profile per RFC 8226:
 //!    TNAuthList must be present, and (when set) the JWT Claim
 //!    Constraints `permittedValues` for `attest` must allow the
 //!    PASSporT's claimed level. TNAuthList SPC entries authorise
 //!    any orig.tn (ambient SP cert); TN / range entries must match.
-//! 5. Extracts the EC public key from the leaf's
+//! 7. Extracts the EC public key from the leaf's
 //!    SubjectPublicKeyInfo and verifies the JWS signature using
 //!    ES256.
-//! 6. Cross-checks PASSporT `orig` / `dest` claims against the SIP
-//!    `From` / `To` URIs.
-//! 7. Validates that `iat` is within the configured freshness
-//!    window (default ±60 s per ATIS-1000074 §5.3.1).
+//!
+//! Steps 5 and 6 are skipped only when the store was built with
+//! [`TrustStore::danger_accept_any_certificate`], which makes any
+//! self-signed certificate acceptable and is meant for tests.
 //!
 //! ## Out of scope for this reference impl
 //!
@@ -79,10 +87,15 @@ pub struct ShakenVerifierConfig {
     pub require_shaken_ppt: bool,
 
     /// Trusted STI-CA root certificates. When empty (the default),
-    /// chain validation and SHAKEN cert-profile checks are skipped
-    /// — the verifier falls back to trusting whatever the resolver
-    /// returned (legacy behaviour, suitable only for tests or for
-    /// callers that compose their own validation layer).
+    /// the verifier fails closed: every PASSporT is rejected as
+    /// `BadChain` before any certificate is fetched. Install anchors
+    /// with [`with_trust_anchors`](Self::with_trust_anchors).
+    ///
+    /// To get the old behaviour back (skip chain validation and the
+    /// SHAKEN cert-profile checks, trusting whatever certificate the
+    /// resolver returned; only for tests or callers that compose their
+    /// own validation layer), use
+    /// [`danger_accept_any_certificate`](Self::danger_accept_any_certificate).
     pub trust_store: TrustStore,
 }
 
@@ -102,6 +115,18 @@ impl ShakenVerifierConfig {
     /// SHAKEN leaf-cert profile (TNAuthList, JWT Claim Constraints).
     pub fn with_trust_anchors(mut self, store: TrustStore) -> Self {
         self.trust_store = store;
+        self
+    }
+
+    /// **Dangerous.** Skip chain validation and the SHAKEN cert-profile
+    /// checks and accept whatever certificate the `info=` URL serves,
+    /// so any self-signed certificate yields `Valid`. Shorthand for
+    /// `with_trust_anchors(TrustStore::danger_accept_any_certificate())`.
+    /// This is how the default configuration behaved before
+    /// verification failed closed; use it only in tests or behind your
+    /// own validation layer.
+    pub fn danger_accept_any_certificate(mut self) -> Self {
+        self.trust_store = TrustStore::danger_accept_any_certificate();
         self
     }
 }
@@ -124,6 +149,18 @@ pub struct ShakenVerifier {
 
 impl ShakenVerifier {
     pub fn new(resolver: Arc<dyn CertResolver>, config: ShakenVerifierConfig) -> Self {
+        if config.trust_store.accepts_any_certificate() {
+            warn!(
+                "STIR/SHAKEN verifier built with TrustStore::danger_accept_any_certificate: \
+                 certificate chains are NOT validated and any self-signed certificate verifies"
+            );
+        } else if config.trust_store.is_empty() {
+            warn!(
+                "STIR/SHAKEN verifier built with no STI-CA trust anchors: every PASSporT \
+                 will be rejected (BadChain); install anchors with \
+                 ShakenVerifierConfig::with_trust_anchors"
+            );
+        }
         Self { resolver, config }
     }
 
@@ -257,6 +294,34 @@ impl PASSporTVerifier for ShakenVerifier {
             }
         };
 
+        // Step 2a — cheap checks before any network fetch: the cert
+        // URL is attacker-chosen, so a PASSporT that is stale or does
+        // not match the SIP request must not make us fetch it.
+        if let Some(field) = check_claim_mismatch(&payload, request) {
+            return VerificationOutcome::ClaimMismatch { field };
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let skew = now.saturating_sub(payload.iat);
+        let window_secs = i64::try_from(self.config.freshness_window.as_secs()).unwrap_or(i64::MAX);
+        if skew.saturating_abs() > window_secs {
+            return VerificationOutcome::Stale { skew_secs: skew };
+        }
+
+        // Step 2b — fail closed without trust anchors. Nothing can be
+        // validated, so don't fetch either.
+        let skip_chain_validation = self.config.trust_store.accepts_any_certificate();
+        if self.config.trust_store.is_empty() && !skip_chain_validation {
+            debug!("STIR/SHAKEN: no trust anchors configured; rejecting");
+            return VerificationOutcome::BadChain {
+                reason: "no STI-CA trust anchors configured: install them with \
+                         ShakenVerifierConfig::with_trust_anchors"
+                    .into(),
+            };
+        }
+
         // Step 3 — fetch and parse the cert bundle (leaf first,
         // intermediates next per SHAKEN STI-CA convention).
         let cert_bytes = match self.resolver.fetch(&cert_url).await {
@@ -285,10 +350,10 @@ impl PASSporTVerifier for ShakenVerifier {
             }
         };
 
-        // Step 3a — optional path validation against operator-supplied
-        // STI-CA trust anchors. Skipped (legacy behaviour) when the
-        // trust store is empty.
-        if !self.config.trust_store.is_empty() {
+        // Step 3a — path validation against operator-supplied STI-CA
+        // trust anchors. Skipped only with the explicit
+        // `TrustStore::danger_accept_any_certificate` opt-in.
+        if !skip_chain_validation {
             if let Err(reason) =
                 validate_chain(leaf_der, &intermediates_der, &self.config.trust_store)
             {
@@ -296,9 +361,8 @@ impl PASSporTVerifier for ShakenVerifier {
             }
 
             // Step 3b — SHAKEN leaf-cert profile enforcement
-            // (TNAuthList + JWT Claim Constraints). Only run when
-            // chain validation is active; otherwise we'd reject test
-            // certs that the legacy path accepts.
+            // (TNAuthList + JWT Claim Constraints). Runs whenever
+            // chain validation does.
             if let Err(outcome) = enforce_shaken_profile(&cert, &payload) {
                 return outcome;
             }
@@ -340,23 +404,8 @@ impl PASSporTVerifier for ShakenVerifier {
             }
         }
 
-        // Step 5 — cross-check claims against the SIP request.
-        if let Some(field) = check_claim_mismatch(&payload, request) {
-            return VerificationOutcome::ClaimMismatch { field };
-        }
-
-        // Step 6 — iat freshness window.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let skew = now - payload.iat;
-        let window_secs = self.config.freshness_window.as_secs() as i64;
-        if skew.abs() > window_secs {
-            return VerificationOutcome::Stale { skew_secs: skew };
-        }
-
-        // All checks pass.
+        // All checks pass. (Claims and freshness were checked in
+        // step 2a, before the fetch.)
         let origid = payload
             .origid
             .as_deref()

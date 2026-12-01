@@ -22,7 +22,7 @@ categories = ["network-programming", "authentication"]
 
 [dependencies]
 # Async runtime
-tokio = { version = "1.40", features = ["rt", "macros", "sync"] }
+tokio = { version = "1.40", features = ["rt", "macros", "sync", "net"] }
 async-trait = "0.1"
 
 # Internal — typed Identity header (RFC 8224) and Request/Response types
