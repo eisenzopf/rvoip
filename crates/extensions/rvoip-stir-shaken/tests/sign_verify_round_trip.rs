@@ -7,8 +7,13 @@
 //! end-to-end (header.payload computation, ES256 signing, SPKI
 //! extraction, JWS verification) without any external dependencies.
 //!
-//! Chain-validation is out of scope for these tests (the reference
-//! verifier trusts the cert returned by the resolver).
+//! Chain-validation is out of scope for these tests: the cert is
+//! self-signed, so they opt into
+//! `ShakenVerifierConfig::danger_accept_any_certificate`. The default
+//! configuration rejects it, which
+//! `self_signed_cert_is_rejected_by_default` pins. The tests at the end
+//! of the file check that the default verifier refuses before touching
+//! the network.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -26,6 +31,7 @@ use rvoip_stir_shaken::{
     CertResolver, ShakenSigner, ShakenSignerConfig, ShakenVerifier, ShakenVerifierConfig,
     VerifierError,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use url::Url;
 
@@ -61,16 +67,34 @@ impl TestCertPair {
     }
 }
 
-/// CertResolver stub that always returns the test cert.
+/// CertResolver stub that always returns the test cert and counts
+/// how often it was asked.
 struct StubResolver {
     cert_der: Vec<u8>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl StubResolver {
+    fn new(cert_der: Vec<u8>) -> Self {
+        Self {
+            cert_der,
+            fetches: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 #[async_trait]
 impl CertResolver for StubResolver {
     async fn fetch(&self, _url: &Url) -> Result<Vec<u8>, VerifierError> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
         Ok(self.cert_der.clone())
     }
+}
+
+/// Verifier config for these self-signed-cert tests: chain validation
+/// is explicitly switched off.
+fn self_signed_test_config() -> ShakenVerifierConfig {
+    ShakenVerifierConfig::default().danger_accept_any_certificate()
 }
 
 fn build_invite(from_tn: &str, to_tn: &str) -> Request {
@@ -115,10 +139,8 @@ async fn full_sign_then_verify_round_trip_yields_valid() {
         identity_value.ppt,
     );
 
-    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver {
-        cert_der: pair.cert_der,
-    });
-    let verifier = ShakenVerifier::new(resolver, ShakenVerifierConfig::default());
+    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver::new(pair.cert_der));
+    let verifier = ShakenVerifier::new(resolver, self_signed_test_config());
 
     let request = build_invite("+15551234567", "+15559876543");
     let raw_bytes = Bytes::from_static(b"INVITE\r\n\r\n");
@@ -170,10 +192,8 @@ async fn tampered_signature_yields_bad_signature() {
         identity_value.ppt,
     );
 
-    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver {
-        cert_der: pair.cert_der,
-    });
-    let verifier = ShakenVerifier::new(resolver, ShakenVerifierConfig::default());
+    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver::new(pair.cert_der));
+    let verifier = ShakenVerifier::new(resolver, self_signed_test_config());
     let request = build_invite("+15551234567", "+15559876543");
     let raw_bytes = Bytes::from_static(b"INVITE\r\n\r\n");
 
@@ -209,10 +229,8 @@ async fn claim_mismatch_on_from_uri_rejects() {
         identity_value.ppt,
     );
 
-    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver {
-        cert_der: pair.cert_der,
-    });
-    let verifier = ShakenVerifier::new(resolver, ShakenVerifierConfig::default());
+    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver::new(pair.cert_der));
+    let verifier = ShakenVerifier::new(resolver, self_signed_test_config());
 
     // SIP From uses a DIFFERENT TN than the signed PASSporT claims.
     let request = build_invite("+15559999999", "+15559876543");
@@ -252,12 +270,10 @@ async fn stale_iat_outside_window_rejects() {
         identity_value.ppt,
     );
 
-    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver {
-        cert_der: pair.cert_der,
-    });
-    // Default verifier config: 60-s freshness window. The signed
+    let resolver: Arc<dyn CertResolver> = Arc::new(StubResolver::new(pair.cert_der));
+    // 60-s freshness window (the default). The signed
     // PASSporT is 5 minutes stale → should be rejected.
-    let verifier = ShakenVerifier::new(resolver, ShakenVerifierConfig::default());
+    let verifier = ShakenVerifier::new(resolver, self_signed_test_config());
     let request = build_invite("+15551234567", "+15559876543");
     let raw_bytes = Bytes::from_static(b"INVITE\r\n\r\n");
 
@@ -267,4 +283,147 @@ async fn stale_iat_outside_window_rejects() {
         "expected Stale with skew > 60, got {:?}",
         outcome
     );
+}
+
+/// Sign a PASSporT for the standard test TNs with `pair`'s key.
+async fn signed_identity(pair: &TestCertPair, iat_skew_secs: i64) -> Identity {
+    let mut signer_config = ShakenSignerConfig::new(Url::parse(CERT_URL).unwrap());
+    signer_config.iat_skew_secs = iat_skew_secs;
+    let signer = ShakenSigner::from_pem(pair.private_key_pem.as_bytes(), signer_config)
+        .expect("load signer");
+    let identity_value = signer
+        .sign(matching_claims("+15551234567", "+15559876543"))
+        .await
+        .expect("sign");
+    Identity::with_params(
+        identity_value.jwt,
+        Some(identity_value.info),
+        Some(identity_value.alg),
+        identity_value.ppt,
+    )
+}
+
+#[tokio::test]
+async fn self_signed_cert_is_rejected_by_default() {
+    // A correctly signed PASSporT whose cert is self-signed (trusted by
+    // nobody): the default configuration must not report it valid, and
+    // must not fetch the attacker-chosen cert URL either.
+    let pair = TestCertPair::generate();
+    let identity = signed_identity(&pair, 0).await;
+    let stub = StubResolver::new(pair.cert_der.clone());
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), ShakenVerifierConfig::default());
+    let request = build_invite("+15551234567", "+15559876543");
+    let outcome = verifier
+        .verify(&Bytes::from_static(b"INVITE\r\n\r\n"), &identity, &request)
+        .await;
+    assert!(
+        matches!(outcome, VerificationOutcome::BadChain { .. }),
+        "expected BadChain by default, got {:?}",
+        outcome
+    );
+    assert!(!outcome.is_valid());
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        0,
+        "no fetch without anchors"
+    );
+
+    // The same PASSporT verifies only with the explicit opt-in.
+    let stub = StubResolver::new(pair.cert_der);
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+    let outcome = verifier
+        .verify(&Bytes::from_static(b"INVITE\r\n\r\n"), &identity, &request)
+        .await;
+    assert!(
+        outcome.is_valid(),
+        "expected Valid with opt-in, got {:?}",
+        outcome
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stale_passport_is_rejected_before_any_fetch() {
+    let pair = TestCertPair::generate();
+    let identity = signed_identity(&pair, -300).await;
+    let stub = StubResolver::new(pair.cert_der);
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+    let request = build_invite("+15551234567", "+15559876543");
+    let outcome = verifier
+        .verify(&Bytes::from_static(b"INVITE\r\n\r\n"), &identity, &request)
+        .await;
+    assert!(
+        matches!(outcome, VerificationOutcome::Stale { .. }),
+        "expected Stale, got {:?}",
+        outcome
+    );
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        0,
+        "stale PASSporT must not fetch"
+    );
+}
+
+#[tokio::test]
+async fn claim_mismatch_is_rejected_before_any_fetch() {
+    let pair = TestCertPair::generate();
+    let identity = signed_identity(&pair, 0).await;
+    let stub = StubResolver::new(pair.cert_der);
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+    let request = build_invite("+15559999999", "+15559876543");
+    let outcome = verifier
+        .verify(&Bytes::from_static(b"INVITE\r\n\r\n"), &identity, &request)
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            VerificationOutcome::ClaimMismatch { field: "orig" }
+        ),
+        "expected ClaimMismatch, got {:?}",
+        outcome
+    );
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        0,
+        "mismatched PASSporT must not fetch"
+    );
+}
+
+#[tokio::test]
+async fn extreme_iat_does_not_panic() {
+    // iat = i64::MIN used to overflow `now - iat` in debug builds.
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let header = URL_SAFE_NO_PAD
+        .encode(br#"{"alg":"ES256","typ":"passport","ppt":"shaken","x5u":"https://cert.test.example/p.cer"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(
+        format!(
+            r#"{{"iat":{},"orig":{{"tn":"+15551234567"}},"dest":{{"tn":["+15559876543"]}},"attest":"A"}}"#,
+            i64::MIN
+        )
+        .as_bytes(),
+    );
+    let identity = Identity::with_params(
+        format!("{}.{}.AAAA", header, payload),
+        Some(CERT_URL.to_string()),
+        Some("ES256".to_string()),
+        Some("shaken".to_string()),
+    );
+    let stub = StubResolver::new(Vec::new());
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+    let request = build_invite("+15551234567", "+15559876543");
+    let outcome = verifier
+        .verify(&Bytes::from_static(b"INVITE\r\n\r\n"), &identity, &request)
+        .await;
+    assert!(
+        matches!(outcome, VerificationOutcome::Stale { .. }),
+        "expected Stale, got {:?}",
+        outcome
+    );
+    assert_eq!(fetches.load(Ordering::SeqCst), 0);
 }
