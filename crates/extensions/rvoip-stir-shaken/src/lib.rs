@@ -22,6 +22,20 @@
 //! / `Arc<dyn PASSporTSigner>` on the `DialogConfig`. Library never
 //! bundles SHAKEN root anchors (STI-PA approved-CA list) — those are
 //! supplied at runtime by the operator.
+//!
+//! ## Secure by default
+//!
+//! - [`ShakenVerifier`] fails closed: with no STI-CA trust anchors
+//!   configured it reports every PASSporT as `BadChain` and fetches
+//!   nothing. Install anchors with
+//!   [`ShakenVerifierConfig::with_trust_anchors`]. The old "trust any
+//!   certificate" behaviour is one explicit call away, for tests:
+//!   [`ShakenVerifierConfig::danger_accept_any_certificate`].
+//! - [`ReqwestCertResolver`] treats the `info=` URL as hostile: https
+//!   only, no loopback / private / link-local / other non-public
+//!   addresses (checked at connect time), no redirects, connect and
+//!   total timeouts, and a streamed body-size cap. Every limit has a
+//!   builder method; see the type's docs.
 
 pub mod cert_resolver;
 pub mod errors;
@@ -32,7 +46,7 @@ pub mod types;
 pub mod verifier;
 
 // Re-exports for convenience
-pub use cert_resolver::{CertResolver, ReqwestCertResolver};
+pub use cert_resolver::{is_public_ip, CertResolver, ReqwestCertResolver};
 pub use errors::{SignerError, VerifierError};
 pub use profile::{JwtClaimConstraints, TNAuthList, JWT_CLAIM_CONSTRAINTS_OID, TN_AUTH_LIST_OID};
 pub use signer::{ShakenSigner, ShakenSignerConfig};
