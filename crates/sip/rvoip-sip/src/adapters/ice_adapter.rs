@@ -11,6 +11,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -84,9 +85,22 @@ struct IceRuntime {
 }
 
 /// One ICE runtime per media session, owned by the media adapter.
-#[derive(Default)]
 pub(crate) struct IceRuntimes {
     runtimes: DashMap<SessionId, IceRuntime>,
+    /// Applied to every agent this creates, from
+    /// [`Config::ice_max_peer_reflexive_candidates`](crate::api::unified::Config::ice_max_peer_reflexive_candidates).
+    max_peer_reflexive_candidates: AtomicUsize,
+}
+
+impl Default for IceRuntimes {
+    fn default() -> Self {
+        Self {
+            runtimes: DashMap::new(),
+            max_peer_reflexive_candidates: AtomicUsize::new(
+                rvoip_ice_core::DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES,
+            ),
+        }
+    }
 }
 
 impl std::fmt::Debug for IceRuntimes {
@@ -94,11 +108,35 @@ impl std::fmt::Debug for IceRuntimes {
         formatter
             .debug_struct("IceRuntimes")
             .field("active", &self.runtimes.len())
+            .field(
+                "max_peer_reflexive_candidates",
+                &self.max_peer_reflexive_candidates(),
+            )
             .finish()
     }
 }
 
 impl IceRuntimes {
+    /// Cap the peer-reflexive candidates each new agent learns (see
+    /// [`IceAgent::set_max_peer_reflexive_candidates`]). Agents already
+    /// running keep the cap they were built with.
+    pub(crate) fn set_max_peer_reflexive_candidates(&self, max: usize) {
+        self.max_peer_reflexive_candidates
+            .store(max, Ordering::Relaxed);
+    }
+
+    /// The cap new agents get.
+    pub(crate) fn max_peer_reflexive_candidates(&self) -> usize {
+        self.max_peer_reflexive_candidates.load(Ordering::Relaxed)
+    }
+
+    /// Build an agent with this runtime set's policy applied.
+    fn new_agent(&self, config: AgentConfig) -> IceAgent {
+        let mut agent = IceAgent::new(config);
+        agent.set_max_peer_reflexive_candidates(self.max_peer_reflexive_candidates());
+        agent
+    }
+
     /// Create (or return) the session's ICE runtime and the material its
     /// SDP should carry. Returns `None` — with a warning — when the media
     /// transport is not reachable, in which case the SDP simply goes out
@@ -163,7 +201,7 @@ impl IceRuntimes {
                 credentials.clone(),
             )
         };
-        let mut agent = IceAgent::new(config);
+        let mut agent = self.new_agent(config);
         for candidate in &candidates {
             agent.add_local_candidate(candidate.clone());
         }
@@ -535,6 +573,31 @@ mod tests {
         runtimes.stop(&session_id);
     }
     use super::*;
+
+    #[test]
+    fn the_configured_prflx_cap_reaches_every_new_agent() {
+        let runtimes = IceRuntimes::default();
+        let config = || AgentConfig::lite(Credentials::generate());
+        assert_eq!(
+            runtimes.new_agent(config()).max_peer_reflexive_candidates(),
+            rvoip_ice_core::DEFAULT_MAX_PEER_REFLEXIVE_CANDIDATES
+        );
+        runtimes.set_max_peer_reflexive_candidates(7);
+        assert_eq!(runtimes.max_peer_reflexive_candidates(), 7);
+        assert_eq!(
+            runtimes.new_agent(config()).max_peer_reflexive_candidates(),
+            7
+        );
+        assert_eq!(
+            runtimes
+                .new_agent(AgentConfig::full(
+                    IceRole::Controlling,
+                    Credentials::generate()
+                ))
+                .max_peer_reflexive_candidates(),
+            7
+        );
+    }
 
     fn parse(sdp: &str) -> SdpSession {
         SdpSession::from_str(sdp).expect("test SDP parses")
