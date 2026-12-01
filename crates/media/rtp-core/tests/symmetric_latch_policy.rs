@@ -187,7 +187,7 @@ async fn recv_datagram(socket: &UdpSocket) -> Vec<u8> {
     buffer
 }
 
-/// The security repro (F4), under the DEFAULT policy: an off-path attacker
+/// Regression: under the DEFAULT policy, an off-path attacker
 /// on another IP sends to the media port before the signalled peer. Before
 /// the fix its first packet was delivered, became the outbound destination,
 /// and all 50 of the real peer's packets were rejected.

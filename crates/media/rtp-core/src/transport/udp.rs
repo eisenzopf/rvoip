@@ -5481,12 +5481,16 @@ mod tests {
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer.local_addr().unwrap();
         transport.set_remote_rtp_addr(peer_addr).await;
+        // A negotiated, non-default telephone-event payload type: the
+        // transport ledger decides which packets are RFC 4733 events.
+        const TELEPHONE_EVENT_PT: u8 = 96;
+        transport.set_telephone_event_payload_type(Some(TELEPHONE_EVENT_PT));
         let mut cursor = transport.telephone_event_cursor();
         let mut events = transport.subscribe();
         // Distinct timestamps, so RFC 4733 retransmit dedup keeps each one.
         let event = |seq: u16, ssrc: u32| {
             RtpPacket::new(
-                RtpHeader::new(101, seq, 8_000 * u32::from(seq), ssrc),
+                RtpHeader::new(TELEPHONE_EVENT_PT, seq, 8_000 * u32::from(seq), ssrc),
                 rfc4733_payload(5, true, 10, 800),
             )
             .serialize()
