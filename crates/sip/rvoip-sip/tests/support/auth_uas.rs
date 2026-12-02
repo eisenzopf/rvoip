@@ -104,15 +104,16 @@ impl AuthUas {
     }
 }
 
-/// Boot a raw-UDP auth UAS on `127.0.0.1:port`. `reply_for(count)`
+/// Boot a raw-UDP auth UAS on a free loopback port (its address is
+/// [`AuthUas::addr`]). `reply_for(count)`
 /// returns the challenge plan for the Nth captured request
 /// (0-indexed).
-pub async fn boot_auth_uas<F>(port: u16, reply_for: F) -> AuthUas
+pub async fn boot_auth_uas<F>(reply_for: F) -> AuthUas
 where
     F: Fn(u32) -> ChallengeReply + Send + Sync + 'static,
 {
-    let addr = format!("127.0.0.1:{port}");
-    let sock = Arc::new(UdpSocket::bind(&addr).await.expect("auth UAS bind"));
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("auth UAS bind"));
+    let addr = sock.local_addr().expect("auth UAS address").to_string();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let count = Arc::new(AtomicU32::new(0));
 

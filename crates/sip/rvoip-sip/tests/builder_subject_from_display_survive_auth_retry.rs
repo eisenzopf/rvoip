@@ -21,7 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::types::Credentials;
 
 use rvoip_sip_core::parser::parse_message;
@@ -31,8 +31,8 @@ use rvoip_sip_core::types::headers::{HeaderAccess, HeaderValue};
 
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-const UAS_PORT: u16 = 35280;
-const UAC_PORT: u16 = 35281;
+#[path = "support/free_port.rs"]
+mod free_port;
 
 const DISPLAY_NAME: &str = "Alice Smith";
 const SUBJECT: &str = "Support call";
@@ -57,8 +57,8 @@ async fn structured_invite_overrides_survive_401_driven_auth_retry() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let uas_addr = format!("127.0.0.1:{UAS_PORT}");
-    let sock = Arc::new(UdpSocket::bind(&uas_addr).await.expect("auth UAS bind"));
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("auth UAS bind"));
+    let uas_port = sock.local_addr().expect("UAS address").port();
 
     let invite_count = Arc::new(AtomicU32::new(0));
     let invites_seen = Arc::new(Mutex::new(Vec::<CapturedInvite>::new()));
@@ -127,15 +127,16 @@ async fn structured_invite_overrides_survive_401_driven_auth_retry() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", UAC_PORT))
-        .await
-        .expect("UAC coordinator");
+    let (coord, _) = free_port::coordinator_on_free_udp_port("UAC coordinator", |port| {
+        Config::local("alice", port)
+    })
+    .await;
     sleep(Duration::from_millis(150)).await;
 
     let _call_id = coord
         .invite(
             Some("sip:alice@127.0.0.1".to_string()),
-            format!("sip:bob@127.0.0.1:{UAS_PORT}"),
+            format!("sip:bob@127.0.0.1:{uas_port}"),
         )
         .with_credentials(Credentials::new("alice", "password").with_realm("testrealm"))
         .with_from_display(DISPLAY_NAME)
@@ -216,8 +217,6 @@ async fn structured_invite_overrides_survive_401_driven_auth_retry() {
     uas_handle.abort();
 }
 
-const PRECOMP_UAS_PORT: u16 = 35282;
-const PRECOMP_UAC_PORT: u16 = 35283;
 const PRECOMPUTED_AUTH: &str = r#"Digest username="alice", realm="testrealm", nonce="n", uri="sip:bob@127.0.0.1", response="deadbeef""#;
 
 /// `with_precomputed_authorization` rides the **initial** INVITE so a UAS that
@@ -229,8 +228,12 @@ async fn precomputed_authorization_rides_initial_invite() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let uas_addr = format!("127.0.0.1:{PRECOMP_UAS_PORT}");
-    let sock = Arc::new(UdpSocket::bind(&uas_addr).await.expect("precomp UAS bind"));
+    let sock = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("precomp UAS bind"),
+    );
+    let precomp_uas_port = sock.local_addr().expect("UAS address").port();
 
     let invite_count = Arc::new(AtomicU32::new(0));
     let auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
@@ -266,15 +269,16 @@ async fn precomputed_authorization_rides_initial_invite() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", PRECOMP_UAC_PORT))
-        .await
-        .expect("UAC coordinator");
+    let (coord, _) = free_port::coordinator_on_free_udp_port("UAC coordinator", |port| {
+        Config::local("alice", port)
+    })
+    .await;
     sleep(Duration::from_millis(150)).await;
 
     let _call_id = coord
         .invite(
             Some("sip:alice@127.0.0.1".to_string()),
-            format!("sip:bob@127.0.0.1:{PRECOMP_UAS_PORT}"),
+            format!("sip:bob@127.0.0.1:{precomp_uas_port}"),
         )
         .with_precomputed_authorization(PRECOMPUTED_AUTH)
         .send()

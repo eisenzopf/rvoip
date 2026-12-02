@@ -116,7 +116,7 @@ async fn in_dialog_update_smoke() {
     };
 
     let _ = tracing_subscriber::fmt::try_init();
-    let mut call = establish_call(16700, 16710).await;
+    let mut call = establish_call().await;
 
     call.alice
         .update(&call.call_id)
@@ -169,7 +169,7 @@ m=audio 19000 RTP/AVP 0\r\n\
 a=rtpmap:0 PCMU/8000\r\n\
 a=sendrecv\r\n";
 
-    let mut call = establish_call(18920, 18930).await;
+    let mut call = establish_call().await;
     let mut diagnostics = call.alice.subscribe_diagnostics();
     call.alice
         .update(&call.call_id)
@@ -248,16 +248,16 @@ async fn offerless_initial_invite_answers_the_200_offer_in_ack() {
         wait_for_inbound_method,
     };
 
-    let bob = boot_callback_receiver(18970, "bob-delayed-offer").await;
+    let bob = boot_callback_receiver("bob-delayed-offer").await;
     let mut bob_trace_events = bob.coord.events().await.expect("bob trace events");
     let mut bob_state_events = bob.coord.events().await.expect("bob state events");
-    let alice = boot_unified_caller(18960, "alice-delayed-offer").await;
+    let (alice, alice_port) = boot_unified_caller("alice-delayed-offer").await;
     let mut alice_events = alice.events().await.expect("alice events");
 
     let call_id = alice
         .invite(
-            Some("sip:alice@127.0.0.1:18960".to_string()),
-            "sip:bob@127.0.0.1:18970",
+            Some(format!("sip:alice@127.0.0.1:{alice_port}")),
+            format!("sip:bob@127.0.0.1:{}", bob.port),
         )
         .without_sdp()
         .send()
@@ -346,7 +346,7 @@ fn in_dialog_reinvite_smoke() {
         };
 
         let _ = tracing_subscriber::fmt::try_init();
-        let mut call = establish_call(16720, 16730).await;
+        let mut call = establish_call().await;
         let mut diagnostics = call.alice.subscribe_diagnostics();
 
         // Minimal SDP suffices — the re-INVITE builder rejects empty bodies
@@ -424,12 +424,14 @@ m=audio 17000 RTP/AVP 0\r\n";
 async fn cancel_safety_integration() {
     use std::time::Duration;
 
-    use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+    use rvoip_sip::api::unified::Config;
+
+    use support_for_section_10::free_port::coordinator_on_free_udp_port;
 
     let _ = tracing_subscriber::fmt::try_init();
-    let coord = UnifiedCoordinator::new(Config::local("cancel-safety", 18000))
-        .await
-        .expect("coordinator");
+    let (coord, _) =
+        coordinator_on_free_udp_port("coordinator", |port| Config::local("cancel-safety", port))
+            .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Black-hole port so the INVITE never gets a final response.
@@ -486,16 +488,18 @@ async fn conflict_guard_integration() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+    use rvoip_sip::api::unified::Config;
     use rvoip_sip::errors::SessionError;
     use rvoip_sip::state_machine::executor::PendingOptionsSlot;
     use rvoip_sip_core::types::Method;
     use rvoip_sip_dialog::api::unified::ByeRequestOptions;
 
     let _ = tracing_subscriber::fmt::try_init();
-    let coord = UnifiedCoordinator::new(Config::local("alice-conflict", 16310))
-        .await
-        .expect("coordinator");
+    let (coord, _) =
+        support_for_section_10::free_port::coordinator_on_free_udp_port("coordinator", |port| {
+            Config::local("alice-conflict", port)
+        })
+        .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Issue a non-resolving INVITE so we hold a SessionId in Initiating.
@@ -646,7 +650,7 @@ fn auto_emit_cancel_carries_headers() {
     runtime.block_on(async {
         use std::time::Duration;
 
-        use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+        use rvoip_sip::api::unified::Config;
         use rvoip_sip::HeaderName;
         use rvoip_sip_core::types::headers::HeaderValue;
         use rvoip_sip_core::types::TypedHeader;
@@ -654,33 +658,36 @@ fn auto_emit_cancel_carries_headers() {
         use support_for_section_10::{boot_ringing_uas, SMOKE_HEADER_NAME};
 
         const AUTO_EMIT_VALUE: &str = "cancel-auto";
-        const UAS_PORT: u16 = 35280;
-        const UAC_PORT: u16 = 35281;
 
         let _ = tracing_subscriber::fmt::try_init();
 
         // Ringing-only UAS — 180 arrives after a 250ms delay, giving the
         // UAC time to call hangup() while still in Initiating.
-        let uas = boot_ringing_uas(UAS_PORT, Duration::from_millis(250)).await;
+        let uas = boot_ringing_uas(Duration::from_millis(250)).await;
 
-        let mut cfg = Config::local("alice-cancel-auto", UAC_PORT);
-        cfg.sip_trace = rvoip_sip::SipTraceConfig {
-            enabled: true,
-            redact_sensitive_headers: false,
-            include_body: true,
-            ..rvoip_sip::SipTraceConfig::default()
-        };
-        cfg.auto_emit_extra_headers = vec![TypedHeader::Other(
-            HeaderName::Other(SMOKE_HEADER_NAME.to_string()),
-            HeaderValue::Raw(AUTO_EMIT_VALUE.as_bytes().to_vec()),
-        )];
-
-        let coord = UnifiedCoordinator::new(cfg).await.expect("UAC coordinator");
+        let (coord, uac_port) = support_for_section_10::free_port::coordinator_on_free_udp_port(
+            "UAC coordinator",
+            |port| {
+                let mut cfg = Config::local("alice-cancel-auto", port);
+                cfg.sip_trace = rvoip_sip::SipTraceConfig {
+                    enabled: true,
+                    redact_sensitive_headers: false,
+                    include_body: true,
+                    ..rvoip_sip::SipTraceConfig::default()
+                };
+                cfg.auto_emit_extra_headers = vec![TypedHeader::Other(
+                    HeaderName::Other(SMOKE_HEADER_NAME.to_string()),
+                    HeaderValue::Raw(AUTO_EMIT_VALUE.as_bytes().to_vec()),
+                )];
+                cfg
+            },
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(150)).await;
 
-        let target = format!("sip:bob@127.0.0.1:{UAS_PORT}");
+        let target = format!("sip:bob@{}", uas.addr);
         let call_id = coord
-            .invite(Some(format!("sip:alice@127.0.0.1:{UAC_PORT}")), target)
+            .invite(Some(format!("sip:alice@127.0.0.1:{uac_port}")), target)
             .send()
             .await
             .expect("invite().send()");
@@ -731,12 +738,13 @@ async fn auto_emit_notify_carries_headers() {
     use std::time::Duration;
 
     use rvoip_sip::api::callback_peer::{CallbackPeer, ShutdownHandle};
-    use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+    use rvoip_sip::api::unified::Config;
     use rvoip_sip::state_table::EventType;
     use rvoip_sip::HeaderName;
     use rvoip_sip_core::types::headers::HeaderValue;
     use rvoip_sip_core::types::TypedHeader;
 
+    use support_for_section_10::free_port::{coordinator_on_free_udp_port, on_free_udp_port};
     use support_for_section_10::{
         wait_for_call_answered, wait_for_inbound_method, AutoAccept, SMOKE_HEADER_NAME,
     };
@@ -745,37 +753,38 @@ async fn auto_emit_notify_carries_headers() {
 
     let _ = tracing_subscriber::fmt::try_init();
 
-    let mut alice_cfg = Config::local("alice-notify-auto", 16760);
-    alice_cfg.sip_trace = rvoip_sip::SipTraceConfig {
-        enabled: true,
-        redact_sensitive_headers: false,
-        include_body: true,
-        ..rvoip_sip::SipTraceConfig::default()
-    };
-    alice_cfg.auto_emit_extra_headers = vec![TypedHeader::Other(
-        HeaderName::Other(SMOKE_HEADER_NAME.to_string()),
-        HeaderValue::Raw(AUTO_EMIT_VALUE.as_bytes().to_vec()),
-    )];
-
-    let alice = UnifiedCoordinator::new(alice_cfg)
-        .await
-        .expect("alice coordinator");
+    let (alice, alice_port) = coordinator_on_free_udp_port("alice coordinator", |port| {
+        let mut alice_cfg = Config::local("alice-notify-auto", port);
+        alice_cfg.sip_trace = rvoip_sip::SipTraceConfig {
+            enabled: true,
+            redact_sensitive_headers: false,
+            include_body: true,
+            ..rvoip_sip::SipTraceConfig::default()
+        };
+        alice_cfg.auto_emit_extra_headers = vec![TypedHeader::Other(
+            HeaderName::Other(SMOKE_HEADER_NAME.to_string()),
+            HeaderValue::Raw(AUTO_EMIT_VALUE.as_bytes().to_vec()),
+        )];
+        alice_cfg
+    })
+    .await;
     let mut alice_events = alice.events().await.expect("alice events");
 
-    let mut bob_cfg = Config::local("bob-notify-auto", 16770);
-    bob_cfg.sip_trace = rvoip_sip::SipTraceConfig {
-        enabled: true,
-        redact_sensitive_headers: false,
-        include_body: true,
-        ..rvoip_sip::SipTraceConfig::default()
-    };
-    // This loopback-only test treats the inbound trace as a packet capture.
-    // Production traces retain the default redactor unless this explicit
-    // development-only opt-in is applied.
-    let bob_cfg = bob_cfg.trace_passthrough_for_development();
-    let bob_peer = CallbackPeer::new(AutoAccept, bob_cfg)
-        .await
-        .expect("bob callback peer");
+    let (bob_peer, bob_port) = on_free_udp_port("bob callback peer", |port| {
+        let mut bob_cfg = Config::local("bob-notify-auto", port);
+        bob_cfg.sip_trace = rvoip_sip::SipTraceConfig {
+            enabled: true,
+            redact_sensitive_headers: false,
+            include_body: true,
+            ..rvoip_sip::SipTraceConfig::default()
+        };
+        // This loopback-only test treats the inbound trace as a packet capture.
+        // Production traces retain the default redactor unless this explicit
+        // development-only opt-in is applied.
+        let bob_cfg = bob_cfg.trace_passthrough_for_development();
+        CallbackPeer::new(AutoAccept, bob_cfg)
+    })
+    .await;
     let bob = bob_peer.coordinator().clone();
     let bob_shutdown: ShutdownHandle = bob_peer.shutdown_handle();
     let bob_task = tokio::spawn(async move {
@@ -784,9 +793,9 @@ async fn auto_emit_notify_carries_headers() {
     let mut bob_events = bob.events().await.expect("bob events");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let target = format!("sip:bob@127.0.0.1:{}", 16770);
+    let target = format!("sip:bob@127.0.0.1:{bob_port}");
     let call_id = alice
-        .invite(Some("sip:alice@127.0.0.1:16760".to_string()), target)
+        .invite(Some(format!("sip:alice@127.0.0.1:{alice_port}")), target)
         .send()
         .await
         .expect("invite().send()");
@@ -838,10 +847,11 @@ async fn bye_stash_wins_over_auto_emit() {
 
     use rvoip_sip::api::callback_peer::{CallbackPeer, ShutdownHandle};
     use rvoip_sip::api::headers::SipRequestOptions;
-    use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+    use rvoip_sip::api::unified::Config;
     use rvoip_sip::HeaderName;
     use rvoip_sip_core::types::TypedHeader;
 
+    use support_for_section_10::free_port::{coordinator_on_free_udp_port, on_free_udp_port};
     use support_for_section_10::{
         wait_for_call_answered, wait_for_inbound_method, AutoAccept, SMOKE_HEADER_NAME,
     };
@@ -853,37 +863,38 @@ async fn bye_stash_wins_over_auto_emit() {
 
     // Alice's config carries auto_emit_extra_headers for the same name
     // we'll later set via bye().
-    let mut alice_cfg = Config::local("alice", 16740);
-    alice_cfg.sip_trace = rvoip_sip::SipTraceConfig {
-        enabled: true,
-        redact_sensitive_headers: false,
-        include_body: true,
-        ..rvoip_sip::SipTraceConfig::default()
-    };
-    alice_cfg.auto_emit_extra_headers = vec![TypedHeader::Other(
-        HeaderName::Other(SMOKE_HEADER_NAME.to_string()),
-        rvoip_sip_core::types::headers::HeaderValue::Raw(AUTO_EMIT_VALUE.as_bytes().to_vec()),
-    )];
-
-    let alice = UnifiedCoordinator::new(alice_cfg)
-        .await
-        .expect("alice coordinator");
+    let (alice, alice_port) = coordinator_on_free_udp_port("alice coordinator", |port| {
+        let mut alice_cfg = Config::local("alice", port);
+        alice_cfg.sip_trace = rvoip_sip::SipTraceConfig {
+            enabled: true,
+            redact_sensitive_headers: false,
+            include_body: true,
+            ..rvoip_sip::SipTraceConfig::default()
+        };
+        alice_cfg.auto_emit_extra_headers = vec![TypedHeader::Other(
+            HeaderName::Other(SMOKE_HEADER_NAME.to_string()),
+            rvoip_sip_core::types::headers::HeaderValue::Raw(AUTO_EMIT_VALUE.as_bytes().to_vec()),
+        )];
+        alice_cfg
+    })
+    .await;
     let mut alice_events = alice.events().await.expect("alice events");
 
-    let mut bob_cfg = Config::local("bob", 16750);
-    bob_cfg.sip_trace = rvoip_sip::SipTraceConfig {
-        enabled: true,
-        redact_sensitive_headers: false,
-        include_body: true,
-        ..rvoip_sip::SipTraceConfig::default()
-    };
-    // This loopback-only test treats the inbound trace as a packet capture.
-    // Production traces retain the default redactor unless this explicit
-    // development-only opt-in is applied.
-    let bob_cfg = bob_cfg.trace_passthrough_for_development();
-    let bob_peer = CallbackPeer::new(AutoAccept, bob_cfg)
-        .await
-        .expect("bob callback peer");
+    let (bob_peer, bob_port) = on_free_udp_port("bob callback peer", |port| {
+        let mut bob_cfg = Config::local("bob", port);
+        bob_cfg.sip_trace = rvoip_sip::SipTraceConfig {
+            enabled: true,
+            redact_sensitive_headers: false,
+            include_body: true,
+            ..rvoip_sip::SipTraceConfig::default()
+        };
+        // This loopback-only test treats the inbound trace as a packet capture.
+        // Production traces retain the default redactor unless this explicit
+        // development-only opt-in is applied.
+        let bob_cfg = bob_cfg.trace_passthrough_for_development();
+        CallbackPeer::new(AutoAccept, bob_cfg)
+    })
+    .await;
     let bob = bob_peer.coordinator().clone();
     let bob_shutdown: ShutdownHandle = bob_peer.shutdown_handle();
     let bob_task = tokio::spawn(async move {
@@ -892,9 +903,9 @@ async fn bye_stash_wins_over_auto_emit() {
     let mut bob_events = bob.events().await.expect("bob events");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let target = format!("sip:bob@127.0.0.1:{}", 16750);
+    let target = format!("sip:bob@127.0.0.1:{bob_port}");
     let call_id = alice
-        .invite(Some("sip:alice@127.0.0.1:16740".to_string()), target)
+        .invite(Some(format!("sip:alice@127.0.0.1:{alice_port}")), target)
         .send()
         .await
         .expect("invite().send()");
@@ -960,7 +971,7 @@ async fn notify_subscription_id_routing() {
     use support_for_section_10::{establish_call, wait_for_inbound_method};
 
     let _ = tracing_subscriber::fmt::try_init();
-    let mut call = establish_call(16800, 16810).await;
+    let mut call = establish_call().await;
 
     // Send a NOTIFY targeted at a specific subscription id. The wire
     // must carry `Event: presence;id=presence-7` so a multi-subscription
@@ -1002,23 +1013,22 @@ async fn notify_subscription_id_routing() {
 async fn register_refresh_vs_initial() {
     use std::time::Duration;
 
-    use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+    use rvoip_sip::api::unified::Config;
 
+    use support_for_section_10::free_port::coordinator_on_free_udp_port;
     use support_for_section_10::{boot_mock_registrar, RegistrarReply};
-
-    const REGISTRAR_PORT: u16 = 35260;
-    const CLIENT_PORT: u16 = 35261;
 
     let _ = tracing_subscriber::fmt::try_init();
 
-    let registrar = boot_mock_registrar(REGISTRAR_PORT, |_idx| RegistrarReply::ok_hour()).await;
+    let registrar = boot_mock_registrar(|_idx| RegistrarReply::ok_hour()).await;
 
-    let coord = UnifiedCoordinator::new(Config::local("alice-refresh", CLIENT_PORT))
-        .await
-        .expect("UAC coordinator");
+    let (coord, _) = coordinator_on_free_udp_port("UAC coordinator", |port| {
+        Config::local("alice-refresh", port)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    let registrar_uri = format!("sip:127.0.0.1:{REGISTRAR_PORT}");
+    let registrar_uri = format!("sip:{}", registrar.addr);
     let handle = coord
         .register(registrar_uri.clone(), "alice", "password")
         .with_expires(3600)

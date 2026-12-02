@@ -14,34 +14,25 @@
 use std::time::Duration;
 
 use rvoip_sip::api::headers::SipRequestOptions;
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 
 mod support;
 
+use support::free_port::coordinator_on_free_udp_port;
 use support::{
     assert_header_on_wire, boot_unified_caller, establish_call, wait_for_inbound_method,
     SMOKE_HEADER_NAME, SMOKE_HEADER_VALUE,
 };
 
-const PAIR_INVITE: (u16, u16) = (16200, 16210);
-const PAIR_MESSAGE: (u16, u16) = (16220, 16230);
-const PAIR_OPTIONS: (u16, u16) = (16240, 16250);
-const PAIR_BYE: (u16, u16) = (16260, 16270);
-const PAIR_INFO: (u16, u16) = (16280, 16290);
-const PAIR_REFER: (u16, u16) = (16300, 16310);
-const PAIR_NOTIFY: (u16, u16) = (16320, 16330);
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invite_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_INVITE;
-
-    let bob = boot_unified_caller(bob_port, "bob").await;
+    let (bob, bob_port) = boot_unified_caller("bob").await;
     let mut bob_events = bob.events().await.expect("bob events");
 
-    let alice = UnifiedCoordinator::new(Config::local("alice", alice_port))
-        .await
-        .expect("alice coordinator");
+    let (alice, _) =
+        coordinator_on_free_udp_port("alice coordinator", |port| Config::local("alice", port))
+            .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let target = format!("sip:bob@127.0.0.1:{}", bob_port);
@@ -70,14 +61,12 @@ async fn invite_builder_extras_reach_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn message_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_MESSAGE;
-
-    let bob = boot_unified_caller(bob_port, "bob").await;
+    let (bob, bob_port) = boot_unified_caller("bob").await;
     let mut bob_events = bob.events().await.expect("bob events");
 
-    let alice = UnifiedCoordinator::new(Config::local("alice", alice_port))
-        .await
-        .expect("alice coordinator");
+    let (alice, _) =
+        coordinator_on_free_udp_port("alice coordinator", |port| Config::local("alice", port))
+            .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let target = format!("sip:bob@127.0.0.1:{}", bob_port);
@@ -115,14 +104,12 @@ async fn message_builder_extras_reach_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn options_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_OPTIONS;
-
-    let bob = boot_unified_caller(bob_port, "bob").await;
+    let (bob, bob_port) = boot_unified_caller("bob").await;
     let mut bob_events = bob.events().await.expect("bob events");
 
-    let alice = UnifiedCoordinator::new(Config::local("alice", alice_port))
-        .await
-        .expect("alice coordinator");
+    let (alice, _) =
+        coordinator_on_free_udp_port("alice coordinator", |port| Config::local("alice", port))
+            .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     let target = format!("sip:bob@127.0.0.1:{}", bob_port);
@@ -156,8 +143,7 @@ async fn options_builder_extras_reach_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bye_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_BYE;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     call.alice
         .bye(&call.call_id)
@@ -183,8 +169,7 @@ async fn bye_builder_extras_reach_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn info_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_INFO;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     call.alice
         .info(&call.call_id, "application/dtmf-relay")
@@ -209,8 +194,7 @@ async fn info_builder_extras_reach_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refer_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_REFER;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     call.alice
         .refer(&call.call_id, "sip:carol@127.0.0.1")
@@ -234,8 +218,7 @@ async fn refer_builder_extras_reach_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notify_builder_extras_reach_the_wire() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_NOTIFY;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     call.alice
         .notify(&call.call_id, "presence")

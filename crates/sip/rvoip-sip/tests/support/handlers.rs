@@ -12,6 +12,7 @@ use rvoip_sip::api::unified::UnifiedCoordinator;
 use rvoip_sip::HeaderName;
 
 /// Auto-accepts every inbound INVITE. The default §10 test handler.
+#[derive(Clone, Copy)]
 pub struct AutoAccept;
 
 #[async_trait::async_trait]
@@ -56,6 +57,7 @@ impl CallHandler for AutoAccept {
 }
 
 /// Auto-accepts INVITEs and uses [`CallHandler`]'s default exact 501 for INFO.
+#[derive(Clone, Copy)]
 pub struct AutoAcceptUnsupportedInfo;
 
 #[async_trait::async_trait]

@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
 use rvoip_sip::api::stream_peer::EventReceiver;
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::types::Credentials;
 use rvoip_sip::{CallState, Event, StreamPeer};
 use rvoip_sip_core::builder::SimpleRequestBuilder;
@@ -38,8 +38,12 @@ use rvoip_sip_core::types::{
 use rvoip_sip_core::validation::{validate_generated_request, validate_generated_response};
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-fn random_port(base: u16) -> u16 {
-    base + (rand::random::<u16>() % 1000)
+#[path = "support/free_port.rs"]
+mod free_port;
+
+/// A stream peer built from `configure(port)` on a free loopback port.
+async fn peer_on_free_port(configure: impl Fn(u16) -> Config) -> (StreamPeer, u16) {
+    free_port::on_free_udp_port("peer", |port| StreamPeer::with_config(configure(port))).await
 }
 
 fn config(name: &str, port: u16) -> Config {
@@ -138,14 +142,12 @@ async fn recv_request(
 
 #[tokio::test]
 async fn generated_sip_compliance_register_auth_retry_and_unregister_are_generated_valid() {
-    let registrar_port = random_port(36000);
-    let client_port = registrar_port + 1200;
-    let contact = format!("sip:alice@127.0.0.1:{client_port}");
     let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{registrar_port}"))
+        UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("mock registrar bind"),
     );
+    let registrar_port = socket.local_addr().expect("mock address").port();
     let count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
 
@@ -182,9 +184,9 @@ async fn generated_sip_compliance_register_auth_retry_and_unregister_are_generat
         }
     });
 
-    let coordinator = UnifiedCoordinator::new(config("alice", client_port))
-        .await
-        .expect("coordinator");
+    let (coordinator, client_port) =
+        free_port::coordinator_on_free_udp_port("coordinator", |port| config("alice", port)).await;
+    let contact = format!("sip:alice@127.0.0.1:{client_port}");
     let handle = coordinator
         .register(
             format!("sip:127.0.0.1:{registrar_port}"),
@@ -242,14 +244,12 @@ async fn generated_sip_compliance_register_auth_retry_and_unregister_are_generat
 
 #[tokio::test]
 async fn generated_sip_compliance_register_423_retry_is_generated_valid() {
-    let registrar_port = random_port(37200);
-    let client_port = registrar_port + 1200;
-    let contact = format!("sip:alice@127.0.0.1:{client_port}");
     let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{registrar_port}"))
+        UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("mock registrar bind"),
     );
+    let registrar_port = socket.local_addr().expect("mock address").port();
     let count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
 
@@ -283,9 +283,8 @@ async fn generated_sip_compliance_register_423_retry_is_generated_valid() {
         }
     });
 
-    let peer = StreamPeer::with_config(config("alice", client_port))
-        .await
-        .expect("peer");
+    let (peer, client_port) = peer_on_free_port(|port| config("alice", port)).await;
+    let contact = format!("sip:alice@127.0.0.1:{client_port}");
     let handle = peer
         .register(
             format!("sip:127.0.0.1:{registrar_port}"),
@@ -326,13 +325,8 @@ async fn generated_sip_compliance_register_423_retry_is_generated_valid() {
 
 #[tokio::test]
 async fn generated_sip_compliance_invite_401_retry_is_generated_valid() {
-    let uas_port = random_port(38400);
-    let client_port = uas_port + 1200;
-    let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{uas_port}"))
-            .await
-            .expect("mock uas bind"),
-    );
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+    let uas_port = socket.local_addr().expect("mock address").port();
     let count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
 
@@ -368,9 +362,7 @@ async fn generated_sip_compliance_invite_401_retry_is_generated_valid() {
         }
     });
 
-    let peer = StreamPeer::with_config(config("alice", client_port))
-        .await
-        .expect("peer");
+    let (peer, _) = peer_on_free_port(|port| config("alice", port)).await;
     let _ = peer
         .control()
         .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
@@ -393,13 +385,8 @@ async fn generated_sip_compliance_invite_401_retry_is_generated_valid() {
 
 #[tokio::test]
 async fn generated_sip_compliance_invite_407_retry_uses_proxy_authorization() {
-    let uas_port = random_port(38600);
-    let client_port = uas_port + 1200;
-    let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{uas_port}"))
-            .await
-            .expect("mock uas bind"),
-    );
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+    let uas_port = socket.local_addr().expect("mock address").port();
     let invite_count = Arc::new(AtomicU32::new(0));
     let ack_count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
@@ -434,9 +421,7 @@ async fn generated_sip_compliance_invite_407_retry_uses_proxy_authorization() {
         }
     });
 
-    let peer = StreamPeer::with_config(config("alice", client_port))
-        .await
-        .expect("peer");
+    let (peer, _) = peer_on_free_port(|port| config("alice", port)).await;
     let _ = peer
         .control()
         .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
@@ -473,13 +458,8 @@ async fn generated_sip_compliance_invite_407_retry_uses_proxy_authorization() {
 
 #[tokio::test]
 async fn generated_sip_compliance_invite_407_without_credentials_fails_fast() {
-    let uas_port = random_port(38800);
-    let client_port = uas_port + 1200;
-    let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{uas_port}"))
-            .await
-            .expect("mock uas bind"),
-    );
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+    let uas_port = socket.local_addr().expect("mock address").port();
     let invite_count = Arc::new(AtomicU32::new(0));
 
     let task_socket = socket.clone();
@@ -499,9 +479,7 @@ async fn generated_sip_compliance_invite_407_without_credentials_fails_fast() {
         }
     });
 
-    let peer = StreamPeer::with_config(config("alice", client_port))
-        .await
-        .expect("peer");
+    let (peer, _) = peer_on_free_port(|port| config("alice", port)).await;
     let mut events = peer.control().subscribe_events().await.expect("events");
     let call_id = peer
         .control()
@@ -528,13 +506,8 @@ async fn generated_sip_compliance_invite_407_without_credentials_fails_fast() {
 
 #[tokio::test]
 async fn generated_sip_compliance_invite_407_second_challenge_fails_fast() {
-    let uas_port = random_port(39000);
-    let client_port = uas_port + 1200;
-    let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{uas_port}"))
-            .await
-            .expect("mock uas bind"),
-    );
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+    let uas_port = socket.local_addr().expect("mock address").port();
     let invite_count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
 
@@ -557,9 +530,12 @@ async fn generated_sip_compliance_invite_407_second_challenge_fails_fast() {
         }
     });
 
-    let mut cfg = config("alice", client_port);
-    cfg.credentials = Some(Credentials::new("alice", "password"));
-    let peer = StreamPeer::with_config(cfg).await.expect("peer");
+    let (peer, _) = peer_on_free_port(|port| {
+        let mut cfg = config("alice", port);
+        cfg.credentials = Some(Credentials::new("alice", "password"));
+        cfg
+    })
+    .await;
     let mut events = peer.control().subscribe_events().await.expect("events");
     let call_id = peer
         .control()
@@ -592,13 +568,8 @@ async fn generated_sip_compliance_invite_407_second_challenge_fails_fast() {
 
 #[tokio::test]
 async fn generated_sip_compliance_invite_407_stale_challenge_retries_with_fresh_nonce() {
-    let uas_port = random_port(39200);
-    let client_port = uas_port + 1200;
-    let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{uas_port}"))
-            .await
-            .expect("mock uas bind"),
-    );
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+    let uas_port = socket.local_addr().expect("mock address").port();
     let invite_count = Arc::new(AtomicU32::new(0));
     let ack_count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
@@ -633,9 +604,12 @@ async fn generated_sip_compliance_invite_407_stale_challenge_retries_with_fresh_
         }
     });
 
-    let mut cfg = config("alice", client_port);
-    cfg.credentials = Some(Credentials::new("alice", "password"));
-    let peer = StreamPeer::with_config(cfg).await.expect("peer");
+    let (peer, _) = peer_on_free_port(|port| {
+        let mut cfg = config("alice", port);
+        cfg.credentials = Some(Credentials::new("alice", "password"));
+        cfg
+    })
+    .await;
     let _ = peer
         .control()
         .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
@@ -668,13 +642,8 @@ async fn generated_sip_compliance_invite_407_stale_challenge_retries_with_fresh_
 
 #[tokio::test]
 async fn generated_sip_compliance_invite_422_retry_is_generated_valid() {
-    let uas_port = random_port(39600);
-    let client_port = uas_port + 1200;
-    let socket = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{uas_port}"))
-            .await
-            .expect("mock uas bind"),
-    );
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+    let uas_port = socket.local_addr().expect("mock address").port();
     let count = Arc::new(AtomicU32::new(0));
     let captured = Arc::new(Mutex::new(Vec::<Request>::new()));
 
@@ -707,9 +676,12 @@ async fn generated_sip_compliance_invite_422_retry_is_generated_valid() {
         }
     });
 
-    let mut cfg = config("alice", client_port);
-    cfg.session_timer_secs = Some(90);
-    let peer = StreamPeer::with_config(cfg).await.expect("peer");
+    let (peer, _) = peer_on_free_port(|port| {
+        let mut cfg = config("alice", port);
+        cfg.session_timer_secs = Some(90);
+        cfg
+    })
+    .await;
     let _ = peer
         .control()
         .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
@@ -736,8 +708,8 @@ async fn generated_sip_compliance_invite_422_retry_is_generated_valid() {
 #[tokio::test]
 async fn generated_sip_compliance_inbound_options_response_is_generated_valid_and_creates_no_session(
 ) {
-    let port = random_port(40800);
-    let coordinator = UnifiedCoordinator::new(config("test", port)).await.unwrap();
+    let (coordinator, port) =
+        free_port::coordinator_on_free_udp_port("coordinator", |port| config("test", port)).await;
 
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source_addr = socket.local_addr().unwrap();

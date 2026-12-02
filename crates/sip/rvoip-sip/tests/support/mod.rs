@@ -13,6 +13,7 @@ use std::process::Command;
 
 pub mod auth_uas;
 pub mod established;
+pub mod free_port;
 pub mod handlers;
 #[cfg(feature = "perf-tests")]
 pub mod invariants;
@@ -24,8 +25,8 @@ pub mod traces;
 pub use auth_uas::{boot_auth_uas, AuthUas, CapturedAuthRequest, ChallengeReply};
 pub use established::{
     boot_callback_receiver, boot_callback_receiver_with_handler, boot_unified_caller,
-    boot_unified_caller_with_config, establish_call, establish_call_with_handler,
-    wait_for_call_answered, CallbackReceiver, EstablishedCall,
+    boot_unified_caller_with, establish_call, establish_call_with_handler, wait_for_call_answered,
+    CallbackReceiver, EstablishedCall,
 };
 pub use handlers::{AutoAccept, AutoAcceptUnsupportedInfo, B2buaCarryThrough};
 #[cfg(feature = "perf-tests")]

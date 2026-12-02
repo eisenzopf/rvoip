@@ -6,12 +6,14 @@
 
 mod support;
 
+use support::free_port;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rvoip_sip::adapters::media_adapter::cleanup_session_diag;
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::{CallState, Event, SessionError};
 use rvoip_sip_core::parser::parse_message;
 use rvoip_sip_core::prelude::{Message, Method, StatusCode};
@@ -24,47 +26,37 @@ use tokio::sync::oneshot;
 
 use support::{attach_pcmu_sdp_answer, fixture_media_port};
 
-const CALLER_PORT: u16 = 17_602;
-const CONCURRENT_CALLER_PORT: u16 = 17_603;
-const DELAYED_FAILURE_CALLER_PORT: u16 = 17_604;
-#[cfg(feature = "perf-tests")]
-const CANCELLED_BUILDER_CALLER_PORT: u16 = 17_605;
-const PEER_TERMINATED_CALLER_PORT: u16 = 17_606;
-
-fn caller_config() -> Config {
-    let mut config = Config::local("fast-bye-caller", CALLER_PORT);
+fn caller_config(port: u16) -> Config {
+    let mut config = Config::local("fast-bye-caller", port);
     config.media_port_start = 27_600;
     config.media_port_end = 27_700;
     config
 }
 
-fn concurrent_caller_config() -> Config {
-    let mut config = Config::local("concurrent-bye-caller", CONCURRENT_CALLER_PORT);
+fn concurrent_caller_config(port: u16) -> Config {
+    let mut config = Config::local("concurrent-bye-caller", port);
     config.media_port_start = 27_701;
     config.media_port_end = 27_800;
     config
 }
 
-fn delayed_failure_caller_config() -> Config {
-    let mut config = Config::local("delayed-failure-bye-caller", DELAYED_FAILURE_CALLER_PORT);
+fn delayed_failure_caller_config(port: u16) -> Config {
+    let mut config = Config::local("delayed-failure-bye-caller", port);
     config.media_port_start = 27_801;
     config.media_port_end = 27_900;
     config
 }
 
-fn peer_terminated_caller_config() -> Config {
-    let mut config = Config::local("peer-terminated-bye-caller", PEER_TERMINATED_CALLER_PORT);
+fn peer_terminated_caller_config(port: u16) -> Config {
+    let mut config = Config::local("peer-terminated-bye-caller", port);
     config.media_port_start = 28_001;
     config.media_port_end = 28_100;
     config
 }
 
 #[cfg(feature = "perf-tests")]
-fn cancelled_builder_caller_config() -> Config {
-    let mut config = Config::local(
-        "cancelled-builder-bye-caller",
-        CANCELLED_BUILDER_CALLER_PORT,
-    );
+fn cancelled_builder_caller_config(port: u16) -> Config {
+    let mut config = Config::local("cancelled-builder-bye-caller", port);
     config.media_port_start = 27_901;
     config.media_port_end = 28_000;
     config
@@ -135,9 +127,9 @@ async fn fast_bye_200_keeps_hangup_successful_and_cleans_media_once() {
     });
 
     let cleanup_before = cleanup_session_diag::cleaned_total();
-    let caller = UnifiedCoordinator::new(caller_config())
+    let caller = free_port::coordinator_on_free_udp_port("caller coordinator", caller_config)
         .await
-        .expect("caller coordinator");
+        .0;
     let target = format!("sip:callee@127.0.0.1:{uas_port}");
     let session_id = tokio::time::timeout(
         Duration::from_secs(5),
@@ -334,9 +326,12 @@ async fn bye_481_after_peer_termination_is_graceful_and_cleans_exactly_once() {
     });
 
     let cleanup_before = cleanup_session_diag::cleaned_total();
-    let caller = UnifiedCoordinator::new(peer_terminated_caller_config())
-        .await
-        .expect("peer-terminated caller coordinator");
+    let caller = free_port::coordinator_on_free_udp_port(
+        "peer-terminated caller coordinator",
+        peer_terminated_caller_config,
+    )
+    .await
+    .0;
     let target = format!("sip:callee@127.0.0.1:{uas_port}");
     let session_id = caller
         .invite(Some("sip:caller@127.0.0.1".to_string()), &target)
@@ -446,9 +441,12 @@ async fn cancelled_bye_builder_reclaims_wait_owner_and_transaction_receipt() {
         }
     });
 
-    let caller = UnifiedCoordinator::new(cancelled_builder_caller_config())
-        .await
-        .expect("caller coordinator");
+    let caller = free_port::coordinator_on_free_udp_port(
+        "caller coordinator",
+        cancelled_builder_caller_config,
+    )
+    .await
+    .0;
     let target = format!("sip:callee@127.0.0.1:{uas_port}");
     let session_id = caller
         .invite(Some("sip:caller@127.0.0.1".to_string()), &target)
@@ -583,9 +581,12 @@ async fn delayed_non_2xx_bye_uses_timer_f_and_returns_only_after_exact_cleanup()
     });
 
     let cleanup_before = cleanup_session_diag::cleaned_total();
-    let caller = UnifiedCoordinator::new(delayed_failure_caller_config())
-        .await
-        .expect("delayed-failure caller coordinator");
+    let caller = free_port::coordinator_on_free_udp_port(
+        "delayed-failure caller coordinator",
+        delayed_failure_caller_config,
+    )
+    .await
+    .0;
     let target = format!("sip:callee@127.0.0.1:{uas_port}");
     let session_id = caller
         .invite(Some("sip:caller@127.0.0.1".to_string()), &target)
@@ -729,9 +730,12 @@ async fn aborted_hangup_waiter_does_not_duplicate_exact_bye() {
         }
     });
 
-    let caller = UnifiedCoordinator::new(concurrent_caller_config())
-        .await
-        .expect("concurrent caller coordinator");
+    let caller = free_port::coordinator_on_free_udp_port(
+        "concurrent caller coordinator",
+        concurrent_caller_config,
+    )
+    .await
+    .0;
     let target = format!("sip:callee@127.0.0.1:{uas_port}");
     let session_id = caller
         .invite(Some("sip:caller@127.0.0.1".to_string()), &target)
@@ -869,9 +873,9 @@ async fn hangup_after_only_100_trying_dispatches_cancel() {
             }
         }
     });
-    let caller = UnifiedCoordinator::new(caller_config())
+    let caller = free_port::coordinator_on_free_udp_port("caller coordinator", caller_config)
         .await
-        .expect("caller coordinator");
+        .0;
     let mut events = caller.events().await.expect("caller events");
     let id = caller
         .invite(

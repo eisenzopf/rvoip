@@ -18,19 +18,13 @@ mod support;
 
 use support::{
     assert_no_watchdog_fallback, assert_pair_released, assert_single_endpoint_released,
-    boot_ringing_uas, boot_unified_caller_with_config, establish_call, receiver_config,
-    watchdog_counters,
+    boot_ringing_uas, boot_unified_caller_with, establish_call, receiver_config, watchdog_counters,
 };
-
-const BYE_ALICE_PORT: u16 = 16800;
-const BYE_BOB_PORT: u16 = 16810;
-const CANCEL_ALICE_PORT: u16 = 16820;
-const CANCEL_BOB_PORT: u16 = 16830;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn established_bye_releases_all_runtime_owners_without_watchdog_fallback() {
     let _ = tracing_subscriber::fmt::try_init();
-    let mut call = establish_call(BYE_ALICE_PORT, BYE_BOB_PORT).await;
+    let mut call = establish_call().await;
     let watchdog_before = watchdog_counters(&call.alice).await;
 
     call.alice
@@ -66,19 +60,19 @@ async fn established_bye_releases_all_runtime_owners_without_watchdog_fallback()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_answer_cancel_releases_all_runtime_owners_without_watchdog_fallback() {
     let _ = tracing_subscriber::fmt::try_init();
-    let ringing_uas = boot_ringing_uas(CANCEL_BOB_PORT, Duration::from_millis(100)).await;
-    let alice = boot_unified_caller_with_config(
-        receiver_config("cancel-alice", CANCEL_ALICE_PORT)
+    let ringing_uas = boot_ringing_uas(Duration::from_millis(100)).await;
+    let (alice, alice_port) = boot_unified_caller_with(|port| {
+        receiver_config("cancel-alice", port)
             .with_cleanup_diagnostics(true)
-            .with_setup_teardown_timeout_secs(10),
-    )
+            .with_setup_teardown_timeout_secs(10)
+    })
     .await;
     let watchdog_before = watchdog_counters(&alice).await;
 
     let call_id = alice
         .invite(
-            Some(format!("sip:alice@127.0.0.1:{CANCEL_ALICE_PORT}")),
-            format!("sip:bob@127.0.0.1:{CANCEL_BOB_PORT}"),
+            Some(format!("sip:alice@127.0.0.1:{alice_port}")),
+            format!("sip:bob@{}", ringing_uas.addr),
         )
         .send()
         .await

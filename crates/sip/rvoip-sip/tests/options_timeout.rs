@@ -8,10 +8,12 @@
 
 use std::time::{Duration, Instant};
 
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::SessionError;
 
-const TEST_PORT: u16 = 17090;
+#[path = "support/free_port.rs"]
+mod free_port;
+
 // A port nothing is listening on. Loopback IP keeps DNS resolution
 // instant; we want the timer to be exercised, not name resolution.
 const BLACKHOLE_PORT: u16 = 17091;
@@ -20,9 +22,10 @@ const BLACKHOLE_PORT: u16 = 17091;
 async fn options_with_timeout_returns_within_configured_duration() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let coord = UnifiedCoordinator::new(Config::local("opt-timeout", TEST_PORT))
-        .await
-        .expect("coordinator");
+    let (coord, _) = free_port::coordinator_on_free_udp_port("coordinator", |port| {
+        Config::local("opt-timeout", port)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let started = Instant::now();

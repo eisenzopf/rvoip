@@ -11,7 +11,15 @@ use rvoip_sip_core::types::header::HeaderName;
 use rvoip_sip_core::types::headers::HeaderAccess;
 use rvoip_sip_core::types::Message;
 
+use support::free_port::coordinator_on_free_udp_port;
 use support::{boot_auth_uas, CapturedAuthRequest, ChallengeReply};
+
+/// The UAC, on a free loopback port.
+async fn alice() -> std::sync::Arc<UnifiedCoordinator> {
+    coordinator_on_free_udp_port("alice", |port| Config::local("alice", port))
+        .await
+        .0
+}
 
 fn challenge_once(realm: &'static str, nonce: &'static str) -> impl Fn(u32) -> ChallengeReply {
     move |idx| {
@@ -156,8 +164,8 @@ fn assert_proxy_digest_retry(captured: &[CapturedAuthRequest], method: &str, non
 
 #[tokio::test]
 async fn message_with_credentials_retries_with_full_digest() -> Result<()> {
-    let uas = boot_auth_uas(16360, challenge_once("oob-message", "msg-nonce")).await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16361)).await?;
+    let uas = boot_auth_uas(challenge_once("oob-message", "msg-nonce")).await;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -175,8 +183,8 @@ async fn message_with_credentials_retries_with_full_digest() -> Result<()> {
 
 #[tokio::test]
 async fn options_with_credentials_retries_with_full_digest() -> Result<()> {
-    let uas = boot_auth_uas(16362, challenge_once("oob-options", "opt-nonce")).await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16363)).await?;
+    let uas = boot_auth_uas(challenge_once("oob-options", "opt-nonce")).await;
+    let coord = alice().await;
 
     let response = coord
         .options(format!("sip:bob@{}", uas.addr))
@@ -194,8 +202,8 @@ async fn options_with_credentials_retries_with_full_digest() -> Result<()> {
 
 #[tokio::test]
 async fn subscribe_with_credentials_retries_with_full_digest() -> Result<()> {
-    let uas = boot_auth_uas(16364, challenge_once("oob-subscribe", "sub-nonce")).await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16365)).await?;
+    let uas = boot_auth_uas(challenge_once("oob-subscribe", "sub-nonce")).await;
+    let coord = alice().await;
 
     let _handle = coord
         .subscribe(format!("sip:bob@{}", uas.addr), "presence")
@@ -212,7 +220,7 @@ async fn subscribe_with_credentials_retries_with_full_digest() -> Result<()> {
 
 #[tokio::test]
 async fn message_with_bearer_token_retries_with_bearer_authorization() -> Result<()> {
-    let uas = boot_auth_uas(16380, |idx| {
+    let uas = boot_auth_uas(|idx| {
         if idx == 0 {
             ChallengeReply::Challenge401Raw(r#"Bearer realm="api", scope="calls""#.to_string())
         } else {
@@ -220,7 +228,7 @@ async fn message_with_bearer_token_retries_with_bearer_authorization() -> Result
         }
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16381)).await?;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -246,7 +254,7 @@ async fn message_with_bearer_token_retries_with_bearer_authorization() -> Result
 
 #[tokio::test]
 async fn message_with_basic_auth_requires_explicit_cleartext_opt_in() -> Result<()> {
-    let uas = boot_auth_uas(16382, |idx| {
+    let uas = boot_auth_uas(|idx| {
         if idx == 0 {
             ChallengeReply::Challenge401Raw(r#"Basic realm="legacy""#.to_string())
         } else {
@@ -254,7 +262,7 @@ async fn message_with_basic_auth_requires_explicit_cleartext_opt_in() -> Result<
         }
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16383)).await?;
+    let coord = alice().await;
 
     let err = coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -281,7 +289,7 @@ async fn message_with_basic_auth_requires_explicit_cleartext_opt_in() -> Result<
 
 #[tokio::test]
 async fn message_with_basic_auth_retries_when_cleartext_opted_in() -> Result<()> {
-    let uas = boot_auth_uas(16384, |idx| {
+    let uas = boot_auth_uas(|idx| {
         if idx == 0 {
             ChallengeReply::Challenge401Raw(r#"Basic realm="legacy""#.to_string())
         } else {
@@ -289,7 +297,7 @@ async fn message_with_basic_auth_retries_when_cleartext_opted_in() -> Result<()>
         }
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16385)).await?;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -309,7 +317,7 @@ async fn message_with_basic_auth_retries_when_cleartext_opted_in() -> Result<()>
 
 #[tokio::test]
 async fn message_composite_auth_picks_bearer_over_digest() -> Result<()> {
-    let uas = boot_auth_uas(16386, |idx| {
+    let uas = boot_auth_uas(|idx| {
         if idx == 0 {
             ChallengeReply::Challenge401Raw(
                 r#"Digest realm="pbx", nonce="digest-nonce", algorithm=MD5, Bearer realm="api""#
@@ -320,7 +328,7 @@ async fn message_composite_auth_picks_bearer_over_digest() -> Result<()> {
         }
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16387)).await?;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -343,8 +351,8 @@ async fn message_composite_auth_picks_bearer_over_digest() -> Result<()> {
 
 #[tokio::test]
 async fn message_with_credentials_retries_407_with_proxy_authorization() -> Result<()> {
-    let uas = boot_auth_uas(16366, challenge_once_proxy("oob-message", "msg-proxy")).await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16367)).await?;
+    let uas = boot_auth_uas(challenge_once_proxy("oob-message", "msg-proxy")).await;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -362,8 +370,8 @@ async fn message_with_credentials_retries_407_with_proxy_authorization() -> Resu
 
 #[tokio::test]
 async fn options_with_credentials_retries_407_with_proxy_authorization() -> Result<()> {
-    let uas = boot_auth_uas(16368, challenge_once_proxy("oob-options", "opt-proxy")).await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16369)).await?;
+    let uas = boot_auth_uas(challenge_once_proxy("oob-options", "opt-proxy")).await;
+    let coord = alice().await;
 
     coord
         .options(format!("sip:bob@{}", uas.addr))
@@ -380,8 +388,8 @@ async fn options_with_credentials_retries_407_with_proxy_authorization() -> Resu
 
 #[tokio::test]
 async fn subscribe_with_credentials_retries_407_with_proxy_authorization() -> Result<()> {
-    let uas = boot_auth_uas(16370, challenge_once_proxy("oob-subscribe", "sub-proxy")).await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16371)).await?;
+    let uas = boot_auth_uas(challenge_once_proxy("oob-subscribe", "sub-proxy")).await;
+    let coord = alice().await;
 
     let _handle = coord
         .subscribe(format!("sip:bob@{}", uas.addr), "presence")
@@ -398,7 +406,7 @@ async fn subscribe_with_credentials_retries_407_with_proxy_authorization() -> Re
 
 #[tokio::test]
 async fn message_with_credentials_recovers_once_from_stale_nonce() -> Result<()> {
-    let uas = boot_auth_uas(16372, |idx| match idx {
+    let uas = boot_auth_uas(|idx| match idx {
         0 => ChallengeReply::Challenge401 {
             realm: "oob-message".to_string(),
             nonce: "old-nonce".to_string(),
@@ -413,7 +421,7 @@ async fn message_with_credentials_recovers_once_from_stale_nonce() -> Result<()>
         _ => ChallengeReply::Ok,
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16373)).await?;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -465,7 +473,7 @@ async fn message_with_credentials_recovers_once_from_stale_nonce() -> Result<()>
 
 #[tokio::test]
 async fn message_with_credentials_rejects_unsupported_digest_algorithm() -> Result<()> {
-    let uas = boot_auth_uas(16374, |idx| {
+    let uas = boot_auth_uas(|idx| {
         if idx == 0 {
             ChallengeReply::Challenge401Full {
                 realm: "oob-message".to_string(),
@@ -479,7 +487,7 @@ async fn message_with_credentials_rejects_unsupported_digest_algorithm() -> Resu
         }
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16375)).await?;
+    let coord = alice().await;
 
     let result = coord
         .message(format!("sip:bob@{}", uas.addr))
@@ -498,7 +506,7 @@ async fn message_with_credentials_rejects_unsupported_digest_algorithm() -> Resu
 
 #[tokio::test]
 async fn message_with_credentials_uses_auth_int_when_offered_with_body() -> Result<()> {
-    let uas = boot_auth_uas(16376, |idx| {
+    let uas = boot_auth_uas(|idx| {
         if idx == 0 {
             ChallengeReply::Challenge401Full {
                 realm: "oob-message".to_string(),
@@ -512,7 +520,7 @@ async fn message_with_credentials_uses_auth_int_when_offered_with_body() -> Resu
         }
     })
     .await;
-    let coord = UnifiedCoordinator::new(Config::local("alice", 16377)).await?;
+    let coord = alice().await;
 
     coord
         .message(format!("sip:bob@{}", uas.addr))

@@ -3,12 +3,14 @@
 
 mod support;
 
+use support::free_port;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use rvoip_sip::adapters::media_adapter::cleanup_session_diag;
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::{CallState, Event};
 use rvoip_sip_core::parser::parse_message;
 use rvoip_sip_core::prelude::{Message, Method, StatusCode};
@@ -21,10 +23,8 @@ use tokio::sync::oneshot;
 
 use support::{attach_pcmu_sdp_answer, fixture_media_port};
 
-const CALLER_PORT: u16 = 17_603;
-
-fn caller_config() -> Config {
-    let mut config = Config::local("fast-refer-caller", CALLER_PORT);
+fn caller_config(port: u16) -> Config {
+    let mut config = Config::local("fast-refer-caller", port);
     config.media_port_start = 27_700;
     config.media_port_end = 27_800;
     config
@@ -125,9 +125,9 @@ async fn fast_remote_bye_keeps_successful_refer_dispatch_from_resurrecting_sessi
     });
 
     let cleanup_before = cleanup_session_diag::cleaned_total();
-    let caller = UnifiedCoordinator::new(caller_config())
+    let caller = free_port::coordinator_on_free_udp_port("caller coordinator", caller_config)
         .await
-        .expect("caller coordinator");
+        .0;
     let target = format!("sip:callee@127.0.0.1:{uas_port}");
     let session_id = caller
         .invite(Some("sip:caller@127.0.0.1".to_string()), &target)

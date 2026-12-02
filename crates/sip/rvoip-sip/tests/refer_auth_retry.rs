@@ -14,6 +14,8 @@
 
 mod support;
 
+use support::free_port;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +24,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
 use rvoip_sip::api::headers::SipRequestOptions;
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::types::Credentials;
 use rvoip_sip::CallState;
 
@@ -35,8 +37,6 @@ use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
 use support::attach_pcmu_sdp_answer;
 
-const UAS_PORT: u16 = 35260;
-const UAC_PORT: u16 = 35261;
 const TRACE_HEADER_NAME: &str = "X-Trace";
 const TRACE_HEADER_VALUE: &str = "trace-refer-cafe";
 const REFER_TARGET: &str = "sip:transfer-target@127.0.0.1:35262";
@@ -51,8 +51,8 @@ async fn refer_extras_survive_401_driven_auth_retry() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let uas_addr = format!("127.0.0.1:{UAS_PORT}");
-    let sock = Arc::new(UdpSocket::bind(&uas_addr).await.expect("UAS bind"));
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("UAS bind"));
+    let uas_port = sock.local_addr().expect("UAS address").port();
 
     let refer_count = Arc::new(AtomicU32::new(0));
     let refers_seen: Arc<Mutex<Vec<ReferCapture>>> = Arc::new(Mutex::new(Vec::new()));
@@ -89,9 +89,9 @@ async fn refer_extras_survive_401_driven_auth_retry() {
                     }
                     resp.headers.push(TypedHeader::Other(
                         HeaderName::Contact,
-                        HeaderValue::Raw(format!("<sip:bob@127.0.0.1:{UAS_PORT}>").into_bytes()),
+                        HeaderValue::Raw(format!("<sip:bob@127.0.0.1:{uas_port}>").into_bytes()),
                     ));
-                    attach_pcmu_sdp_answer(&mut resp, UAS_PORT + 1_000);
+                    attach_pcmu_sdp_answer(&mut resp, uas_port.wrapping_add(1_000));
                     let _ = sock_task
                         .send_to(&Message::Response(resp).to_bytes(), from)
                         .await;
@@ -148,15 +148,16 @@ async fn refer_extras_survive_401_driven_auth_retry() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", UAC_PORT))
-        .await
-        .expect("UAC coordinator");
+    let (coord, uac_port) = free_port::coordinator_on_free_udp_port("UAC coordinator", |port| {
+        Config::local("alice", port)
+    })
+    .await;
     sleep(Duration::from_millis(150)).await;
 
     let call_id = coord
         .invite(
-            Some(format!("sip:alice@127.0.0.1:{UAC_PORT}")),
-            format!("sip:bob@127.0.0.1:{UAS_PORT}"),
+            Some(format!("sip:alice@127.0.0.1:{uac_port}")),
+            format!("sip:bob@127.0.0.1:{uas_port}"),
         )
         .with_credentials(Credentials::new("alice", "password").with_realm("testrealm"))
         .send()
