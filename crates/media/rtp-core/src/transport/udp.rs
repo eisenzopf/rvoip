@@ -333,9 +333,12 @@ fn log_malformed_rtp_packet(
 use super::allocator::{GlobalPortAllocator, PairingStrategy, PortAllocator};
 use super::rx_hot::{RxHot, RxHotVerdict};
 use super::srtp_rx::{OwnerSrtpRx, PreviousRecv, SrtpRecvShared, SrtpRecvSlot};
-use super::symmetric::{SymmetricRtpDecision, SymmetricRtpLearner};
+use super::symmetric::{LatchPolicyCell, SymmetricRtpDecision, SymmetricRtpLearner};
 use super::validation::{bind_media_udp_socket, PlatformSocketStrategy};
-use super::{RtpTransport, RtpTransportConfig, SymmetricRtpDiagnostics, SymmetricRtpPolicy};
+use super::{
+    RtpTransport, RtpTransportConfig, SymmetricRtpDiagnostics, SymmetricRtpLatchPolicy,
+    SymmetricRtpPolicy,
+};
 use crate::error::Error;
 use crate::executor::{
     HandoffSlot, InlineOwnerCounters, InlineRtpIngress, InlineRtpPacket, OwnerTimer,
@@ -679,25 +682,115 @@ fn observe_symmetric_rtp(
     rx_hot: Option<&mut RxHot>,
     bell: u64,
     generation: &AtomicU64,
+    signalled: &ArcSwapOption<SocketAddr>,
+    latch: &LatchPolicyCell,
     learner: &mut SymmetricRtpLearner,
     observed_generation: &mut u64,
     source: SocketAddr,
     ssrc: u32,
     sequence: u16,
+    authenticated: bool,
     now: Instant,
 ) -> RxHotVerdict {
     if let Some(hot) = rx_hot {
-        return hot.observe(bell, generation, source, ssrc, sequence, now);
+        return hot.observe(
+            bell,
+            generation,
+            signalled,
+            latch,
+            source,
+            ssrc,
+            sequence,
+            authenticated,
+            now,
+        );
     }
     let current = generation.load(Ordering::Acquire);
     if current != *observed_generation {
-        learner.reset();
+        learner.reset(signalled.load().as_deref().copied(), latch.load());
         *observed_generation = current;
     }
     RxHotVerdict {
-        decision: learner.observe(source, ssrc, sequence, now),
+        decision: learner.observe(source, ssrc, sequence, authenticated, now),
         latched_ssrc_known: false,
     }
+}
+
+/// Whether an RTCP datagram from `source` may reach the session, under the
+/// symmetric-RTP latch policy: RTCP never latches anything, but
+/// an off-path RTCP BYE would end the stream, so it must come from the peer.
+///
+/// - Policy disabled: every source (legacy).
+/// - Latched, multiplexed: exactly the latched RTP tuple.
+/// - Latched, separate RTCP port: the latched RTP source's IP, the signalled
+///   RTP IP or the remote RTCP IP (signalled, or learned by symmetric RTCP);
+///   [`SymmetricRtpLatchPolicy::Any`] keeps accepting every source here.
+/// - Not latched: [`SymmetricRtpLatchPolicy::Any`] accepts every source, as
+///   do [`SymmetricRtpLatchPolicy::LearnAtSetup`] and
+///   [`SymmetricRtpLatchPolicy::NatAware`] while nothing is signalled;
+///   otherwise the signalled RTP or RTCP IP (or the pre-latch destination),
+///   or, when the policy admits authenticated sources, a datagram that passed
+///   SRTCP authentication (`authenticated`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rtcp_source_admitted(
+    policy: SymmetricRtpPolicy,
+    latch: SymmetricRtpLatchPolicy,
+    source: SocketAddr,
+    mux: bool,
+    latched: bool,
+    remote_rtp: Option<SocketAddr>,
+    remote_rtcp: Option<SocketAddr>,
+    signalled_rtp: Option<SocketAddr>,
+    authenticated: bool,
+) -> bool {
+    if !policy.enabled {
+        return true;
+    }
+    let ip = source.ip().to_canonical();
+    let same_ip =
+        |addr: Option<SocketAddr>| addr.is_some_and(|addr| addr.ip().to_canonical() == ip);
+    if latched {
+        if mux {
+            return remote_rtp == Some(source);
+        }
+        return latch == SymmetricRtpLatchPolicy::Any
+            || same_ip(remote_rtp)
+            || same_ip(signalled_rtp)
+            || same_ip(remote_rtcp);
+    }
+    match latch {
+        SymmetricRtpLatchPolicy::Any => true,
+        // Nothing signalled: nothing to prefer (as for RTP).
+        SymmetricRtpLatchPolicy::LearnAtSetup | SymmetricRtpLatchPolicy::NatAware
+            if signalled_rtp.is_none() && remote_rtcp.is_none() && remote_rtp.is_none() =>
+        {
+            true
+        }
+        latch => {
+            same_ip(signalled_rtp)
+                || same_ip(remote_rtcp)
+                || same_ip(remote_rtp)
+                || (authenticated
+                    && matches!(
+                        latch,
+                        SymmetricRtpLatchPolicy::SignalledOrAuthenticated
+                            | SymmetricRtpLatchPolicy::LearnAtSetup
+                            | SymmetricRtpLatchPolicy::NatAware
+                    ))
+        }
+    }
+}
+
+/// Whether an RTCP datagram the plain-source check refused could still be
+/// admitted once SRTCP authenticates it (so authentication is worth running).
+pub(crate) fn rtcp_admits_authenticated(latch: SymmetricRtpLatchPolicy, latched: bool) -> bool {
+    !latched
+        && matches!(
+            latch,
+            SymmetricRtpLatchPolicy::SignalledOrAuthenticated
+                | SymmetricRtpLatchPolicy::LearnAtSetup
+                | SymmetricRtpLatchPolicy::NatAware
+        )
 }
 
 /// The receive loop's symmetric-RTP handling of one authenticated RTP
@@ -1027,6 +1120,16 @@ pub struct UdpRtpTransport {
     /// inbound SRTP context). See [`crate::hot_state`].
     hot_doorbell: Option<Arc<HotDoorbell>>,
 
+    /// The signalled remote RTP address: the last
+    /// [`Self::set_remote_rtp_addr`], or, before that, the first pre-latch
+    /// send destination. The latch policy compares inbound sources with it;
+    /// unlike `remote_rtp_addr` it never holds a latched address.
+    signalled_rtp_addr: Arc<ArcSwapOption<SocketAddr>>,
+
+    /// Which sources may set the initial symmetric-RTP latch; see
+    /// [`Self::set_symmetric_rtp_latch_policy`].
+    symmetric_rtp_latch: Arc<LatchPolicyCell>,
+
     /// Remote RTP address. `ArcSwapOption` so per-packet `send_rtp_bytes`
     /// can update the cached symmetric-RTP target with a single atomic
     /// store instead of an awaited `Mutex` guard.
@@ -1300,6 +1403,8 @@ impl UdpRtpTransport {
             symmetric_rtp_generation: Arc::new(AtomicU64::new(0)),
             hot_doorbell: crate::executor::hot_state_enabled()
                 .then(|| Arc::new(HotDoorbell::new())),
+            signalled_rtp_addr: Arc::new(ArcSwapOption::from(None)),
+            symmetric_rtp_latch: Arc::new(LatchPolicyCell::default()),
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             remote_rtcp_addr: Arc::new(ArcSwapOption::from(None)),
             event_tx,
@@ -1424,6 +1529,8 @@ impl UdpRtpTransport {
             symmetric_rtp_counters: self.symmetric_rtp_counters.clone(),
             symmetric_rtp_latched: self.symmetric_rtp_latched.clone(),
             symmetric_rtp_generation: self.symmetric_rtp_generation.clone(),
+            signalled_rtp_addr: self.signalled_rtp_addr.clone(),
+            symmetric_rtp_latch: self.symmetric_rtp_latch.clone(),
             remote_rtp_addr: self.remote_rtp_addr.clone(),
             remote_rtcp_addr: self.remote_rtcp_addr.clone(),
             rtcp_mux: self.rtcp_mux.clone(),
@@ -1497,8 +1604,8 @@ impl UdpRtpTransport {
     /// through the mapping. The destination never moves onto the peer's RTP
     /// address, moves at most `1 + max_rebindings` times per signalled
     /// destination, and does not move at all with the policy disabled.
-    /// Every datagram still goes to the session, which drops reports that
-    /// are not from its peer.
+    /// Datagrams from a source [`rtcp_source_admitted`] refuses are dropped
+    /// before SRTCP or the session sees them.
     fn spawn_rtcp_receiver(&self, rtcp_socket: Arc<UdpSocket>) -> JoinHandle<()> {
         let event_tx = self.event_tx.clone();
         let active_state = self.active.clone();
@@ -1510,6 +1617,9 @@ impl UdpRtpTransport {
         let symmetric_rtp_generation = self.symmetric_rtp_generation.clone();
         let remote_rtp_addr = self.remote_rtp_addr.clone();
         let remote_rtcp_addr = self.remote_rtcp_addr.clone();
+        let signalled_rtp_addr = self.signalled_rtp_addr.clone();
+        let symmetric_rtp_latch = self.symmetric_rtp_latch.clone();
+        let symmetric_rtp_counters = self.symmetric_rtp_counters.clone();
         let latched_rtp_ssrc = self.latched_rtp_ssrc.clone();
         let rtcp_component = self.rtcp_component.clone();
         #[cfg(feature = "dtls-webrtc")]
@@ -1541,6 +1651,34 @@ impl UdpRtpTransport {
                                 remote_rtp_addr.load().as_deref().copied(),
                                 remote_rtcp_addr.load().as_deref().copied(),
                             );
+                            continue;
+                        }
+                        // The source check runs before SRTCP touches any
+                        // replay state: an off-path datagram,
+                        // a BYE included, never reaches the session, and a
+                        // datagram only authentication could admit is
+                        // authenticated first.
+                        let latched_now = symmetric_rtp_latched.load(Ordering::Acquire);
+                        let latch = symmetric_rtp_latch.load();
+                        let source_ok = rtcp_source_admitted(
+                            policy,
+                            latch,
+                            addr,
+                            false,
+                            latched_now,
+                            remote_rtp_addr.load().as_deref().copied(),
+                            remote_rtcp_addr.load().as_deref().copied(),
+                            signalled_rtp_addr.load().as_deref().copied(),
+                            false,
+                        );
+                        let secure = rtcp_component.own_keying.load(Ordering::Acquire)
+                            || secure_media_required.load(Ordering::Acquire);
+                        if !source_ok && !(secure && rtcp_admits_authenticated(latch, latched_now))
+                        {
+                            symmetric_rtp_counters
+                                .rejected_packets
+                                .fetch_add(1, Ordering::Relaxed);
+                            trace!("RTCP from an unexpected source; dropping packet");
                             continue;
                         }
                         let rtcp_data = if rtcp_component.own_keying.load(Ordering::Acquire) {
@@ -1698,12 +1836,68 @@ impl UdpRtpTransport {
         Ok(())
     }
 
-    /// Set the remote RTP address
+    /// Set the signalled remote RTP address (from SDP or ICE).
+    ///
+    /// A changed address starts a fresh symmetric-RTP latch generation under
+    /// the [`SymmetricRtpLatchPolicy`]. The same address again (a re-INVITE
+    /// or refresh that did not move the media) keeps an established latch,
+    /// so signalling refreshes never reopen the latch window.
     pub async fn set_remote_rtp_addr(&self, addr: SocketAddr) {
+        if self.signalled_rtp_addr.load().as_deref() == Some(&addr)
+            && self.symmetric_rtp_latched.load(Ordering::Acquire)
+        {
+            return;
+        }
+        // The signalled address is published before the generation moves,
+        // so a receive loop that sees the new generation reads it.
+        self.signalled_rtp_addr.store(Some(Arc::new(addr)));
         self.symmetric_rtp_latched.store(false, Ordering::Release);
         self.remote_rtp_addr.store(Some(Arc::new(addr)));
         self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
         self.ring_hot_doorbell();
+    }
+
+    /// Seed the pre-latch RTP destination for a send to `dest`. With nothing
+    /// signalled yet, the first such destination also becomes the signalled
+    /// address the latch policy compares sources with (the caller is telling
+    /// the transport where its peer is). Rings the doorbell on any change.
+    fn seed_prelatch_rtp_destination(&self, dest: SocketAddr) {
+        if !seed_prelatch_destination(&self.remote_rtp_addr, dest) {
+            return;
+        }
+        if self.signalled_rtp_addr.load().is_none() {
+            self.signalled_rtp_addr.store(Some(Arc::new(dest)));
+            self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        // Hot call state: only a changed destination rings.
+        self.ring_hot_doorbell();
+    }
+
+    /// Choose which inbound sources may set the initial symmetric-RTP latch
+    /// (default [`SymmetricRtpLatchPolicy::LearnAtSetup`];
+    /// [`SymmetricRtpLatchPolicy::NatAware`] is stricter for plain RTP, and
+    /// [`SymmetricRtpLatchPolicy::Any`] restores the legacy first-packet-wins
+    /// behaviour). Set it before media flows: an established latch is kept,
+    /// and the policy applies from the next latch generation (the next
+    /// changed [`Self::set_remote_rtp_addr`]); without a latch it applies at
+    /// once.
+    pub fn set_symmetric_rtp_latch_policy(&self, latch: SymmetricRtpLatchPolicy) {
+        self.symmetric_rtp_latch.store(latch);
+        if !self.symmetric_rtp_latched.load(Ordering::Acquire) {
+            // Restart the (unlatched) learner so it reads the new policy.
+            self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
+            self.ring_hot_doorbell();
+        }
+    }
+
+    /// The configured [`SymmetricRtpLatchPolicy`].
+    pub fn symmetric_rtp_latch_policy(&self) -> SymmetricRtpLatchPolicy {
+        self.symmetric_rtp_latch.load()
+    }
+
+    /// The signalled remote RTP address (see [`Self::set_remote_rtp_addr`]).
+    pub fn signalled_remote_rtp_addr(&self) -> Option<SocketAddr> {
+        self.signalled_rtp_addr.load().as_deref().copied()
     }
 
     /// Hot call state: ring the doorbell after a store the receive loop or
@@ -2205,10 +2399,7 @@ impl UdpRtpTransport {
             // Seed the pre-latch target for callers that send before media is
             // received. Once a validated inbound tuple is latched, outbound
             // calls must not restore a stale SDP destination.
-            if seed_prelatch_destination(&self.remote_rtp_addr, dest) {
-                // Hot call state: only a changed destination rings.
-                self.ring_hot_doorbell();
-            }
+            self.seed_prelatch_rtp_destination(dest);
         }
 
         let sent_bytes = match self.rtp_socket.send_to(bytes, dest).await {
@@ -2624,9 +2815,7 @@ impl UdpRtpTransport {
             && !latched_hint.unwrap_or_else(|| self.symmetric_rtp_latched.load(Ordering::Acquire))
         {
             // As `send_rtp_wire_bytes_unchecked`: seed the pre-latch target.
-            if seed_prelatch_destination(&self.remote_rtp_addr, dest) {
-                self.ring_hot_doorbell();
-            }
+            self.seed_prelatch_rtp_destination(dest);
         }
         let mut srtp_guard = self.srtp_send.lock();
         arena.clear();
@@ -3426,18 +3615,21 @@ mod tests {
             .await
             .unwrap();
         rang("a pre-latch seed of a new destination", true);
-        // The receive loop latches an inbound source.
+        // The receive loop latches an inbound source: another port of the
+        // signalled IP, so after the latch policy's probation run.
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let packet = RtpPacket::new(
-            crate::packet::RtpHeader::new(0, 1, 160, 0x0bad_f00d),
-            Bytes::from_static(b"latch me"),
-        );
-        peer.send_to(
-            &packet.serialize().unwrap(),
-            transport.local_rtp_addr().unwrap(),
-        )
-        .await
-        .unwrap();
+        for seq in 1..=3u16 {
+            let packet = RtpPacket::new(
+                crate::packet::RtpHeader::new(0, seq, 160 * u32::from(seq), 0x0bad_f00d),
+                Bytes::from_static(b"latch me"),
+            );
+            peer.send_to(
+                &packet.serialize().unwrap(),
+                transport.local_rtp_addr().unwrap(),
+            )
+            .await
+            .unwrap();
+        }
         let latched = peer.local_addr().unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while transport.current_remote_rtp_addr() != Some(latched) {
@@ -5259,6 +5451,86 @@ mod tests {
         let byte1 = e_bit | (volume & 0b0011_1111);
         let dur = duration.to_be_bytes();
         Bytes::copy_from_slice(&[event_code, byte1, dur[0], dur[1]])
+    }
+
+    /// Telephone-event accounting (#492) runs only for admitted packets: an
+    /// RFC 4733 packet the symmetric-RTP source check holds in probation or
+    /// refuses is neither published as DTMF nor recorded for the session's
+    /// stream statistics, while the signalled peer's packets are both.
+    #[tokio::test]
+    async fn refused_telephone_events_are_not_accounted() {
+        let attacker = match tokio::net::UdpSocket::bind("127.0.0.2:0").await {
+            Ok(socket) => socket,
+            Err(error) => {
+                eprintln!("skipping: cannot bind 127.0.0.2 ({error})");
+                return;
+            }
+        };
+        let transport = UdpRtpTransport::new(RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some("dtmf-source-check".to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        })
+        .await
+        .unwrap();
+        let local = transport.local_rtp_addr().unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        transport.set_remote_rtp_addr(peer_addr).await;
+        // A negotiated, non-default telephone-event payload type: the
+        // transport ledger decides which packets are RFC 4733 events.
+        const TELEPHONE_EVENT_PT: u8 = 96;
+        transport.set_telephone_event_payload_type(Some(TELEPHONE_EVENT_PT));
+        let mut cursor = transport.telephone_event_cursor();
+        let mut events = transport.subscribe();
+        // Distinct timestamps, so RFC 4733 retransmit dedup keeps each one.
+        let event = |seq: u16, ssrc: u32| {
+            RtpPacket::new(
+                RtpHeader::new(TELEPHONE_EVENT_PT, seq, 8_000 * u32::from(seq), ssrc),
+                rfc4733_payload(5, true, 10, 800),
+            )
+            .serialize()
+            .unwrap()
+        };
+        let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+
+        // Before the latch (held in probation), the signalled peer (latches),
+        // then a sequence-plausible run after the latch (refused).
+        attacker.send_to(&event(1, 0x0bad), local).await.unwrap();
+        pause(30).await;
+        for seq in 10..13u16 {
+            peer.send_to(&event(seq, 0x600d), local).await.unwrap();
+            pause(5).await;
+        }
+        for seq in 13..20u16 {
+            attacker.send_to(&event(seq, 0x600d), local).await.unwrap();
+            pause(2).await;
+        }
+        pause(150).await;
+
+        let accounted: Vec<(SocketAddr, u16)> = cursor
+            .take_ready()
+            .iter()
+            .map(|packet| (packet.source, packet.sequence_number))
+            .collect();
+        assert_eq!(
+            accounted,
+            (10..13u16).map(|seq| (peer_addr, seq)).collect::<Vec<_>>()
+        );
+        let mut dtmf_sources = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let RtpEvent::DtmfEvent { source, .. } = event {
+                dtmf_sources.push(source);
+            }
+        }
+        assert_eq!(dtmf_sources, vec![peer_addr; 3]);
+        let diagnostics = transport.symmetric_rtp_diagnostics();
+        assert_eq!(diagnostics.probation_packets, 1);
+        assert_eq!(diagnostics.rejected_packets, 7);
     }
 
     /// RFC 4733 §2.5.1.3 retransmit dedup. Sender emits three identical

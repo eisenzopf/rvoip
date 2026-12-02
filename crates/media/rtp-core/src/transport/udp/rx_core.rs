@@ -36,6 +36,11 @@ pub(in crate::transport::udp) struct RxConfig {
     pub(in crate::transport::udp) symmetric_rtp_counters: Arc<SymmetricRtpCounters>,
     pub(in crate::transport::udp) symmetric_rtp_latched: Arc<AtomicBool>,
     pub(in crate::transport::udp) symmetric_rtp_generation: Arc<AtomicU64>,
+    /// The signalled remote RTP address the latch policy compares sources
+    /// with (read when the generation moves).
+    pub(in crate::transport::udp) signalled_rtp_addr: Arc<ArcSwapOption<SocketAddr>>,
+    /// The transport's latch policy (read when the generation moves).
+    pub(in crate::transport::udp) symmetric_rtp_latch: Arc<LatchPolicyCell>,
     pub(in crate::transport::udp) remote_rtp_addr: Arc<ArcSwapOption<SocketAddr>>,
     pub(in crate::transport::udp) remote_rtcp_addr: Arc<ArcSwapOption<SocketAddr>>,
     pub(in crate::transport::udp) rtcp_mux: Arc<AtomicBool>,
@@ -111,6 +116,10 @@ impl RxCore {
     pub(in crate::transport::udp) fn place(&mut self) {
         self.observed_symmetric_generation =
             self.cfg.symmetric_rtp_generation.load(Ordering::Acquire);
+        self.symmetric_rtp.reset(
+            self.cfg.signalled_rtp_addr.load().as_deref().copied(),
+            self.cfg.symmetric_rtp_latch.load(),
+        );
         self.owner_rx = self
             .cfg
             .owner_srtp
@@ -172,6 +181,8 @@ impl RxCore {
             symmetric_rtp_counters,
             symmetric_rtp_latched,
             symmetric_rtp_generation,
+            signalled_rtp_addr,
+            symmetric_rtp_latch,
             remote_rtp_addr,
             remote_rtcp_addr,
             rtcp_mux,
@@ -271,22 +282,33 @@ impl RxCore {
         if packet_class == RtpMuxPacketClass::Rtcp {
             // Once an RTP tuple is latched, multiplexed RTCP must arrive on
             // that tuple too. A new tuple earns trust through RTP probation,
-            // never through a single unauthenticated RTCP packet.
-            if rtcp_mux.load(Ordering::Acquire)
-                && symmetric_rtp_policy.enabled
-                && symmetric_rtp_latched.load(Ordering::Acquire)
-                && remote_rtp_addr
-                    .load()
-                    .as_deref()
-                    .is_some_and(|expected| *expected != addr)
-            {
+            // never through a single unauthenticated RTCP packet. Before the
+            // latch, RTCP must come from the signalled peer or pass SRTCP
+            // authentication (an off-path BYE never reaches the
+            // session). The check runs before SRTCP touches replay state.
+            let mux = rtcp_mux.load(Ordering::Acquire);
+            let latched_now = symmetric_rtp_latched.load(Ordering::Acquire);
+            let latch = symmetric_rtp_latch.load();
+            let source_ok = rtcp_source_admitted(
+                *symmetric_rtp_policy,
+                latch,
+                addr,
+                mux,
+                latched_now,
+                remote_rtp_addr.load().as_deref().copied(),
+                remote_rtcp_addr.load().as_deref().copied(),
+                signalled_rtp_addr.load().as_deref().copied(),
+                false,
+            );
+            let secure = secure_media_required.load(Ordering::Acquire);
+            if !source_ok && !(secure && rtcp_admits_authenticated(latch, latched_now)) {
                 symmetric_rtp_counters
                     .rejected_packets
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
             debug!("Received RTCP packet, type: {}", buffer[1] & 0x7F);
-            let rtcp_data = if secure_media_required.load(Ordering::Acquire) {
+            let rtcp_data = if secure {
                 let mut recv = RecvContext::open(
                     owner_rx,
                     srtp_recv,
@@ -340,12 +362,17 @@ impl RxCore {
             // Authenticate and decrypt in place in the receive buffer: no
             // copy and no per-packet allocation.
             let data = &mut buffer[..size];
+            // The guard stays held until the packet is accepted: SRTP
+            // authenticates first, the source check (latch) decides, and
+            // only an accepted packet commits its replay-window update, so
+            // a replay from the wrong source leaves no trace.
+            let mut srtp_guard = RecvContext::open(
+                owner_rx,
+                srtp_recv,
+                rx_hot.as_mut().is_none_or(|hot| hot.gate_srtp(bell)),
+            );
+            let mut replay_commit = None;
             let parsed = {
-                let mut srtp_guard = RecvContext::open(
-                    owner_rx,
-                    srtp_recv,
-                    rx_hot.as_mut().is_none_or(|hot| hot.gate_srtp(bell)),
-                );
                 if *srtp_diagnostics && !*first_inbound_rtp_logged {
                     info!(
                         "SRTP_DIAG inbound_rtp_first local={:?} source={} size={} srtp_context={}",
@@ -357,8 +384,11 @@ impl RxCore {
                     *first_inbound_rtp_logged = true;
                 }
                 if let Some(ctx) = srtp_guard.get() {
-                    match ctx.unprotect_in_place(data) {
-                        Ok(bounds) => Ok(bounds),
+                    match ctx.unprotect_in_place_uncommitted(data) {
+                        Ok((bounds, commit)) => {
+                            replay_commit = Some(commit);
+                            Ok(bounds)
+                        }
                         Err(_) => {
                             *srtp_unprotect_failures += 1;
                             crate::transport::record_srtp_unprotect_failure();
@@ -408,11 +438,14 @@ impl RxCore {
                 rx_hot.as_mut(),
                 bell,
                 symmetric_rtp_generation,
+                signalled_rtp_addr,
+                symmetric_rtp_latch,
                 symmetric_rtp,
                 observed_symmetric_generation,
                 addr,
                 bounds.header.ssrc,
                 bounds.header.sequence_number,
+                replay_commit.is_some(),
                 now,
             );
             if !admit_symmetric_rtp(
@@ -429,6 +462,16 @@ impl RxCore {
             ) {
                 return;
             }
+            if let Some(commit) = replay_commit {
+                // Cannot fail: the guard was held since the replay check.
+                if srtp_guard
+                    .get()
+                    .is_none_or(|ctx| ctx.commit_inbound(commit).is_err())
+                {
+                    return;
+                }
+            }
+            drop(srtp_guard);
             let payload = &data[bounds.payload.clone()];
             let packet = InlineRtpPacket {
                 payload_type: bounds.header.payload_type,
@@ -479,9 +522,15 @@ impl RxCore {
             );
             *first_inbound_rtp_logged = true;
         }
+        // As on the inline path, the guard stays held and the replay window
+        // is committed only once the source check accepted the packet.
+        let mut replay_commit = None;
         let parse_result: Result<RtpPacket> = if let Some(ctx) = srtp_guard.get() {
-            match ctx.unprotect(&buffer[0..size]) {
-                Ok(packet) => Ok(packet),
+            match ctx.unprotect_uncommitted(&buffer[0..size]) {
+                Ok((packet, commit)) => {
+                    replay_commit = Some(commit);
+                    Ok(packet)
+                }
                 Err(_) => {
                     *srtp_unprotect_failures += 1;
                     crate::transport::record_srtp_unprotect_failure();
@@ -505,18 +554,20 @@ impl RxCore {
         } else {
             RtpPacket::parse(&buffer[..size])
         };
-        drop(srtp_guard);
         match parse_result {
             Ok(packet) => {
                 let verdict = observe_symmetric_rtp(
                     rx_hot.as_mut(),
                     bell,
                     symmetric_rtp_generation,
+                    signalled_rtp_addr,
+                    symmetric_rtp_latch,
                     symmetric_rtp,
                     observed_symmetric_generation,
                     addr,
                     packet.header.ssrc,
                     packet.header.sequence_number,
+                    replay_commit.is_some(),
                     Instant::now(),
                 );
                 if !admit_symmetric_rtp(
@@ -533,6 +584,16 @@ impl RxCore {
                 ) {
                     return;
                 }
+                if let Some(commit) = replay_commit {
+                    // Cannot fail: the guard was held since the replay check.
+                    if srtp_guard
+                        .get()
+                        .is_none_or(|ctx| ctx.commit_inbound(commit).is_err())
+                    {
+                        return;
+                    }
+                }
+                drop(srtp_guard);
 
                 // Log packet reception at transport level (debug only)
                 debug!(
@@ -604,6 +665,7 @@ impl RxCore {
                 telephone_events.media_published();
             }
             Err(e) => {
+                drop(srtp_guard);
                 *malformed_rtp_drop_count = malformed_rtp_drop_count.saturating_add(1);
                 log_malformed_rtp_packet(
                     *rtp_diagnostics,

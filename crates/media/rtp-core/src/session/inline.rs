@@ -517,7 +517,12 @@ mod tests {
         let mut results = Vec::new();
         for mode in [MediaExecutorMode::V1, MediaExecutorMode::V2] {
             let before = inline_executor_counters();
+            // The legacy latch policy: a control-plane move to an address
+            // the peer does not send from is re-latched by the next packet's
+            // source (the default refuses a public address it cannot match).
             let mut session = session_in(mode).await;
+            assert!(session
+                .set_symmetric_rtp_latch_policy(crate::transport::SymmetricRtpLatchPolicy::Any));
             let mut events = session.subscribe();
             let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let peer_addr = peer.local_addr().unwrap();

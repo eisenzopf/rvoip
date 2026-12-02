@@ -30,7 +30,8 @@ use crate::error::Error;
 use crate::packet::{RtpHeader, RtpPacket};
 use crate::transport::{
     RemotePeerAddrs, RtpTransport, RtpTransportBufferConfig, RtpTransportConfig,
-    SymmetricRtpPolicy, TelephoneEventCursor, TelephoneEventPacket, UdpRtpTransport,
+    SymmetricRtpLatchPolicy, SymmetricRtpPolicy, TelephoneEventCursor, TelephoneEventPacket,
+    UdpRtpTransport,
 };
 use crate::{Result, RtpSsrc, RtpTimestamp};
 
@@ -2365,6 +2366,21 @@ impl RtpSession {
             event_receiver_count: self.event_tx.receiver_count(),
             #[cfg(feature = "memory-diagnostics")]
             stream_count: self.streams.len(),
+        }
+    }
+
+    /// Choose which inbound sources may set the initial symmetric-RTP latch
+    /// on this session's UDP transport (see
+    /// [`UdpRtpTransport::set_symmetric_rtp_latch_policy`]). Returns `false`,
+    /// changing nothing, when the session's transport is not a
+    /// [`UdpRtpTransport`].
+    pub fn set_symmetric_rtp_latch_policy(&self, latch: SymmetricRtpLatchPolicy) -> bool {
+        match self.transport.as_any().downcast_ref::<UdpRtpTransport>() {
+            Some(udp) => {
+                udp.set_symmetric_rtp_latch_policy(latch);
+                true
+            }
+            None => false,
         }
     }
 

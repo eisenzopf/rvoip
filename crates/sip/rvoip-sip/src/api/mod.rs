@@ -329,7 +329,8 @@ pub use unified::{
     MediaLanes, MediaMode, MediaRuntimeConfig, MediaSessionControllerConfig, RegistrationHandle,
     RegistrationInfo, RegistrationStatus, RtpSessionBufferConfig, RtpTransportBufferConfig,
     SdesBase64Mode, SessionCleanupConfig, SipContactMode, SipNatConfig, SipRuntimeConfig,
-    SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy, SymmetricRtpPolicy, UnifiedCoordinator,
+    SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy, SymmetricRtpLatchPolicy, SymmetricRtpPolicy,
+    UnifiedCoordinator,
 };
 
 // Re-export event types

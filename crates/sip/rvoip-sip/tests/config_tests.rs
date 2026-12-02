@@ -5,7 +5,7 @@
 use rvoip_sip::{
     Config, DtlsSetupRole, MediaMode, MediaSessionControllerConfig, PerformanceConfig,
     RtpSessionBufferConfig, RtpTransportBufferConfig, SessionError, SipContactMode, SipNatConfig,
-    SipTlsMode, SrtpKeyingMode, SymmetricRtpPolicy,
+    SipRuntimeConfig, SipTlsMode, SrtpKeyingMode, SymmetricRtpLatchPolicy, SymmetricRtpPolicy,
 };
 #[cfg(feature = "dtls-srtp")]
 use rvoip_sip_core::types::sdp::CryptoSuite;
@@ -646,6 +646,29 @@ fn nat_policy_is_a_source_compatible_sidecar() {
     let nat = SipNatConfig::default().with_symmetric_rtp_policy(policy);
     assert_eq!(nat.symmetric_rtp, policy);
     assert_eq!(Config::local("bridge", 5060).sip_port, 5060);
+}
+
+/// The symmetric-RTP latch policy rides on `SipRuntimeConfig` (non-exhaustive,
+/// so no struct literal breaks): safe by default, legacy one call away.
+#[test]
+fn runtime_config_carries_the_symmetric_rtp_latch_policy() {
+    let runtime = SipRuntimeConfig::default();
+    assert_eq!(
+        runtime.symmetric_rtp_latch_policy(),
+        SymmetricRtpLatchPolicy::LearnAtSetup
+    );
+    let strict = runtime.with_symmetric_rtp_latch_policy(SymmetricRtpLatchPolicy::NatAware);
+    assert_eq!(
+        strict.symmetric_rtp_latch_policy(),
+        SymmetricRtpLatchPolicy::NatAware
+    );
+    let legacy = runtime.with_symmetric_rtp_latch_policy(SymmetricRtpLatchPolicy::Any);
+    assert_eq!(
+        legacy.symmetric_rtp_latch_policy(),
+        SymmetricRtpLatchPolicy::Any
+    );
+    assert_eq!(legacy.nat(), runtime.nat());
+    assert_eq!(legacy.sdes_base64_mode(), runtime.sdes_base64_mode());
 }
 
 #[test]

@@ -171,6 +171,7 @@ struct Run {
     generation: Arc<AtomicU64>,
     latched: Arc<AtomicBool>,
     remote: Arc<ArcSwapOption<SocketAddr>>,
+    signalled: Arc<ArcSwapOption<SocketAddr>>,
     counters: Arc<SymmetricRtpCounters>,
     srtp_recv: Arc<SrtpRecvShared>,
     events: broadcast::Receiver<RtpEvent>,
@@ -215,6 +216,11 @@ impl Run {
         let generation = Arc::new(AtomicU64::new(0));
         let latched = Arc::new(AtomicBool::new(false));
         let remote = Arc::new(ArcSwapOption::from(None));
+        // Signalling names peer 0; every peer shares its loopback IP, so
+        // each may latch as the signalled peer.
+        let signalled = Arc::new(ArcSwapOption::from(Some(Arc::new(
+            peers[0].local_addr().unwrap(),
+        ))));
         let counters = Arc::new(SymmetricRtpCounters::default());
         let config = RxConfig {
             event_tx,
@@ -227,6 +233,8 @@ impl Run {
             symmetric_rtp_counters: Arc::clone(&counters),
             symmetric_rtp_latched: Arc::clone(&latched),
             symmetric_rtp_generation: Arc::clone(&generation),
+            signalled_rtp_addr: Arc::clone(&signalled),
+            symmetric_rtp_latch: Arc::default(),
             remote_rtp_addr: Arc::clone(&remote),
             remote_rtcp_addr: Arc::new(ArcSwapOption::from(None)),
             rtcp_mux: Arc::new(AtomicBool::new(true)),
@@ -257,6 +265,7 @@ impl Run {
             generation,
             latched,
             remote,
+            signalled,
             counters,
             srtp_recv,
             events,
@@ -333,6 +342,7 @@ impl Run {
             Step::Readdress => {
                 let addr = self.peer_addr(1);
                 self.latched.store(false, Ordering::Release);
+                self.signalled.store(Some(Arc::new(addr)));
                 self.remote.store(Some(Arc::new(addr)));
                 self.generation.fetch_add(1, Ordering::AcqRel);
                 self.doorbell.ring();
@@ -1016,6 +1026,9 @@ async fn lane_readiness_receives_a_datagram_between_the_drain_and_the_rearm() {
     let to = run.socket.local_addr().unwrap();
     // One peer for every datagram (the first latches it).
     let peer = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    // Signalling names that peer.
+    run.signalled
+        .store(Some(Arc::new(peer.local_addr().unwrap())));
     run.pass();
     peer.send_to(&rtp(1), to).unwrap();
     run.settle().await;
