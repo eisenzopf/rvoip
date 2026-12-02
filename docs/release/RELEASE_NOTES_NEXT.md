@@ -1,26 +1,42 @@
 # rvoip 0.5.2 Release Notes
 
-0.5.2 adds UDP TURN transport and per-contact Amazon Connect relay credentials,
-plus an explicit shorter patch-release path. The workspace publishes all 48
-public crates together; the Rust requirement remains 1.95.
+0.5.2 is a security and hardening release. Upgrade promptly. It fixes
+malformed-input crashes in the SIP, SDP and DTLS parsers, hardens RTP/SRTP
+source handling, STUN message integrity, SUBSCRIBE admission and STIR/SHAKEN
+certificate trust, and corrects DTMF statistics and audio-send back-pressure.
+The workspace publishes all 48 public crates together; the Rust requirement
+remains 1.95. The API is unchanged apart from new configuration options.
 
-## TURN and ICE
+## Security and hardening
 
-WebRTC peers can allocate UDP relays, route media through the selected relay,
-and release allocations on close or drop. The regression suite covers relay
-nomination, exact packets in both directions, invalid credentials, server
-fallback, and cleanup. The runnable example also verifies direct ICE with
-`ice_servers: []`.
+- **Parser crashes.** Deeply nested SIP header comments, SDP numbers too large
+  for their type, and malformed DTLS handshake input now return errors instead
+  of exhausting the stack or panicking.
+- **RTP latching.** Symmetric RTP now latches by policy. The default,
+  `LearnAtSetup`, follows Asterisk's `strictrtp`: the signalled address and
+  SRTP-authenticated sources latch at once, other sources only after a short
+  same-SSRC probation at call setup. Carrier trunks that send media from an
+  address other than the SDP address keep working. Stricter policies are
+  opt-in. Inbound SRTP commits replay state only after the source check, and
+  RTCP from unexpected sources is dropped.
+- **ICE.** STUN attributes after MESSAGE-INTEGRITY are ignored (RFC 8489), and
+  learned peer-reflexive candidates are capped at 64 per agent.
+- **SUBSCRIBE.** Inbound SUBSCRIBE is admitted by a policy, refused by default,
+  and ended subscriptions are freed.
+- **STIR/SHAKEN.** Verification fails closed without trust anchors, and the
+  certificate fetch refuses non-public addresses, redirects and oversized
+  bodies.
+- **SIP transport and proxy.** TCP/TLS messages are capped at 1 MiB, a UDP
+  parse worker survives a panicking datagram, parsers no longer echo wire input
+  to stdout/stderr, the proxy refuses a preloaded foreign Route by default, and
+  an unanswered inbound REFER is declined.
+- **Media.** DTMF packets no longer count as loss, the telephone-event payload
+  type follows negotiation, the jitter buffer handles sequence and timestamp
+  wrap, and `AudioSender::send` waits for queue room instead of ending the
+  stream.
 
-Amazon Connect can obtain temporary credentials from Chime `JOIN_ACK`, with
-configurable credential sources, relay-only policy, and timeouts. Empty static
-ICE servers do not disable contact-specific relay provisioning. The existing
-candidate retry budget is unchanged. TURN over TCP/TLS and replacement Chime
-credentials during an established contact are not included.
-
-Start with [the TURN/ICE test recipe](../TURN_ICE.md) and
-[Connect relay configuration](../CONNECT_TURN.md). Local protocol tests do not
-claim live-provider or arbitrary-NAT compatibility.
+Each change, with the one-line setting that restores the previous behaviour,
+is listed under "Changes in this release" below.
 
 ## Release checks
 
@@ -57,54 +73,16 @@ them. The transfer `Referred-By` header remains optional.
 
 ## Compatibility
 
-Existing default behavior remains available. Configure relay-only behavior
-explicitly when direct media destinations are blocked, and keep credentials,
-server URLs, ports, and timeouts deployment-specific. Applications upgrading
-from 0.4.x must also follow the breaking-change migrations in the historical
-0.5.0 changelog.
+This patch keeps the 0.5 API. Several defaults change for safety: inbound
+SUBSCRIBE is refused, an unanswered REFER is declined, a preloaded foreign
+Route is refused by the proxy, TCP/TLS messages are capped at 1 MiB,
+STIR/SHAKEN fails closed without trust anchors, ICE caps peer-reflexive
+candidates, and symmetric RTP latches with setup-time probation. Each has a
+configuration setting that restores the 0.5.1 behaviour; see the entries below.
+Applications upgrading from 0.4.x must also follow the breaking-change
+migrations in the historical 0.5.0 changelog.
 
 <!-- generated:changes:start -->
-## Changes in this release
-
-### Fixed
-
-- The managed MoQ relay test accepts either valid first-subscriber cache state.
-  Exact audio, retained-fetch, cleanup, and deterministic cold-fallback checks
-  remain enforced. This is a test correction, with no runtime change.
-
-### Added
-
-- Add UDP TURN allocation and relay media transport, per-contact Amazon Connect
-  credentials from Chime JOIN_ACK or the configured control endpoint, configurable
-  relay-only ICE, bounded allocation/send/close operations, and allocation cleanup.
-  Regular regression tests and runnable examples check relay nomination, exact
-  bidirectional packets, invalid credentials, fallback, cleanup, and direct ICE
-  with an empty ICE-server list. TCP/TLS TURN and credential replacement during an
-  established contact remain outside this implementation. (#482)
-- Patch releases can explicitly select `release-patch-smoke` to run regular unit,
-  integration, regression, example, and doc tests, including direct ICE and TURN
-  relay checks, without benchmark, soak/load, or extended release jobs. Package
-  verification and signed exact-commit evidence remain required. Reports disclose
-  the reduced scope and mark performance qualification NOT RUN; feature and
-  breaking releases retain full qualification. (#484)
-
-### Documentation
-
-- The rvoip-sip README, release checklist, compatibility and RFC matrices,
-  security posture, topology profiles, interop plan, PBX lab README, and
-  `docs/CARRIERS.md` now cite the published 0.5.0 qualification (run
-  45304004340), including the first protected evidence for the Asterisk and
-  FreeSWITCH RTCP and session-timer cells and the RFC 7501/7502 benchmark rates.
-  Its reports are archived under
-  `crates/sip/rvoip-sip/docs/releases/qualification/20261124T012650Z-45304004340`. (#474)
-- The 0.5.0 RFC 7501/7502 benchmark report (IETF format) is now in the
-  repository, in the 0.5.0 qualification archive, and linked from the README,
-  the rvoip-sip README and `RFC7502_BENCHMARK.md`. It covers the sustained
-  Session Establishment Rates of rvoip-bench-uas on one c8i.4xlarge, the test
-  setup, every search trace, the RFC 6076 metrics, and the R4 overload and
-  recovery trial. The README adds a short "Performance at a glance (0.5.0)"
-  table from the same evidence. (#481)
-
 ## Changes in this release
 
 ### Changed
