@@ -28,7 +28,7 @@ restructure is planned.
 
 ```toml
 [dependencies]
-rvoip-auth-core = "0.5.1"
+rvoip-auth-core = "0.5.2"
 ```
 
 ## Where to start
