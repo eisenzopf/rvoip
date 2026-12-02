@@ -694,7 +694,7 @@ impl TransmitBuffer {
         if self.congestion.in_slow_start {
             // In slow start, grow window exponentially
             // Increase by 1 for each ACK
-            let new_cwnd = self.congestion.cwnd + 1;
+            let new_cwnd = self.congestion.cwnd.saturating_add(1);
 
             // Check if we should exit slow start
             if new_cwnd >= self.congestion.ssthresh {
@@ -707,9 +707,8 @@ impl TransmitBuffer {
             // Increase by 1/cwnd for each ACK, so cwnd += 1 after a full window
             // We approximate this by adding 1 every cwnd packets
             if let Some(ack_seq) = seq {
-                let cwnd = self.congestion.cwnd;
-                if ack_seq % (cwnd as u16) == 0 {
-                    self.congestion.cwnd += 1;
+                if congestion_avoidance_step(ack_seq, self.congestion.cwnd) {
+                    self.congestion.cwnd = self.congestion.cwnd.saturating_add(1);
                 }
             }
         }
@@ -992,6 +991,22 @@ impl TransmitBuffer {
     }
 }
 
+/// Whether an ACK for `ack_seq` completes a congestion-avoidance step.
+///
+/// Congestion avoidance grows the window by about one packet per window of
+/// ACKs (`cwnd += 1/cwnd` per ACK). The buffer approximates that by growing
+/// the window by one whenever the acknowledged sequence number is a multiple
+/// of `cwnd`.
+///
+/// The remainder is taken in `usize`, so a window of 65,536 packets or more is
+/// not truncated to 16 bits. A zero window always grows, since it could not
+/// reopen otherwise.
+fn congestion_avoidance_step(ack_seq: u16, cwnd: usize) -> bool {
+    usize::from(ack_seq)
+        .checked_rem(cwnd)
+        .is_none_or(|rem| rem == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1002,6 +1017,95 @@ mod tests {
         let header = RtpHeader::new(96, seq, ts, ssrc);
         let payload = Bytes::from_static(b"test");
         RtpPacket::new(header, payload)
+    }
+
+    /// A buffer already in congestion avoidance with the given window.
+    fn congestion_avoidance_buffer(cwnd: usize) -> TransmitBuffer {
+        let mut buffer = TransmitBuffer::new(0x12345678, TransmitBufferConfig::default());
+        buffer.congestion.in_slow_start = false;
+        buffer.congestion.cwnd = cwnd;
+        buffer
+    }
+
+    /// Acknowledge `seq` as a packet that was sent and is being tracked.
+    fn ack_tracked(buffer: &mut TransmitBuffer, seq: u16) {
+        buffer.packet_tracking.insert(
+            seq,
+            PacketMetadata {
+                first_send_time: None,
+                transmit_count: 1,
+                acknowledged: false,
+                last_send_time: None,
+            },
+        );
+        buffer.acknowledge_packet(seq);
+    }
+
+    #[test]
+    fn congestion_avoidance_window_of_65536_does_not_panic() {
+        // 65,536 truncated to u16 is 0, which used to divide by zero.
+        let mut buffer = congestion_avoidance_buffer(65_536);
+
+        ack_tracked(&mut buffer, 1);
+        assert_eq!(buffer.get_stats().cwnd, 65_536);
+
+        ack_tracked(&mut buffer, 0);
+        assert_eq!(buffer.get_stats().cwnd, 65_537);
+    }
+
+    #[test]
+    fn congestion_avoidance_window_above_u16_is_not_truncated() {
+        // 65,537 truncated to u16 is 1, which used to grow on every ACK.
+        let mut buffer = congestion_avoidance_buffer(65_537);
+
+        for seq in 1..=10 {
+            ack_tracked(&mut buffer, seq);
+        }
+        assert_eq!(buffer.get_stats().cwnd, 65_537);
+
+        ack_tracked(&mut buffer, 0);
+        assert_eq!(buffer.get_stats().cwnd, 65_538);
+    }
+
+    #[test]
+    fn congestion_avoidance_zero_window_reopens() {
+        let mut buffer = congestion_avoidance_buffer(0);
+
+        ack_tracked(&mut buffer, 5);
+        assert_eq!(buffer.get_stats().cwnd, 1);
+
+        ack_tracked(&mut buffer, 6);
+        assert_eq!(buffer.get_stats().cwnd, 2);
+    }
+
+    #[test]
+    fn congestion_avoidance_normal_window_grows_once_per_window() {
+        let mut buffer = congestion_avoidance_buffer(64);
+
+        ack_tracked(&mut buffer, 127);
+        assert_eq!(buffer.get_stats().cwnd, 64);
+
+        ack_tracked(&mut buffer, 128);
+        assert_eq!(buffer.get_stats().cwnd, 65);
+
+        ack_tracked(&mut buffer, 129);
+        assert_eq!(buffer.get_stats().cwnd, 65);
+
+        ack_tracked(&mut buffer, 130);
+        assert_eq!(buffer.get_stats().cwnd, 66);
+    }
+
+    #[test]
+    fn congestion_avoidance_step_matches_window_multiples() {
+        assert!(congestion_avoidance_step(0, 1));
+        assert!(congestion_avoidance_step(7, 1));
+        assert!(congestion_avoidance_step(128, 64));
+        assert!(!congestion_avoidance_step(129, 64));
+        assert!(congestion_avoidance_step(0, 65_536));
+        assert!(!congestion_avoidance_step(u16::MAX, 65_536));
+        assert!(!congestion_avoidance_step(1, 65_537));
+        assert!(congestion_avoidance_step(3, 0));
+        assert!(!congestion_avoidance_step(1, usize::MAX));
     }
 
     #[tokio::test]
