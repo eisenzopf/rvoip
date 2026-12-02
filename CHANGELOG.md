@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.2 — 2026-12-02
+
 ### Changed
 
 - `rvoip-sip-proxy` now applies a configurable policy to an initial

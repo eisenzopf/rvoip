@@ -1,6 +1,6 @@
-# rvoip 0.5.1 Release Notes
+# rvoip 0.5.2 Release Notes
 
-0.5.1 adds UDP TURN transport and per-contact Amazon Connect relay credentials,
+0.5.2 adds UDP TURN transport and per-contact Amazon Connect relay credentials,
 plus an explicit shorter patch-release path. The workspace publishes all 48
 public crates together; the Rust requirement remains 1.95.
 
@@ -34,10 +34,10 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.5.1.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.5.2.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The 0.5.0 benchmark reports remain historical evidence for their recorded
-commits and environments; they are not a new performance measurement of 0.5.1.
+commits and environments; they are not a new performance measurement of 0.5.2.
 General-user 10,000 CPS full-media capability remains outside this release's
 claims.
 
@@ -380,5 +380,5 @@ from 0.4.x must also follow the breaking-change migrations in the historical
 
 Candidate `fa09d7213dc41e5482a51c94cb31672f325084a2` passed `74` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/45696234357): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
 
-The `0.5.1` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
+The `0.5.2` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
 <!-- generated:qualification:end -->
