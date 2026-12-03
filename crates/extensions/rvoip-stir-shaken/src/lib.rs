@@ -31,6 +31,11 @@
 //!   [`ShakenVerifierConfig::with_trust_anchors`]. The old "trust any
 //!   certificate" behaviour is one explicit call away, for tests:
 //!   [`ShakenVerifierConfig::danger_accept_any_certificate`].
+//! - [`ShakenVerifier`] requires the PASSporT `x5u` header to equal the
+//!   `Identity` header's `info=` URI (RFC 8224 §4.1) and reports
+//!   `BadInfo` otherwise, before fetching anything.
+//!   [`ShakenVerifier::danger_allow_x5u_info_mismatch`] turns the check
+//!   off.
 //! - [`ReqwestCertResolver`] treats the `info=` URL as hostile: https
 //!   only, no loopback / private / link-local / other non-public
 //!   addresses (checked at connect time), no redirects, connect and
