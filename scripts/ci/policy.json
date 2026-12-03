@@ -48,7 +48,8 @@
     "11-ai-harness-demo",
     "12-customer-escalation-sip-webrtc",
     "13-sip-to-amazon-connect",
-    "14-vapi-agent"
+    "14-vapi-agent",
+    "15-sip-policy"
   ],
   "pr_example_projects": [
     "01-quickstart-p2p",
@@ -60,7 +61,8 @@
     "02-softphone-audio",
     "06-attended-transfer",
     "07-secure-call-srtp",
-    "10-call-center-b2bua"
+    "10-call-center-b2bua",
+    "15-sip-policy"
   ],
   "pr_sip_partitions": 3,
   "pr_deferred_sip_targets": [
@@ -282,6 +284,14 @@
       "gate": "examples-smoke",
       "patterns": [
         "examples/**"
+      ]
+    },
+    {
+      "gate": "example-smoke--15-sip-policy",
+      "patterns": [
+        "crates/sip/sip-policy/**",
+        "crates/sip/sip-proxy/src/route_policy.rs",
+        "crates/sip/rvoip-sip/src/server/registration_policy.rs"
       ]
     },
     {

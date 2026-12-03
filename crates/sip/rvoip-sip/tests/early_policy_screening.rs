@@ -341,3 +341,81 @@ async fn factory_created_listener_uses_the_configured_screen() {
     assert_eq!(policy.stats().discarded, 1);
     manager.close_all().await.unwrap();
 }
+
+#[tokio::test]
+async fn early_screen_and_listener_observer_each_run_once_at_their_boundary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rvoip_sip::{
+        Config, SipAuthService, SipIngressEvent, SipIngressObserver, SipIngressOutcome,
+        SipListenerAuthPolicy, UnifiedCoordinator,
+    };
+
+    #[derive(Debug, Default)]
+    struct ListenerObserver(AtomicUsize);
+
+    impl SipIngressObserver for ListenerObserver {
+        fn observe(&self, event: &SipIngressEvent) {
+            assert_eq!(
+                event.outcome,
+                SipIngressOutcome::Rejected {
+                    status: StatusCode::Unauthorized
+                }
+            );
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let ingress = policy();
+    let observer = Arc::new(ListenerObserver::default());
+    let (server, port) = free_port::retry_address_in_use("start observed listener", || {
+        let port = free_port::probe_udp_port();
+        let config = Config::local("observed-listener", port)
+            .with_sip_ingress_policy(ingress.clone())
+            .with_sip_ingress_policy(ingress.clone());
+        let auth = SipListenerAuthPolicy::authenticated_for_tenant(
+            "fixture",
+            SipAuthService::digest("observed.example.invalid"),
+        )
+        .unwrap()
+        .with_ingress_observer(observer.clone())
+        .with_ingress_observer(observer.clone());
+        async move {
+            Ok((
+                UnifiedCoordinator::new_with_listener_auth(config, auth).await?,
+                port,
+            ))
+        }
+    })
+    .await;
+
+    let client = UdpSocket::bind(loopback(0)).await.unwrap();
+    send(
+        &client,
+        loopback(port),
+        "OPTIONS",
+        "screened-audit",
+        MATCHED,
+        "",
+    )
+    .await;
+    wait_for_one_discard(&ingress).await;
+    assert_no_reply(&client).await;
+    assert_eq!(observer.0.load(Ordering::Relaxed), 0);
+
+    send(
+        &client,
+        loopback(port),
+        "OPTIONS",
+        "observed-audit",
+        ALLOWED,
+        "",
+    )
+    .await;
+    let response = final_response(&client).await;
+    assert_eq!(response.status(), StatusCode::Unauthorized);
+    assert_eq!(observer.0.load(Ordering::Relaxed), 1);
+    assert_eq!(ingress.stats().evaluated, 2);
+    assert_eq!(ingress.stats().discarded, 1);
+    server.shutdown_gracefully(Some(STEP)).await.unwrap();
+}

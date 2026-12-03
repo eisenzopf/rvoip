@@ -86,6 +86,7 @@ ACTIVE_RELEASE_METADATA_FILES = (
     Path("examples/12-customer-escalation-sip-webrtc/Cargo.toml"),
     Path("examples/13-sip-to-amazon-connect/Cargo.toml"),
     Path("examples/14-vapi-agent/Cargo.toml"),
+    Path("examples/15-sip-policy/Cargo.toml"),
     Path("crates/sip/rvoip-sip/scripts/full_beta_release.sh"),
     Path("crates/sip/sip-dialog/README.md"),
     Path("crates/sip/sip-registrar/README.md"),

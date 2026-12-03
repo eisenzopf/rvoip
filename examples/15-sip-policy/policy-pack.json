@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "rules": [
+    {
+      "id": "example-early-screen",
+      "stage": "ingress",
+      "scope": {"type": "listener", "listener_id": "example-loopback"},
+      "condition": {"type": "user_agent_product", "product": "ExampleScreenedClient"},
+      "action": "discard"
+    },
+    {
+      "id": "example-route-permission",
+      "stage": "authorization",
+      "condition": {"type": "require_route_permission"}
+    }
+  ]
+}

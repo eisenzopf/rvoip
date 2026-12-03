@@ -87,6 +87,10 @@ Each rate limiter supports up to 65,536 tracked keys. Each concurrency limiter s
 
 For multiple service instances, each limiter measures local capacity. A fleet-wide hard quota needs partitioned capacity or separate coordination.
 
+## SIP application adapters
+
+The [adapter matrix and runnable examples](../../../docs/sip/SIP_POLICY_ADAPTERS.md) cover custom receive loops, endpoint screening, bundled registration and stateful proxy authorization.
+
 ## License
 
 Released under the [MIT license](LICENSE).

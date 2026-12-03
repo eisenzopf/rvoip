@@ -110,11 +110,15 @@ class RunChecksTests(unittest.TestCase):
 
     def test_example_smoke_preserves_the_hardware_free_matrix(self) -> None:
         commands = run_checks.specialty_commands("examples-smoke", Path("/workspace"))
-        self.assertEqual(len(commands), 10)
-        self.assertEqual(sum(command[0][0:2] == ["cargo", "build"] for command in commands), 5)
+        self.assertEqual(len(commands), 12)
+        self.assertEqual(sum(command[0][0:2] == ["cargo", "build"] for command in commands), 6)
         self.assertEqual(
             sum(any("run_demo.sh" in value for value in command[0]) for command in commands),
-            5,
+            6,
+        )
+        self.assertIn(
+            (["timeout", "120", "./run_demo.sh"], Path("/workspace/examples/15-sip-policy"), None),
+            commands,
         )
 
     def test_example_smoke_partition_runs_one_release_demo(self) -> None:

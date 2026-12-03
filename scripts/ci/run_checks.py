@@ -531,6 +531,7 @@ def specialty_commands(
         "06-attended-transfer",
         "07-secure-call-srtp",
         "10-call-center-b2bua",
+        "15-sip-policy",
     )
     if gate.startswith("example-smoke--"):
         example = gate.removeprefix("example-smoke--")

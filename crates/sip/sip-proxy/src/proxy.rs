@@ -337,6 +337,8 @@ pub struct ProxyRuntimeOptions {
     stateless_response_route_capacity: usize,
     preloaded_route_policy: PreloadedRoutePolicy,
     preloaded_route_hook: Option<PreloadedRouteFn>,
+    #[cfg(feature = "sip-policy")]
+    route_policy: Option<ProxyRoutePolicy>,
 }
 
 impl std::fmt::Debug for ProxyRuntimeOptions {
@@ -386,6 +388,8 @@ impl Default for ProxyRuntimeOptions {
             stateless_response_route_capacity: DEFAULT_STATELESS_RESPONSE_ROUTE_CAPACITY,
             preloaded_route_policy: PreloadedRoutePolicy::default(),
             preloaded_route_hook: None,
+            #[cfg(feature = "sip-policy")]
+            route_policy: None,
         }
     }
 }
@@ -394,6 +398,14 @@ impl ProxyRuntimeOptions {
     /// Install a validated request-routing policy.
     pub fn with_routing_policy(mut self, routing: ProxyRoutingPolicy) -> Self {
         self.routing = routing;
+        self
+    }
+
+    /// Install route authorization before the proxy starts consuming requests.
+    /// Every new request pins the current policy snapshot and resolver.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_route_policy(mut self, policy: ProxyRoutePolicy) -> Self {
+        self.route_policy = Some(policy);
         self
     }
 
@@ -488,7 +500,8 @@ impl ProxyRuntimeOptions {
         self
     }
 
-    fn validate(&self, config: &ProxyConfig) -> Result<(), ProxyBuildError> {
+    /// Validate these runtime options together with the proxy configuration.
+    pub fn validate(&self, config: &ProxyConfig) -> Result<(), ProxyBuildError> {
         if config.timer_c <= Duration::from_secs(180) && !self.allow_short_timer_c_for_tests {
             return Err(ProxyBuildError::InvalidConfiguration(
                 "Timer C must be strictly greater than 180 seconds".into(),
@@ -1222,6 +1235,12 @@ impl StatefulProxy {
         options: ProxyRuntimeOptions,
     ) -> Result<Arc<Self>, ProxyBuildError> {
         options.validate(&config)?;
+        #[cfg(feature = "sip-policy")]
+        let (options, route_policy) = {
+            let mut options = options;
+            let route_policy = options.route_policy.take();
+            (options, route_policy)
+        };
         let preloaded_route = PreloadedRouteSettings {
             policy: options.preloaded_route_policy,
             hook: options.preloaded_route_hook.clone(),
@@ -1253,7 +1272,7 @@ impl StatefulProxy {
             event_tx: broadcast::channel(64).0,
             redirect_interceptor: std::sync::RwLock::new(None),
             #[cfg(feature = "sip-policy")]
-            route_policy: std::sync::RwLock::new(None),
+            route_policy: std::sync::RwLock::new(route_policy),
             preloaded_route: std::sync::RwLock::new(preloaded_route),
         }))
     }

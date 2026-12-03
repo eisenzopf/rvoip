@@ -33,7 +33,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rvoip_sip_dialog::transaction::TransactionManager;
-use rvoip_sip_proxy::{ProxyConfig, RouteFn, StatefulProxy};
+use rvoip_sip_proxy::{ProxyConfig, ProxyRuntimeOptions, RouteFn, StatefulProxy};
 use rvoip_sip_transport::transport::tcp::TcpTransport;
 use rvoip_sip_transport::{Transport, TransportEvent, UdpTransport};
 use tokio::sync::mpsc;
@@ -81,6 +81,18 @@ impl ProxyCoordinator {
         route_fn: RouteFn,
         config: ProxyConfig,
     ) -> ProxyResult<Arc<Self>> {
+        Self::bind_with_options(bind_addr, route_fn, config, ProxyRuntimeOptions::default()).await
+    }
+
+    /// Bind UDP and apply runtime options before the proxy event loop starts.
+    /// For a credential-aware route policy, construct a
+    /// [`StatefulProxy`] over a transaction manager configured for ingress authentication.
+    pub async fn bind_with_options(
+        bind_addr: SocketAddr,
+        route_fn: RouteFn,
+        config: ProxyConfig,
+        options: ProxyRuntimeOptions,
+    ) -> ProxyResult<Arc<Self>> {
         let (udp, transport_rx) = UdpTransport::bind(bind_addr, None)
             .await
             .map_err(|e| ProxyError::Transport(format!("UDP bind: {}", e)))?;
@@ -89,7 +101,15 @@ impl ProxyCoordinator {
             .map_err(|e| ProxyError::Transport(format!("local_addr: {}", e)))?;
         let transport: Arc<dyn Transport> = Arc::new(udp);
 
-        Self::new(transport, local_addr, transport_rx, route_fn, config).await
+        Self::new_with_options(
+            transport,
+            local_addr,
+            transport_rx,
+            route_fn,
+            config,
+            options,
+        )
+        .await
     }
 
     /// Bind a TCP listener at `bind_addr` and start a stateful proxy
@@ -107,6 +127,19 @@ impl ProxyCoordinator {
         route_fn: RouteFn,
         config: ProxyConfig,
     ) -> ProxyResult<Arc<Self>> {
+        Self::bind_tcp_with_options(bind_addr, route_fn, config, ProxyRuntimeOptions::default())
+            .await
+    }
+
+    /// Bind TCP and apply runtime options before the proxy event loop starts.
+    /// For a credential-aware route policy, construct a
+    /// [`StatefulProxy`] over a transaction manager configured for ingress authentication.
+    pub async fn bind_tcp_with_options(
+        bind_addr: SocketAddr,
+        route_fn: RouteFn,
+        config: ProxyConfig,
+        options: ProxyRuntimeOptions,
+    ) -> ProxyResult<Arc<Self>> {
         let (tcp, transport_rx) = TcpTransport::bind(bind_addr, None, None)
             .await
             .map_err(|e| ProxyError::Transport(format!("TCP bind: {}", e)))?;
@@ -115,7 +148,15 @@ impl ProxyCoordinator {
             .map_err(|e| ProxyError::Transport(format!("local_addr: {}", e)))?;
         let transport: Arc<dyn Transport> = Arc::new(tcp);
 
-        Self::new(transport, local_addr, transport_rx, route_fn, config).await
+        Self::new_with_options(
+            transport,
+            local_addr,
+            transport_rx,
+            route_fn,
+            config,
+            options,
+        )
+        .await
     }
 
     /// Construct a coordinator over a pre-built transport. Use this
@@ -128,12 +169,44 @@ impl ProxyCoordinator {
         route_fn: RouteFn,
         config: ProxyConfig,
     ) -> ProxyResult<Arc<Self>> {
+        Self::new_with_options(
+            transport,
+            local_addr,
+            transport_rx,
+            route_fn,
+            config,
+            ProxyRuntimeOptions::default(),
+        )
+        .await
+    }
+
+    /// Start a proxy on a pre-built transport with pre-run runtime options.
+    /// The application can attach the transport's early SIP policy at bind.
+    pub async fn new_with_options(
+        transport: Arc<dyn Transport>,
+        local_addr: SocketAddr,
+        transport_rx: mpsc::Receiver<TransportEvent>,
+        route_fn: RouteFn,
+        config: ProxyConfig,
+        options: ProxyRuntimeOptions,
+    ) -> ProxyResult<Arc<Self>> {
+        options
+            .validate(&config)
+            .map_err(|error| ProxyError::Transaction(format!("proxy configuration: {error}")))?;
         let (tm, events) = TransactionManager::new(transport.clone(), transport_rx, Some(64))
             .await
             .map_err(|e| ProxyError::Transaction(e.to_string()))?;
         let tm = Arc::new(tm);
 
-        let proxy = StatefulProxy::with_config(tm, route_fn, config);
+        let proxy = match StatefulProxy::try_with_options(tm.clone(), route_fn, config, options) {
+            Ok(proxy) => proxy,
+            Err(error) => {
+                tm.shutdown().await;
+                return Err(ProxyError::Transaction(format!(
+                    "proxy configuration: {error}"
+                )));
+            }
+        };
         let proxy_task = proxy.clone().run(events);
 
         info!("ProxyCoordinator bound at {}", local_addr);

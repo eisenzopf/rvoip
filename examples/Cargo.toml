@@ -14,5 +14,6 @@ members = [
     "12-customer-escalation-sip-webrtc",
     "13-sip-to-amazon-connect",
     "14-vapi-agent",
+    "15-sip-policy",
 ]
 resolver = "2"

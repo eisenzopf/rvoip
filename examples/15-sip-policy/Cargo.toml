@@ -1,0 +1,42 @@
+[package]
+name = "sip-policy-examples"
+version = "0.5.2"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+autobins = false
+
+[dependencies]
+rvoip-sip-core = { version = "0.5.2", path = "../../crates/sip/sip-core" }
+rvoip-sip-policy = { version = "0.5.2", path = "../../crates/sip/sip-policy" }
+rvoip-sip = { version = "0.5.2", path = "../../crates/sip/rvoip-sip", features = ["sip-policy"], optional = true }
+rvoip-sip-dialog = { version = "0.5.2", path = "../../crates/sip/sip-dialog", features = ["sip-policy"], optional = true }
+rvoip-sip-proxy = { version = "0.5.2", path = "../../crates/sip/sip-proxy", features = ["sip-policy"], optional = true }
+rvoip-sip-registrar = { version = "0.5.2", path = "../../crates/sip/sip-registrar", optional = true }
+rvoip-sip-transport = { version = "0.5.2", path = "../../crates/sip/sip-transport", features = ["sip-policy"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"], optional = true }
+
+[features]
+default = ["endpoint", "registrar", "proxy"]
+endpoint = ["dep:rvoip-sip", "dep:tokio"]
+registrar = ["dep:rvoip-sip", "dep:rvoip-sip-registrar", "dep:tokio"]
+proxy = ["dep:rvoip-sip-dialog", "dep:rvoip-sip-proxy", "dep:rvoip-sip-transport", "dep:tokio"]
+
+[[bin]]
+name = "policy-standalone"
+path = "src/bin/policy-standalone.rs"
+
+[[bin]]
+name = "policy-endpoint"
+path = "src/bin/policy-endpoint.rs"
+required-features = ["endpoint"]
+
+[[bin]]
+name = "policy-registrar"
+path = "src/bin/policy-registrar.rs"
+required-features = ["registrar"]
+
+[[bin]]
+name = "policy-proxy"
+path = "src/bin/policy-proxy.rs"
+required-features = ["proxy"]

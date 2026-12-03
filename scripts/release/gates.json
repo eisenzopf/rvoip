@@ -443,6 +443,7 @@
         "rvoip-sip",
         "rvoip-sip-core",
         "rvoip-sip-dialog",
+        "rvoip-sip-policy",
         "rvoip-sip-proxy",
         "rvoip-sip-registrar",
         "rvoip-sip-transport",
@@ -534,6 +535,7 @@
         "rvoip-sip",
         "rvoip-sip-core",
         "rvoip-sip-dialog",
+        "rvoip-sip-policy",
         "rvoip-sip-proxy",
         "rvoip-sip-registrar",
         "rvoip-sip-transport",
@@ -627,6 +629,7 @@
         "rvoip-sip",
         "rvoip-sip-core",
         "rvoip-sip-dialog",
+        "rvoip-sip-policy",
         "rvoip-sip-proxy",
         "rvoip-sip-registrar",
         "rvoip-sip-transport",
@@ -2001,6 +2004,7 @@
         "rvoip-sip",
         "rvoip-sip-core",
         "rvoip-sip-dialog",
+        "rvoip-sip-policy",
         "rvoip-sip-proxy",
         "rvoip-sip-registrar",
         "rvoip-sip-transport",
@@ -9932,6 +9936,50 @@
     },
     {
       "affected_crates": [
+        "rvoip-sip-policy"
+      ],
+      "affected_paths": [
+        "crates/sip/sip-policy/**",
+        "scripts/ci/run_checks.py"
+      ],
+      "always_fresh": false,
+      "category": "Parallel workspace core",
+      "command": [
+        "python3",
+        "scripts/ci/run_checks.py",
+        "shard",
+        "--name",
+        "release-rvoip-sip-policy",
+        "--packages",
+        "rvoip-sip-policy",
+        "--output",
+        "{artifact_dir}/nested-ci-receipt.json"
+      ],
+      "dependencies": [
+        "source.remote-clean"
+      ],
+      "display_command": "test and lint rvoip-sip-policy",
+      "estimated_seconds": 120,
+      "executor": "argv",
+      "expected_outputs": [
+        "receipt.json",
+        "command.log",
+        "nested-ci-receipt.json"
+      ],
+      "id": "core.rvoip-sip-policy",
+      "kind": "cargo",
+      "legacy": null,
+      "max_infrastructure_retries": 1,
+      "name": "rvoip-sip-policy unit, integration, example, and Clippy checks",
+      "resource_class": "github-standard",
+      "retry_on_exit_codes": [
+        75
+      ],
+      "timeout_minutes": 60,
+      "working_directory": "."
+    },
+    {
+      "affected_crates": [
         "rvoip-sip-proxy"
       ],
       "affected_paths": [
@@ -11114,6 +11162,7 @@
         "core.rvoip-sip",
         "core.rvoip-sip-core",
         "core.rvoip-sip-dialog",
+        "core.rvoip-sip-policy",
         "core.rvoip-sip-proxy",
         "core.rvoip-sip-registrar",
         "core.rvoip-sip-transport",
@@ -11377,6 +11426,43 @@
     {
       "affected_crates": [],
       "affected_paths": [
+        "examples/15-sip-policy/**"
+      ],
+      "always_fresh": false,
+      "category": "Remote release framework",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--manifest-path",
+        "{workspace}/examples/15-sip-policy/Cargo.toml",
+        "--all-targets"
+      ],
+      "dependencies": [
+        "source.clean-start"
+      ],
+      "display_command": "cargo test --locked --manifest-path {workspace}/examples/15-sip-policy/Cargo.toml --all-targets",
+      "estimated_seconds": 120,
+      "executor": "argv",
+      "expected_outputs": [
+        "receipt.json",
+        "command.log"
+      ],
+      "id": "test.patch-example-15-sip-policy",
+      "kind": "remote",
+      "legacy": null,
+      "max_infrastructure_retries": 1,
+      "name": "standalone example 15-sip-policy tests",
+      "resource_class": "github-standard",
+      "retry_on_exit_codes": [
+        75
+      ],
+      "timeout_minutes": 60,
+      "working_directory": "."
+    },
+    {
+      "affected_crates": [],
+      "affected_paths": [
         "scripts/**",
         ".github/workflows/release*.yml"
       ],
@@ -11506,6 +11592,7 @@
         "core.rvoip-sip",
         "core.rvoip-sip-core",
         "core.rvoip-sip-dialog",
+        "core.rvoip-sip-policy",
         "core.rvoip-sip-proxy",
         "core.rvoip-sip-registrar",
         "core.rvoip-sip-transport",
@@ -11538,6 +11625,7 @@
         "test.example-12",
         "test.example-13",
         "test.patch-example-14-vapi-agent",
+        "test.patch-example-15-sip-policy",
         "test.patch-turn-ice",
         "test.sip-doctest",
         "test.workspace-doctest"
@@ -11794,6 +11882,7 @@
       "core.rvoip-sip",
       "core.rvoip-sip-core",
       "core.rvoip-sip-dialog",
+      "core.rvoip-sip-policy",
       "core.rvoip-sip-proxy",
       "core.rvoip-sip-registrar",
       "core.rvoip-sip-transport",
@@ -12017,6 +12106,7 @@
       "core.rvoip-sip",
       "core.rvoip-sip-core",
       "core.rvoip-sip-dialog",
+      "core.rvoip-sip-policy",
       "core.rvoip-sip-proxy",
       "core.rvoip-sip-registrar",
       "core.rvoip-sip-transport",
@@ -12223,6 +12313,7 @@
       "core.rvoip-sip",
       "core.rvoip-sip-core",
       "core.rvoip-sip-dialog",
+      "core.rvoip-sip-policy",
       "core.rvoip-sip-proxy",
       "core.rvoip-sip-registrar",
       "core.rvoip-sip-transport",
@@ -12257,6 +12348,7 @@
       "test.example-12",
       "test.example-13",
       "test.patch-example-14-vapi-agent",
+      "test.patch-example-15-sip-policy",
       "test.patch-turn-ice",
       "test.sip-doctest",
       "test.workspace-doctest"
@@ -12315,6 +12407,7 @@
       "core.rvoip-sip",
       "core.rvoip-sip-core",
       "core.rvoip-sip-dialog",
+      "core.rvoip-sip-policy",
       "core.rvoip-sip-proxy",
       "core.rvoip-sip-registrar",
       "core.rvoip-sip-transport",
@@ -12452,6 +12545,7 @@
       "core.rvoip-sip",
       "core.rvoip-sip-core",
       "core.rvoip-sip-dialog",
+      "core.rvoip-sip-policy",
       "core.rvoip-sip-proxy",
       "core.rvoip-sip-registrar",
       "core.rvoip-sip-transport",
@@ -12626,5 +12720,5 @@
     "unautomated_legacy_ids": []
   },
   "schema": "rvoip-release-gate-catalog-v1",
-  "workspace_package_count": 49
+  "workspace_package_count": 50
 }

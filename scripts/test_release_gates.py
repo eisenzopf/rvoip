@@ -541,8 +541,10 @@ class GateFrameworkTests(unittest.TestCase):
         # The 48th crate (rvoip-webex-byova) adds one more bounded two-minute
         # core gate, raising the longest planned shard from 1347 to 1359 seconds.
         # The unpublished benchmark DUT (rvoip-bench-uas) adds another, raising
-        # it from 1359 to 1365 seconds.
-        self.assertLessEqual(max(shard["estimated_seconds"] for shard in standard), 1365)
+        # it from 1359 to 1365 seconds. Including the SIP policy core gate
+        # raises the longest planned shard to 1370 seconds across the same
+        # twelve hosted shards.
+        self.assertLessEqual(max(shard["estimated_seconds"] for shard in standard), 1370)
 
     def test_remote_diagnostic_runs_only_exact_ec2_gates_and_dependencies(self) -> None:
         requested = ["interop.remote-proxies", "perf.monolithic-soak"]

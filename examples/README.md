@@ -48,6 +48,7 @@ The source of truth is
 | 12 | [customer-escalation-sip-webrtc](12-customer-escalation-sip-webrtc/) | Browser WebRTC chat escalates to Alice's SIP phone | `rvoip::app` gateway API | `cargo run -- --alice-password "$RVOIP_DEMO_SIP_PASSWORD" --auto-proof` |
 | 13 | [sip-to-amazon-connect](13-sip-to-amazon-connect/) | SIP headers become Amazon Connect attributes with a live audio bridge | `rvoip-amazon-connect` | `cargo run` |
 | 14 | [vapi-agent](14-vapi-agent/) | One server accepts SIP or WebRTC callers and attaches a Vapi voice agent | `rvoip::app` + `rvoip::vapi` | `cargo run -- --transport sip\|webrtc` |
+| 15 | [sip-policy](15-sip-policy/) | Early screening and verified route admission on loopback | Standalone, endpoint, registrar and stateful proxy | `./run_demo.sh --debug` |
 
 ## TURN and ICE verification
 
@@ -65,7 +66,7 @@ This example lives with the WebRTC crate and uses the root Cargo workspace.
 ## Conventions
 
 - **One examples workspace.** `examples/Cargo.toml` is a single `[workspace]`
-  with all 14 examples as members sharing `examples/Cargo.lock`; run each from
+  with all 15 examples as members sharing `examples/Cargo.lock`; run each from
   its own directory. Every example uses
   local rvoip crates from this checkout through `path`. The paired `version`
   tracks the unified workspace train (`0.5.2`). When copying an example into
