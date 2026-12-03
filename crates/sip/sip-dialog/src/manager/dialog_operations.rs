@@ -616,7 +616,9 @@ impl DialogLookup for DialogManager {
     }
 }
 
-fn remote_target_from_request(request: &Request) -> Option<Uri> {
+/// The remote target a dialog-forming or target-refresh request names: the
+/// URI of its first Contact (RFC 3261 §12.1.1, RFC 6665 §4.1.2).
+pub(crate) fn remote_target_from_request(request: &Request) -> Option<Uri> {
     match request.header(&HeaderName::Contact) {
         Some(TypedHeader::Contact(contacts)) => contacts
             .0

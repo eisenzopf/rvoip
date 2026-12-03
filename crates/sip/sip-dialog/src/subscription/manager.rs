@@ -23,11 +23,13 @@ use super::policy::{
     SubscribeAuthorizer, SubscribeDecision, SubscriptionPolicy,
     SUBSCRIPTION_CAPACITY_RETRY_AFTER_SECS,
 };
+use crate::dialog::dialog_impl::route_set_from_request;
 use crate::dialog::{
     Dialog, DialogId, DialogState, SubscriptionState, SubscriptionTerminationReason,
 };
 use crate::errors::{DialogError, DialogResult};
 use crate::events::DialogEvent;
+use crate::manager::dialog_operations::remote_target_from_request;
 
 /// Build the shared `dialog_lookup` key for a subscription, including the
 /// RFC 6665 §4.5.2 `Event: pkg;id=<sid>` disambiguator. A 4th segment
@@ -697,6 +699,26 @@ impl SubscriptionManager {
         dialog.event_package = Some(event_package.clone());
         dialog.event_id = event.id.clone();
 
+        // RFC 6665 §4.1.2 and RFC 3261 §12.1.1: the subscription is a dialog
+        // whose remote target is the SUBSCRIBE's Contact and whose route set
+        // is its Record-Route, in message order. NOTIFY requests are built
+        // from these, so they reach the subscriber behind NATs and proxies
+        // rather than its From URI. Without a Contact the target stays the
+        // From URI, as before.
+        if let Some(remote_target) = remote_target_from_request(&request) {
+            if !dialog.update_remote_target(remote_target) {
+                let response = self
+                    .build_response_from_request(
+                        StatusCode::BadRequest,
+                        Some("Contact must be a SIPS URI"),
+                        &request,
+                    )
+                    .build();
+                return Ok((response, None));
+            }
+        }
+        dialog.route_set = route_set_from_request(&request);
+
         // The lookup key includes the subscription's event id parameter so
         // multiple subscriptions on the same dialog (RFC 6665 §4.5.2) don't
         // clobber each other in the shared lookup map.
@@ -898,6 +920,16 @@ impl SubscriptionManager {
         if let Some(mut dialog) = self.inner.dialogs.get_mut(&dialog_id) {
             if let Some(cseq) = request.cseq() {
                 dialog.remote_cseq = cseq.seq;
+            }
+            // RFC 6665 §4.1.2: SUBSCRIBE is a target refresh request. The
+            // route set stays as the initial SUBSCRIBE set it.
+            if let Some(remote_target) = remote_target_from_request(request) {
+                if !dialog.update_remote_target(remote_target) {
+                    warn!(
+                        dialog = %dialog_id,
+                        "Kept subscription target: refresh Contact is not a SIPS URI"
+                    );
+                }
             }
         }
         if let Err(error) = self
@@ -1867,6 +1899,185 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fallback.status_code(), 403);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    // ---- Subscription dialog remote target and route set ----
+
+    fn subscribe_from_contact(
+        call_id: &str,
+        from: &str,
+        to_tag: Option<&str>,
+        cseq: u32,
+        contact: Option<&str>,
+        record_route: Option<&str>,
+    ) -> Request {
+        use rvoip_sip_core::types::record_route::RecordRoute;
+        use std::str::FromStr;
+
+        let mut builder = rvoip_sip_core::builder::SimpleRequestBuilder::new(
+            rvoip_sip_core::Method::Subscribe,
+            "sip:victim@192.0.2.1",
+        )
+        .unwrap()
+        .from("", from, Some("from-tag"))
+        .to("", "sip:victim@192.0.2.1", to_tag)
+        .call_id(call_id)
+        .cseq(cseq)
+        .via(
+            "198.51.100.7:5060",
+            "UDP",
+            Some(&format!("z9hG4bK-{call_id}-{cseq}")),
+        )
+        .event("presence")
+        .expires(600);
+        if let Some(contact) = contact {
+            builder = builder.contact(contact, None);
+        }
+        let mut request = builder.build();
+        if let Some(record_route) = record_route {
+            request.headers.push(TypedHeader::RecordRoute(
+                RecordRoute::from_str(record_route).expect("record-route"),
+            ));
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn subscription_dialog_targets_contact_and_record_route() {
+        let (manager, dialogs, _lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        let contact: Uri = "sip:anon@198.51.100.20:5070".parse().unwrap();
+        let (ok, id) = manager
+            .handle_subscribe(
+                subscribe_from_contact(
+                    "target",
+                    "sip:anon@subscriber.example",
+                    None,
+                    1,
+                    Some(&contact.to_string()),
+                    Some("<sip:p1.example.com;lr>, <sip:p2.example.com;lr>"),
+                ),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status_code(), 200);
+        let id = id.expect("subscription dialog");
+
+        let mut dialog = dialogs.get_mut(&id).expect("subscription dialog");
+        // RFC 6665 §4.1.2: the remote target is the Contact, not the From URI.
+        assert_eq!(dialog.remote_target, contact);
+        assert!(dialog.remote_uri.to_string().contains("subscriber.example"));
+        // RFC 3261 §12.1.1: the UAS keeps Record-Route in message order.
+        let routes: Vec<String> = dialog.route_set.iter().map(ToString::to_string).collect();
+        assert_eq!(routes.len(), 2, "{routes:?}");
+        assert!(routes[0].contains("p1.example.com"), "{routes:?}");
+        assert!(routes[1].contains("p2.example.com"), "{routes:?}");
+        // The NOTIFY template is built from the dialog's target and routes.
+        let notify = dialog.create_request_template(rvoip_sip_core::Method::Notify);
+        assert_eq!(notify.target_uri, contact);
+        assert_eq!(notify.route_set, dialog.route_set);
+        drop(dialog);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resubscribe_refreshes_target_and_keeps_route_set() {
+        let (manager, dialogs, _lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        let (ok, id) = manager
+            .handle_subscribe(
+                subscribe_from_contact(
+                    "refresh-target",
+                    "sip:anon@subscriber.example",
+                    None,
+                    1,
+                    Some("sip:anon@198.51.100.20:5070"),
+                    Some("<sip:p1.example.com;lr>"),
+                ),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        let id = id.expect("subscription dialog");
+        let to_tag = response_to_tag(&ok);
+
+        let moved: Uri = "sip:anon@198.51.100.21:5072".parse().unwrap();
+        let (refresh, refresh_id) = manager
+            .handle_subscribe(
+                subscribe_from_contact(
+                    "refresh-target",
+                    "sip:anon@subscriber.example",
+                    Some(&to_tag),
+                    2,
+                    Some(&moved.to_string()),
+                    Some("<sip:other.example.com;lr>"),
+                ),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refresh.status_code(), 200);
+        assert!(refresh_id.is_none());
+
+        let dialog = dialogs.get(&id).expect("subscription dialog");
+        assert_eq!(dialog.remote_target, moved);
+        // The route set is fixed when the dialog is created (RFC 3261 §12.2).
+        assert_eq!(dialog.route_set.len(), 1);
+        assert!(dialog.route_set[0].to_string().contains("p1.example.com"));
+        drop(dialog);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscribe_without_contact_keeps_from_uri_target() {
+        let (manager, dialogs, _lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        let (ok, id) = manager
+            .handle_subscribe(
+                subscribe_from_contact(
+                    "no-contact",
+                    "sip:anon@subscriber.example",
+                    None,
+                    1,
+                    None,
+                    None,
+                ),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status_code(), 200);
+        let dialog = dialogs.get(&id.expect("subscription dialog")).unwrap();
+        assert_eq!(dialog.remote_target, dialog.remote_uri);
+        assert!(dialog.route_set.is_empty());
+        drop(dialog);
+        manager.close_expiry_tasks().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secure_subscribe_with_non_sips_contact_is_refused_without_state() {
+        let (manager, dialogs, lookup) = empty_manager(SubscriptionPolicy::accept_all());
+        let (response, id) = manager
+            .handle_subscribe(
+                subscribe_from_contact(
+                    "secure",
+                    "sips:anon@subscriber.example",
+                    None,
+                    1,
+                    Some("sip:anon@198.51.100.20:5070"),
+                    None,
+                ),
+                src("198.51.100.7"),
+                local(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status_code(), 400);
+        assert!(id.is_none());
+        assert_no_subscription_state(&manager, &dialogs, &lookup);
         manager.close_expiry_tasks().await.unwrap();
     }
 }
