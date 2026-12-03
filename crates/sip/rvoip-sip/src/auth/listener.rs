@@ -1,7 +1,13 @@
 //! Enforceable listener-level SIP authentication policy.
 
 #[cfg(feature = "sip-policy")]
-use super::SipDigestPolicyBindings;
+use super::digest_policy::{DigestFailureObserver, DigestObservation};
+#[cfg(feature = "sip-policy")]
+use super::{DigestAuthenticator, SipDigestPolicyBindings};
+#[cfg(feature = "sip-policy")]
+use rvoip_sip_dialog::transaction::SipRequestRejectionCommit;
+#[cfg(feature = "sip-policy")]
+use rvoip_sip_policy::auth_failure::{AuthFailureObserver, AuthFailureScope};
 
 use super::{
     SipAuthContext, SipAuthService, SipAuthSource, SipPrincipalAuthDecision,
@@ -193,6 +199,8 @@ pub struct SipListenerAuthPolicy {
     auth_service: Option<SipAuthService>,
     #[cfg(feature = "sip-policy")]
     digest_policy_bindings: Option<SipDigestPolicyBindings>,
+    #[cfg(feature = "sip-policy")]
+    auth_failure_observer: Option<DigestFailureObserver>,
     trusted_sources: Vec<(IpNet, AuthenticatedPrincipal)>,
     mtls_principals: HashMap<String, AuthenticatedPrincipal>,
     /// Per-source request budget, checked before every other mechanism. The
@@ -323,6 +331,36 @@ impl SipListenerAuthPolicy {
         Ok(self)
     }
 
+    /// Observe final Digest failures for this listener after transaction commit.
+    ///
+    /// Configure a tenant and Digest verifier first. The observer's capacity
+    /// and alerts have no effect on the listener's authentication decisions.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_auth_failure_observer(
+        mut self,
+        listener_id: impl Into<Arc<str>>,
+        observer: Arc<AuthFailureObserver>,
+    ) -> crate::errors::Result<Self> {
+        let tenant = self.tenant.as_deref().ok_or_else(|| {
+            crate::errors::SessionError::ConfigError(
+                "Digest failure observation requires an explicit listener tenant".into(),
+            )
+        })?;
+        if !self
+            .auth_service
+            .as_ref()
+            .is_some_and(SipAuthService::verifies_digest)
+        {
+            return Err(crate::errors::SessionError::ConfigError(
+                "Digest failure observation requires a Digest verifier".into(),
+            ));
+        }
+        let scope = AuthFailureScope::new(listener_id, tenant)
+            .map_err(|error| crate::errors::SessionError::ConfigError(error.to_string()))?;
+        self.auth_failure_observer = Some(DigestFailureObserver::new(scope, observer));
+        Ok(self)
+    }
+
     /// Trust a source network as the explicitly supplied principal.
     ///
     /// Source IP is only a selector for configured identity; it is never
@@ -390,6 +428,19 @@ impl SipListenerAuthPolicy {
         #[cfg(feature = "sip-policy")]
         if let Some(bindings) = &self.digest_policy_bindings {
             self.validate_digest_policy_bindings(bindings)?;
+        }
+        #[cfg(feature = "sip-policy")]
+        if let Some(observer) = &self.auth_failure_observer {
+            if observer.tenant() != tenant
+                || !self
+                    .auth_service
+                    .as_ref()
+                    .is_some_and(SipAuthService::verifies_digest)
+            {
+                return Err(crate::errors::SessionError::ConfigError(
+                    "Digest failure observation must match the listener tenant and verifier".into(),
+                ));
+            }
         }
         if self.auth_service.is_none()
             && self.trusted_sources.is_empty()
@@ -558,10 +609,40 @@ impl SipListenerAuthPolicy {
         });
     }
 
+    #[cfg(feature = "sip-policy")]
+    fn prepare_failure_observation(
+        &self,
+        request: &rvoip_sip_core::Request,
+        context: &SipRequestIngressContext,
+        authorization: Option<&str>,
+    ) -> Option<SipRequestRejectionCommit> {
+        use rvoip_sip_core::Method;
+        let observer = self.auth_failure_observer.as_ref()?.clone();
+        if !matches!(
+            request.method,
+            Method::Invite | Method::Options | Method::Register
+        ) {
+            return None;
+        }
+        let target = self.digest_policy_bindings.as_ref().and_then(|bindings| {
+            let digest = DigestAuthenticator::parse_authorization(authorization?.trim()).ok()?;
+            bindings
+                .resolve_verified_account(&digest.realm, &digest.username)
+                .cloned()
+        });
+        let source = context.source.ip();
+        Some(Box::new(move || {
+            observer.record_committed(source, target.as_ref());
+        }))
+    }
+
     async fn decide(
         &self,
         request: &rvoip_sip_core::Request,
         context: &SipRequestIngressContext,
+        #[cfg(feature = "sip-policy")] rejection_commit: Option<
+            &mut Option<SipRequestRejectionCommit>,
+        >,
     ) -> SipRequestAuthorization {
         if !self.within_source_budget(context) {
             return SipRequestAuthorization::Dropped {
@@ -675,8 +756,19 @@ impl SipListenerAuthPolicy {
                 digest_observation,
             }) => {
                 #[cfg(feature = "sip-policy")]
-                if let Some(bindings) = &self.digest_policy_bindings {
-                    bindings.observe(digest_observation);
+                {
+                    if let Some(bindings) = &self.digest_policy_bindings {
+                        bindings.observe(digest_observation);
+                    }
+                    if matches!(digest_observation, DigestObservation::FailedProof) {
+                        if let Some(rejection_commit) = rejection_commit {
+                            *rejection_commit = self.prepare_failure_observation(
+                                request,
+                                context,
+                                authorization.as_deref(),
+                            );
+                        }
+                    }
                 }
                 Self::rejection_from_challenges(challenges)
             }
@@ -758,9 +850,30 @@ impl SipRequestIngressAuthorizer for SipListenerAuthPolicy {
         request: &rvoip_sip_core::Request,
         context: &SipRequestIngressContext,
     ) -> SipRequestAuthorization {
-        let decision = self.decide(request, context).await;
+        let decision = self
+            .decide(
+                request,
+                context,
+                #[cfg(feature = "sip-policy")]
+                None,
+            )
+            .await;
         self.observe(request, context, &decision);
         decision
+    }
+
+    #[cfg(feature = "sip-policy")]
+    async fn authorize_with_rejection_commit(
+        &self,
+        request: &rvoip_sip_core::Request,
+        context: &SipRequestIngressContext,
+    ) -> (SipRequestAuthorization, Option<SipRequestRejectionCommit>) {
+        let mut rejection_commit = None;
+        let decision = self
+            .decide(request, context, Some(&mut rejection_commit))
+            .await;
+        self.observe(request, context, &decision);
+        (decision, rejection_commit)
     }
 }
 

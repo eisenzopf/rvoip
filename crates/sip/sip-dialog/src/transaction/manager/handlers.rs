@@ -1264,9 +1264,22 @@ impl TransactionManager {
             Error::Other("Missing valid top Via sent-by in inbound request".into())
         })?;
         let mut preauthorization = None;
+        #[cfg(feature = "sip-policy")]
+        let mut rejection_commit = None;
         let authenticated_owner = if let Some(principal) = inherited_cancel_principal.as_ref() {
             Some(super::ServerAuthenticatedOwner::from(principal))
         } else if let Some(authorizer) = self.request_ingress_authorizer() {
+            #[cfg(feature = "sip-policy")]
+            let decision = {
+                let (decision, observer) = authorizer
+                    .authorize_with_rejection_commit(&request, ingress_context)
+                    .await;
+                if matches!(&decision, SipRequestAuthorization::Rejected(_)) {
+                    rejection_commit = observer;
+                }
+                decision
+            };
+            #[cfg(not(feature = "sip-policy"))]
             let decision = authorizer.authorize(&request, ingress_context).await;
             let owner = match &decision {
                 SipRequestAuthorization::Authorized { principal } => {
@@ -1419,6 +1432,10 @@ impl TransactionManager {
             // A successfully installed transaction response is the durable
             // owner for authorization rejection and future retransmissions.
             publication.commit();
+            #[cfg(feature = "sip-policy")]
+            if let Some(observe) = rejection_commit {
+                observe();
+            }
             return Ok(());
         }
 

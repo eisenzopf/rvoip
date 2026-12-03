@@ -44,3 +44,14 @@ redistribute them: they are neither committed nor packaged. The repository
 keeps only SHA-256 pins in `third_party/cisco-webex-byova-proto/`;
 `python3 scripts/ci/fetch_webex_byova_protos.py` downloads the files at build time into the ignored `target/`
 directory.
+
+## CrowdSec Hub Asterisk scenarios
+
+The SIP policy authentication observers adapt two CrowdSec Hub Asterisk
+scenarios from revision `075c70f3ba722a4079de918cf8668c06aaa41ac7`.
+CrowdSecurity licenses the scenario source under MIT. The repository retains
+the pinned YAML for offline qualification, and the `rvoip-sip-policy` package
+includes the complete upstream notice.
+
+[Pinned inputs](docs/sip/provenance/crowdsec/README.md) ·
+[Packaged MIT notice](crates/sip/sip-policy/notices/CROWDSEC-HUB-MIT.txt)

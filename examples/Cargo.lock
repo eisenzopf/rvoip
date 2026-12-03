@@ -4467,9 +4467,11 @@ name = "rvoip-sip-policy"
 version = "0.5.2"
 dependencies = [
  "arc-swap",
+ "hmac 0.13.0",
  "rvoip-sip-core",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]

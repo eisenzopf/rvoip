@@ -37,10 +37,10 @@ use rvoip_sip::api::unified::{Config, SipTlsMode, UnifiedCoordinator};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
-#[path = "support/mod.rs"]
-mod support;
 #[path = "support/sip_policy_baseline.rs"]
 mod sip_policy_baseline;
+#[path = "support/mod.rs"]
+mod support;
 use support::{
     parse_sweep_env, LatencyHistogram, LoadProfile, ResourceSampler, ScenarioReport, SweepRunner,
 };
@@ -56,17 +56,23 @@ fn write_tls_identity() -> (tempfile::TempDir, PathBuf, PathBuf, Option<PathBuf>
     let params = rcgen::CertificateParams::new(names).expect("loopback certificate params");
     let (cert, ca_path) = if sip_policy_baseline::selected() {
         let ca_key = rcgen::KeyPair::generate().expect("test CA key");
-        let mut ca_params =
-            rcgen::CertificateParams::new(Vec::new()).expect("test CA parameters");
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("test CA parameters");
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = ca_params.self_signed(&ca_key).expect("test CA certificate");
         let ca_path = dir.path().join("ca.pem");
         std::fs::write(&ca_path, ca.pem()).expect("write test CA");
         let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
-        let cert = params.signed_by(&key, &issuer).expect("signed loopback certificate");
+        let cert = params
+            .signed_by(&key, &issuer)
+            .expect("signed loopback certificate");
         (cert, Some(ca_path))
     } else {
-        (params.self_signed(&key).expect("self-signed loopback certificate"), None)
+        (
+            params
+                .self_signed(&key)
+                .expect("self-signed loopback certificate"),
+            None,
+        )
     };
     std::fs::File::create(&cert_path)
         .and_then(|mut f| f.write_all(cert.pem().as_bytes()))
@@ -397,9 +403,8 @@ async fn perf_tls_overhead() {
     let alice_sip = support::ports::next_sip_port();
     let alice_tls = support::ports::next_sip_port();
 
-    let config = |name, sip, tls| {
-        make_tls_config(name, sip, tls, &cert_path, &key_path, ca_path.as_deref())
-    };
+    let config =
+        |name, sip, tls| make_tls_config(name, sip, tls, &cert_path, &key_path, ca_path.as_deref());
     let bob = boot_bob(config("perf-bob", bob_sip, bob_tls)).await;
     let alice = boot_alice(config("perf-alice", alice_sip, alice_tls)).await;
     let from = format!("sips:alice@127.0.0.1:{alice_tls};transport=tls");

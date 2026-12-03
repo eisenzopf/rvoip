@@ -32,9 +32,6 @@ CATALOG_ROW = re.compile(
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 GIT_REVISION = re.compile(r"[0-9a-f]{40}\Z")
 SIP_TOKEN = re.compile(r"[A-Za-z0-9.\-!%*_+`'~]{1,128}\Z")
-FEATURES = frozenset(
-    {"decoded-user-agent-product", "initial-request-scope", "exact-route-permission"}
-)
 IMPORT_LICENSES = frozenset({"MIT", "BSD-3-Clause"})
 QUALIFICATION_KINDS = {
     "adapted": "event-source-adaptation",
@@ -70,6 +67,12 @@ CROWDSEC_NOTICE_SHA256 = (
 CROWDSEC_FAILURE_FEATURES = frozenset(
     {"verified-auth-failure-events", "bounded-leaky-bucket"}
 )
+FEATURES = CROWDSEC_FAILURE_FEATURES | {
+    "decoded-user-agent-product",
+    "initial-request-scope",
+    "exact-route-permission",
+    "distinct-target-window",
+}
 APPROVED_IMPORTS = {
     (
         f"{CROWDSEC_SCENARIOS}/asterisk_bf.yaml",

@@ -230,6 +230,11 @@ impl fmt::Debug for SipRequestAuthorization {
     }
 }
 
+/// Notification prepared by a trusted authorizer for a committed rejection.
+#[cfg(feature = "sip-policy")]
+#[doc(hidden)]
+pub type SipRequestRejectionCommit = Box<dyn FnOnce() + Send>;
+
 /// Policy hook for new inbound SIP transactions.
 #[async_trait]
 pub trait SipRequestIngressAuthorizer: Send + Sync + fmt::Debug {
@@ -239,6 +244,20 @@ pub trait SipRequestIngressAuthorizer: Send + Sync + fmt::Debug {
         request: &Request,
         context: &SipRequestIngressContext,
     ) -> SipRequestAuthorization;
+
+    /// Prepare an optional notification for the exact committed rejection.
+    ///
+    /// The manager drops it if another transaction wins or publication fails.
+    /// Notifications must complete promptly and have no effect on authorization.
+    #[cfg(feature = "sip-policy")]
+    #[doc(hidden)]
+    async fn authorize_with_rejection_commit(
+        &self,
+        request: &Request,
+        context: &SipRequestIngressContext,
+    ) -> (SipRequestAuthorization, Option<SipRequestRejectionCommit>) {
+        (self.authorize(request, context).await, None)
+    }
 }
 
 #[cfg(test)]

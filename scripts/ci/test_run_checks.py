@@ -317,6 +317,7 @@ class RunChecksTests(unittest.TestCase):
     def test_policy_job_validates_shipped_sip_rule_provenance(self) -> None:
         commands = [command for command, _, _ in run_checks.policy_commands()]
         self.assertIn(["python3", "scripts/ci/check_sip_policy_provenance.py"], commands)
+        self.assertIn(["python3", "scripts/ci/verify_sip_policy_crowdsec.py"], commands)
 
     def test_sip_codec_gate_names_every_feature_except_the_perf_harness(self) -> None:
         # Derived from the manifest rather than restated, so adding a feature

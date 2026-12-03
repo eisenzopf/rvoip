@@ -67,10 +67,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::task::{JoinHandle, JoinSet};
 
-#[path = "support/mod.rs"]
-mod support;
 #[path = "support/sip_policy_baseline.rs"]
 mod sip_policy_baseline;
+#[path = "support/mod.rs"]
+mod support;
 use support::{
     parse_sweep_env, LatencyHistogram, LoadProfile, ResourceSampler, ResourceWindowSpec,
     ScenarioReport, SweepRunner,

@@ -675,6 +675,7 @@ mod provisioned_digest {
     use rvoip_sip::auth::SipDigestPolicyBindings;
     use rvoip_sip::{DigestAlgorithm, DigestChallenge, SipDigestAuthService};
     use rvoip_sip_core::Response;
+    use rvoip_sip_policy::auth_failure::{AuthFailureObserver, AuthFailureObserverConfig};
     use rvoip_sip_policy::ProvisionedTrunk;
     use std::net::Ipv6Addr;
 
@@ -712,6 +713,7 @@ mod provisioned_digest {
         tenant: &str,
         service: &SipAuthService,
         bindings: &SipDigestPolicyBindings,
+        observer: Option<Arc<AuthFailureObserver>>,
     ) -> (
         Arc<SipAdapter>,
         SocketAddr,
@@ -722,6 +724,13 @@ mod provisioned_digest {
             .unwrap()
             .with_digest_policy_bindings(bindings.clone())
             .unwrap();
+        let policy = if let Some(observer) = observer {
+            policy
+                .with_auth_failure_observer("fixture-native-digest", observer)
+                .unwrap()
+        } else {
+            policy
+        };
         let adapter = SipAdapter::from_config_with_listener_auth(signaling_config(bind), policy)
             .await
             .expect("start tenant-bound loopback Digest listener");
@@ -801,13 +810,85 @@ mod provisioned_digest {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
+    async fn final_digest_failure_is_observed_once_without_changing_native_authentication() {
+        let service = digest_service();
+        let account_bindings = bindings(ACCOUNT, TENANT, TRUNK);
+        let observer = Arc::new(AuthFailureObserver::new(
+            AuthFailureObserverConfig::default(),
+            [23; 32],
+        ));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (adapter, address, mut events) = start(
+            loopback,
+            TENANT,
+            &service,
+            &account_bindings,
+            Some(observer.clone()),
+        )
+        .await;
+        let client = UdpSocket::bind((loopback, 0)).await.unwrap();
+        const CALL: &str = "fixture-digest-behavior";
+
+        send(&client, address, CALL, 1, None).await;
+        let issued = challenge(&final_response(&client, CALL, 1).await);
+        assert_eq!(observer.stats().recorded, 0);
+
+        let wrong = answer(&issued, address, ACCOUNT, "synthetic-wrong-password");
+        let (prefix, value) = wrong.split_once("response=\"").unwrap();
+        let (_, suffix) = value.split_once('"').unwrap();
+        let malformed = format!("{prefix}response=\"fixture-short-proof\"{suffix}");
+        send(&client, address, CALL, 2, Some(&malformed)).await;
+        let retry = challenge(&final_response(&client, CALL, 2).await);
+        assert_no_authenticated_event(&mut events).await;
+        assert_eq!(observer.stats().recorded, 0);
+
+        let wrong = answer(&retry, address, ACCOUNT, "synthetic-wrong-password");
+        send(&client, address, CALL, 3, Some(&wrong)).await;
+        let retry = challenge(&final_response(&client, CALL, 3).await);
+        for _ in 0..3 {
+            send(&client, address, CALL, 3, Some(&wrong)).await;
+            challenge(&final_response(&client, CALL, 3).await);
+        }
+        assert_no_authenticated_event(&mut events).await;
+        let failed = observer.stats();
+        assert_eq!(
+            (failed.recorded, failed.transactions, failed.targets),
+            (1, 1, 1)
+        );
+        assert_eq!((failed.volume_alerts, failed.enumeration_alerts), (0, 0));
+
+        let valid = answer(&retry, address, ACCOUNT, PASSWORD);
+        send(&client, address, CALL, 4, Some(&valid)).await;
+        let verified = next_authenticated_principal(&mut events).await;
+        assert_eq!(verified.method, AuthenticationMethod::SipDigest);
+        assert_eq!(verified.issuer.as_deref(), Some(ISSUER));
+        assert_eq!(verified.tenant.as_deref(), Some(TENANT));
+        assert_eq!(verified.subject, TRUNK);
+
+        send(&client, address, CALL, 5, Some(&valid)).await;
+        let replay_challenge = challenge(&final_response(&client, CALL, 5).await);
+        let foreign = answer(&replay_challenge, address, OTHER_ACCOUNT, OTHER_PASSWORD);
+        send(&client, address, CALL, 6, Some(&foreign)).await;
+        assert_eq!(
+            final_response(&client, CALL, 6).await.status(),
+            StatusCode::Forbidden
+        );
+        assert_no_authenticated_event(&mut events).await;
+        assert_eq!(observer.stats().recorded, 1);
+        shut_down(&adapter).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn correct_digest_from_a_changed_source_binds_the_provisioned_trunk() {
         let service = digest_service();
         let bindings = bindings(ACCOUNT, TENANT, TRUNK);
         let ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
-        let (first, first_addr, mut first_events) = start(ipv4, TENANT, &service, &bindings).await;
-        let (moved, moved_addr, mut moved_events) = start(ipv6, TENANT, &service, &bindings).await;
+        let (first, first_addr, mut first_events) =
+            start(ipv4, TENANT, &service, &bindings, None).await;
+        let (moved, moved_addr, mut moved_events) =
+            start(ipv6, TENANT, &service, &bindings, None).await;
         let first_client = UdpSocket::bind((ipv4, 0)).await.unwrap();
         let moved_client = UdpSocket::bind((ipv6, 0)).await.unwrap();
         assert_ne!(
@@ -885,7 +966,7 @@ mod provisioned_digest {
         );
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let (restricted, address, mut blocked_events) =
-            start(loopback, TENANT, &service, &local).await;
+            start(loopback, TENANT, &service, &local, None).await;
         let client = UdpSocket::bind((loopback, 0)).await.unwrap();
         const BLOCKED: &str = "fixture-foreign-denied";
         send(&client, address, BLOCKED, 1, None).await;
@@ -909,7 +990,7 @@ mod provisioned_digest {
         assert_no_authenticated_event(&mut blocked_events).await;
 
         let (authorized, own_address, mut own_events) =
-            start(loopback, OTHER_TENANT, &service, &foreign).await;
+            start(loopback, OTHER_TENANT, &service, &foreign, None).await;
         const ALLOWED: &str = "fixture-foreign-own-listener";
         send(&client, own_address, ALLOWED, 1, None).await;
         let allowed_challenge = challenge(&final_response(&client, ALLOWED, 1).await);

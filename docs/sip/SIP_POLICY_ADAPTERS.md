@@ -17,7 +17,7 @@ Install a pack containing `RequireRoutePermission` in Enforce mode to apply rout
 
 A custom receive loop can keep `ScreenedRequest.snapshot` through the same request's authorization. A native transport's early screen pins its ingress decision. The bundled registrar pins its route revision across proof and AOR lookup. The native proxy pins its route revision with the original verified identity through alternate candidates and reforks. Native ingress and the native route check acquire their snapshots at their respective stages.
 
-Use `IngressPolicy::stats()` for fixed aggregate screening counts. A clone shares the same counters. The bundled registrar and proxy examples count resolver calls with application-owned counters. The existing authentication observer reports listener authentication outcomes. These paths provide in-process observations.
+Use `IngressPolicy::stats()` for fixed aggregate screening counts. A clone shares the same counters. The bundled registrar and proxy examples count resolver calls with application-owned counters. The existing authentication observer reports listener authentication outcomes. Attach an `AuthFailureObserver` to a native Digest listener or bundled registrar for per-rule failed-proof counts, tracked state counts and dropped observation counts. Custom verifier integrations can consume the returned alert once per failed transaction. [Authentication behavior catalog](../../crates/sip/sip-policy/AUTH_FAILURE_RULES.md)
 
 ## Run the examples
 

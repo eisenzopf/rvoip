@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rvoip_core_traits::identity::{AuthenticatedPrincipal, AuthenticationMethod};
 use rvoip_sip_core::framing::MAX_SIP_LINE_BYTES;
+use rvoip_sip_policy::auth_failure::{
+    AuthFailureObserver, AuthFailureScope, AuthFailureTarget, VerifiedAuthFailure,
+};
 use rvoip_sip_policy::ProvisionedTrunk;
 
 use super::{
@@ -12,6 +16,40 @@ use super::{
     SipAuthScheme,
 };
 use crate::errors::{Result, SessionError};
+
+static NEXT_COMMITTED_FAILURE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+pub(crate) struct DigestFailureObserver {
+    observer: Arc<AuthFailureObserver>,
+    scope: AuthFailureScope,
+}
+
+impl DigestFailureObserver {
+    pub(crate) fn new(scope: AuthFailureScope, observer: Arc<AuthFailureObserver>) -> Self {
+        Self { observer, scope }
+    }
+
+    pub(crate) fn tenant(&self) -> &str {
+        self.scope.tenant_id()
+    }
+
+    pub(crate) fn record_committed(&self, source: IpAddr, target: Option<&ProvisionedTrunk>) {
+        // This is called after a once-only native dispatch. A fresh process
+        // sequence prevents branch reuse or another manager from aliasing it.
+        let transaction = NEXT_COMMITTED_FAILURE.fetch_add(1, Ordering::Relaxed);
+        let target = target
+            .filter(|target| target.tenant_id() == self.tenant())
+            .and_then(|target| AuthFailureTarget::new(target.issuer(), target.trunk_id()));
+        self.observer.observe_failure(VerifiedAuthFailure::new(
+            &self.scope,
+            source,
+            self.observer
+                .transaction_id(&("rvoip-native-digest-failure", transaction)),
+            target,
+        ));
+    }
+}
 
 /// Exact SIP Digest credential bindings for a provisioned listener.
 ///
@@ -65,6 +103,7 @@ pub(crate) enum DigestObservation {
     InitialChallenge,
     StaleChallenge,
     InvalidProof,
+    FailedProof,
 }
 
 impl DigestObservation {
@@ -72,10 +111,14 @@ impl DigestObservation {
         attempt: AuthAttemptScheme,
         decision: &SipAuthDecision,
         reason: Option<&AuthFailureReason>,
+        final_failure: bool,
     ) -> Self {
         let SipAuthDecision::Rejected { challenges } = decision else {
             return Self::None;
         };
+        if final_failure {
+            return Self::FailedProof;
+        }
         match (attempt, reason) {
             (AuthAttemptScheme::Missing, Some(AuthFailureReason::MissingCredential))
                 if challenges
@@ -159,7 +202,7 @@ impl SipDigestPolicyBindings {
         }
     }
 
-    pub(super) fn validate_tenant(&self, tenant: &str) -> Result<()> {
+    pub(crate) fn validate_tenant(&self, tenant: &str) -> Result<()> {
         if self
             .realms
             .values()
@@ -178,7 +221,9 @@ impl SipDigestPolicyBindings {
             DigestObservation::None => return,
             DigestObservation::InitialChallenge => &self.counters.initial_challenges,
             DigestObservation::StaleChallenge => &self.counters.stale_challenges,
-            DigestObservation::InvalidProof => &self.counters.invalid_proofs,
+            DigestObservation::InvalidProof | DigestObservation::FailedProof => {
+                &self.counters.invalid_proofs
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }

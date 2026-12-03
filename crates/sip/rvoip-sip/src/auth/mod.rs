@@ -216,7 +216,7 @@
 //! ```
 
 #[cfg(feature = "sip-policy")]
-mod digest_policy;
+pub(crate) mod digest_policy;
 mod listener;
 
 #[cfg(feature = "sip-policy")]
@@ -2185,6 +2185,7 @@ impl SipAuthService {
         // Keep every fallible challenge/provider operation inside this block.
         // Once admission has returned a reservation, no `?` may escape the
         // function before the completion path below consumes that handle.
+        let mut final_digest_failure = false;
         let auth_result = async {
             match authorization {
                 None => Ok((
@@ -2218,6 +2219,7 @@ impl SipAuthService {
                                         request_uri,
                                         body,
                                         source,
+                                        &mut final_digest_failure,
                                     )
                                     .await
                                 }
@@ -2228,6 +2230,7 @@ impl SipAuthService {
                                     request_uri,
                                     body,
                                     source,
+                                    &mut final_digest_failure,
                                 )
                                 .await
                             }
@@ -2315,6 +2318,7 @@ impl SipAuthService {
             attempt,
             &result,
             failure_reason.as_ref(),
+            final_digest_failure,
         );
         let outcome = auth_outcome_for_decision(&result, failure_reason);
         self.complete_rate_reservation_or_audit_unavailable(
@@ -2636,10 +2640,17 @@ impl SipAuthService {
         request_uri: &str,
         body: Option<&[u8]>,
         source: SipAuthSource,
+        final_failure: &mut bool,
     ) -> Result<(SipAuthDecision, Option<AuthFailureReason>)> {
         if let Some(digest) = &self.digest_provider {
             return match digest
-                .validate_authorization_detailed(authorization, method, request_uri, body)
+                .validate_authorization_detailed(
+                    authorization,
+                    method,
+                    request_uri,
+                    body,
+                    final_failure,
+                )
                 .await?
             {
                 (AuthDecision::Authorized { username, realm }, failure_reason) => Ok((
@@ -2674,16 +2685,23 @@ impl SipAuthService {
         };
         let digest_decision = if let Some(replay_store) = &self.digest_replay_store {
             digest
-                .validate_authorization_with_replay_store(
+                .validate_authorization_with_replay_store_observed(
                     authorization,
                     method,
                     request_uri,
                     body,
                     replay_store.clone(),
+                    final_failure,
                 )
                 .await?
         } else {
-            digest.validate_authorization(authorization, method, request_uri, body)?
+            digest.validate_authorization_observed(
+                authorization,
+                method,
+                request_uri,
+                body,
+                final_failure,
+            )?
         };
         match digest_decision {
             AuthDecision::Authorized { username, realm } => Ok((
@@ -3131,6 +3149,7 @@ impl DigestProviderAuthStore {
         method: &str,
         request_uri: &str,
         body: Option<&[u8]>,
+        final_failure: &mut bool,
     ) -> Result<(AuthDecision, Option<AuthFailureReason>)> {
         let response = match DigestAuthenticator::parse_authorization(authorization) {
             Ok(response) => response,
@@ -3172,9 +3191,10 @@ impl DigestProviderAuthStore {
         {
             Ok(Some(secret)) => secret,
             Ok(None) | Err(CredentialAuthError::Invalid) => {
+                *final_failure = response.has_valid_response_encoding();
                 return self
                     .rejected_with_reason(AuthFailureReason::InvalidCredential)
-                    .await
+                    .await;
             }
             Err(CredentialAuthError::PolicyRejected(_)) => {
                 return self
@@ -3201,6 +3221,7 @@ impl DigestProviderAuthStore {
             }
         };
         if !valid {
+            *final_failure = response.has_valid_response_encoding();
             return self
                 .rejected_with_reason(AuthFailureReason::InvalidCredential)
                 .await;
@@ -3957,6 +3978,17 @@ impl SipDigestAuthService {
         request_uri: &str,
         body: Option<&[u8]>,
     ) -> Result<AuthDecision> {
+        self.validate_authorization_observed(authorization, method, request_uri, body, &mut false)
+    }
+
+    fn validate_authorization_observed(
+        &self,
+        authorization: &str,
+        method: &str,
+        request_uri: &str,
+        body: Option<&[u8]>,
+        final_failure: &mut bool,
+    ) -> Result<AuthDecision> {
         let response = match DigestAuthenticator::parse_authorization(authorization) {
             Ok(response) => response,
             Err(_) => return Ok(self.rejected()),
@@ -3983,7 +4015,10 @@ impl SipDigestAuthService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match users.get(&response.username) {
                 Some(verifiers) => verifiers.secret(response.algorithm),
-                None => return Ok(self.rejected()),
+                None => {
+                    *final_failure = response.has_valid_response_encoding();
+                    return Ok(self.rejected());
+                }
             }
         };
 
@@ -3995,6 +4030,7 @@ impl SipDigestAuthService {
             Err(_) => return Ok(self.rejected()),
         };
         if !valid {
+            *final_failure = response.has_valid_response_encoding();
             return Ok(self.rejected());
         }
 
@@ -4017,6 +4053,26 @@ impl SipDigestAuthService {
         request_uri: &str,
         body: Option<&[u8]>,
         replay_store: Arc<dyn DigestReplayStore>,
+    ) -> Result<AuthDecision> {
+        self.validate_authorization_with_replay_store_observed(
+            authorization,
+            method,
+            request_uri,
+            body,
+            replay_store,
+            &mut false,
+        )
+        .await
+    }
+
+    async fn validate_authorization_with_replay_store_observed(
+        &self,
+        authorization: &str,
+        method: &str,
+        request_uri: &str,
+        body: Option<&[u8]>,
+        replay_store: Arc<dyn DigestReplayStore>,
+        final_failure: &mut bool,
     ) -> Result<AuthDecision> {
         let response = match DigestAuthenticator::parse_authorization(authorization) {
             Ok(response) => response,
@@ -4055,6 +4111,7 @@ impl SipDigestAuthService {
                 .map(|verifiers| verifiers.secret(response.algorithm))
         };
         let Some(secret) = secret else {
+            *final_failure = response.has_valid_response_encoding();
             return self.rejected_with_replay_store(replay_store).await;
         };
 
@@ -4066,6 +4123,7 @@ impl SipDigestAuthService {
             Err(_) => return self.rejected_with_replay_store(replay_store).await,
         };
         if !valid {
+            *final_failure = response.has_valid_response_encoding();
             return self.rejected_with_replay_store(replay_store).await;
         }
 

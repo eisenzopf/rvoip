@@ -1318,6 +1318,7 @@ def package_archives_gate() -> dict[str, Any]:
             "Cargo.lock",
             "Cargo.toml",
             "crates/**",
+            "docs/sip/provenance/**",
             "scripts/ci/check_sip_policy_provenance.py",
             "scripts/release.py",
         ],

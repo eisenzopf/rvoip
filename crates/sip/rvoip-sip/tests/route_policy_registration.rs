@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use free_port::{probe_udp_port, retry_address_in_use};
+use rvoip_sip::policy::auth_failure::{
+    AuthFailureObserver, AuthFailureObserverConfig, AuthFailureScope,
+};
 use rvoip_sip::policy::{
     PolicyEngine, PolicyPack, ProvisionedTrunk, ResolvedRoute, RouteAccess, RouteFacts,
     RouteOperation, RoutePermission, Rule, RuleCondition, Stage, VerifiedPrincipal,
@@ -329,6 +332,107 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
             (LOCAL_ACCOUNT.to_owned(), true),
         ]
     );
+    registrar.shutdown().await.unwrap();
+    server.shutdown_gracefully(Some(IO_TIMEOUT)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registrar_observes_one_completed_digest_failure_for_a_retransmitted_request() {
+    let (server, server_addr) = retry_address_in_use("start observed registrar", || async {
+        let addr = SocketAddr::from(([127, 0, 0, 1], probe_udp_port()));
+        let mut config = Config::on("registrar-observation", addr.ip(), addr.port());
+        config.media_mode = MediaMode::SignalingOnly { sdp_rtp_port: 9 };
+        Ok((UnifiedCoordinator::new(config).await?, addr))
+    })
+    .await;
+    let client = RegistrarClient {
+        socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        server: server_addr,
+    };
+    let observer = Arc::new(AuthFailureObserver::new(
+        AuthFailureObserverConfig::default(),
+        [42; 32],
+    ));
+    let bindings = SipDigestPolicyBindings::new()
+        .with_account(
+            REALM,
+            LOCAL_ACCOUNT,
+            ProvisionedTrunk::new(ISSUER, TENANT, "local-trunk").unwrap(),
+        )
+        .unwrap();
+    let resolver = RegistrarRoutes::default();
+    let scope = AuthFailureScope::new("registrar-observation", TENANT).unwrap();
+    let policy = SipRegistrationPolicy::new(
+        Arc::new(rvoip_sip::policy::baseline::route_permissions(1).unwrap()),
+        bindings,
+        resolver.clone(),
+    )
+    .with_auth_failure_observer(scope, Arc::clone(&observer))
+    .unwrap();
+    let registrar = server
+        .start_registration_server_with_policy(
+            REALM,
+            HashMap::from([(LOCAL_ACCOUNT.to_owned(), LOCAL_SECRET.to_owned())]),
+            policy,
+        )
+        .await
+        .unwrap();
+    let aor = AddressOfRecord::from_user_domain(LOCAL_ACCOUNT, REALM).unwrap();
+    let contact = format!("sip:local@{}", client.socket.local_addr().unwrap());
+    let call_id = "observed-register";
+    client.send(&aor, &contact, call_id, 1, 300, None).await;
+    let initial = client.response(call_id, 1).await;
+    assert_eq!(initial.status(), StatusCode::Unauthorized);
+    assert_eq!(observer.stats().recorded, 0);
+
+    let challenge = DigestAuthenticator::parse_challenge(
+        &initial
+            .raw_header_value(&HeaderName::WwwAuthenticate)
+            .unwrap(),
+    )
+    .unwrap();
+    let uri = format!("sip:{server_addr}");
+    let response = DigestAuth::compute_response_with_state(
+        LOCAL_ACCOUNT,
+        "fixture-deliberately-incorrect",
+        &challenge,
+        "REGISTER",
+        &uri,
+        1,
+        None,
+    )
+    .unwrap();
+    let proof =
+        DigestAuth::format_authorization_with_state(LOCAL_ACCOUNT, &challenge, &uri, &response);
+    for _ in 0..2 {
+        client
+            .send(&aor, &contact, call_id, 2, 300, Some(&proof))
+            .await;
+        let response = client.response(call_id, 2).await;
+        assert_eq!(response.status(), StatusCode::Unauthorized);
+        assert!(response
+            .raw_header_value(&HeaderName::WwwAuthenticate)
+            .is_some());
+    }
+    assert_eq!(observer.stats().recorded, 1);
+    assert_eq!(observer.stats().targets, 1);
+    assert_eq!(observer.stats().volume_alerts, 0);
+    assert_eq!(observer.stats().enumeration_alerts, 0);
+    assert!(matches!(
+        registrar.lookup_aor(&aor).await,
+        Err(RegistrarError::UserNotFound(_))
+    ));
+    assert!(resolver.observed.lock().unwrap().is_empty());
+
+    let granted = client
+        .authenticate(&aor, &contact, "granted-after-failure", 300, LOCAL_SECRET)
+        .await;
+    assert_eq!(granted.status(), StatusCode::Ok);
+    assert_eq!(
+        *resolver.observed.lock().unwrap(),
+        [(LOCAL_ACCOUNT.to_owned(), true)]
+    );
+    assert_eq!(observer.stats().recorded, 1);
     registrar.shutdown().await.unwrap();
     server.shutdown_gracefully(Some(IO_TIMEOUT)).await.unwrap();
 }

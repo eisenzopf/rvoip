@@ -1,12 +1,19 @@
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use rvoip_infra_common::events::cross_crate::SipTransportContext;
+use rvoip_sip_policy::auth_failure::{AuthFailureObserver, AuthFailureScope};
 use rvoip_sip_policy::{
     AuthorizationContext, Decision, Mode, PolicyEngine, PolicySnapshot, RouteFacts, RouteOperation,
     VerifiedPrincipal,
 };
-use rvoip_sip_registrar::{api::RegisterAuthentication, AddressOfRecord};
+use rvoip_sip_registrar::{
+    api::{FailedRegisterDigestTarget, RegisterAuthentication},
+    AddressOfRecord,
+};
 
+use crate::auth::digest_policy::DigestFailureObserver;
 use crate::auth::SipDigestPolicyBindings;
 
 /// Resolves registration permissions for a canonical address of record.
@@ -25,6 +32,7 @@ pub struct SipRegistrationPolicy {
     engine: Arc<PolicyEngine>,
     bindings: SipDigestPolicyBindings,
     resolver: Arc<dyn SipRegistrationRouteResolver>,
+    auth_failure_observer: Option<DigestFailureObserver>,
 }
 
 impl fmt::Debug for SipRegistrationPolicy {
@@ -50,7 +58,41 @@ impl SipRegistrationPolicy {
             engine,
             bindings,
             resolver: Arc::new(resolver),
+            auth_failure_observer: None,
         }
+    }
+
+    /// Observe completed Digest failures on this tenant's registrar listener.
+    ///
+    /// The host supplies the listener and tenant scope from its configuration.
+    /// Statistics and alerts have no effect on challenges, authorization or writes.
+    pub fn with_auth_failure_observer(
+        mut self,
+        scope: AuthFailureScope,
+        observer: Arc<AuthFailureObserver>,
+    ) -> crate::errors::Result<Self> {
+        self.bindings.validate_tenant(scope.tenant_id())?;
+        self.auth_failure_observer = Some(DigestFailureObserver::new(scope, observer));
+        Ok(self)
+    }
+
+    pub(crate) fn observe_failed_proof(
+        &self,
+        context: Option<&SipTransportContext>,
+        failed_target: &FailedRegisterDigestTarget,
+    ) {
+        let (Some(observer), Some(context)) = (&self.auth_failure_observer, context) else {
+            return;
+        };
+        let Ok(remote) = context.remote_addr.parse::<SocketAddr>() else {
+            return;
+        };
+        let target = self
+            .bindings
+            .resolve_verified_account(failed_target.realm(), failed_target.username());
+        // The authoritative registrar dispatch consumes ingress metadata
+        // once. Retransmissions stay with the existing server transaction.
+        observer.record_committed(remote.ip(), target);
     }
 
     pub(crate) fn begin_request(&self) -> PolicySnapshot {

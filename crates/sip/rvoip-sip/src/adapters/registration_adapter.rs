@@ -293,9 +293,9 @@ impl RegistrationAdapter {
             .route_policy
             .as_ref()
             .map(|policy| (policy, policy.begin_request()));
-        let authentication = self
+        let evaluation = self
             .registrar
-            .verify_register_request(
+            .verify_register_request_detailed(
                 &username,
                 authorization.as_deref(),
                 "REGISTER",
@@ -304,6 +304,13 @@ impl RegistrationAdapter {
             )
             .await
             .map_err(Self::registrar_authentication_failure)?;
+        #[cfg(feature = "sip-policy")]
+        if let (Some((policy, _)), Some(failed_target), Some(_)) =
+            (&policy_request, evaluation.failed_target(), request)
+        {
+            policy.observe_failed_proof(transport_context, failed_target);
+        }
+        let authentication = evaluation.into_outcome();
 
         if matches!(
             authentication,

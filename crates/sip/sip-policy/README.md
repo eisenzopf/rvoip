@@ -97,6 +97,8 @@ The [baseline catalog](BASELINE_RULES.md) describes the decoded fields, methods,
 
 From the repository root, validate the distribution inputs with `python3 scripts/ci/check_sip_policy_provenance.py`. Release packaging also checks the manifest, catalog and required notices inside the Cargo archive. Application-authored packs use the normal policy compiler.
 
+The optional [authentication behavior observer](AUTH_FAILURE_RULES.md) detects bursts of completed failed proofs and distinct targeted accounts.
+
 ## SIP application adapters
 
 The [adapter matrix and runnable examples](../../../docs/sip/SIP_POLICY_ADAPTERS.md) cover custom receive loops, endpoint screening, bundled registration and stateful proxy authorization.

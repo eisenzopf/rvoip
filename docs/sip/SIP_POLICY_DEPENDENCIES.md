@@ -19,6 +19,32 @@ The standalone Cargo package ships first-party source, metadata, tests and `LICE
 
 Cargo packaging reported that the locked `pin-project-lite` 0.2.17 release is yanked in crates.io. The policy graph inherits it through SIP core and `tracing`. This qualification uses the existing workspace lockfile.
 
+## Authentication observation dependencies
+
+Item 5.3 selects the existing workspace RustCrypto releases for keyed,
+tenant-scoped identifiers in the opt-in authentication observer. The policy
+crate uses HMAC-SHA-256 and retains only fixed-width derived values for
+credential targets. The original rules and route authorization can run
+without installing the observer. [Workspace lockfile](../../Cargo.lock)
+
+| Dependency | Role | Artifact and grant |
+| --- | --- | --- |
+| `hmac` 0.13.0 | Keyed MAC with the application-supplied identifier key | Select MIT from `MIT OR Apache-2.0`. SHA-256 `6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f`. [Cargo artifact](https://static.crates.io/crates/hmac/hmac-0.13.0.crate) |
+| `sha2` 0.11.1 | SHA-256 primitive for target identifiers | Select MIT from `MIT OR Apache-2.0`. SHA-256 `47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19`. [Cargo artifact](https://static.crates.io/crates/sha2/sha2-0.11.1.crate) |
+
+The policy edges use the declared default features. HMAC selects
+`digest/mac`, and SHA-2 selects `digest/alloc` and `digest/oid`. Comparing all
+targets under the locked standalone graph adds eight transitive packages
+alongside HMAC and SHA-2. The added packages are `block-buffer` 0.12.1,
+`cmov` 0.5.4, `const-oid` 0.10.3, `crypto-common` 0.2.2, `ctutils` 0.4.8,
+`digest` 0.11.3, `hybrid-array` 0.4.13 and `typenum` 1.20.1. All ten cached
+registry archives match their lockfile checksums and include a
+`LICENSE-MIT` grant. Retain the applicable copyright and permission notice
+from the exact dependency archives in a redistribution. CrowdSec's MIT
+notice covers the scenario adaptation, whose offline source inputs have
+separate revision and digest pins. [Pinned scenarios](provenance/crowdsec/README.md) ·
+[Packaged scenario notice](../../crates/sip/sip-policy/notices/CROWDSEC-HUB-MIT.txt)
+
 ## Deferred libraries
 
 The locked standalone policy graph excludes all three candidates on every Cargo target. Both SIP facades bring in the policy crate only with their `sip-policy` feature. The existing SIP facade graph resolves Moka independently through Hickory DNS and rvoip authentication. The entries below record the adoption tests for any future proposal.

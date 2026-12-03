@@ -289,6 +289,7 @@ def policy_commands() -> list[tuple[list[str], Path | None, dict[str, str] | Non
         (["cargo", "fmt", "--all", "--", "--check"], None, None),
         (list(EXAMPLES_LOCK_COMMAND), None, None),
         (["python3", "scripts/ci/check_sip_policy_provenance.py"], None, None),
+        (["python3", "scripts/ci/verify_sip_policy_crowdsec.py"], None, None),
         (
             [
                 "python3",
