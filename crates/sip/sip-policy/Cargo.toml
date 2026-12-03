@@ -17,6 +17,7 @@ description = "Transport-independent SIP policy evaluation for rvoip"
 workspace = true
 
 [dependencies]
+arc-swap = "1.7"
 rvoip-sip-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -32,9 +32,9 @@
 
 mod context;
 mod pack;
+mod revisions;
 mod user_agent;
 
-use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -52,6 +52,7 @@ pub use pack::{
     PackError, PolicyPack, Rule, RuleCondition, RuleScope, RuleStageError, Stage,
     MAX_IDENTIFIER_BYTES, MAX_PACK_BYTES, MAX_PRIORITY, MAX_RULES, MAX_TOKEN_BYTES, SCHEMA_VERSION,
 };
+pub use revisions::{PolicyEngine, PolicySnapshot, ReloadError, MAX_LIVE_REVISIONS};
 pub use user_agent::{MAX_SCREENED_HEADERS, MAX_USER_AGENT_BYTES, MAX_USER_AGENT_VALUES};
 
 /// Monotonic time source for policy evaluation.
@@ -91,6 +92,8 @@ pub enum Action {
 pub enum Mode {
     /// The caller uses its existing behavior.
     Disabled,
+    /// Evaluate the pack and report the hypothetical action while continuing.
+    Observe,
     /// Apply the configured policy action.
     Enforce,
 }
@@ -99,7 +102,7 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DecisionReason {
-    /// No policy pack is installed.
+    /// The engine is disabled for this request.
     PolicyDisabled,
     /// No configured rule applies at this stage.
     NoMatchingRule,
@@ -130,6 +133,8 @@ pub struct Decision {
     pub stage: Stage,
     /// Effective action for the caller to apply.
     pub action: Action,
+    /// Enforcing action that would apply in observe mode.
+    pub would_action: Option<Action>,
     /// Reason that explains the decision.
     pub reason: DecisionReason,
     /// Rule identifier when a configured rule produced the decision.
@@ -142,55 +147,7 @@ pub struct Decision {
     pub evaluated_at: Instant,
 }
 
-/// Evaluates SIP messages and independently supplied application facts.
-pub struct PolicyEngine {
-    clock: Box<dyn Clock>,
-    policy: Option<CompiledPack>,
-}
-
-impl fmt::Debug for PolicyEngine {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PolicyEngine")
-            .field(
-                "revision",
-                &self.policy.as_ref().map(|policy| policy.revision),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for PolicyEngine {
-    fn default() -> Self {
-        Self::with_clock(Instant::now)
-    }
-}
-
-impl PolicyEngine {
-    /// Create an inert engine using a caller-provided monotonic clock.
-    pub fn with_clock(clock: impl Clock + 'static) -> Self {
-        Self {
-            clock: Box::new(clock),
-            policy: None,
-        }
-    }
-
-    /// Compile a pack for evaluation using the system monotonic clock.
-    pub fn compile(pack: PolicyPack) -> Result<Self, PackError> {
-        Self::compile_with_clock(pack, Instant::now)
-    }
-
-    /// Compile a pack for evaluation using a caller-provided clock.
-    pub fn compile_with_clock(
-        pack: PolicyPack,
-        clock: impl Clock + 'static,
-    ) -> Result<Self, PackError> {
-        let policy = pack.compile()?;
-        Ok(Self {
-            clock: Box::new(clock),
-            policy: Some(policy),
-        })
-    }
-
+impl PolicySnapshot {
     /// Screen a decoded SIP request using the ingress listener and typed headers.
     ///
     /// An applicable User-Agent rule can inspect the request up to the
@@ -199,7 +156,7 @@ impl PolicyEngine {
     /// inspection limits continue with
     /// [`DecisionReason::InspectionLimit`] for the application's handling.
     pub fn screen_message(&self, message: &Message, ingress: &IngressContext<'_>) -> Decision {
-        let (Some(policy), Message::Request(request)) = (&self.policy, message) else {
+        let (Some(policy), Message::Request(request)) = (self.enabled_pack(), message) else {
             return self.continue_without_rule(Stage::Ingress);
         };
         let mut relevant = policy
@@ -250,8 +207,7 @@ impl PolicyEngine {
         facts: &RouteFacts<'_>,
     ) -> Decision {
         let Some(rule_id) = self
-            .policy
-            .as_ref()
+            .enabled_pack()
             .and_then(|policy| policy.authorization_rule_id.as_ref())
         else {
             return self.continue_without_rule(Stage::Authorization);
@@ -270,11 +226,18 @@ impl PolicyEngine {
         )
     }
 
+    fn enabled_pack(&self) -> Option<&CompiledPack> {
+        match self.mode {
+            Mode::Disabled => None,
+            Mode::Observe | Mode::Enforce => self.pack.as_deref(),
+        }
+    }
+
     fn continue_without_rule(&self, stage: Stage) -> Decision {
-        let reason = if self.policy.is_some() {
-            DecisionReason::NoMatchingRule
-        } else {
+        let reason = if self.mode == Mode::Disabled {
             DecisionReason::PolicyDisabled
+        } else {
+            DecisionReason::NoMatchingRule
         };
         self.decision(stage, Action::Continue, reason, None)
     }
@@ -286,18 +249,18 @@ impl PolicyEngine {
         reason: DecisionReason,
         rule_id: Option<Arc<str>>,
     ) -> Decision {
-        let revision = self.policy.as_ref().map(|policy| policy.revision);
+        let (action, would_action) = match self.mode {
+            Mode::Observe => (Action::Continue, Some(action)),
+            Mode::Disabled | Mode::Enforce => (action, None),
+        };
         Decision {
             stage,
             action,
+            would_action,
             reason,
             rule_id,
-            mode: if revision.is_some() {
-                Mode::Enforce
-            } else {
-                Mode::Disabled
-            },
-            revision,
+            mode: self.mode,
+            revision: self.revision(),
             evaluated_at: self.clock.now(),
         }
     }

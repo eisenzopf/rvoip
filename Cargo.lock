@@ -8214,6 +8214,7 @@ dependencies = [
 name = "rvoip-sip-policy"
 version = "0.5.2"
 dependencies = [
+ "arc-swap",
  "rvoip-sip-core",
  "serde",
  "serde_json",
