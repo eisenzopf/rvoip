@@ -66,6 +66,7 @@ transaction, routing and concurrency observations may describe different
 requests or sources. The proposal applies to the observed cohort and
 windows. Routing authorization remains owned by the application. An
 independent holdout and explicit governance precede adoption.
+[Replay, approval and rollback](SIP_POLICY_CANDIDATE_ROLLOUT.md)
 
 ## Verification
 

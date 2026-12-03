@@ -192,14 +192,16 @@ impl ProxyRouteResolver for RouteOracle {
 }
 
 struct ResolveGate {
+    destination: &'static str,
     armed: AtomicBool,
     entered: Barrier,
     resume: Barrier,
 }
 
 impl ResolveGate {
-    fn new() -> Self {
+    fn new(destination: &'static str) -> Self {
         Self {
+            destination,
             armed: AtomicBool::new(true),
             entered: Barrier::new(2),
             resume: Barrier::new(2),
@@ -215,7 +217,9 @@ struct GatedResolver {
 #[async_trait]
 impl Resolver for GatedResolver {
     async fn resolve(&self, uri: &Uri) -> Result<Vec<ResolvedTarget>, ResolverError> {
-        if uri.to_string() == PUBLIC && self.gate.armed.swap(false, Ordering::Relaxed) {
+        if uri.to_string() == self.gate.destination
+            && self.gate.armed.swap(false, Ordering::Relaxed)
+        {
             self.gate.entered.wait().await;
             self.gate.resume.wait().await;
         }
@@ -833,16 +837,21 @@ const LIFECYCLE_SDP: &str = concat!(
 );
 const LIFECYCLE_PEER_TAG: &str = "policy-lifecycle-peer";
 
-async fn send_lifecycle_call_request(harness: &WireHarness, method: Method) {
+async fn send_lifecycle_call_request(
+    harness: &WireHarness,
+    method: Method,
+    call_id: &str,
+    destination: &str,
+) {
     let caller = harness.caller.local_addr().unwrap();
     let from = format!("sip:caller@{caller}");
     let tag = (method != Method::Invite).then_some(LIFECYCLE_PEER_TAG);
     let sequence = if method == Method::Bye { 2 } else { 1 };
-    let mut builder = SimpleRequestBuilder::new(method.clone(), PUBLIC)
+    let mut builder = SimpleRequestBuilder::new(method.clone(), destination)
         .unwrap()
         .from("Fixture caller", &from, Some("lifecycle-origin"))
-        .to("Fixture backend", PUBLIC, tag)
-        .call_id("policy-lifecycle-dialog")
+        .to("Fixture backend", destination, tag)
+        .call_id(call_id)
         .cseq(sequence)
         .contact(&from, None)
         .via_socket_addr(caller, "UDP", Some(&format!("z9hG4bK-lifecycle-{method}")))
@@ -896,7 +905,7 @@ async fn stop_lifecycle_proxy(harness: &mut WireHarness) {
 async fn live_dialog_survives_reload_churn_telemetry_loss_and_listener_restart() {
     const REVISION: u64 = 8;
     const CALL_ID: &str = "policy-lifecycle-dialog";
-    let gate = Arc::new(ResolveGate::new());
+    let gate = Arc::new(ResolveGate::new(PUBLIC));
     let mut harness = WireHarness::with_config(
         Some(FixtureAuthorizer(TENANT, AuthenticationMethod::SipDigest)),
         LOOPBACK.parse().unwrap(),
@@ -908,7 +917,7 @@ async fn live_dialog_survives_reload_churn_telemetry_loss_and_listener_restart()
     let concurrency = ConcurrencyLimiter::new(2, 1).unwrap();
     let permit = concurrency.try_reserve(verified).unwrap();
 
-    send_lifecycle_call_request(&harness, Method::Invite).await;
+    send_lifecycle_call_request(&harness, Method::Invite, CALL_ID, PUBLIC).await;
     timeout(DEADLINE, gate.entered.wait())
         .await
         .expect("authorized INVITE entered the local resolver");
@@ -1018,7 +1027,7 @@ async fn live_dialog_survives_reload_churn_telemetry_loss_and_listener_restart()
         assert_eq!(decision.outcome, TelemetryOutcome::Continue);
     }
 
-    send_lifecycle_call_request(&harness, Method::Ack).await;
+    send_lifecycle_call_request(&harness, Method::Ack, CALL_ID, PUBLIC).await;
     harness.forwarded(CALL_ID, Method::Ack, PUBLIC).await;
     details.try_iter().for_each(drop);
     complete_lifecycle_options(&harness, "current-revision-options").await;
@@ -1064,7 +1073,7 @@ async fn live_dialog_survives_reload_churn_telemetry_loss_and_listener_restart()
     assert_eq!(denied.outcome, TelemetryOutcome::Deny);
     drop(details);
 
-    send_lifecycle_call_request(&harness, Method::Bye).await;
+    send_lifecycle_call_request(&harness, Method::Bye, CALL_ID, PUBLIC).await;
     let bye = harness.forwarded(CALL_ID, Method::Bye, PUBLIC).await;
     assert_eq!(bye.cseq().unwrap().sequence(), 2);
     harness.reply(&bye, StatusCode::Ok, None).await;
@@ -1126,4 +1135,214 @@ async fn live_dialog_survives_reload_churn_telemetry_loss_and_listener_restart()
         1
     );
     stop_lifecycle_proxy(&mut restarted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_analyzer_failure_keeps_live_proxy_authorization_unchanged() {
+    use std::time::{Instant, UNIX_EPOCH};
+
+    use rvoip_sip_policy::discovery::{
+        CandidatePredicate, DiscoveryError, DiscoveryPlan, WindowError, WindowInput,
+        DISCOVERY_SCHEMA_VERSION,
+    };
+
+    const START_MS: u64 = 1_760_000_000_000;
+    const WIDTH_MS: u64 = 60_000;
+    const CALL_ID: &str = "outage-in-flight-dialog";
+
+    // Keep both destinations provisioned. The test principal's grant covers
+    // the relay only, so the other protected destination cannot reach DNS.
+    struct RelayOnly(Arc<RouteOracle>);
+
+    impl ProxyRouteResolver for RelayOnly {
+        fn resolve<'a>(&'a self, query: ProxyRouteLookup<'a>) -> RouteFacts<'a> {
+            let facts = self.0.resolve(query);
+            if query.request.uri().to_string() == PROTECTED {
+                RouteFacts::new(facts.route, None)
+            } else {
+                facts
+            }
+        }
+    }
+
+    async fn wire_controls(harness: &WireHarness, allowed: &str, denied: &str) {
+        let original_lookups = harness.routes.calls().len();
+        let original_dns = harness.dns.calls().await.len();
+        harness.send(Method::Options, allowed, RELAY, None).await;
+        let forwarded = harness.forwarded(allowed, Method::Options, RELAY).await;
+        harness.reply(&forwarded, StatusCode::Ok, None).await;
+        harness.upstream_final(allowed, StatusCode::Ok).await;
+
+        let retention = harness.proxy.retention_snapshot();
+        harness.send(Method::Invite, denied, PROTECTED, None).await;
+        harness.upstream_final(denied, StatusCode::Forbidden).await;
+        no_datagram(&harness.target).await;
+        let final_retention = harness.proxy.retention_snapshot();
+        assert_eq!(
+            final_retention.downstream_invite_indexes,
+            retention.downstream_invite_indexes
+        );
+        assert_eq!(
+            final_retention.downstream_slot_reservations,
+            retention.downstream_slot_reservations
+        );
+        assert_eq!(&harness.dns.calls().await[original_dns..], [RELAY]);
+        let forwarded_socket = harness.target.local_addr().unwrap().to_string();
+        let lookups = harness.routes.calls();
+        assert_eq!(
+            lookups[original_lookups..],
+            [RELAY, forwarded_socket.as_str(), PROTECTED].map(|target| Lookup {
+                operation: ProxyRouteOperation::Forward,
+                target: target.to_owned(),
+                verified: Some(TENANT),
+            }),
+        );
+    }
+
+    let gate = Arc::new(ResolveGate::new(RELAY));
+    gate.armed.store(false, Ordering::Relaxed);
+    let mut harness = WireHarness::with_config(
+        Some(FixtureAuthorizer(TENANT, AuthenticationMethod::SipDigest)),
+        LOOPBACK.parse().unwrap(),
+        Some(gate.clone()),
+    )
+    .await;
+    let (sink, receiver) = TelemetrySink::channel_with_clock(
+        TelemetryConfig::new(16, SamplingRate::new(1, 1).unwrap())
+            .unwrap()
+            .with_key(1, [41; 32]),
+        UNIX_EPOCH + Duration::from_millis(START_MS),
+        Instant::now,
+    );
+    let scope = sink.tenant_scope(1, TENANT).unwrap();
+    harness.proxy.set_route_policy(Some(
+        ProxyRoutePolicy::new(
+            harness.engine.clone(),
+            Arc::new(RelayOnly(harness.routes.clone())),
+        )
+        .with_telemetry(scope.clone()),
+    ));
+    let before = scope.stats();
+    let pinned = harness.engine.begin_request();
+    assert_eq!(pinned.revision(), Some(1));
+    assert_eq!(pinned.mode(), Mode::Enforce);
+    wire_controls(&harness, "outage-before-allow", "outage-before-deny").await;
+    let after = scope.stats();
+    assert_eq!(after.enqueued, 3);
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (fail_tx, fail_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel();
+    let cohort = scope.cohort();
+    let worker = std::thread::spawn(move || {
+        let details: Vec<_> = receiver.try_iter().collect();
+        assert!(details
+            .iter()
+            .all(|detail| { detail.revision == Some(1) && detail.mode == Some(Mode::Enforce) }));
+        assert_eq!(
+            details.last().unwrap().reason,
+            Some(DecisionReason::MissingPermission)
+        );
+        let plan = DiscoveryPlan::new(START_MS, WIDTH_MS, 3, 1, &[cohort]).unwrap();
+        let predicate = CandidatePredicate {
+            schema_version: DISCOVERY_SCHEMA_VERSION,
+            min_verified_attempts: 1,
+            min_verified_failure_ppm: 500_000,
+            min_new_transactions: 1,
+            min_denied_destinations: 1,
+        }
+        .compile()
+        .unwrap();
+        let window = WindowInput {
+            cohort,
+            start_ms: START_MS,
+            end_ms: START_MS + WIDTH_MS,
+            before,
+            after,
+            details: &details,
+        };
+        let initial = plan.analyze(&[window], &predicate, 2).unwrap();
+        let reference = initial.windows[0].analysis.as_ref().unwrap();
+        assert_eq!(reference.coverage.observed, 3);
+        assert_eq!(reference.authorization_attempts, 3);
+        assert_eq!(reference.authorization_denies, 1);
+        assert!(initial.candidate.is_none());
+        ready_tx.send(()).unwrap();
+
+        fail_rx.recv_timeout(DEADLINE).unwrap();
+        // An offline reader selecting a stale trailing snapshot gets a true
+        // counter regression from the analyzer. Its exporter then disconnects.
+        let stale = WindowInput {
+            before: after,
+            after: before,
+            ..window
+        };
+        let error = plan.analyze(&[stale], &predicate, 2).unwrap_err();
+        drop(receiver);
+        stopped_tx.send(error).unwrap();
+    });
+    timeout(DEADLINE, ready_rx).await.unwrap().unwrap();
+
+    gate.armed.store(true, Ordering::Relaxed);
+    send_lifecycle_call_request(&harness, Method::Invite, CALL_ID, RELAY).await;
+    timeout(DEADLINE, gate.entered.wait()).await.unwrap();
+    no_datagram(&harness.target).await;
+    assert_eq!(scope.stats().enqueued, 4);
+    fail_tx.send(()).unwrap();
+    let failure = timeout(DEADLINE, stopped_rx).await.unwrap().unwrap();
+    assert!(matches!(
+        failure,
+        DiscoveryError::InvalidWindow {
+            error: WindowError::CounterRegression,
+            ..
+        }
+    ));
+    worker.join().unwrap();
+    assert_eq!(harness.engine.begin_request().revision(), pinned.revision());
+    assert_eq!(harness.engine.begin_request().mode(), pinned.mode());
+
+    timeout(DEADLINE, gate.resume.wait()).await.unwrap();
+    let invite = harness.forwarded(CALL_ID, Method::Invite, RELAY).await;
+    assert_eq!(invite.body(), LIFECYCLE_SDP.as_bytes());
+    let answer = SimpleResponseBuilder::response_from_request(&invite, StatusCode::Ok, None)
+        .to("Fixture backend", RELAY, Some(LIFECYCLE_PEER_TAG))
+        .contact(RELAY, None)
+        .content_type("application/sdp")
+        .body(LIFECYCLE_SDP)
+        .build();
+    harness
+        .target
+        .send_to(&Message::Response(answer).to_bytes(), harness.address)
+        .await
+        .unwrap();
+    harness.upstream_final(CALL_ID, StatusCode::Ok).await;
+    send_lifecycle_call_request(&harness, Method::Ack, CALL_ID, RELAY).await;
+    harness.forwarded(CALL_ID, Method::Ack, RELAY).await;
+    send_lifecycle_call_request(&harness, Method::Bye, CALL_ID, RELAY).await;
+    let bye = harness.forwarded(CALL_ID, Method::Bye, RELAY).await;
+    assert_eq!(bye.cseq().unwrap().sequence(), 2);
+    harness.reply(&bye, StatusCode::Ok, None).await;
+    harness.upstream_final(CALL_ID, StatusCode::Ok).await;
+
+    let disconnected = scope.stats();
+    wire_controls(&harness, "outage-after-allow", "outage-after-deny").await;
+    let settled = scope.stats();
+    for (outcome, expected) in [(TelemetryOutcome::Continue, 2), (TelemetryOutcome::Deny, 1)] {
+        let before_count = after.count(TelemetryStage::Authorization, outcome)
+            - before.count(TelemetryStage::Authorization, outcome);
+        let after_count = settled.count(TelemetryStage::Authorization, outcome)
+            - disconnected.count(TelemetryStage::Authorization, outcome);
+        assert_eq!(before_count, expected);
+        assert_eq!(after_count, expected);
+    }
+    assert_eq!(settled.enqueued, 4);
+    assert_eq!(settled.dropped_full, 0);
+    assert_eq!(
+        settled.dropped_disconnected - disconnected.dropped_disconnected,
+        3
+    );
+    assert_eq!(harness.engine.begin_request().revision(), pinned.revision());
+    assert_eq!(harness.engine.begin_request().mode(), pinned.mode());
+    assert_eq!(harness.engine.live_revisions(), 1);
+    stop_lifecycle_proxy(&mut harness).await;
 }

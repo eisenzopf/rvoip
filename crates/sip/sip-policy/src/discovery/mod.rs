@@ -7,6 +7,9 @@
 //! Neither analysis nor candidate evaluation has access to the live policy
 //! publisher.
 
+pub mod governance;
+pub mod replay;
+
 mod window;
 
 pub use window::{

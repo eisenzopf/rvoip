@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::telemetry::{
     TelemetryCohort, TelemetryDetail, TelemetryOutcome, TelemetryStage, TelemetryStats,
@@ -67,7 +67,7 @@ pub struct WindowInput<'a> {
 }
 
 /// An exact ratio. Zero denominators are represented by an absent ratio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ObservationRatio {
     /// Count of observations in the subset.
     pub numerator: u64,
@@ -85,7 +85,7 @@ impl ObservationRatio {
 }
 
 /// Exact counts of the observation path, with separately sampled detail coverage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct WindowCoverage {
     /// All observations offered to the recorder.
     pub offered: u64,
@@ -128,7 +128,7 @@ impl WindowCoverage {
 ///
 /// This schema carries no raw SIP fingerprint. A redacted or unobserved
 /// destination provides no distinct-target evidence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct WindowAnalysis {
     /// Exact listener, tenant and epoch of this window.
     pub cohort: TelemetryCohort,

@@ -1,5 +1,8 @@
 //! Seeded offline discovery evidence collected with the public telemetry API.
 
+#[path = "discovery/governance.rs"]
+mod governance;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
