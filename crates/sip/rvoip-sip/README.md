@@ -584,6 +584,24 @@ the first decision and rejected peers can ACK the stateless 503. If the
 replay cache is full, a request without a stored decision continues to
 transaction dispatch for matching and admission.
 
+## Bind verified Digest credentials to trunks
+
+With `sip-policy`, add `SipDigestPolicyBindings` to the tenant's `SipListenerAuthPolicy` before starting the coordinator or adapter. Set the credential realm and account from provisioning. After native Digest verification, the new listener binding supplies the trunk's canonical issuer, tenant and subject to the application.
+
+```rust,ignore
+use rvoip_sip::{policy::ProvisionedTrunk, SipDigestPolicyBindings, SipListenerAuthPolicy};
+
+let trunk = ProvisionedTrunk::new("edge", "tenant-a", "trunk-west")?;
+let bindings = SipDigestPolicyBindings::new()
+    .with_account("edge.internal", "sip-account-west", trunk)?;
+let listener = SipListenerAuthPolicy::authenticated_for_tenant("tenant-a", auth_service)?
+    .with_digest_policy_bindings(bindings.clone())?;
+```
+
+An accepted Digest credential without a binding receives 403. The listener rejects provisioning for a different tenant. A binding follows the verified account across source address changes. Route authorization uses the canonical identity and still requires the destination's applicable grant.
+
+Use `bindings.stats()` for counts of initial challenges, stale nonce challenges, invalid proofs, bound credentials and verified credentials without an applicable binding. Clones of the original bindings share counters. Legacy wire challenges and authentication audit events remain available. [Verified TLS and WSS trunk bindings](../sip-transport/README.md#bind-verified-certificates-to-trunks)
+
 ## Feature flags
 
 | Flag | Status |

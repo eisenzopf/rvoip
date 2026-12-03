@@ -37,7 +37,9 @@ pub use transport::{
 };
 
 #[cfg(feature = "sip-policy")]
-pub use transport::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
+pub use transport::{
+    IngressPolicy, IngressPolicyStats, ScreenedRequest, TlsPolicyBindingError, TlsPolicyBindings,
+};
 
 // Simplified helper functions
 /// Bind a UDP transport to the specified address

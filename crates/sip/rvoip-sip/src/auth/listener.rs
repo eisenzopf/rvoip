@@ -1,5 +1,8 @@
 //! Enforceable listener-level SIP authentication policy.
 
+#[cfg(feature = "sip-policy")]
+use super::SipDigestPolicyBindings;
+
 use super::{
     SipAuthContext, SipAuthService, SipAuthSource, SipPrincipalAuthDecision,
     SipPrincipalAuthEvaluation, SipTransportSecurityContext,
@@ -188,6 +191,8 @@ pub struct SipListenerAuthPolicy {
     /// source compatible but fail closed during validation and admission.
     tenant: Option<String>,
     auth_service: Option<SipAuthService>,
+    #[cfg(feature = "sip-policy")]
+    digest_policy_bindings: Option<SipDigestPolicyBindings>,
     trusted_sources: Vec<(IpNet, AuthenticatedPrincipal)>,
     mtls_principals: HashMap<String, AuthenticatedPrincipal>,
     /// Per-source request budget, checked before every other mechanism. The
@@ -303,6 +308,21 @@ impl SipListenerAuthPolicy {
         self
     }
 
+    /// Require verified Digest accounts on this listener to bind to a
+    /// provisioned trunk in its configured tenant before admission.
+    ///
+    /// Configure the tenant and Digest service before adding bindings.
+    /// Non-Digest authentication keeps its configured behavior.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_digest_policy_bindings(
+        mut self,
+        bindings: SipDigestPolicyBindings,
+    ) -> crate::errors::Result<Self> {
+        self.validate_digest_policy_bindings(&bindings)?;
+        self.digest_policy_bindings = Some(bindings);
+        Ok(self)
+    }
+
     /// Trust a source network as the explicitly supplied principal.
     ///
     /// Source IP is only a selector for configured identity; it is never
@@ -367,6 +387,10 @@ impl SipListenerAuthPolicy {
         if let Some((limit, _)) = &self.source_rate_limit {
             limit.validate()?;
         }
+        #[cfg(feature = "sip-policy")]
+        if let Some(bindings) = &self.digest_policy_bindings {
+            self.validate_digest_policy_bindings(bindings)?;
+        }
         if self.auth_service.is_none()
             && self.trusted_sources.is_empty()
             && self.mtls_principals.is_empty()
@@ -391,6 +415,28 @@ impl SipListenerAuthPolicy {
             validate_static_principal_tenant(principal, tenant, "mTLS fingerprint")?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "sip-policy")]
+    fn validate_digest_policy_bindings(
+        &self,
+        bindings: &SipDigestPolicyBindings,
+    ) -> crate::errors::Result<()> {
+        let tenant = self.tenant.as_deref().ok_or_else(|| {
+            crate::errors::SessionError::ConfigError(
+                "provisioned SIP Digest bindings require an explicit listener tenant".into(),
+            )
+        })?;
+        if !self
+            .auth_service
+            .as_ref()
+            .is_some_and(SipAuthService::verifies_digest)
+        {
+            return Err(crate::errors::SessionError::ConfigError(
+                "provisioned SIP Digest bindings require a Digest verifier".into(),
+            ));
+        }
+        bindings.validate_tenant(tenant)
     }
 
     pub(crate) fn into_authorizer(self) -> Option<Arc<dyn SipRequestIngressAuthorizer>> {
@@ -456,8 +502,15 @@ impl SipListenerAuthPolicy {
     fn tenant_bound_header_principal(
         &self,
         mut principal: AuthenticatedPrincipal,
+        #[cfg(feature = "sip-policy")] identity: &super::AuthIdentity,
     ) -> Option<AuthenticatedPrincipal> {
         let tenant = self.tenant.as_deref()?;
+        #[cfg(feature = "sip-policy")]
+        if identity.scheme == super::SipAuthScheme::Digest {
+            if let Some(bindings) = &self.digest_policy_bindings {
+                return bindings.bind_verified(identity, principal, tenant);
+            }
+        }
         match principal.tenant.as_deref() {
             Some(principal_tenant) if principal_tenant == tenant => Some(principal),
             Some(_) => None,
@@ -587,25 +640,46 @@ impl SipListenerAuthPolicy {
             )
             .await
         {
-            Ok(SipPrincipalAuthEvaluation::Decision(SipPrincipalAuthDecision::Authorized {
-                principal,
+            Ok(SipPrincipalAuthEvaluation::Decision {
+                decision:
+                    SipPrincipalAuthDecision::Authorized {
+                        principal,
+                        #[cfg(feature = "sip-policy")]
+                        identity,
+                        ..
+                    },
                 ..
-            })) if !principal.is_expired() => match self.tenant_bound_header_principal(principal) {
-                Some(principal) => SipRequestAuthorization::Authorized { principal },
-                None => SipRequestAuthorization::Rejected(
-                    SipRequestRejection::new(StatusCode::Forbidden)
-                        .with_reason("SIP listener principal tenant is not authorized"),
-                ),
-            },
-            Ok(SipPrincipalAuthEvaluation::Decision(SipPrincipalAuthDecision::Authorized {
+            }) if !principal.is_expired() => {
+                match self.tenant_bound_header_principal(
+                    principal,
+                    #[cfg(feature = "sip-policy")]
+                    &identity,
+                ) {
+                    Some(principal) => SipRequestAuthorization::Authorized { principal },
+                    None => SipRequestAuthorization::Rejected(
+                        SipRequestRejection::new(StatusCode::Forbidden)
+                            .with_reason("SIP listener principal tenant is not authorized"),
+                    ),
+                }
+            }
+            Ok(SipPrincipalAuthEvaluation::Decision {
+                decision: SipPrincipalAuthDecision::Authorized { .. },
                 ..
-            })) => SipRequestAuthorization::Rejected(
+            }) => SipRequestAuthorization::Rejected(
                 SipRequestRejection::new(StatusCode::Unauthorized)
                     .with_reason("SIP listener principal is expired"),
             ),
-            Ok(SipPrincipalAuthEvaluation::Decision(SipPrincipalAuthDecision::Rejected {
-                challenges,
-            })) => Self::rejection_from_challenges(challenges),
+            Ok(SipPrincipalAuthEvaluation::Decision {
+                decision: SipPrincipalAuthDecision::Rejected { challenges },
+                #[cfg(feature = "sip-policy")]
+                digest_observation,
+            }) => {
+                #[cfg(feature = "sip-policy")]
+                if let Some(bindings) = &self.digest_policy_bindings {
+                    bindings.observe(digest_observation);
+                }
+                Self::rejection_from_challenges(challenges)
+            }
             Ok(SipPrincipalAuthEvaluation::RateLimited { retry_after }) => {
                 let seconds = bounded_auth_retry_after_secs(retry_after);
                 SipRequestAuthorization::Rejected(

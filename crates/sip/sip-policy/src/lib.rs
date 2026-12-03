@@ -33,6 +33,7 @@
 mod context;
 mod limits;
 mod pack;
+mod provisioning;
 mod revisions;
 mod user_agent;
 
@@ -58,6 +59,7 @@ pub use pack::{
     PackError, PolicyPack, Rule, RuleCondition, RuleScope, RuleStageError, Stage,
     MAX_IDENTIFIER_BYTES, MAX_PACK_BYTES, MAX_PRIORITY, MAX_RULES, MAX_TOKEN_BYTES, SCHEMA_VERSION,
 };
+pub use provisioning::{InvalidProvisionedTrunk, ProvisionedTrunk};
 pub use revisions::{PolicyEngine, PolicySnapshot, ReloadError, MAX_LIVE_REVISIONS};
 pub use user_agent::{MAX_SCREENED_HEADERS, MAX_USER_AGENT_BYTES, MAX_USER_AGENT_VALUES};
 

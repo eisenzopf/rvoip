@@ -20,6 +20,8 @@ mod policy;
 mod runtime;
 pub mod tcp;
 pub mod tls;
+#[cfg(feature = "sip-policy")]
+mod tls_policy;
 pub mod udp;
 pub mod ws;
 
@@ -30,6 +32,8 @@ pub use policy::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
 pub use runtime::HandshakeAdmissionConfig;
 pub use tcp::{TcpFlowConfig, TcpTransport};
 pub use tls::TlsTransport;
+#[cfg(feature = "sip-policy")]
+pub use tls_policy::{TlsPolicyBindingError, TlsPolicyBindings};
 pub use udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
 pub use ws::WebSocketTransport;
 

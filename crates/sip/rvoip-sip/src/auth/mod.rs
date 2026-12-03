@@ -215,7 +215,12 @@
 //! }
 //! ```
 
+#[cfg(feature = "sip-policy")]
+mod digest_policy;
 mod listener;
+
+#[cfg(feature = "sip-policy")]
+pub use digest_policy::{SipDigestPolicyBindings, SipDigestPolicyStats};
 
 pub use listener::{
     SipIngressEvent, SipIngressObserver, SipIngressOutcome, SipListenerAuthPolicy,
@@ -907,20 +912,32 @@ enum SipRateLimitAdmission {
 }
 
 enum SipAuthEvaluation {
-    Decision(SipAuthDecision),
-    RateLimited { retry_after: Option<Duration> },
+    Decision {
+        decision: SipAuthDecision,
+        #[cfg(feature = "sip-policy")]
+        digest_observation: digest_policy::DigestObservation,
+    },
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SipPrincipalAuthEvaluation {
-    Decision(SipPrincipalAuthDecision),
-    RateLimited { retry_after: Option<Duration> },
+    Decision {
+        decision: SipPrincipalAuthDecision,
+        #[cfg(feature = "sip-policy")]
+        digest_observation: digest_policy::DigestObservation,
+    },
+    RateLimited {
+        retry_after: Option<Duration>,
+    },
 }
 
 impl SipAuthEvaluation {
     fn into_legacy_decision(self) -> SipAuthDecision {
         match self {
-            Self::Decision(decision) => decision,
+            Self::Decision { decision, .. } => decision,
             Self::RateLimited { .. } => SipAuthDecision::Rejected {
                 challenges: Vec::new(),
             },
@@ -931,7 +948,7 @@ impl SipAuthEvaluation {
 impl SipPrincipalAuthEvaluation {
     fn into_legacy_decision(self) -> SipPrincipalAuthDecision {
         match self {
-            Self::Decision(decision) => decision,
+            Self::Decision { decision, .. } => decision,
             Self::RateLimited { .. } => SipPrincipalAuthDecision::Rejected {
                 challenges: Vec::new(),
             },
@@ -1720,6 +1737,13 @@ impl SipAuthService {
         self
     }
 
+    #[cfg(feature = "sip-policy")]
+    fn verifies_digest(&self) -> bool {
+        (self.digest.is_some() || self.digest_provider.is_some())
+            && self.policy.scheme_allowed(SipAuthScheme::Digest)
+            && (!self.policy.require_digest_replay_store || self.digest_replay_store.is_some())
+    }
+
     /// Add a Digest service.
     pub fn with_digest_service(mut self, service: SipDigestAuthService) -> Self {
         self.digest = Some(service);
@@ -2082,24 +2106,34 @@ impl SipAuthService {
             .await?;
 
         match evaluation {
-            SipAuthEvaluation::Decision(SipAuthDecision::Authorized(identity)) => {
+            SipAuthEvaluation::Decision {
+                decision: SipAuthDecision::Authorized(identity),
+                #[cfg(feature = "sip-policy")]
+                digest_observation,
+            } => {
                 let principal = principal
                     .or_else(|| principal_from_sip_auth_identity(&identity))
                     .ok_or_else(|| {
                         redacted_auth_failure(AuthFailureStage::PrincipalProjection, ())
                     })?;
-                Ok(SipPrincipalAuthEvaluation::Decision(
-                    SipPrincipalAuthDecision::Authorized {
+                Ok(SipPrincipalAuthEvaluation::Decision {
+                    decision: SipPrincipalAuthDecision::Authorized {
                         identity,
                         principal,
                     },
-                ))
+                    #[cfg(feature = "sip-policy")]
+                    digest_observation,
+                })
             }
-            SipAuthEvaluation::Decision(SipAuthDecision::Rejected { challenges }) => {
-                Ok(SipPrincipalAuthEvaluation::Decision(
-                    SipPrincipalAuthDecision::Rejected { challenges },
-                ))
-            }
+            SipAuthEvaluation::Decision {
+                decision: SipAuthDecision::Rejected { challenges },
+                #[cfg(feature = "sip-policy")]
+                digest_observation,
+            } => Ok(SipPrincipalAuthEvaluation::Decision {
+                decision: SipPrincipalAuthDecision::Rejected { challenges },
+                #[cfg(feature = "sip-policy")]
+                digest_observation,
+            }),
             SipAuthEvaluation::RateLimited { retry_after } => {
                 Ok(SipPrincipalAuthEvaluation::RateLimited { retry_after })
             }
@@ -2276,6 +2310,12 @@ impl SipAuthService {
             }
         };
 
+        #[cfg(feature = "sip-policy")]
+        let digest_observation = digest_policy::DigestObservation::from_result(
+            attempt,
+            &result,
+            failure_reason.as_ref(),
+        );
         let outcome = auth_outcome_for_decision(&result, failure_reason);
         self.complete_rate_reservation_or_audit_unavailable(
             reservation.as_ref(),
@@ -2289,7 +2329,11 @@ impl SipAuthService {
         .await?;
         self.audit_attempt(attempt, outcome, authorization, source, method, context)
             .await?;
-        Ok(SipAuthEvaluation::Decision(result))
+        Ok(SipAuthEvaluation::Decision {
+            decision: result,
+            #[cfg(feature = "sip-policy")]
+            digest_observation,
+        })
     }
 
     fn rate_limit_key(

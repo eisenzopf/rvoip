@@ -160,6 +160,12 @@ client certificates are exposed as a verified SHA-256 leaf fingerprint in
 `TransportEvent::MessageReceived::connection_metadata`. WSS exposes the same
 policy through `WebSocketTransport::bind_with_tls_configs`.
 
+### Bind verified certificates to trunks
+
+With `sip-policy`, create `TlsPolicyBindings` for the configured receive path. Use `insert` to associate a provisioned leaf certificate's SHA-256 fingerprint with a `ProvisionedTrunk`. A fingerprint has one binding per table. A planned certificate rotation can provision two fingerprints for the same trunk.
+
+Pass the actual inbound `TransportEvent` to `bindings.verified_principal(&event)`. The adapter accepts decoded requests with verified client metadata from the exact TLS or WSS flow. An optional client without a certificate has no verified principal. An untrusted certificate fails the handshake. A valid but unprovisioned certificate has no binding. The returned identity is a fact for route authorization, which checks the destination and operation separately.
+
 ### Event System
 
 The transport layer emits events through the `TransportEvent` enum:
