@@ -1565,6 +1565,30 @@ rvoip-rtc = { path = "../rvoip-rtc" }
         self.assertFalse(gate["always_fresh"])
         self.assertIn("package.archives", catalog["profiles"]["remote-release"])
 
+    def test_release_packaging_rejects_invalid_sip_provenance_before_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "release-packages"
+            log = mock.Mock()
+            log.command.side_effect = [
+                None,
+                release.ReleaseError("invalid SIP policy provenance"),
+            ]
+            with (
+                mock.patch.object(release, "ensure_release_state", return_value="a" * 40),
+                mock.patch.object(
+                    release, "validate_workspace", return_value=({}, [release.SIP_POLICY_PACKAGE])
+                ),
+                mock.patch.object(release, "read_verification_receipt", return_value={}),
+                mock.patch.object(release, "ReleaseLog", return_value=log),
+                self.assertRaisesRegex(release.ReleaseError, "invalid SIP policy provenance"),
+            ):
+                release.package_release(root, "0.5.2", qualified_head=None, output=output)
+
+            archive = root / "target/package/rvoip-sip-policy-0.5.2.crate"
+            log.command.assert_called_with(release.sip_policy_archive_check(archive), root)
+            self.assertFalse(output.exists())
+
     def test_execute_publishes_only_packaged_archives(self) -> None:
         with (
             mock.patch.object(release, "ensure_release_state", return_value="a" * 40),

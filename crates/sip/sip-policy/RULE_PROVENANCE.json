@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "baseline-friendly-scanner",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": ["decoded-user-agent-product", "initial-request-scope"]
+    },
+    {
+      "id": "baseline-pplsip",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": ["decoded-user-agent-product", "initial-request-scope"]
+    },
+    {
+      "id": "baseline-sipcli",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": ["decoded-user-agent-product", "initial-request-scope"]
+    },
+    {
+      "id": "baseline-exact-route-permission",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": ["exact-route-permission"]
+    }
+  ],
+  "packs": []
+}

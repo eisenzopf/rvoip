@@ -5656,6 +5656,7 @@
         "Cargo.lock",
         "Cargo.toml",
         "crates/**",
+        "scripts/ci/check_sip_policy_provenance.py",
         "scripts/release.py"
       ],
       "always_fresh": false,

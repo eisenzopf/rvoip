@@ -93,7 +93,9 @@ Use `baseline::scanner_observation(revision, listener_id)` to start with listene
 
 Use `baseline::route_permissions(revision)` for an independent Enforce engine. Applications supply verified principals and exact route grants. Keep the observation and route engines on their respective hooks so changing scanner enforcement does not change route authorization.
 
-The [baseline catalog](BASELINE_RULES.md) describes the decoded fields, methods, intended exceptions, source basis and fixture for each rule.
+The [baseline catalog](BASELINE_RULES.md) describes the decoded fields, methods, intended exceptions, source basis and fixture for each rule. The packaged [provenance manifest](RULE_PROVENANCE.json) identifies the original rvoip entries and records the evidence required for upstream adaptations.
+
+From the repository root, validate the distribution inputs with `python3 scripts/ci/check_sip_policy_provenance.py`. Release packaging also checks the manifest, catalog and required notices inside the Cargo archive. Application-authored packs use the normal policy compiler.
 
 ## SIP application adapters
 

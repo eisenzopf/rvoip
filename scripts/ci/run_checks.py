@@ -288,6 +288,7 @@ def policy_commands() -> list[tuple[list[str], Path | None, dict[str, str] | Non
     return [
         (["cargo", "fmt", "--all", "--", "--check"], None, None),
         (list(EXAMPLES_LOCK_COMMAND), None, None),
+        (["python3", "scripts/ci/check_sip_policy_provenance.py"], None, None),
         (
             [
                 "python3",
@@ -538,21 +539,20 @@ def specialty_commands(
         if example not in smoke_examples:
             raise CheckError(f"unknown example smoke project: {example}")
         directory = root / "examples" / example
+        if example == "15-sip-policy":
+            return [
+                (["cargo", "test", "--release", "--locked", "--test", "demos"], directory, None)
+            ]
         return [
             (["cargo", "build", "--release", "--locked"], directory, None),
             (["timeout", "120", "./run_demo.sh"], directory, None),
         ]
     if gate == "examples-smoke":
-        commands: list[tuple[list[str], Path | None, dict[str, str] | None]] = []
-        for example in smoke_examples:
-            directory = root / "examples" / example
-            commands.extend(
-                [
-                    (["cargo", "build", "--release", "--locked"], directory, None),
-                    (["timeout", "120", "./run_demo.sh"], directory, None),
-                ]
-            )
-        return commands
+        return [
+            command
+            for example in smoke_examples
+            for command in specialty_commands(f"example-smoke--{example}", root)
+        ]
     if gate == "release-tooling":
         return [
             (
