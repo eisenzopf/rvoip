@@ -84,6 +84,10 @@ impl<'a> VerifiedPrincipal<'a> {
         }
     }
 
+    pub(crate) fn canonical_parts(self) -> (&'a str, &'a str, &'a str) {
+        (self.issuer, self.tenant_id, self.subject)
+    }
+
     pub(crate) fn is_complete(self) -> bool {
         !self.issuer.is_empty() && !self.tenant_id.is_empty() && !self.subject.is_empty()
     }

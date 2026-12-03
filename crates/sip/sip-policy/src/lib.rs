@@ -31,6 +31,7 @@
 //! ```
 
 mod context;
+mod limits;
 mod pack;
 mod revisions;
 mod user_agent;
@@ -47,6 +48,11 @@ use user_agent::Products;
 pub use context::{
     AuthorizationContext, IngressContext, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation,
     RoutePermission, TransactionContext, TransactionMatch, VerifiedPrincipal,
+};
+pub use limits::{
+    ConcurrencyDenied, ConcurrencyLimiter, ConcurrencyPermit, ConcurrencyStats, LimitConfigError,
+    RateDecision, RateLimit, RateLimiter, RateLimiterConfig, RateLimiterStats,
+    MAX_CONCURRENCY_PERMITS, MAX_PRINCIPAL_COMPONENT_BYTES, MAX_RATE_KEYS,
 };
 pub use pack::{
     PackError, PolicyPack, Rule, RuleCondition, RuleScope, RuleStageError, Stage,

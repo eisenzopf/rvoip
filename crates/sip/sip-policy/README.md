@@ -62,6 +62,31 @@ A reload validates the new pack before publishing it atomically. Each installed 
 
 The engine retains at most four distinct compiled revisions, including the active pack, one rollback target, and packs held by requests. At the limit, a reload can replace a rollback target that has no other owner, or it returns `ReloadError::RevisionCapacity` for retry after a request releases its handle. Mode changes and rollback reuse existing packs. The count covers retained compiled revisions across request lifetimes.
 
+## Local rate and concurrency limits
+
+Share one limiter for each budget on a node. Keep the limiters alive across policy pack reloads so a reload preserves outstanding capacity and consumed rate budget. These limits operate independently of pack mode. The SIP stack's `NewCallAdmission` remains the transaction-aware gate for native new INVITEs.
+
+Use separate `RateLimiter` instances for per-listener packet pressure and verified-principal attempts. Charge the packet budget with the peer IP observed by the listener. Charge the principal budget after verification using a canonical issuer, tenant and subject. Retransmissions contribute to the packet budget. Count the matched transaction once when charging a transaction budget.
+
+The aggregate bucket applies to every allowed charge. At the key cap, an unknown key uses the aggregate bucket and contributes to the saturation counter, including when the aggregate budget denies the attempt. Tracked keys retain their individual budgets. A denied charge consumes neither budget. Expiry requires both the configured idle period since the last successful charge and a fully refilled budget. Charging reclaims at most eight due entries per operation. Collect stats off the reader path when possible, since a stats read reclaims all due entries. Set the key cap to zero for an aggregate-only budget. `RateDecision::AllowedAggregateFallback` allows processing to continue and indicates that the aggregate budget was charged.
+
+After authorizing a new operation, reserve concurrency before creating downstream work. Keep the `ConcurrencyPermit` for the lifetime measured by the limit. For active calls, retain it through a successful final response and release it at teardown. Timeout, cancellation and unsuccessful final response handlers can share the permit and call `release()`. The first release returns `true` and frees the capacity. Drop returns any remaining reservation.
+
+```rust,ignore
+use std::time::{Duration, Instant};
+use rvoip_sip_policy::{ConcurrencyLimiter, RateLimit, RateLimiter, RateLimiterConfig};
+
+let aggregate = RateLimit::new(200, Duration::from_secs(1), 100)?;
+let per_source = RateLimit::new(20, Duration::from_secs(1), 10)?;
+let config = RateLimiterConfig::new(aggregate, per_source, 1024, Duration::from_secs(30))?;
+let packets = RateLimiter::new(config, Instant::now);
+let active_calls = ConcurrencyLimiter::new(100, 10)?;
+```
+
+Each rate limiter supports up to 65,536 tracked keys. Each concurrency limiter supports up to 65,536 live permits. Each verified principal component can contain up to 256 bytes. The limiter retains randomized fingerprints of verified principal identifiers. A fingerprint collision shares the affected quota. Live concurrency reservations remain charged until release.
+
+For multiple service instances, each limiter measures local capacity. A fleet-wide hard quota needs partitioned capacity or separate coordination.
+
 ## License
 
 Released under the [MIT license](LICENSE).
