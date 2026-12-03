@@ -40,6 +40,9 @@ use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
 #[path = "support/free_port.rs"]
 mod free_port;
+#[path = "support/run_secret.rs"]
+mod run_secret;
+use run_secret::run_secret;
 
 /// A stream peer built from `configure(port)` on a free loopback port.
 async fn peer_on_free_port(configure: impl Fn(u16) -> Config) -> (StreamPeer, u16) {
@@ -191,7 +194,7 @@ async fn generated_sip_compliance_register_auth_retry_and_unregister_are_generat
         .register(
             format!("sip:127.0.0.1:{registrar_port}"),
             "alice",
-            "password",
+            run_secret(),
         )
         .with_contact_uri(&contact)
         .send()
@@ -289,7 +292,7 @@ async fn generated_sip_compliance_register_423_retry_is_generated_valid() {
         .register(
             format!("sip:127.0.0.1:{registrar_port}"),
             "alice",
-            "password",
+            run_secret(),
         )
         .with_contact_uri(&contact)
         .with_expires(60)
@@ -366,7 +369,7 @@ async fn generated_sip_compliance_invite_401_retry_is_generated_valid() {
     let _ = peer
         .control()
         .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
-        .with_credentials(Credentials::new("alice", "password"))
+        .with_credentials(Credentials::new("alice", run_secret()))
         .send()
         .await;
 
@@ -425,7 +428,7 @@ async fn generated_sip_compliance_invite_407_retry_uses_proxy_authorization() {
     let _ = peer
         .control()
         .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
-        .with_credentials(Credentials::new("alice", "password"))
+        .with_credentials(Credentials::new("alice", run_secret()))
         .send()
         .await;
 
@@ -532,7 +535,7 @@ async fn generated_sip_compliance_invite_407_second_challenge_fails_fast() {
 
     let (peer, _) = peer_on_free_port(|port| {
         let mut cfg = config("alice", port);
-        cfg.credentials = Some(Credentials::new("alice", "password"));
+        cfg.credentials = Some(Credentials::new("alice", run_secret()));
         cfg
     })
     .await;
@@ -606,7 +609,7 @@ async fn generated_sip_compliance_invite_407_stale_challenge_retries_with_fresh_
 
     let (peer, _) = peer_on_free_port(|port| {
         let mut cfg = config("alice", port);
-        cfg.credentials = Some(Credentials::new("alice", "password"));
+        cfg.credentials = Some(Credentials::new("alice", run_secret()));
         cfg
     })
     .await;

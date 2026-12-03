@@ -12,6 +12,7 @@ use rvoip_sip_core::types::headers::HeaderAccess;
 use rvoip_sip_core::types::Message;
 
 use support::free_port::coordinator_on_free_udp_port;
+use support::run_secret::run_secret;
 use support::{boot_auth_uas, CapturedAuthRequest, ChallengeReply};
 
 /// The UAC, on a free loopback port.
@@ -21,12 +22,12 @@ async fn alice() -> std::sync::Arc<UnifiedCoordinator> {
         .0
 }
 
-fn challenge_once(realm: &'static str, nonce: &'static str) -> impl Fn(u32) -> ChallengeReply {
+fn challenge_once(realm: &'static str, nonce: String) -> impl Fn(u32) -> ChallengeReply {
     move |idx| {
         if idx == 0 {
             ChallengeReply::Challenge401 {
                 realm: realm.to_string(),
-                nonce: nonce.to_string(),
+                nonce: nonce.clone(),
             }
         } else {
             ChallengeReply::Ok
@@ -88,15 +89,12 @@ fn assert_digest_retry(captured: &[CapturedAuthRequest], method: &str, nonce: &s
     );
 }
 
-fn challenge_once_proxy(
-    realm: &'static str,
-    nonce: &'static str,
-) -> impl Fn(u32) -> ChallengeReply {
+fn challenge_once_proxy(realm: &'static str, nonce: String) -> impl Fn(u32) -> ChallengeReply {
     move |idx| {
         if idx == 0 {
             ChallengeReply::Challenge407 {
                 realm: realm.to_string(),
-                nonce: nonce.to_string(),
+                nonce: nonce.clone(),
             }
         } else {
             ChallengeReply::Ok
@@ -164,7 +162,8 @@ fn assert_proxy_digest_retry(captured: &[CapturedAuthRequest], method: &str, non
 
 #[tokio::test]
 async fn message_with_credentials_retries_with_full_digest() -> Result<()> {
-    let uas = boot_auth_uas(challenge_once("oob-message", "msg-nonce")).await;
+    let nonce = run_secret();
+    let uas = boot_auth_uas(challenge_once("oob-message", nonce.clone())).await;
     let coord = alice().await;
 
     coord
@@ -175,7 +174,7 @@ async fn message_with_credentials_retries_with_full_digest() -> Result<()> {
         .await?;
 
     let captured = uas.wait_for_n(2, Duration::from_secs(8)).await;
-    assert_digest_retry(&captured, "MESSAGE", "msg-nonce");
+    assert_digest_retry(&captured, "MESSAGE", &nonce);
     coord.shutdown_gracefully(None).await?;
     uas.shutdown();
     Ok(())
@@ -183,7 +182,8 @@ async fn message_with_credentials_retries_with_full_digest() -> Result<()> {
 
 #[tokio::test]
 async fn options_with_credentials_retries_with_full_digest() -> Result<()> {
-    let uas = boot_auth_uas(challenge_once("oob-options", "opt-nonce")).await;
+    let nonce = run_secret();
+    let uas = boot_auth_uas(challenge_once("oob-options", nonce.clone())).await;
     let coord = alice().await;
 
     let response = coord
@@ -194,7 +194,7 @@ async fn options_with_credentials_retries_with_full_digest() -> Result<()> {
 
     assert_eq!(response.status_code, 200);
     let captured = uas.wait_for_n(2, Duration::from_secs(8)).await;
-    assert_digest_retry(&captured, "OPTIONS", "opt-nonce");
+    assert_digest_retry(&captured, "OPTIONS", &nonce);
     coord.shutdown_gracefully(None).await?;
     uas.shutdown();
     Ok(())
@@ -202,7 +202,8 @@ async fn options_with_credentials_retries_with_full_digest() -> Result<()> {
 
 #[tokio::test]
 async fn subscribe_with_credentials_retries_with_full_digest() -> Result<()> {
-    let uas = boot_auth_uas(challenge_once("oob-subscribe", "sub-nonce")).await;
+    let nonce = run_secret();
+    let uas = boot_auth_uas(challenge_once("oob-subscribe", nonce.clone())).await;
     let coord = alice().await;
 
     let _handle = coord
@@ -212,7 +213,7 @@ async fn subscribe_with_credentials_retries_with_full_digest() -> Result<()> {
         .await?;
 
     let captured = uas.wait_for_n(2, Duration::from_secs(8)).await;
-    assert_digest_retry(&captured, "SUBSCRIBE", "sub-nonce");
+    assert_digest_retry(&captured, "SUBSCRIBE", &nonce);
     coord.shutdown_gracefully(None).await?;
     uas.shutdown();
     Ok(())
@@ -351,7 +352,8 @@ async fn message_composite_auth_picks_bearer_over_digest() -> Result<()> {
 
 #[tokio::test]
 async fn message_with_credentials_retries_407_with_proxy_authorization() -> Result<()> {
-    let uas = boot_auth_uas(challenge_once_proxy("oob-message", "msg-proxy")).await;
+    let nonce = run_secret();
+    let uas = boot_auth_uas(challenge_once_proxy("oob-message", nonce.clone())).await;
     let coord = alice().await;
 
     coord
@@ -362,7 +364,7 @@ async fn message_with_credentials_retries_407_with_proxy_authorization() -> Resu
         .await?;
 
     let captured = uas.wait_for_n(2, Duration::from_secs(8)).await;
-    assert_proxy_digest_retry(&captured, "MESSAGE", "msg-proxy");
+    assert_proxy_digest_retry(&captured, "MESSAGE", &nonce);
     coord.shutdown_gracefully(None).await?;
     uas.shutdown();
     Ok(())
@@ -370,7 +372,8 @@ async fn message_with_credentials_retries_407_with_proxy_authorization() -> Resu
 
 #[tokio::test]
 async fn options_with_credentials_retries_407_with_proxy_authorization() -> Result<()> {
-    let uas = boot_auth_uas(challenge_once_proxy("oob-options", "opt-proxy")).await;
+    let nonce = run_secret();
+    let uas = boot_auth_uas(challenge_once_proxy("oob-options", nonce.clone())).await;
     let coord = alice().await;
 
     coord
@@ -380,7 +383,7 @@ async fn options_with_credentials_retries_407_with_proxy_authorization() -> Resu
         .await?;
 
     let captured = uas.wait_for_n(2, Duration::from_secs(8)).await;
-    assert_proxy_digest_retry(&captured, "OPTIONS", "opt-proxy");
+    assert_proxy_digest_retry(&captured, "OPTIONS", &nonce);
     coord.shutdown_gracefully(None).await?;
     uas.shutdown();
     Ok(())
@@ -388,7 +391,8 @@ async fn options_with_credentials_retries_407_with_proxy_authorization() -> Resu
 
 #[tokio::test]
 async fn subscribe_with_credentials_retries_407_with_proxy_authorization() -> Result<()> {
-    let uas = boot_auth_uas(challenge_once_proxy("oob-subscribe", "sub-proxy")).await;
+    let nonce = run_secret();
+    let uas = boot_auth_uas(challenge_once_proxy("oob-subscribe", nonce.clone())).await;
     let coord = alice().await;
 
     let _handle = coord
@@ -398,7 +402,7 @@ async fn subscribe_with_credentials_retries_407_with_proxy_authorization() -> Re
         .await?;
 
     let captured = uas.wait_for_n(2, Duration::from_secs(8)).await;
-    assert_proxy_digest_retry(&captured, "SUBSCRIBE", "sub-proxy");
+    assert_proxy_digest_retry(&captured, "SUBSCRIBE", &nonce);
     coord.shutdown_gracefully(None).await?;
     uas.shutdown();
     Ok(())

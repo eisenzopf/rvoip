@@ -19,6 +19,7 @@ pub mod handlers;
 pub mod invariants;
 pub mod registrar;
 pub mod ringing_uas;
+pub mod run_secret;
 pub mod sdp;
 pub mod traces;
 

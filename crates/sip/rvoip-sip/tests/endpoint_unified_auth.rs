@@ -37,7 +37,21 @@ use free_port::{coordinator_on_free_udp_port, on_free_udp_port};
 const BEARER_TOKEN: &str = "local-dev-token";
 const DIGEST_REALM: &str = "pbx.example.com";
 const DIGEST_USERNAME: &str = "1001";
-const DIGEST_PASSWORD: &str = "sip-secret";
+
+#[path = "support/run_secret.rs"]
+mod run_secret;
+
+/// The SIP digest password seeded into users-core and sent by the UACs.
+fn digest_password() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    run_secret::process_secret(&SLOT)
+}
+
+/// The account password seeded into users-core and sent as Basic auth.
+fn basic_password() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    run_secret::process_secret(&SLOT)
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -76,7 +90,7 @@ async fn endpoint_uac_retries_digest_invite_against_unified_uas() -> anyhow::Res
         uas_auth,
         SipAuthScheme::Digest,
         SipAuthSource::Origin,
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await?;
 
@@ -101,7 +115,7 @@ async fn endpoint_uac_retries_digest_proxy_challenge_with_proxy_authorization() 
         uas_auth,
         SipAuthScheme::Digest,
         SipAuthSource::Proxy,
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await?;
 
@@ -127,7 +141,8 @@ async fn users_core_digest_rotation_and_deletion_apply_to_sip_auth_service() -> 
     let method = "INVITE";
     let request_uri = "sip:bob@example.com";
 
-    let initial = digest_authorization_for(&service, DIGEST_PASSWORD, method, request_uri).await?;
+    let initial =
+        digest_authorization_for(&service, digest_password(), method, request_uri).await?;
     let initial_decision = service
         .authenticate_authorization(
             Some(&initial),
@@ -151,7 +166,7 @@ async fn users_core_digest_rotation_and_deletion_apply_to_sip_auth_service() -> 
         .await?;
 
     let old_password =
-        digest_authorization_for(&service, DIGEST_PASSWORD, method, request_uri).await?;
+        digest_authorization_for(&service, digest_password(), method, request_uri).await?;
     let old_password_decision = service
         .authenticate_authorization(
             Some(&old_password),
@@ -219,7 +234,7 @@ async fn endpoint_uac_retries_basic_invite_against_unified_uas() -> anyhow::Resu
         uas_auth,
         SipAuthScheme::Basic,
         SipAuthSource::Origin,
-        SipClientAuth::basic("alice", "SecurePass2024").allow_basic_over_cleartext(true),
+        SipClientAuth::basic("alice", basic_password()).allow_basic_over_cleartext(true),
     )
     .await?;
 
@@ -298,7 +313,7 @@ async fn stream_peer_retries_digest_invite_against_unified_uas() -> anyhow::Resu
 
     let mut peer = stream_uac(
         "stream-digest-uac",
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await;
 
@@ -334,7 +349,7 @@ async fn stream_peer_retries_digest_proxy_challenge_with_proxy_authorization() -
 
     let mut peer = stream_uac(
         "stream-digest-proxy-uac",
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await;
 
@@ -369,7 +384,7 @@ async fn stream_peer_retries_basic_invite_against_unified_uas() -> anyhow::Resul
 
     let mut peer = stream_uac(
         "stream-basic-uac",
-        SipClientAuth::basic("alice", "SecurePass2024").allow_basic_over_cleartext(true),
+        SipClientAuth::basic("alice", basic_password()).allow_basic_over_cleartext(true),
     )
     .await;
 
@@ -477,7 +492,7 @@ async fn callback_peer_retries_basic_invite_against_unified_uas() -> anyhow::Res
 
     let peer = callback_uac(
         "callback-basic-uac",
-        SipClientAuth::basic("alice", "SecurePass2024").allow_basic_over_cleartext(true),
+        SipClientAuth::basic("alice", basic_password()).allow_basic_over_cleartext(true),
     )
     .await;
     let control = peer.control();
@@ -517,7 +532,7 @@ async fn callback_peer_retries_digest_invite_against_unified_uas() -> anyhow::Re
 
     let peer = callback_uac(
         "callback-digest-uac",
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await;
     let control = peer.control();
@@ -558,7 +573,7 @@ async fn callback_peer_retries_digest_proxy_challenge_with_proxy_authorization(
 
     let peer = callback_uac(
         "callback-digest-proxy-uac",
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await;
     let control = peer.control();
@@ -902,7 +917,7 @@ async fn seed_users_core() -> anyhow::Result<(TempDir, users_core::Authenticatio
     let user = users
         .create_user(CreateUserRequest {
             username: "alice".to_string(),
-            password: "SecurePass2024".to_string(),
+            password: basic_password().to_string(),
             email: Some("alice@example.com".to_string()),
             display_name: Some("Alice".to_string()),
             roles: vec!["user".to_string()],
@@ -915,7 +930,7 @@ async fn seed_users_core() -> anyhow::Result<(TempDir, users_core::Authenticatio
             sip_username: DIGEST_USERNAME.to_string(),
             realm: DIGEST_REALM.to_string(),
             algorithm: SipDigestAlgorithmFamily::Sha256,
-            password: DIGEST_PASSWORD.to_string(),
+            password: digest_password().to_string(),
         })
         .await?;
 
