@@ -11,6 +11,7 @@ use rvoip_sip::{
     Config, Endpoint, EndpointCallId, EndpointEvent, EndpointEvents, EndpointTransport,
     SipTraceDirection, UnifiedCoordinator,
 };
+use rvoip_sip_core::{CSeq, Method};
 use tokio::time::timeout;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -25,11 +26,91 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
+struct Signal {
+    direction: SipTraceDirection,
+    cseq: CSeq,
+    status: Option<u16>,
+    call_id: String,
+    local_addr: String,
+    remote_addr: String,
+}
+
+impl Signal {
+    fn from_trace(
+        direction: SipTraceDirection,
+        start_line: &str,
+        raw_message: &str,
+        call_id: Option<String>,
+        local_addr: String,
+        remote_addr: String,
+    ) -> Self {
+        let mut start = start_line.split_whitespace();
+        let first = start.next().expect("SIP start line");
+        let cseq: CSeq = raw_message
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("cseq"))
+            .expect("trace CSeq")
+            .1
+            .trim()
+            .parse()
+            .expect("valid trace CSeq");
+        let status = if first == "SIP/2.0" {
+            Some(
+                start
+                    .next()
+                    .expect("response status")
+                    .parse()
+                    .expect("valid response status"),
+            )
+        } else {
+            assert_eq!(first, cseq.method().as_str());
+            None
+        };
+        Self {
+            direction,
+            cseq,
+            status,
+            call_id: call_id.expect("trace Call-ID"),
+            local_addr,
+            remote_addr,
+        }
+    }
+
+    fn assert_response_to(&self, request: &Self) {
+        assert_eq!(self.direction, SipTraceDirection::Outbound);
+        assert_eq!(request.direction, SipTraceDirection::Inbound);
+        assert_eq!(self.cseq, request.cseq);
+        assert_eq!(self.call_id, request.call_id);
+        assert_eq!(self.local_addr, request.local_addr);
+        assert_eq!(self.remote_addr, request.remote_addr);
+    }
+}
+
+fn signal(
+    messages: &[Signal],
+    direction: SipTraceDirection,
+    method: Method,
+    status: Option<u16>,
+) -> &Signal {
+    let mut matches = messages.iter().filter(|message| {
+        message.direction == direction
+            && message.cseq.method() == &method
+            && message.status == status
+    });
+    let found = matches.next().expect("expected SIP trace signal");
+    assert!(
+        matches.next().is_none(),
+        "duplicate {direction:?} {method:?} {status:?} trace"
+    );
+    found
+}
+
 #[derive(Default)]
 struct Observed {
     incoming: Vec<EndpointCallId>,
     ended: Vec<EndpointCallId>,
-    messages: Vec<(SipTraceDirection, String)>,
+    messages: Vec<Signal>,
 }
 
 impl Observed {
@@ -43,23 +124,19 @@ impl Observed {
                 if first == "SIP/2.0" && start.next() != Some("200") {
                     return;
                 }
-                let method = if first == "SIP/2.0" {
-                    trace
-                        .raw_message
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(name, _)| name.eq_ignore_ascii_case("cseq"))
-                        .and_then(|(_, value)| value.split_whitespace().nth(1))
-                        .expect("200 response has a CSeq method")
-                } else {
-                    first
-                };
                 assert!(
                     trace.transport.eq_ignore_ascii_case(transport),
-                    "{method} used {} instead of {transport}",
+                    "{first} used {} instead of {transport}",
                     trace.transport
                 );
-                self.messages.push((trace.direction, method.to_owned()));
+                self.messages.push(Signal::from_trace(
+                    trace.direction,
+                    &trace.start_line,
+                    &trace.raw_message,
+                    trace.sip_call_id,
+                    trace.local_addr,
+                    trace.remote_addr,
+                ));
             }
             _ => {}
         }
@@ -128,7 +205,11 @@ async fn endpoint_flow(transport: EndpointTransport, transport_name: &str) {
 
     let mut observed = Observed::default();
     bounded("observe ACK", async {
-        while !observed.messages.iter().any(|(_, method)| method == "ACK") {
+        while !observed.messages.iter().any(|message| {
+            message.direction == SipTraceDirection::Inbound
+                && message.cseq.method() == &Method::Ack
+                && message.status.is_none()
+        }) {
             observed.next(&mut events, transport_name).await;
         }
     })
@@ -144,28 +225,28 @@ async fn endpoint_flow(transport: EndpointTransport, transport_name: &str) {
     .await;
 
     use SipTraceDirection::{Inbound, Outbound};
-    let expected = [
-        (Inbound, "OPTIONS"),
-        (Outbound, "OPTIONS"),
-        (Inbound, "INVITE"),
-        (Outbound, "INVITE"),
-        (Inbound, "ACK"),
-        (Inbound, "BYE"),
-        (Outbound, "BYE"),
-    ];
-    assert_eq!(
-        observed
-            .messages
-            .iter()
-            .map(|(direction, method)| (direction, method.as_str()))
-            .collect::<Vec<_>>(),
-        expected
-            .iter()
-            .map(|(dir, method)| (dir, *method))
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(observed.incoming, [callee_id.clone()]);
-    assert_eq!(observed.ended, [callee_id]);
+    // Transport traces publish in separate tasks. The wire awaits above
+    // enforce call sequencing, while these assertions correlate observations
+    // without relying on their arrival order in the event subscription.
+    let messages = &observed.messages;
+    assert_eq!(messages.len(), 7);
+    for method in [Method::Options, Method::Invite, Method::Bye] {
+        let request = signal(messages, Inbound, method.clone(), None);
+        signal(messages, Outbound, method, Some(200)).assert_response_to(request);
+    }
+    let options_request = signal(messages, Inbound, Method::Options, None);
+    assert_eq!(options_request.call_id, options.call_id.as_str());
+    let invite = signal(messages, Inbound, Method::Invite, None);
+    let ack = signal(messages, Inbound, Method::Ack, None);
+    let bye = signal(messages, Inbound, Method::Bye, None);
+    assert_ne!(options_request.call_id, invite.call_id);
+    assert_eq!(ack.call_id, invite.call_id);
+    assert_eq!(ack.cseq.sequence(), invite.cseq.sequence());
+    assert_eq!(bye.call_id, invite.call_id);
+    assert!(bye.cseq.sequence() > invite.cseq.sequence());
+    let expected_call = std::slice::from_ref(&callee_id);
+    assert_eq!(observed.incoming.as_slice(), expected_call);
+    assert_eq!(observed.ended.as_slice(), expected_call);
 
     bounded("stop callee", callee.shutdown())
         .await
@@ -247,30 +328,35 @@ async fn bundled_registrar_challenges_then_commits_one_udp_binding() {
         while wire.len() < 4 {
             if let Event::SipTrace(trace) = events.next().await.expect("registrar event stream") {
                 assert_eq!(trace.transport, "UDP");
-                let mut start = trace.start_line.split_whitespace();
-                let method = start.next().expect("start line");
-                let stage = if method == "SIP/2.0" {
-                    start.next().expect("response status")
-                } else {
-                    method
-                };
-                wire.push((trace.direction, stage.to_owned()));
+                assert_eq!(trace.local_addr, loopback(server_port).to_string());
+                assert_eq!(trace.remote_addr, loopback(caller_port).to_string());
+                wire.push(Signal::from_trace(
+                    trace.direction,
+                    &trace.start_line,
+                    &trace.raw_message,
+                    trace.sip_call_id,
+                    trace.local_addr,
+                    trace.remote_addr,
+                ));
             }
         }
         wire
     })
     .await;
-    assert_eq!(
-        wire.iter()
-            .map(|(dir, line)| (dir, line.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            (&Inbound, "REGISTER"),
-            (&Outbound, "401"),
-            (&Inbound, "REGISTER"),
-            (&Outbound, "200")
-        ]
-    );
+    assert_eq!(wire.len(), 4);
+    let challenge = signal(&wire, Outbound, Method::Register, Some(401));
+    let success = signal(&wire, Outbound, Method::Register, Some(200));
+    assert_eq!(challenge.call_id, success.call_id);
+    assert!(success.cseq.sequence() > challenge.cseq.sequence());
+    for response in [challenge, success] {
+        let mut requests = wire.iter().filter(|message| {
+            message.direction == Inbound
+                && message.status.is_none()
+                && message.cseq == response.cseq
+        });
+        response.assert_response_to(requests.next().expect("matching REGISTER"));
+        assert!(requests.next().is_none(), "duplicate REGISTER trace");
+    }
 
     bounded("confirm registration and live binding", async {
         loop {
