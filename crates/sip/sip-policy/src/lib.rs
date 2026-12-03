@@ -30,6 +30,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod baseline;
+
 mod context;
 mod limits;
 mod pack;
@@ -169,10 +171,16 @@ impl PolicySnapshot {
         let (Some(policy), Message::Request(request)) = (self.enabled_pack(), message) else {
             return self.continue_without_rule(Stage::Ingress);
         };
+        let mut initial_request = None;
         let mut relevant = policy
             .ingress_rules
             .iter()
-            .filter(|rule| rule.scope.contains(ingress.listener_id))
+            .filter(|rule| {
+                rule.scope.contains(ingress.listener_id)
+                    && (!rule.initial_request_only
+                        || *initial_request
+                            .get_or_insert_with(|| baseline::in_initial_request_scope(request)))
+            })
             .peekable();
         if relevant.peek().is_none() {
             return self.continue_without_rule(Stage::Ingress);

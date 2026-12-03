@@ -87,6 +87,14 @@ Each rate limiter supports up to 65,536 tracked keys. Each concurrency limiter s
 
 For multiple service instances, each limiter measures local capacity. A fleet-wide hard quota needs partitioned capacity or separate coordination.
 
+## Bundled baseline
+
+Use `baseline::scanner_observation(revision, listener_id)` to start with listener-scoped product observations. The engine starts in Observe. Two products report a hypothetical discard. SipCLI also has legitimate calling uses, so a match returns its rule ID with `Continue`. [SipCLI product documentation](https://www.kaplansoft.com/sipcli/)
+
+Use `baseline::route_permissions(revision)` for an independent Enforce engine. Applications supply verified principals and exact route grants. Keep the observation and route engines on their respective hooks so changing scanner enforcement does not change route authorization.
+
+The [baseline catalog](BASELINE_RULES.md) describes the decoded fields, methods, intended exceptions, source basis and fixture for each rule.
+
 ## SIP application adapters
 
 The [adapter matrix and runnable examples](../../../docs/sip/SIP_POLICY_ADAPTERS.md) cover custom receive loops, endpoint screening, bundled registration and stateful proxy authorization.

@@ -104,6 +104,7 @@ pub struct Rule {
     priority: u16,
     scope: RuleScope,
     action: Action,
+    initial_request_only: bool,
 }
 
 impl Rule {
@@ -117,6 +118,7 @@ impl Rule {
             priority: 0,
             scope: RuleScope::Any,
             action,
+            initial_request_only: false,
         }
     }
 
@@ -138,6 +140,11 @@ impl Rule {
     #[must_use]
     pub fn with_action(mut self, action: Action) -> Self {
         self.action = action;
+        self
+    }
+
+    pub(crate) fn with_initial_request_scope(mut self) -> Self {
+        self.initial_request_only = true;
         self
     }
 
@@ -328,6 +335,7 @@ impl PolicyPack {
                         action: rule.action,
                         product,
                         version,
+                        initial_request_only: rule.initial_request_only,
                     });
                 }
                 RuleCondition::RequireRoutePermission => {
@@ -355,6 +363,7 @@ pub(crate) struct IngressRule {
     pub(crate) action: Action,
     pub(crate) product: String,
     pub(crate) version: Option<String>,
+    pub(crate) initial_request_only: bool,
 }
 
 #[derive(Deserialize)]
