@@ -98,6 +98,21 @@ pub trait Transport: Send + Sync + fmt::Debug {
 - **TLS** (`TlsTransport`): Secure TCP with encryption and certificate validation
 - **WebSocket** (`WebSocketTransport`): Full-duplex communication over HTTP
 
+### Inbound limits and failure counts
+
+| Transport | Message boundary | Connection and time bounds |
+| --- | --- | --- |
+| UDP | `transport::udp::MAX_UDP_DATAGRAM_BYTES` is 65,535 bytes. Use `UdpTransport::bind_with_datagram_limit` for a smaller inbound cap. The socket rejects oversized datagrams before copying them into the parse queue. The outbound 1,300-byte MTU threshold is configured independently. | The receive loop uses bounded parse queues. A datagram owns its entire message boundary. |
+| TCP | `TcpFlowConfig::with_max_message_bytes` sets the per-SIP-frame limit. The default is 1 MiB. | `PoolConfig` defaults to 100 connections and 300 seconds idle. `TcpFlowConfig::with_pending_read_timeout` defaults to 10 seconds from the first buffered bytes of an incomplete SIP frame. |
+| TLS | `TlsFlowConfig::with_max_message_bytes` sets the per-SIP-frame limit. The default is 1 MiB. | `HandshakeAdmissionConfig` defaults to 128 handshakes per direction with a 10-second deadline and a separate capacity of 128 established flows per direction. `TlsFlowConfig::with_pending_read_timeout` defaults to 10 seconds for incomplete SIP frames. |
+| WS and WSS | Tungstenite limits each frame and each assembled WebSocket message to 65,535 bytes. SIP parses one complete Text or Binary message at a time. | The handshake budget covers the entire HTTP upgrade and includes TLS for WSS. The same defaults as SIP/TLS apply. Incomplete WebSocket messages are subject to the codec size bound and the connection lifecycle deadlines. |
+
+TCP and TLS use the SIP core framing limits for start lines, headers and body sizes. The deadline begins with the first buffered bytes and applies while the reader waits for the rest of the frame. Once it is consumed, the next buffered frame gets its own deadline. An empty buffer follows the transport's connection lifecycle. A TLS reader paused on a full event queue follows the configured receive-pause and connection deadlines until it can resume reading. CRLF keepalives are consumed at the stream boundary, and WebSocket Ping/Pong uses the native control frames.
+
+TLS, WS and WSS default to 300 seconds of idle time and a 3,600-second established-flow lifetime. They derive these durations from the configured handshake timeout. The configured handshake and connection limits must fit the derived deadline and permit ranges. The kernel backlog holds connections waiting for handshake admission. Counters describe work observed by the transport after admission.
+
+Use `ingress_failure_stats()` on the concrete transport or `Transport::ingress_failure_stats()` on a factory-provided transport. The cumulative counters use fixed `IngressFailureReason` values such as `DatagramTooLarge`, `FrameTooLarge`, `PendingReadTimeout` and `HandshakeTimeout`. They include failures that produce no SIP message or event. `WebSocketListener::serve_concurrent` exposes its own handshake and lifecycle totals through the listener, and its callback owns SIP parsing from the supplied message reader.
+
 ### Inbound TLS client authentication
 
 SIP TLS and WSS listeners use a server-side client-authentication policy that
@@ -313,7 +328,11 @@ cargo test -p rvoip-sip-transport --features dns --test resolver_hickory_e2e
 Integration suites live in [`tests/`](tests/): `mtls_server_auth`,
 `raw_bytes_preservation`, `resolver_hickory_e2e`, `resolver_mock`,
 `stateless_proxy_helpers`, `tls_handshake_test`, `ws_client_round_trip`,
-and `ws_handshake_admission`.
+and `ws_handshake_admission`. The `udp_ingress_bounds` and
+`stream_ingress_bounds` suites exercise accepted boundary sizes, expiry and
+permit recovery on local loopback listeners. The SIP dialog crate's
+`transport_ingress_bounds` fixture verifies that oversized and expired TCP
+frames create zero server transactions.
 
 ## Features
 
@@ -342,7 +361,7 @@ rvoip-sip-transport = { version = "0.5.2", default-features = false, features = 
 - **Use Case**: Time-sensitive applications, simple request/response
 
 ### TCP Transport  
-- **Pros**: Reliable delivery, no size limits, connection reuse
+- **Pros**: Reliable delivery, bounded message framing, connection reuse
 - **Cons**: Higher latency, connection overhead
 - **Use Case**: Large messages, guaranteed delivery
 

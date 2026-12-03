@@ -14,8 +14,9 @@ use crate::transport::{
         OutboundDialCoordinator, TransportTaskSet,
     },
     safe_method_label, send_control_event, transport_authority_for_request,
-    validate_typed_outbound_message, HandshakeAdmissionConfig, Transport, TransportAuthority,
-    TransportEvent, TransportFlowId, TransportRoute, TransportType,
+    validate_typed_outbound_message, HandshakeAdmissionConfig, IngressFailureReason,
+    IngressFailureStats, IngressFailures, Transport, TransportAuthority, TransportEvent,
+    TransportFlowId, TransportRoute, TransportType,
 };
 use futures_util::StreamExt;
 use rvoip_sip_core::Message;
@@ -70,6 +71,7 @@ struct WebSocketTransportInner {
     outbound_established: Arc<Semaphore>,
     inbound_trust_context: u64,
     outbound_trust_context: u64,
+    ingress_failures: Arc<IngressFailures>,
     /// `TlsConnector` used by outbound `wss://` dials. `None` when
     /// `secure=false` or when no `TlsClientConfig` was supplied at
     /// bind time — `connect_to()` then errors with `NotImplemented`
@@ -533,6 +535,7 @@ impl WebSocketTransport {
                 )),
                 inbound_trust_context: next_trust_context(),
                 outbound_trust_context: next_trust_context(),
+                ingress_failures: Arc::default(),
                 tls_connector,
             }),
         };
@@ -604,6 +607,7 @@ impl WebSocketTransport {
                 )),
                 inbound_trust_context: next_trust_context(),
                 outbound_trust_context: next_trust_context(),
+                ingress_failures: Arc::default(),
             }),
         };
 
@@ -611,6 +615,11 @@ impl WebSocketTransport {
         transport.spawn_accept_loop(Arc::new(listener)).await?;
 
         Ok((transport, events_rx))
+    }
+
+    /// Snapshot of bounded receive failures across this transport's flows.
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.inner.ingress_failures.snapshot()
     }
 
     /// Start the raw TCP accept supervisor. Handshake permits are acquired
@@ -622,6 +631,7 @@ impl WebSocketTransport {
         let weak_inner = Arc::downgrade(&self.inner);
         let weak_tasks = Arc::downgrade(&self.inner.tasks);
         let admission = self.inner.handshake_admission;
+        let ingress_failures = self.inner.ingress_failures.clone();
         let semaphore = Arc::new(Semaphore::new(admission.max_concurrent));
 
         let accepted = self
@@ -664,6 +674,7 @@ impl WebSocketTransport {
                         break;
                     };
                     let listener = listener.clone();
+                    let ingress_failures = ingress_failures.clone();
                     let weak_inner_for_handshake = weak_inner.clone();
                     let _ = tasks
                         .spawn(async move {
@@ -677,6 +688,7 @@ impl WebSocketTransport {
                             let (connection, reader) = match upgraded {
                                 Ok(Ok(upgraded)) => upgraded,
                                 Ok(Err(error)) => {
+                                    ingress_failures.record(IngressFailureReason::HandshakeFailed);
                                     warn!(
                                         source = %peer_addr,
                                         error_class = "websocket_handshake_failed",
@@ -696,6 +708,7 @@ impl WebSocketTransport {
                                     return;
                                 }
                                 Err(_) => {
+                                    ingress_failures.record(IngressFailureReason::HandshakeTimeout);
                                     warn!(
                                         source = %peer_addr,
                                         timeout_ms = admission.timeout.as_millis(),
@@ -719,6 +732,8 @@ impl WebSocketTransport {
                                 match inner.inbound_established.clone().try_acquire_owned() {
                                     Ok(permit) => permit,
                                     Err(_) => {
+                                        ingress_failures
+                                            .record(IngressFailureReason::ConnectionLimit);
                                         drop(inner);
                                         warn!(
                                             source = %peer_addr,
@@ -730,7 +745,9 @@ impl WebSocketTransport {
                                 };
 
                             debug!("Accepted WebSocket connection from {}", peer_addr);
-                            let connection = Arc::new(connection);
+                            let connection = Arc::new(
+                                connection.with_ingress_failures(ingress_failures.clone()),
+                            );
                             let generation = inner
                                 .next_connection_generation
                                 .fetch_add(1, Ordering::Relaxed);
@@ -748,6 +765,8 @@ impl WebSocketTransport {
                                 {
                                     Ok(connections) => connections,
                                     Err(_) => {
+                                        ingress_failures
+                                            .record(IngressFailureReason::HandshakeTimeout);
                                         let _ = connection.close().await;
                                         warn!(
                                             source = %peer_addr,
@@ -825,19 +844,24 @@ impl WebSocketTransport {
             }
             drop(inner);
 
+            // Tungstenite bounds and reassembles individual WebSocket messages.
+            // Its split reader exposes complete messages rather than partial
+            // progress, so idle and absolute connection deadlines bound the wait.
             let deadline = lifecycle.next_deadline(*activity.borrow(), established_at);
             let next_message = tokio::select! {
+                biased;
+                _ = writer_closed.changed() => break,
+                _ = tokio::time::sleep_until(deadline) => {
+                    connection.record_ingress_failure(IngressFailureReason::ConnectionExpired);
+                    debug!(destination = %peer_addr, "WebSocket connection lifecycle deadline reached");
+                    break;
+                }
                 message = reader.next() => Some(message),
                 changed = activity.changed() => {
                     if changed.is_err() {
                         break;
                     }
                     None
-                }
-                _ = writer_closed.changed() => break,
-                _ = tokio::time::sleep_until(deadline) => {
-                    debug!(destination = %peer_addr, "WebSocket connection lifecycle deadline reached");
-                    break;
                 }
             };
             let Some(next_message) = next_message else {
@@ -878,6 +902,16 @@ impl WebSocketTransport {
                             peer_addr, e
                         );
                     } else {
+                        match &e {
+                            tungstenite::Error::Capacity(_) => {
+                                connection
+                                    .record_ingress_failure(IngressFailureReason::FrameTooLarge);
+                            }
+                            tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
+                                connection.record_ingress_failure(IngressFailureReason::Framing);
+                            }
+                            _ => {}
+                        }
                         error!(
                             "Error reading from WebSocket connection {}: {}",
                             peer_addr, e
@@ -967,6 +1001,12 @@ impl WebSocketTransport {
                     continue;
                 }
                 Err(e) => {
+                    if matches!(
+                        e,
+                        Error::MessageTooLarge(_) | Error::WebSocketProtocolError(_)
+                    ) {
+                        break;
+                    }
                     warn!(
                         "Error processing WebSocket message from {}: {}",
                         peer_addr, e
@@ -1250,7 +1290,8 @@ impl WebSocketTransport {
                                     None,
                                     inner.lifecycle.writer_queue_capacity,
                                     inner.lifecycle.write_timeout,
-                                ),
+                                )
+                                .with_ingress_failures(inner.ingress_failures.clone()),
                             );
                             if inner.closed.load(Ordering::Acquire) {
                                 let _ = connection_arc.close().await;
@@ -1348,6 +1389,10 @@ impl WebSocketTransport {
 
 #[async_trait::async_trait]
 impl Transport for WebSocketTransport {
+    fn ingress_failure_stats(&self) -> Option<IngressFailureStats> {
+        Some(WebSocketTransport::ingress_failure_stats(self))
+    }
+
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.inner.local_addr)
     }

@@ -29,9 +29,10 @@ pub use transport::tls::{
 pub use transport::udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
 pub use transport::ws::WebSocketTransport;
 pub use transport::{
-    transport_authority_for_request, HandshakeAdmissionConfig, TlsPeerIdentity, Transport,
-    TransportAuthority, TransportConnectionMetadata, TransportEvent, TransportFlowId,
-    TransportReceiveTiming, TransportRoute, DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+    transport_authority_for_request, HandshakeAdmissionConfig, IngressFailureReason,
+    IngressFailureStats, TlsPeerIdentity, Transport, TransportAuthority,
+    TransportConnectionMetadata, TransportEvent, TransportFlowId, TransportReceiveTiming,
+    TransportRoute, DEFAULT_MAX_STREAM_MESSAGE_BYTES, DEFAULT_PENDING_READ_TIMEOUT,
 };
 
 // Simplified helper functions

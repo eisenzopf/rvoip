@@ -30,7 +30,9 @@ use crate::error::{Error, Result};
 use crate::transport::runtime::ConnectionLifecycleConfig;
 #[cfg(feature = "wss")]
 use crate::transport::tls::TlsServerClientAuthConfig;
-use crate::transport::HandshakeAdmissionConfig;
+#[cfg(feature = "ws")]
+use crate::transport::IngressFailureReason;
+use crate::transport::{HandshakeAdmissionConfig, IngressFailureStats, IngressFailures};
 
 #[cfg(feature = "ws")]
 fn select_sip_subprotocol(offered: Option<&str>, _secure: bool) -> Option<&'static str> {
@@ -79,6 +81,7 @@ pub struct WebSocketListener {
     handshake_admission: HandshakeAdmissionConfig,
     handshake_semaphore: Arc<Semaphore>,
     established_semaphore: Arc<Semaphore>,
+    ingress_failures: IngressFailures,
 }
 
 impl WebSocketListener {
@@ -296,6 +299,7 @@ impl WebSocketListener {
                 ConnectionLifecycleConfig::from_handshake(handshake_admission)
                     .max_established_per_direction,
             )),
+            ingress_failures: IngressFailures::default(),
         })
     }
 
@@ -328,6 +332,7 @@ impl WebSocketListener {
                 ConnectionLifecycleConfig::from_handshake(handshake_admission)
                     .max_established_per_direction,
             )),
+            ingress_failures: IngressFailures::default(),
         })
     }
 
@@ -336,6 +341,14 @@ impl WebSocketListener {
         self.listener
             .local_addr()
             .map_err(|e| Error::LocalAddrFailed(e))
+    }
+
+    /// Sample admission and lifecycle failures owned by the public supervisor.
+    ///
+    /// A handler owns SIP parsing when it consumes the supplied WebSocket
+    /// reader directly.
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.ingress_failures.snapshot()
     }
 
     /// Concurrent, supervised public listener API.
@@ -399,26 +412,31 @@ impl WebSocketListener {
                     listener.upgrade_tcp(stream, peer_addr),
                 )
                 .await;
-                drop(handshake_permit);
                 let (connection, reader) = match upgraded {
                     Ok(Ok(connection)) => connection,
                     Ok(Err(error)) => {
+                        listener.ingress_failures.record(IngressFailureReason::HandshakeFailed);
                         debug!(source = %peer_addr, "supervised WebSocket upgrade rejected: {error}");
                         return;
                     }
                     Err(_) => {
+                        listener.ingress_failures.record(IngressFailureReason::HandshakeTimeout);
                         debug!(source = %peer_addr, "supervised WebSocket upgrade timed out");
                         return;
                     }
                 };
-                let established_permit =
+                let _established_permit =
                     match listener.established_semaphore.clone().try_acquire_owned() {
                         Ok(permit) => permit,
                         Err(_) => {
+                            listener.ingress_failures.record(IngressFailureReason::ConnectionLimit);
                             let _ = connection.close().await;
                             return;
                         }
                     };
+                // A rejected upgraded stream remains covered by the handshake
+                // permit while it closes. Admitted sessions use their own pool.
+                drop(handshake_permit);
                 let connection = Arc::new(connection);
                 let mut activity = connection.activity_receiver();
                 let mut writer_closed = connection.writer_closed_receiver();
@@ -439,11 +457,13 @@ impl WebSocketListener {
                                 break;
                             }
                         }
-                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            listener.ingress_failures.record(IngressFailureReason::ConnectionExpired);
+                            break;
+                        },
                     }
                 }
                 let _ = connection.close().await;
-                drop(established_permit);
             });
         }
     }
@@ -726,6 +746,85 @@ mod tests {
 
         drop(client);
         drop(stalled);
+        supervisor.abort();
+        let _ = supervisor.await;
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn public_supervisor_counts_handshake_timeout_and_admits_next_peer() {
+        use tokio::io::AsyncReadExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let listener = Arc::new(
+            WebSocketListener::bind_with_handshake_config(
+                "127.0.0.1:0".parse().unwrap(),
+                false,
+                None,
+                None,
+                HandshakeAdmissionConfig::new(Duration::from_millis(150), 1),
+            )
+            .await
+            .unwrap(),
+        );
+        let destination = listener.local_addr().unwrap();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel(1);
+        let supervisor = {
+            let listener = listener.clone();
+            tokio::spawn(async move {
+                listener
+                    .serve_concurrent(move |connection, _reader| {
+                        let accepted_tx = accepted_tx.clone();
+                        async move {
+                            accepted_tx.send(connection.peer_addr()).await.unwrap();
+                        }
+                    })
+                    .await
+            })
+        };
+
+        let mut stalled = TcpStream::connect(destination).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut byte))
+                .await
+                .expect("stalled handshake socket stayed open")
+                .unwrap(),
+            0,
+        );
+        assert!(
+            accepted_rx.try_recv().is_err(),
+            "stalled peer reached the handler"
+        );
+        let mut request = format!("ws://{destination}/")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            http::HeaderValue::from_static("sip"),
+        );
+        let (client, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .expect("next handshake did not acquire capacity")
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv())
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        assert_eq!(
+            listener
+                .ingress_failure_stats()
+                .count(IngressFailureReason::HandshakeTimeout),
+            1,
+        );
+
+        drop(client);
         supervisor.abort();
         let _ = supervisor.await;
     }

@@ -12,12 +12,15 @@ use rvoip_sip_core::{
     HeaderName, Message, Method, Request, TypedHeader,
 };
 
+mod ingress;
 mod runtime;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
 pub mod ws;
 
+pub(crate) use ingress::{stream_read_size, IngressFailures, PendingFrameRead};
+pub use ingress::{IngressFailureReason, IngressFailureStats, DEFAULT_PENDING_READ_TIMEOUT};
 pub use runtime::HandshakeAdmissionConfig;
 pub use tcp::{TcpFlowConfig, TcpTransport};
 pub use tls::TlsTransport;
@@ -641,6 +644,11 @@ mod diagnostic_safety_tests {
 pub trait Transport: Send + Sync + fmt::Debug {
     /// Returns the local address this transport is bound to
     fn local_addr(&self) -> Result<SocketAddr>;
+
+    /// Returns a fixed-class receive failure snapshot where supported.
+    fn ingress_failure_stats(&self) -> Option<IngressFailureStats> {
+        None
+    }
 
     /// Sends a SIP message to the specified destination
     async fn send_message(&self, message: Message, destination: SocketAddr) -> Result<()>;
