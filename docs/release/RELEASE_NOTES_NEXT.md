@@ -351,6 +351,84 @@ migrations in the historical 0.5.0 changelog.
   `SubscriptionManager::set_subscribe_authorizer`. REFER transfers (RFC 3515
   implicit subscriptions) and outbound subscriptions are unchanged. The API is
   unchanged; only the default admission differs. (#503)
+
+## Changes in this release
+
+### Changed
+
+- `rvoip-stir-shaken`: `ShakenVerifier` now requires the PASSporT `x5u` header
+  to equal the `Identity` header's `info=` URI, as RFC 8224 §4.1 specifies
+  (exact string comparison). A PASSporT whose `x5u` is missing or names a
+  different URI is reported as `BadInfo` (436 Bad Identity Info) before any
+  certificate is fetched. With the default `VerificationPolicy::Annotate` the
+  call still proceeds and the application sees the outcome; only
+  `RequireValid` or `StrictReject` reject it. To turn the check off, build the
+  verifier with
+  `ShakenVerifier::new(resolver, config).danger_allow_x5u_info_mismatch(true)`. (#508)
+- The `rvoip-webrtc-stack` examples and interop tests no longer depend on
+  `rtc-signal` or `hyper` 0.14. Their SDP signaling helpers (base64 SDP blobs,
+  stdin input, local IP discovery and the `POST /sdp` server) now live in the
+  crate as `examples/util/signal.rs`, and the HTTP examples run on `hyper` 1.
+  Routes, ports and flags are unchanged. This drops `hyper` 0.14 and `h2` 0.3
+  from the lockfile, so the release gate's `cargo audit` no longer accepts
+  RUSTSEC-2026-0258. Development-only; no library code changes. (#513)
+
+### Fixed
+
+- The RTP transmit buffer no longer panics or mis-sizes its congestion
+  window during congestion avoidance when the window is 0 or at least
+  65,536 packets. The growth check used to truncate the window to 16 bits. (#507)
+- The SDP parser now applies RFC 8866 typed-time units on `r=` lines: `d`, `h`
+  and `m` scale the value to seconds (86400, 3600 and 60), so `r=7d 1h 0 25h`
+  parses to the same `RepeatTime` as `r=604800 3600 0 90000`. Before, the unit
+  was dropped and `7d` read as 7. `parse_time_with_unit` and
+  `parse_repeat_time_line` return seconds as documented, and reject an unknown
+  unit, trailing characters (`25x`) or a value that overflows u64 once scaled.
+
+  A malformed `r=` line no longer fails a whole SDP body by default. Lenient
+  parsing (`parse_sdp`, `SdpSession::from_str`, and so inbound offers) drops the
+  line, logs its line number and length at debug level without its value, and
+  parses the rest. `parse_sdp_strict` and `SdpParseMode::Strict` still reject it. (#509)
+- NOTIFY requests for an accepted subscription now go to the subscriber's
+  `Contact` and follow the SUBSCRIBE's `Record-Route` as their `Route`
+  (RFC 6665 §4.1.2, RFC 3261 §12.1.1), instead of being sent to the
+  subscriber's `From` URI. A re-SUBSCRIBE with a new `Contact` moves later
+  NOTIFYs to it. A SUBSCRIBE without a `Contact` keeps the `From` URI as its
+  target, and a SUBSCRIBE in a SIPS dialog whose `Contact` is not a SIPS URI is
+  answered `400 Bad Request` without keeping any state. (#510)
+- The `rvoip-sip` integration tests bind OS-assigned loopback ports instead of
+  fixed ones, so two runs of the suite on one host (or tests in different test
+  binaries) no longer collide with `Address already in use` or time out talking
+  to another run's listener. Library behaviour is unchanged. (#511)
+- `rvoip-ice-core` no longer writes a malformed STUN message when a USERNAME
+  or other attribute is too long for its 16-bit length field: the length used
+  to be cast and wrap. The new `StunMessage::try_encode` returns
+  `StunError::Malformed` for a USERNAME over 513 bytes (two maximum-length RFC
+  8445 ufrags and the colon), an attribute value over 65,535 bytes, a message
+  body over 65,535 bytes, or an ERROR-CODE outside 300-699; `encode` returns an
+  empty buffer in those cases. `IceAgent::try_set_remote_credentials` rejects a
+  remote ufrag or pwd longer than the RFC 8445 maximum of 256 characters, and
+  `set_remote_credentials` ignores such credentials with a warning instead of
+  building checks from them. `Credentials::validate` checks the full RFC 8445
+  bounds (ufrag 4-256 characters, pwd 22-256). Ordinary WebRTC and SIP ICE
+  peers are unaffected. (#512)
+- The `rvoip-core` bridge (the media graph and the cross-transport frame pump)
+  now treats a frame as RFC 4733 telephone-event (DTMF) only on its source leg's
+  negotiated telephone-event payload type, the rule `rvoip-media-core` applies to
+  an RTP session's receive path. With telephone-event negotiated on a payload
+  type N, frames on N pass through untranscoded and a frame on 101 is the leg's
+  media. With none negotiated, 101 is DTMF as before, unless 101 is the leg's
+  audio codec: its frames are then routed as that codec's media instead of being
+  forwarded as DTMF, and the media graph now admits a codec negotiated on
+  dynamic payload type 101.
+
+  `MediaGraphHandle::set_source_telephone_event(Option<TelephoneEventFormat>)`
+  records the format a source leg negotiated, and
+  `frame_pump::spawn_pump_with_telephone_event` does the same for a frame pump.
+  The rule is `frame_pump::bridge_telephone_event_payload_type`, and
+  `TelephoneEventFormat` is re-exported from `rvoip_core::bridge`. Recording
+  telephone-event on 101 restores the earlier handling of 101 for a leg whose
+  audio codec is on 101. (#514)
 <!-- generated:changes:end -->
 
 <!-- generated:qualification:start -->
