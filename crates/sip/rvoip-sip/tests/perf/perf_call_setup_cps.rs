@@ -69,6 +69,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 #[path = "support/mod.rs"]
 mod support;
+#[path = "support/sip_policy_baseline.rs"]
+mod sip_policy_baseline;
 use support::{
     parse_sweep_env, LatencyHistogram, LoadProfile, ResourceSampler, ResourceWindowSpec,
     ScenarioReport, SweepRunner,
@@ -454,6 +456,7 @@ async fn run_one_point(
     post_drain_sample: Duration,
     effective_config: Value,
 ) -> ScenarioReport {
+    let policy_point = sip_policy_baseline::Point::begin();
     let point_started = Instant::now();
     let mut phase_markers = vec![phase_marker("point_start", point_started, "actual")];
     phase_markers.push(json!({
@@ -580,6 +583,7 @@ async fn run_one_point(
         in_flight.store(0, Ordering::Relaxed);
     }
     phase_markers.push(phase_marker("calls_drained", point_started, "actual"));
+    let policy_diagnostics = policy_point.map(sip_policy_baseline::Point::finish);
     // This diagnostic deliberately preserves the production sweep's
     // conditioning overlap: unlike `RVOIP_PERF_RETENTION_SNAPSHOT`, it does
     // not wait for the 64-second anti-reuse horizon before the next point.
@@ -816,6 +820,9 @@ async fn run_one_point(
     }
     if let Some(boundary_snapshot) = boundary_snapshot {
         report.diagnostic_block("boundary_snapshot", boundary_snapshot);
+    }
+    if let Some(diagnostics) = policy_diagnostics {
+        report.diagnostic_block("sip_policy_baseline", diagnostics);
     }
     report
 }
@@ -1209,6 +1216,7 @@ async fn perf_call_setup_cps_inner() {
         ),
         max_offered_cps,
     );
+    let bob_cfg = sip_policy_baseline::configure(bob_cfg);
     let alice_recipe = if profile == "legacy" {
         "legacy"
     } else {
@@ -1235,7 +1243,7 @@ async fn perf_call_setup_cps_inner() {
             config = config.with_session_event_dispatcher_workers(workers);
         }
         let from = format!("sip:alice{shard}@127.0.0.1:{alice_port}");
-        alice_configs.push((config, from));
+        alice_configs.push((sip_policy_baseline::configure(config), from));
     }
     let effective_config = json!({
         "profile": profile.clone(),

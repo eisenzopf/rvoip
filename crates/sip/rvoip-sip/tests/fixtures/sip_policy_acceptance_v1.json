@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "baseline_revision": "6528bbabb",
+  "proxy_profile": {
+    "transport": "udp",
+    "published_destination": "inbound",
+    "protected_destination": "protected",
+    "route_configuration": "The existing application route selector forwards only the published destination. No policy engine, scanner filters or rate limits are installed."
+  },
+  "proxy_cases": [
+    { "id": "legitimate-trunk-dialog", "flow": "dialog", "destination": "inbound", "user_agent": "ExampleTrunk/1.0", "attempts": 1, "known_good": true, "baseline": { "final_status": 200, "downstream_requests": 3 }, "enabled_policy": "allow" },
+    { "id": "trunk-keepalive", "flow": "options", "destination": "inbound", "user_agent": "ExampleTrunk/1.0", "attempts": 1, "known_good": true, "baseline": { "final_status": 200, "downstream_requests": 1 }, "enabled_policy": "allow" },
+    { "id": "trunk-recovery-burst", "flow": "options", "destination": "inbound", "user_agent": "ExampleTrunk/1.0", "attempts": 8, "known_good": true, "baseline": { "final_status": 200, "downstream_requests": 8 }, "enabled_policy": "allow" },
+    { "id": "missing-user-agent", "flow": "options", "destination": "inbound", "user_agent": null, "attempts": 1, "known_good": true, "baseline": { "final_status": 200, "downstream_requests": 1 }, "enabled_policy": "allow" },
+    { "id": "scanner-name-near-match", "flow": "options", "destination": "inbound", "user_agent": "ExampleFriendly-Scanner/2.0", "attempts": 1, "known_good": true, "baseline": { "final_status": 200, "downstream_requests": 1 }, "enabled_policy": "allow" },
+    { "id": "scanner-exact-token", "flow": "options", "destination": "inbound", "user_agent": "friendly-scanner", "attempts": 1, "known_good": false, "baseline": { "final_status": 200, "downstream_requests": 1 }, "enabled_policy": "match_scanner_token" },
+    { "id": "scanner-versioned-mixed-case-token", "flow": "options", "destination": "inbound", "user_agent": "FrIeNdLy-ScAnNeR/1.0", "attempts": 1, "known_good": false, "baseline": { "final_status": 200, "downstream_requests": 1 }, "enabled_policy": "match_scanner_token" },
+    { "id": "protected-destination-without-grant", "flow": "invite", "destination": "protected", "user_agent": "ExampleTrunk/1.0", "attempts": 1, "known_good": false, "baseline": { "final_status": 404, "downstream_requests": 0 }, "enabled_policy": "deny_before_forwarding" }
+  ],
+  "registration_case": {
+    "transport": "udp",
+    "account": "acceptance-trunk",
+    "realm": "registrar.invalid",
+    "expires": 300,
+    "renewal_expires": 600,
+    "baseline": { "final_status": 200, "bindings": 1 },
+    "enabled_policy": "allow_verified_renewal"
+  }
+}
