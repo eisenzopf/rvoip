@@ -103,6 +103,13 @@ The optional [authentication behavior observer](AUTH_FAILURE_RULES.md) detects b
 
 The [adapter matrix and runnable examples](../../../docs/sip/SIP_POLICY_ADAPTERS.md) cover custom receive loops, endpoint screening, bundled registration and stateful proxy authorization.
 
+## Offline discovery
+
+Use the [discovery API](../../../docs/sip/SIP_POLICY_DISCOVERY.md) to compare
+redacted observations across comparable listener and tenant windows. It
+produces typed candidate patterns with coverage and exact aggregate
+denominators for offline replay.
+
 ## License
 
 Released under the [MIT license](LICENSE).

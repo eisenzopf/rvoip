@@ -32,6 +32,7 @@
 
 pub mod auth_failure;
 pub mod baseline;
+pub mod discovery;
 pub mod telemetry;
 
 mod context;
