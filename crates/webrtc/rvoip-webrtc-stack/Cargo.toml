@@ -183,6 +183,10 @@ name = "peer_connection_test"
 path = "tests/peer_connection_test.rs"
 
 [[test]]
+name = "signal_util"
+path = "tests/signal_util.rs"
+
+[[test]]
 name = "simulcast_rtc_to_webrtc_interop"
 path = "tests/simulcast_rtc_to_webrtc_interop.rs"
 
@@ -218,6 +222,9 @@ features = [
 [dev-dependencies.anyhow]
 workspace = true
 
+[dev-dependencies.base64]
+workspace = true
+
 [dev-dependencies.chrono]
 version = "0.4.43"
 
@@ -231,19 +238,22 @@ version = "3.5.2"
 [dev-dependencies.env_logger]
 workspace = true
 
+[dev-dependencies.http-body-util]
+version = "0.1"
+
 [dev-dependencies.hyper]
-version = "0.14.32"
-features = ["full"]
+version = "1"
+features = ["client", "http1", "server"]
+
+[dev-dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
 
 [dev-dependencies.rand]
 version = "0.10.0"
 
 [dev-dependencies.serde_json]
 workspace = true
-
-[dev-dependencies.signal]
-version = "0.21.1"
-package = "rtc-signal"
 
 [dependencies.turn-client]
 package = "turn"

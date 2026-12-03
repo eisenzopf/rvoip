@@ -10,6 +10,9 @@
 //!   cargo run --example ice-restart -- [-d]
 //!   Then open http://localhost:8080 in your browser.
 
+#[path = "../util/signal.rs"]
+mod signal;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,15 +21,15 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use futures::FutureExt;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, StatusCode};
 use rtc::interceptor::Registry;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
 use rtc::peer_connection::state::{RTCIceGatheringState, RTCPeerConnectionState};
 use rtc::peer_connection::transport::RTCIceServer;
-use signal::get_local_ip;
+use signal::{Body, get_local_ip};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
 use webrtc::runtime::{Mutex, Runtime, Sender, block_on, channel, default_runtime, sleep};
@@ -103,7 +106,7 @@ impl PeerConnectionEventHandler for IceRestartHandler {
 }
 
 async fn remote_handler(
-    req: Request<Body>,
+    req: Request<Incoming>,
     pc: Arc<dyn PeerConnection>,
     shared: Arc<Mutex<Shared>>,
 ) -> Result<Response<Body>, hyper::Error> {
@@ -119,7 +122,7 @@ async fn remote_handler(
         }
 
         (&Method::POST, "/doSignaling") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = signal::read_body(req).await?;
             let offer_str = match std::str::from_utf8(&body_bytes) {
                 Ok(s) => s.to_owned(),
                 Err(_) => {
@@ -263,20 +266,10 @@ async fn async_main(_cli: Cli) -> Result<()> {
     let pc_srv = pc.clone();
     let shared_srv = shared.clone();
 
-    runtime.spawn(Box::pin(async move {
-        let make_svc = make_service_fn(move |_| {
-            let pc = pc_srv.clone();
-            let shared = shared_srv.clone();
-            async move {
-                Ok::<_, hyper::Error>(service_fn(move |req| {
-                    remote_handler(req, pc.clone(), shared.clone())
-                }))
-            }
-        });
-        if let Err(e) = Server::bind(&addr).serve(make_svc).await {
-            eprintln!("HTTP server error: {e}");
-        }
-    }));
+    signal::spawn_server(addr, move |req| {
+        remote_handler(req, pc_srv.clone(), shared_srv.clone())
+    })
+    .await;
 
     println!("Open http://localhost:8080 to access this demo");
     println!("Press ctrl-c to stop");

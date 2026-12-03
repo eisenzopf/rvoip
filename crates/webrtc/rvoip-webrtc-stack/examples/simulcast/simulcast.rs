@@ -1,3 +1,6 @@
+#[path = "../util/signal.rs"]
+mod signal;
+
 use anyhow::Result;
 use clap::Parser;
 use env_logger::Target;

@@ -1,9 +1,12 @@
+#[path = "../util/signal.rs"]
+mod signal;
+
 use anyhow::Result;
 use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, StatusCode};
 use rtc::interceptor::Registry;
 use rtc::media::Sample;
 use rtc::media::io::ivf_reader::IVFReader;
@@ -16,6 +19,7 @@ use rtc::peer_connection::state::RTCSignalingState;
 use rtc::rtp_transceiver::RTCRtpSenderId;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RtpCodecKind};
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodingParameters, RTCRtpEncodingParameters};
+use signal::Body;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -70,7 +74,7 @@ async fn simple_file_send(filename: &str) -> Result<Response<Body>, hyper::Error
 
 // HTTP Listener to get ICE Credentials/Candidate from remote Peer
 async fn remote_handler(
-    req: Request<Body>,
+    req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<Body>, hyper::Error> {
     match (req.method(), req.uri().path()) {
@@ -94,10 +98,10 @@ async fn remote_handler(
 // do_signaling exchanges all state of the local PeerConnection and is called
 // every time a video is added or removed
 async fn do_signaling(
-    req: Request<Body>,
+    req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<Body>, hyper::Error> {
-    let sdp_str = match std::str::from_utf8(&hyper::body::to_bytes(req.into_body()).await?) {
+    let sdp_str = match std::str::from_utf8(&signal::read_body(req).await?) {
         Ok(s) => s.to_owned(),
         Err(err) => panic!("{}", err),
     };
@@ -156,7 +160,7 @@ async fn do_signaling(
 
 // Add a single video track
 async fn create_peer_connection(
-    r: Request<Body>,
+    r: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<Body>, hyper::Error> {
     println!("PeerConnection has been created");
@@ -164,7 +168,10 @@ async fn create_peer_connection(
 }
 
 // Add a single video track
-async fn add_video(r: Request<Body>, state: Arc<AppState>) -> Result<Response<Body>, hyper::Error> {
+async fn add_video(
+    r: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Result<Response<Body>, hyper::Error> {
     let video_track: Arc<TrackLocalStaticSample> = Arc::new(
         TrackLocalStaticSample::new(MediaStreamTrack::new(
             format!("webrtc-rs-stream-id-{}", rand::random::<u32>()),
@@ -245,7 +252,7 @@ async fn add_video(r: Request<Body>, state: Arc<AppState>) -> Result<Response<Bo
 
 // Remove a single sender
 async fn remove_video(
-    r: Request<Body>,
+    r: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<Body>, hyper::Error> {
     let senders = state.peer_connection.get_senders().await;
@@ -431,21 +438,12 @@ async fn async_main() -> Result<()> {
     });
 
     let app_state_clone = app_state.clone();
-    runtime.spawn(Box::pin(async move {
-        println!("Open http://localhost:8080 to access this demo");
-
-        let addr = SocketAddr::from_str("0.0.0.0:8080").unwrap();
-        let service = make_service_fn(move |_| {
-            let state = app_state_clone.clone();
-            async move {
-                Ok::<_, hyper::Error>(service_fn(move |req| remote_handler(req, state.clone())))
-            }
-        });
-        let server = Server::bind(&addr).serve(service);
-        if let Err(e) = server.await {
-            eprintln!("server error: {e}");
-        }
-    }));
+    println!("Open http://localhost:8080 to access this demo");
+    let addr = SocketAddr::from_str("0.0.0.0:8080").unwrap();
+    signal::spawn_server(addr, move |req| {
+        remote_handler(req, app_state_clone.clone())
+    })
+    .await;
 
     println!("Press ctrl-c to stop");
     futures::select! {

@@ -2,7 +2,7 @@
 
 ice-restart demonstrates WebRTC.rs ICE Restart abilities.
 
-This packaged stack and `hyper` v0.14 both use Tokio.
+This packaged stack and `hyper` 1 both use Tokio.
 
 ## Instructions
 

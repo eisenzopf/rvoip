@@ -2,6 +2,9 @@
 ///
 /// This test verifies that the rtc library can successfully establish a peer connection
 /// and exchange data with the webrtc library, ensuring interoperability between the two.
+#[path = "../examples/util/signal.rs"]
+mod signal;
+
 use anyhow::Result;
 use bytes::BytesMut;
 use futures::FutureExt;
