@@ -538,6 +538,28 @@ Operational references:
   [0.4 migration guide](../../../docs/MIGRATING_0.4.md) for what changed in
   this release and how to upgrade.
 
+## Early SIP screening
+
+Enable the `sip-policy` feature on `rvoip-sip` or the `rvoip` facade. Use
+`Config::with_sip_ingress_policy` to install the screen on the coordinator's
+UDP, TCP and TLS receive paths before the listeners start.
+
+```rust
+use std::sync::Arc;
+use rvoip_sip::{Config, IngressPolicy, policy::{PackError, PolicyEngine, PolicyPack}};
+
+fn with_ingress_screen(config: Config, pack: PolicyPack) -> Result<Config, PackError> {
+    let engine = Arc::new(PolicyEngine::compile(pack)?);
+    Ok(config.with_sip_ingress_policy(IngressPolicy::new(engine, "public-sip")))
+}
+```
+
+The configured paths share the adapter's listener ID and counters. Retain an
+adapter clone to read the counts, or use individual transport options for
+separate listener labels. The coordinator-wide policy takes precedence over
+screens in the TCP and TLS flow configs. Enforced ingress discards happen before SIP traces,
+transactions and incoming-call events. [Transport setup and screening order](../sip-transport/README.md#early-sip-screening)
+
 ## Feature flags
 
 | Flag | Status |

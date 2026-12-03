@@ -7,6 +7,8 @@ pub use listener::WebSocketListener;
 pub(crate) use stream::SipWsStream;
 
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     next_transport_flow_id,
     runtime::{
@@ -72,6 +74,8 @@ struct WebSocketTransportInner {
     inbound_trust_context: u64,
     outbound_trust_context: u64,
     ingress_failures: Arc<IngressFailures>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
     /// `TlsConnector` used by outbound `wss://` dials. `None` when
     /// `secure=false` or when no `TlsClientConfig` was supplied at
     /// bind time — `connect_to()` then errors with `NotImplemented`
@@ -276,6 +280,8 @@ impl WebSocketTransport {
                 channel_capacity,
                 HandshakeAdmissionConfig::default(),
                 Some(control_events_tx),
+                #[cfg(feature = "sip-policy")]
+                None,
             )
             .await
         }
@@ -316,6 +322,53 @@ impl WebSocketTransport {
                 channel_capacity,
                 handshake_admission,
                 None,
+                #[cfg(feature = "sip-policy")]
+                None,
+            )
+            .await
+        }
+    }
+
+    /// Bind WS or WSS with an optional parsed-request screen.
+    #[cfg(feature = "sip-policy")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_ingress_policy(
+        addr: SocketAddr,
+        secure: bool,
+        cert_path: Option<&str>,
+        key_path: Option<&str>,
+        channel_capacity: Option<usize>,
+        handshake_admission: HandshakeAdmissionConfig,
+        control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        ingress_policy: Option<IngressPolicy>,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        #[cfg(feature = "wss")]
+        {
+            Self::bind_with_tls_configs_and_ingress_policy(
+                addr,
+                secure,
+                cert_path,
+                key_path,
+                channel_capacity,
+                None,
+                TlsServerClientAuthConfig::default(),
+                handshake_admission,
+                control_events_tx,
+                ingress_policy,
+            )
+            .await
+        }
+        #[cfg(not(feature = "wss"))]
+        {
+            Self::bind_inner(
+                addr,
+                secure,
+                cert_path,
+                key_path,
+                channel_capacity,
+                handshake_admission,
+                control_events_tx,
+                ingress_policy,
             )
             .await
         }
@@ -397,6 +450,8 @@ impl WebSocketTransport {
             server_client_auth,
             handshake_admission,
             None,
+            #[cfg(feature = "sip-policy")]
+            None,
         )
         .await
     }
@@ -425,6 +480,39 @@ impl WebSocketTransport {
             server_client_auth,
             handshake_admission,
             Some(control_events_tx),
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await
+    }
+
+    /// Bind with independent TLS profiles and a parsed-request screen installed
+    /// before WS or WSS sessions enter the receive loop.
+    #[cfg(all(feature = "sip-policy", feature = "wss"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_tls_configs_and_ingress_policy(
+        addr: SocketAddr,
+        secure: bool,
+        cert_path: Option<&str>,
+        key_path: Option<&str>,
+        channel_capacity: Option<usize>,
+        client_tls: Option<TlsClientConfig>,
+        server_client_auth: TlsServerClientAuthConfig,
+        handshake_admission: HandshakeAdmissionConfig,
+        control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        ingress_policy: Option<IngressPolicy>,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        Self::bind_with_tls_configs_and_optional_control_sender(
+            addr,
+            secure,
+            cert_path,
+            key_path,
+            channel_capacity,
+            client_tls,
+            server_client_auth,
+            handshake_admission,
+            control_events_tx,
+            ingress_policy,
         )
         .await
     }
@@ -441,6 +529,7 @@ impl WebSocketTransport {
         server_client_auth: TlsServerClientAuthConfig,
         handshake_admission: HandshakeAdmissionConfig,
         control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let tls_connector = match (secure, client_tls) {
             (true, Some(cfg)) => {
@@ -459,6 +548,8 @@ impl WebSocketTransport {
             server_client_auth,
             handshake_admission,
             control_events_tx,
+            #[cfg(feature = "sip-policy")]
+            ingress_policy,
         )
         .await
     }
@@ -477,6 +568,7 @@ impl WebSocketTransport {
         server_client_auth: TlsServerClientAuthConfig,
         handshake_admission: HandshakeAdmissionConfig,
         control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let handshake_admission =
             handshake_admission.validate(if secure { "WSS" } else { "WS" })?;
@@ -536,6 +628,8 @@ impl WebSocketTransport {
                 inbound_trust_context: next_trust_context(),
                 outbound_trust_context: next_trust_context(),
                 ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy,
                 tls_connector,
             }),
         };
@@ -557,6 +651,7 @@ impl WebSocketTransport {
         channel_capacity: Option<usize>,
         handshake_admission: HandshakeAdmissionConfig,
         control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let handshake_admission =
             handshake_admission.validate(if secure { "WSS" } else { "WS" })?;
@@ -608,6 +703,8 @@ impl WebSocketTransport {
                 inbound_trust_context: next_trust_context(),
                 outbound_trust_context: next_trust_context(),
                 ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy,
             }),
         };
 
@@ -745,9 +842,12 @@ impl WebSocketTransport {
                                 };
 
                             debug!("Accepted WebSocket connection from {}", peer_addr);
-                            let connection = Arc::new(
-                                connection.with_ingress_failures(ingress_failures.clone()),
-                            );
+                            let connection =
+                                connection.with_ingress_failures(ingress_failures.clone());
+                            #[cfg(feature = "sip-policy")]
+                            let connection = connection
+                                .with_optional_ingress_policy(inner.ingress_policy.clone());
+                            let connection = Arc::new(connection);
                             let generation = inner
                                 .next_connection_generation
                                 .fetch_add(1, Ordering::Relaxed);
@@ -1281,18 +1381,20 @@ impl WebSocketTransport {
                                 .map_err(|_| Error::ConnectionTimeout(addr))??;
 
                             let (ws_writer, ws_reader) = ws_stream.split();
-                            let connection_arc = Arc::new(
-                                WebSocketConnection::from_writer_with_runtime(
-                                    ws_writer,
-                                    addr,
-                                    inner.secure,
-                                    selected_subprotocol,
-                                    None,
-                                    inner.lifecycle.writer_queue_capacity,
-                                    inner.lifecycle.write_timeout,
-                                )
-                                .with_ingress_failures(inner.ingress_failures.clone()),
-                            );
+                            let connection = WebSocketConnection::from_writer_with_runtime(
+                                ws_writer,
+                                addr,
+                                inner.secure,
+                                selected_subprotocol,
+                                None,
+                                inner.lifecycle.writer_queue_capacity,
+                                inner.lifecycle.write_timeout,
+                            )
+                            .with_ingress_failures(inner.ingress_failures.clone());
+                            #[cfg(feature = "sip-policy")]
+                            let connection = connection
+                                .with_optional_ingress_policy(inner.ingress_policy.clone());
+                            let connection_arc = Arc::new(connection);
                             if inner.closed.load(Ordering::Acquire) {
                                 let _ = connection_arc.close().await;
                                 return Err(Error::TransportClosed);

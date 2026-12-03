@@ -524,9 +524,6 @@ pub mod types;
 // Peer types
 pub use adapter::{SipAdapter, SipInboundContextPolicy, SipInboundContextPolicyError};
 
-/// Standalone SIP policy evaluator, enabled by the `sip-policy` feature.
-#[cfg(feature = "sip-policy")]
-pub use rvoip_sip_policy as policy;
 pub use originate::{
     SipInitialHeaders, SipInitialHeadersError, SipOriginateContext, SipOriginateContextError,
     SipProfileRevision, SipProfileRevisionError, MAX_SIP_INITIAL_HEADERS,
@@ -541,6 +538,12 @@ pub use profiled_adapter::{
     ProfiledSipAdapter, SipEgressProfilePolicy, SipEgressProfileRegistration, SipProfileSrtpPolicy,
     SipProfiledAdapterError, MAX_INSTALLED_SIP_EGRESS_PROFILES,
 };
+/// Standalone SIP policy evaluator, enabled by the `sip-policy` feature.
+#[cfg(feature = "sip-policy")]
+pub use rvoip_sip_policy as policy;
+/// Transport adapter for early SIP screening, enabled by the `sip-policy` feature.
+#[cfg(feature = "sip-policy")]
+pub use rvoip_sip_transport::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
 
 pub use api::callback_peer::{
     CallHandler, CallHandlerDecision, CallbackPeer, CallbackPeerBuilder, CallbackPeerControl,

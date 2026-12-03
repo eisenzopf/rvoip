@@ -35,6 +35,9 @@ pub use transport::{
     TransportRoute, DEFAULT_MAX_STREAM_MESSAGE_BYTES, DEFAULT_PENDING_READ_TIMEOUT,
 };
 
+#[cfg(feature = "sip-policy")]
+pub use transport::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
+
 // Simplified helper functions
 /// Bind a UDP transport to the specified address
 pub async fn bind_udp(

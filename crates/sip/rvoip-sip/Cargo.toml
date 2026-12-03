@@ -459,7 +459,7 @@ harness = false
 
 [features]
 default = []
-sip-policy = ["dep:rvoip-sip-policy"]
+sip-policy = ["dep:rvoip-sip-policy", "rvoip-sip-dialog/sip-policy"]
 test-hooks = []
 event-history = []
 persistence = []

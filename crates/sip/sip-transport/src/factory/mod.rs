@@ -1,17 +1,21 @@
+#[cfg(feature = "sip-policy")]
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::error::{Error, Result};
 use crate::transport::tcp::pool::PoolConfig;
-use crate::transport::tcp::TcpTransport;
-use crate::transport::tls::{TlsRole, TlsTransport};
+use crate::transport::tcp::{TcpFlowConfig, TcpTransport};
+use crate::transport::tls::{TlsClientConfig, TlsFlowConfig, TlsRole, TlsTransport};
 use crate::transport::udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
 use crate::transport::ws::WebSocketTransport;
-use crate::transport::{Transport, TransportEvent};
+use crate::transport::{HandshakeAdmissionConfig, Transport, TransportEvent};
+#[cfg(feature = "sip-policy")]
+use crate::IngressPolicy;
 
 /// Transport type enum for creating specific transports
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportType {
     /// UDP transport (connectionless)
     Udp,
@@ -131,17 +135,36 @@ impl Default for TransportFactoryConfig {
 pub struct TransportFactory {
     /// Configuration for the factory
     config: TransportFactoryConfig,
+    #[cfg(feature = "sip-policy")]
+    ingress_policies: HashMap<(TransportType, SocketAddr), IngressPolicy>,
 }
 
 impl TransportFactory {
     /// Creates a new transport factory with the given configuration
     pub fn new(config: TransportFactoryConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            #[cfg(feature = "sip-policy")]
+            ingress_policies: HashMap::new(),
+        }
     }
 
     /// Creates a transport factory with default configuration
     pub fn with_defaults() -> Self {
         Self::new(TransportFactoryConfig::default())
+    }
+
+    /// Configure early screening for a future transport bind, keyed by the
+    /// transport type and requested bind address.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(
+        mut self,
+        transport: TransportType,
+        bind_addr: SocketAddr,
+        policy: IngressPolicy,
+    ) -> Self {
+        self.ingress_policies.insert((transport, bind_addr), policy);
+        self
     }
 
     /// Creates a transport of the specified type bound to the given address
@@ -150,6 +173,11 @@ impl TransportFactory {
         transport_type: TransportType,
         bind_addr: SocketAddr,
     ) -> Result<(Arc<dyn Transport>, mpsc::Receiver<TransportEvent>)> {
+        #[cfg(feature = "sip-policy")]
+        let ingress_policy = self
+            .ingress_policies
+            .get(&(transport_type, bind_addr))
+            .cloned();
         match transport_type {
             TransportType::Udp => {
                 let options = UdpSocketOptions::new(
@@ -162,36 +190,69 @@ impl TransportFactory {
                     self.config.udp_parse_dispatch,
                     self.config.channel_capacity,
                 );
-                let (transport, rx) = UdpTransport::bind_with_mtu_socket_options_and_parse_config(
+                #[cfg(feature = "sip-policy")]
+                let bind = UdpTransport::bind_with_ingress_policy(
                     bind_addr,
                     Some(self.config.channel_capacity),
                     crate::transport::udp::UDP_SAFE_MAX_BYTES,
                     options,
                     parse_config,
-                )
-                .await?;
+                    crate::transport::udp::MAX_UDP_DATAGRAM_BYTES,
+                    ingress_policy,
+                );
+                #[cfg(not(feature = "sip-policy"))]
+                let bind = UdpTransport::bind_with_mtu_socket_options_and_parse_config(
+                    bind_addr,
+                    Some(self.config.channel_capacity),
+                    crate::transport::udp::UDP_SAFE_MAX_BYTES,
+                    options,
+                    parse_config,
+                );
+                let (transport, rx) = bind.await?;
                 Ok((Arc::new(transport), rx))
             }
             TransportType::Tcp => {
-                let (transport, rx) = TcpTransport::bind(
+                let flow = TcpFlowConfig::default();
+                #[cfg(feature = "sip-policy")]
+                let flow = match ingress_policy {
+                    Some(policy) => flow.with_ingress_policy(policy),
+                    None => flow,
+                };
+                let (transport, rx) = TcpTransport::bind_with_flow_config(
                     bind_addr,
                     Some(self.config.channel_capacity),
                     Some(self.config.pool_config.clone()),
+                    None,
+                    flow,
                 )
                 .await?;
                 Ok((Arc::new(transport), rx))
             }
             TransportType::Tls => {
                 use std::path::PathBuf;
-                let client_cfg = crate::transport::tls::TlsClientConfig {
+                let client_cfg = TlsClientConfig {
                     extra_ca_path: self.config.tls_ca_path.as_ref().map(PathBuf::from),
                     insecure_skip_verify: self.config.tls_insecure_skip_verify,
                     client_cert_path: self.config.tls_client_cert_path.as_ref().map(PathBuf::from),
                     client_key_path: self.config.tls_client_key_path.as_ref().map(PathBuf::from),
                 };
+                let flow = TlsFlowConfig::default();
+                #[cfg(feature = "sip-policy")]
+                let flow = match ingress_policy {
+                    Some(policy) => flow.with_ingress_policy(policy),
+                    None => flow,
+                };
                 let (transport, rx) = match self.config.tls_role {
                     TlsRole::ClientOnly => {
-                        TlsTransport::client_only(bind_addr, None, client_cfg).await?
+                        TlsTransport::client_only_with_flow_config(
+                            bind_addr,
+                            None,
+                            None,
+                            client_cfg,
+                            HandshakeAdmissionConfig::default(),
+                            flow,
+                        )
+                        .await?
                     }
                     TlsRole::ServerOnly | TlsRole::ClientAndServer => {
                         // Check if TLS certificates are provided for listener roles.
@@ -201,58 +262,57 @@ impl TransportFactory {
                         let key_path = self.config.tls_key_path.as_ref().ok_or_else(|| {
                             Error::InvalidState("TLS key path not provided".to_string())
                         })?;
-                        if self.config.tls_role == TlsRole::ServerOnly {
-                            TlsTransport::bind_server_only_with_client_config(
-                                bind_addr,
-                                std::path::Path::new(cert_path),
-                                std::path::Path::new(key_path),
-                                None,
-                                client_cfg,
-                            )
-                            .await?
-                        } else {
-                            TlsTransport::bind_with_client_config(
-                                bind_addr,
-                                std::path::Path::new(cert_path),
-                                std::path::Path::new(key_path),
-                                None,
-                                client_cfg,
-                            )
-                            .await?
-                        }
+                        TlsTransport::bind_with_role_and_flow_config(
+                            bind_addr,
+                            std::path::Path::new(cert_path),
+                            std::path::Path::new(key_path),
+                            None,
+                            None,
+                            client_cfg,
+                            Default::default(),
+                            self.config.tls_role,
+                            HandshakeAdmissionConfig::default(),
+                            flow,
+                        )
+                        .await?
                     }
                 };
                 Ok((Arc::new(transport), rx))
             }
-            TransportType::WebSocket => {
-                let (transport, rx) = WebSocketTransport::bind(
-                    bind_addr,
-                    false, // not secure
-                    None,  // no cert
-                    None,  // no key
-                    Some(self.config.channel_capacity),
-                )
-                .await?;
-                Ok((Arc::new(transport), rx))
-            }
-            TransportType::SecureWebSocket => {
-                // Check if TLS certificates are provided
-                let cert_path = self.config.tls_cert_path.as_ref().ok_or_else(|| {
-                    Error::InvalidState("TLS certificate path not provided".to_string())
-                })?;
-                let key_path =
-                    self.config.tls_key_path.as_ref().ok_or_else(|| {
+            TransportType::WebSocket | TransportType::SecureWebSocket => {
+                let secure = transport_type == TransportType::SecureWebSocket;
+                let (cert_path, key_path) = if secure {
+                    let cert = self.config.tls_cert_path.as_deref().ok_or_else(|| {
+                        Error::InvalidState("TLS certificate path not provided".to_string())
+                    })?;
+                    let key = self.config.tls_key_path.as_deref().ok_or_else(|| {
                         Error::InvalidState("TLS key path not provided".to_string())
                     })?;
+                    (Some(cert), Some(key))
+                } else {
+                    (None, None)
+                };
 
-                let (transport, rx) = WebSocketTransport::bind(
+                #[cfg(feature = "sip-policy")]
+                let bind = WebSocketTransport::bind_with_ingress_policy(
                     bind_addr,
-                    true, // secure
-                    Some(cert_path),
-                    Some(key_path),
+                    secure,
+                    cert_path,
+                    key_path,
                     Some(self.config.channel_capacity),
-                )
-                .await?;
+                    HandshakeAdmissionConfig::default(),
+                    None,
+                    ingress_policy,
+                );
+                #[cfg(not(feature = "sip-policy"))]
+                let bind = WebSocketTransport::bind(
+                    bind_addr,
+                    secure,
+                    cert_path,
+                    key_path,
+                    Some(self.config.channel_capacity),
+                );
+                let (transport, rx) = bind.await?;
                 Ok((Arc::new(transport), rx))
             }
         }

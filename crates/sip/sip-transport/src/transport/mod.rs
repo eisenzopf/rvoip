@@ -13,6 +13,8 @@ use rvoip_sip_core::{
 };
 
 mod ingress;
+#[cfg(feature = "sip-policy")]
+mod policy;
 mod runtime;
 pub mod tcp;
 pub mod tls;
@@ -21,6 +23,8 @@ pub mod ws;
 
 pub(crate) use ingress::{stream_read_size, IngressFailures, PendingFrameRead};
 pub use ingress::{IngressFailureReason, IngressFailureStats, DEFAULT_PENDING_READ_TIMEOUT};
+#[cfg(feature = "sip-policy")]
+pub use policy::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
 pub use runtime::HandshakeAdmissionConfig;
 pub use tcp::{TcpFlowConfig, TcpTransport};
 pub use tls::TlsTransport;

@@ -113,6 +113,25 @@ TLS, WS and WSS default to 300 seconds of idle time and a 3,600-second establish
 
 Use `ingress_failure_stats()` on the concrete transport or `Transport::ingress_failure_stats()` on a factory-provided transport. The cumulative counters use fixed `IngressFailureReason` values such as `DatagramTooLarge`, `FrameTooLarge`, `PendingReadTimeout` and `HandshakeTimeout`. They include failures that produce no SIP message or event. `WebSocketListener::serve_concurrent` exposes its own handshake and lifecycle totals through the listener, and its callback owns SIP parsing from the supplied message reader.
 
+### Early SIP screening
+
+Enable `sip-policy` and create an `IngressPolicy` from a shared `PolicyEngine` and a listener ID supplied by the application. Install it before binding so the policy covers the first decoded request. Clone an adapter to share its counters, or make a separate adapter with the same engine for a different listener.
+
+| Receive path | Installation | Screening point |
+| --- | --- | --- |
+| UDP | `UdpTransport::bind_with_ingress_policy` | After complete-datagram SIP decoding in the parse worker, before event publication. |
+| TCP | `TcpFlowConfig::with_ingress_policy` | After SIP framing and decoding on the reader, before event publication. |
+| TLS | `TlsFlowConfig::with_ingress_policy` | After SIP framing and decoding, before the existing `IngressAdmissionHook` and event publication. |
+| WS and WSS | `WebSocketTransport::bind_with_ingress_policy` or `bind_with_tls_configs_and_ingress_policy` | After decoding a complete WebSocket SIP message, before event publication. |
+
+The transport factory and both transport managers also support `with_ingress_policy(transport_type, bind_addr, policy)` for future binds. Match the requested address, including port zero for an ephemeral bind. A registered transport owns its receive path. `WebSocketListener::with_ingress_policy` screens through `WebSocketConnection::process_ws_message` inside the application-owned raw WebSocket handler. A custom handler that decodes SIP itself can call the adapter directly.
+
+The installed screen evaluates each decoded request once, including separately received retransmissions and requests on managed dialed flows. An enforced discard produces no SIP reply or receive event. Observe counts requests that would be discarded and forwards them through the normal receive path. Responses and malformed-request handling follow the existing transport paths. On TLS, requests that continue still reach the configured legacy hook. Its response uses the existing nonblocking writer enqueue.
+
+Use `IngressPolicy::stats()` to sample evaluation, discard and hypothetical-discard counts. A custom receive loop can use `IngressPolicy::screen_message` to retain the pinned snapshot for later stages of the same request. Native transports use the snapshot for screening, then publish the decoded SIP message and existing transport metadata through the event channel. Applications still apply their transaction admission and route authorization checks.
+
+The loopback tests exercise UDP, TCP, TLS, WS and WSS through their real socket entry points. The deterministic TLS writer test holds one writer queue full and checks same-flow and independent healthy deliveries within a 250 ms local test limit. This interval measures fixture event delivery.
+
 ### Inbound TLS client authentication
 
 SIP TLS and WSS listeners use a server-side client-authentication policy that

@@ -17,6 +17,8 @@ use tracing::{debug, trace, warn};
 use super::SipWsStream;
 
 use crate::error::{Error, Result};
+#[cfg(all(feature = "sip-policy", feature = "ws"))]
+use crate::transport::IngressPolicy;
 use crate::transport::{validate_typed_outbound_message, TransportConnectionMetadata};
 #[cfg(feature = "ws")]
 use crate::transport::{IngressFailureReason, IngressFailureStats, IngressFailures};
@@ -67,6 +69,8 @@ pub struct WebSocketConnection {
     write_timeout: Duration,
     #[cfg(feature = "ws")]
     ingress_failures: Arc<IngressFailures>,
+    #[cfg(all(feature = "sip-policy", feature = "ws"))]
+    ingress_policy: Option<IngressPolicy>,
     /// The peer's address
     peer_addr: SocketAddr,
     /// Whether the connection is closed
@@ -145,6 +149,8 @@ impl WebSocketConnection {
             activity,
             write_timeout,
             ingress_failures: Arc::default(),
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
             peer_addr,
             secure,
             subprotocol,
@@ -155,6 +161,12 @@ impl WebSocketConnection {
     #[cfg(feature = "ws")]
     pub(super) fn with_ingress_failures(mut self, failures: Arc<IngressFailures>) -> Self {
         self.ingress_failures = failures;
+        self
+    }
+
+    #[cfg(all(feature = "sip-policy", feature = "ws"))]
+    pub(super) fn with_optional_ingress_policy(mut self, policy: Option<IngressPolicy>) -> Self {
+        self.ingress_policy = policy;
         self
     }
 
@@ -270,7 +282,8 @@ impl WebSocketConnection {
     /// Returns the parsed [`Message`] paired with a frozen [`bytes::Bytes`]
     /// snapshot of the wire bytes (text or binary frame body) the parser
     /// consumed. The snapshot is preserved end-to-end for byte-exact
-    /// consumers (STIR/SHAKEN, signature-preserving SBC).
+    /// consumers (STIR/SHAKEN, signature-preserving SBC). Configured policy
+    /// discards return `Ok(None)`, as do WebSocket control messages.
     #[cfg(feature = "ws")]
     pub fn process_ws_message(
         &self,
@@ -285,7 +298,7 @@ impl WebSocketConnection {
                     self.peer_addr
                 );
 
-                self.parse_sip_message(text.into()).map(Some)
+                self.parse_sip_message(text.into())
             }
             WsMessage::Binary(data) => {
                 // Some implementations might send binary data instead of text
@@ -294,7 +307,7 @@ impl WebSocketConnection {
                     self.peer_addr
                 );
 
-                self.parse_sip_message(data).map(Some)
+                self.parse_sip_message(data)
             }
             WsMessage::Ping(_) => {
                 // Ping messages should be automatically handled by the WebSocket library
@@ -327,7 +340,10 @@ impl WebSocketConnection {
     }
 
     #[cfg(feature = "ws")]
-    fn parse_sip_message(&self, raw_bytes: bytes::Bytes) -> Result<(Message, bytes::Bytes)> {
+    fn parse_sip_message(
+        &self,
+        raw_bytes: bytes::Bytes,
+    ) -> Result<Option<(Message, bytes::Bytes)>> {
         if raw_bytes.len() > MAX_MESSAGE_SIZE {
             self.record_ingress_failure(IngressFailureReason::FrameTooLarge);
             return Err(Error::WebSocketProtocolError(
@@ -336,7 +352,17 @@ impl WebSocketConnection {
         }
 
         let error = match parse_message_with_mode(&raw_bytes, ParseMode::Strict) {
-            Ok(message) => return Ok((message, raw_bytes)),
+            Ok(message) => {
+                #[cfg(feature = "sip-policy")]
+                if self
+                    .ingress_policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.discards(&message, self.peer_addr))
+                {
+                    return Ok(None);
+                }
+                return Ok(Some((message, raw_bytes)));
+            }
             Err(error) => error,
         };
         // Inspect only rejected inputs to retain the framing failure class

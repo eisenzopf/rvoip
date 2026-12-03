@@ -32,6 +32,8 @@ use crate::transport::runtime::ConnectionLifecycleConfig;
 use crate::transport::tls::TlsServerClientAuthConfig;
 #[cfg(feature = "ws")]
 use crate::transport::IngressFailureReason;
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{HandshakeAdmissionConfig, IngressFailureStats, IngressFailures};
 
 #[cfg(feature = "ws")]
@@ -82,6 +84,8 @@ pub struct WebSocketListener {
     handshake_semaphore: Arc<Semaphore>,
     established_semaphore: Arc<Semaphore>,
     ingress_failures: IngressFailures,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
 }
 
 impl WebSocketListener {
@@ -300,6 +304,8 @@ impl WebSocketListener {
                     .max_established_per_direction,
             )),
             ingress_failures: IngressFailures::default(),
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
         })
     }
 
@@ -333,6 +339,8 @@ impl WebSocketListener {
                     .max_established_per_direction,
             )),
             ingress_failures: IngressFailures::default(),
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
         })
     }
 
@@ -341,6 +349,17 @@ impl WebSocketListener {
         self.listener
             .local_addr()
             .map_err(|e| Error::LocalAddrFailed(e))
+    }
+
+    /// Screen decoded SIP requests when handlers call
+    /// [`WebSocketConnection::process_ws_message`].
+    ///
+    /// Handlers that parse the raw WebSocket stream themselves own that
+    /// parse and policy boundary.
+    #[cfg(all(feature = "sip-policy", feature = "ws"))]
+    pub fn with_ingress_policy(mut self, policy: IngressPolicy) -> Self {
+        self.ingress_policy = Some(policy);
+        self
     }
 
     /// Sample admission and lifecycle failures owned by the public supervisor.
@@ -356,7 +375,10 @@ impl WebSocketListener {
     /// Raw sockets are accepted continuously and each TLS/HTTP upgrade runs in
     /// a separately supervised task under the configured deadline. Handshake
     /// and established-session permits are distinct; dropping this future
-    /// aborts every child task through `JoinSet` ownership.
+    /// aborts every child task through `JoinSet` ownership. The handler
+    /// receives raw WebSocket messages. Use
+    /// [`WebSocketConnection::process_ws_message`] for transport-owned SIP
+    /// decoding and any installed ingress screening.
     #[cfg(feature = "ws")]
     pub async fn serve_concurrent<F, Fut>(self: Arc<Self>, handler: F) -> Result<()>
     where
@@ -596,6 +618,9 @@ impl WebSocketListener {
             lifecycle.writer_queue_capacity,
             lifecycle.write_timeout,
         );
+
+        #[cfg(feature = "sip-policy")]
+        let connection = connection.with_optional_ingress_policy(self.ingress_policy.clone());
 
         Ok((connection, ws_reader))
     }

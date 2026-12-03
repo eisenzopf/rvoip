@@ -1908,6 +1908,7 @@ rvoip-rtc = { path = "../rvoip-rtc" }
         self.assertEqual(len(packages), release.EXPECTED_PACKAGE_COUNT)
         self.assertEqual(len(ordered), 49)
         self.assertLess(ordered.index("rvoip-sip-core"), ordered.index("rvoip-sip-policy"))
+        self.assertLess(ordered.index("rvoip-sip-policy"), ordered.index("rvoip-sip-transport"))
         self.assertLess(ordered.index("rvoip-sip-policy"), ordered.index("rvoip-sip"))
         self.assertLess(ordered.index("rvoip-sip"), ordered.index("rvoip"))
         self.assertIn("rvoip-audio-send-queue", packages)

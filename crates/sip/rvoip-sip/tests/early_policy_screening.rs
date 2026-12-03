@@ -1,0 +1,343 @@
+//! Verify that early drops stay outside the native transaction and endpoint paths.
+#![cfg(feature = "sip-policy")]
+
+#[path = "support/free_port.rs"]
+mod free_port;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rvoip_sip::policy::{PolicyEngine, PolicyPack, Rule, RuleCondition, Stage, SCHEMA_VERSION};
+use rvoip_sip::{Endpoint, EndpointTransport, IngressPolicy};
+use rvoip_sip_core::builder::SimpleResponseBuilder;
+use rvoip_sip_core::{parse_message, Message, Response, StatusCode};
+use rvoip_sip_dialog::transaction::transport::{TransportManager, TransportManagerConfig};
+use rvoip_sip_dialog::transaction::{TransactionEvent, TransactionManager};
+use rvoip_sip_transport::transport::TransportType;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::{sleep, timeout};
+
+const STEP: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_millis(75);
+const MATCHED: &str = "PolicyFixture/1.0";
+const ALLOWED: &str = "PolicyFixture-Phone/1.0";
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+fn policy() -> IngressPolicy {
+    let pack = PolicyPack::new(
+        SCHEMA_VERSION,
+        1,
+        vec![Rule::new(
+            "test.fixture",
+            Stage::Ingress,
+            RuleCondition::UserAgentProduct {
+                product: "PolicyFixture".to_owned(),
+                version: None,
+            },
+        )],
+    );
+    IngressPolicy::new(
+        Arc::new(PolicyEngine::compile(pack).unwrap()),
+        "loopback-ingress",
+    )
+}
+
+fn request(
+    method: &str,
+    transport: &str,
+    id: &str,
+    user_agent: &str,
+    client: SocketAddr,
+    server: SocketAddr,
+    body: &str,
+) -> Vec<u8> {
+    let body_len = body.len();
+    format!(
+        "{method} sip:fixture@{server} SIP/2.0\r\n\
+         Via: SIP/2.0/{transport} {client};branch=z9hG4bK-{id};rport\r\n\
+         From: <sip:loopback@{client}>;tag={id}\r\n\
+         To: <sip:fixture@{server}>\r\n\
+         Contact: <sip:loopback@{client}>\r\n\
+         Call-ID: {id}@example.invalid\r\n\
+         CSeq: 1 {method}\r\n\
+         Max-Forwards: 70\r\n\
+         User-Agent: {user_agent}\r\n\
+         Content-Type: application/sdp\r\n\
+         Content-Length: {body_len}\r\n\r\n{body}"
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+async fn send(
+    client: &UdpSocket,
+    server: SocketAddr,
+    method: &str,
+    id: &str,
+    user_agent: &str,
+    body: &str,
+) {
+    let wire = request(
+        method,
+        "UDP",
+        id,
+        user_agent,
+        client.local_addr().unwrap(),
+        server,
+        body,
+    );
+    assert_eq!(client.send_to(&wire, server).await.unwrap(), wire.len());
+}
+
+async fn wait_for_one_discard(policy: &IngressPolicy) {
+    timeout(STEP, async {
+        while policy.stats().discarded == 0 {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the test request was never screened");
+    assert_eq!(policy.stats().discarded, 1);
+}
+
+async fn assert_no_reply(client: &UdpSocket) {
+    let mut buffer = [0; 4096];
+    assert!(
+        timeout(QUIET, client.recv_from(&mut buffer)).await.is_err(),
+        "discarded request produced a reply"
+    );
+}
+
+async fn final_response(client: &UdpSocket) -> Response {
+    timeout(STEP, async {
+        let mut buffer = [0; 4096];
+        loop {
+            let (len, _) = client.recv_from(&mut buffer).await.unwrap();
+            let Message::Response(response) = parse_message(&buffer[..len]).unwrap() else {
+                panic!("expected a SIP response");
+            };
+            if response.status_code() >= 200 {
+                return response;
+            }
+        }
+    })
+    .await
+    .expect("allowed request did not receive a final response")
+}
+
+#[tokio::test]
+async fn managed_listener_discards_before_transaction_creation() {
+    let policy = policy();
+    let bind = loopback(0);
+    let (manager, transport_events) = TransportManager::new(TransportManagerConfig {
+        bind_addresses: vec![bind],
+        enable_tcp: false,
+        enable_ws: false,
+        ..TransportManagerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut manager = manager.with_ingress_policy(TransportType::Udp, bind, policy.clone());
+    manager.initialize().await.unwrap();
+    let destination = manager
+        .default_transport()
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (transactions, mut events) =
+        TransactionManager::with_transport_manager(manager, transport_events, Some(16))
+            .await
+            .unwrap();
+    let client = UdpSocket::bind(loopback(0)).await.unwrap();
+
+    send(&client, destination, "OPTIONS", "tx-drop", MATCHED, "").await;
+    wait_for_one_discard(&policy).await;
+    assert_no_reply(&client).await;
+    assert_eq!(transactions.retention_counts().server_transactions, 0);
+    assert!(
+        events.try_recv().is_err(),
+        "discard reached the transaction user"
+    );
+
+    send(&client, destination, "OPTIONS", "tx-allow", ALLOWED, "").await;
+    let event = timeout(STEP, events.recv()).await.unwrap().unwrap();
+    let TransactionEvent::NonInviteRequest {
+        transaction_id,
+        request,
+        ..
+    } = event
+    else {
+        panic!("expected the allowed OPTIONS transaction, got {event:?}");
+    };
+    assert_eq!(
+        request.call_id().unwrap().value(),
+        "tx-allow@example.invalid"
+    );
+    assert_eq!(transactions.retention_counts().server_transactions, 1);
+    transactions
+        .send_response(
+            &transaction_id,
+            SimpleResponseBuilder::response_from_request(&request, StatusCode::Ok, None).build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_response(&client).await.status_code(), 200);
+    assert_eq!(policy.stats().evaluated, 2);
+    assert_eq!(policy.stats().discarded, 1);
+    transactions.shutdown().await;
+}
+
+#[tokio::test]
+async fn facade_listener_discards_before_the_endpoint_incoming_call() {
+    const SDP: &str = concat!(
+        "v=0\r\no=- 10 10 IN IP4 127.0.0.1\r\ns=fixture\r\n",
+        "c=IN IP4 127.0.0.1\r\nt=0 0\r\n",
+        "m=audio 45000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+    );
+    let policy = policy();
+    let (mut endpoint, destination) = free_port::retry_address_in_use("policy listener", || {
+        let destination = loopback(free_port::probe_tcp_port());
+        let installed = policy.clone();
+        async move {
+            let endpoint = Endpoint::builder()
+                .name("fixture")
+                .bind_addr(destination)
+                .transport(EndpointTransport::Tcp)
+                .signaling_only_media(4000)
+                .configure(move |config| {
+                    *config = config
+                        .clone()
+                        .with_sip_ingress_policy(installed)
+                        .with_sip_tcp_flow(rvoip_sip_transport::TcpFlowConfig::default());
+                })
+                .build()
+                .await?;
+            Ok((endpoint, destination))
+        }
+    })
+    .await;
+    let mut client = BufReader::new(TcpStream::connect(destination).await.unwrap());
+    let client_addr = client.get_ref().local_addr().unwrap();
+
+    client
+        .write_all(&request(
+            "INVITE",
+            "TCP",
+            "app-drop",
+            MATCHED,
+            client_addr,
+            destination,
+            SDP,
+        ))
+        .await
+        .unwrap();
+    wait_for_one_discard(&policy).await;
+    let mut byte = [0];
+    let (reply, callback) = tokio::join!(
+        timeout(QUIET, client.read(&mut byte)),
+        timeout(QUIET, endpoint.wait_for_incoming()),
+    );
+    assert!(
+        reply.is_err(),
+        "discard produced a response or closed the flow"
+    );
+    assert!(callback.is_err(), "discard reached the endpoint callback");
+
+    client
+        .write_all(&request(
+            "INVITE",
+            "TCP",
+            "app-allow",
+            ALLOWED,
+            client_addr,
+            destination,
+            SDP,
+        ))
+        .await
+        .unwrap();
+    let incoming = timeout(STEP, endpoint.wait_for_incoming())
+        .await
+        .expect("allowed INVITE did not produce a callback")
+        .unwrap();
+    incoming.reject(486, "Busy Here").await.unwrap();
+    let response = timeout(STEP, async {
+        loop {
+            let mut wire = Vec::new();
+            loop {
+                let line_start = wire.len();
+                assert!(client.read_until(b'\n', &mut wire).await.unwrap() > 0);
+                if &wire[line_start..] == b"\r\n" {
+                    break;
+                }
+            }
+            let Message::Response(response) = parse_message(&wire).unwrap() else {
+                panic!("expected a SIP response");
+            };
+            if response.status_code() >= 200 {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("allowed INVITE did not receive a final response");
+    assert_eq!(response.status_code(), 486);
+    assert_eq!(
+        response.call_id().unwrap().value(),
+        "app-allow@example.invalid"
+    );
+    assert_eq!(policy.stats().evaluated, 2);
+    assert_eq!(policy.stats().discarded, 1);
+    endpoint.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn factory_created_listener_uses_the_configured_screen() {
+    use rvoip_sip_transport::factory::TransportType as FactoryTransport;
+    use rvoip_sip_transport::manager::TransportManager as StandaloneManager;
+    use rvoip_sip_transport::TransportEvent;
+
+    let policy = policy();
+    let bind = loopback(0);
+    let (manager, mut events) = StandaloneManager::with_defaults().await.unwrap();
+    let manager = manager.with_ingress_policy(FactoryTransport::Udp, bind, policy.clone());
+    let destination = manager
+        .create_transport(FactoryTransport::Udp, bind)
+        .await
+        .unwrap();
+    let client = UdpSocket::bind(loopback(0)).await.unwrap();
+
+    send(&client, destination, "OPTIONS", "factory-drop", MATCHED, "").await;
+    wait_for_one_discard(&policy).await;
+    let ((), delivery) = tokio::join!(assert_no_reply(&client), timeout(QUIET, events.recv()));
+    assert!(
+        delivery.is_err(),
+        "discard entered the manager's event queue"
+    );
+
+    send(
+        &client,
+        destination,
+        "OPTIONS",
+        "factory-allow",
+        ALLOWED,
+        "",
+    )
+    .await;
+    let event = timeout(STEP, events.recv()).await.unwrap().unwrap();
+    let TransportEvent::MessageReceived { message, .. } = event else {
+        panic!("expected the allowed SIP request, got {event:?}");
+    };
+    assert_eq!(
+        message.call_id().unwrap().value(),
+        "factory-allow@example.invalid"
+    );
+    assert_eq!(policy.stats().evaluated, 2);
+    assert_eq!(policy.stats().discarded, 1);
+    manager.close_all().await.unwrap();
+}

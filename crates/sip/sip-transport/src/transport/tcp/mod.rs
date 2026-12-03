@@ -7,6 +7,8 @@ pub use listener::TcpListener;
 pub use pool::{ConnectionPool, PoolConfig};
 
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     connect_stream_from,
     runtime::{DialAdmission, OutboundDialCoordinator, TransportTaskSet},
@@ -52,6 +54,8 @@ pub struct TcpFlowConfig {
     /// Time allowed to finish a SIP frame after its first bytes arrive.
     /// Idle connections with no buffered bytes use the connection pool idle timeout.
     pub pending_read_timeout: Duration,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
 }
 
 impl Default for TcpFlowConfig {
@@ -60,6 +64,8 @@ impl Default for TcpFlowConfig {
             bind_outbound_to_local_ip: false,
             max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
             pending_read_timeout: crate::DEFAULT_PENDING_READ_TIMEOUT,
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
         }
     }
 }
@@ -82,6 +88,13 @@ impl TcpFlowConfig {
     /// Set the time allowed to finish an inbound SIP frame after its first bytes arrive.
     pub fn with_pending_read_timeout(mut self, timeout: Duration) -> Self {
         self.pending_read_timeout = timeout;
+        self
+    }
+
+    /// Screen decoded requests before delivery to the transport event queue.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(mut self, policy: IngressPolicy) -> Self {
+        self.ingress_policy = Some(policy);
         self
     }
 
@@ -335,6 +348,10 @@ impl TcpTransport {
     ) {
         let peer_addr = connection.peer_addr();
         let flow_id = connection.flow_id();
+        #[cfg(feature = "sip-policy")]
+        let ingress_policy = weak_inner
+            .upgrade()
+            .and_then(|inner| inner.flow.ingress_policy.clone());
 
         let _ = tasks
             .spawn(async move {
@@ -349,6 +366,14 @@ impl TcpTransport {
 
                     match connection.receive_frame().await {
                         Ok(Some(ReceivedFrame::Message(message, raw_bytes))) => {
+                            #[cfg(feature = "sip-policy")]
+                            if ingress_policy
+                                .as_ref()
+                                .is_some_and(|policy| policy.discards(&message, peer_addr))
+                            {
+                                continue;
+                            }
+
                             debug!("Received SIP message from {}", peer_addr);
 
                             let local_addr = match connection.local_addr() {

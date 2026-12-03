@@ -33,6 +33,8 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, error, info, warn};
 
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     connect_stream_from, next_transport_flow_id,
     runtime::{
@@ -430,6 +432,8 @@ pub struct TlsFlowConfig {
     /// connections with no buffered bytes use TLS connection lifecycle timeouts.
     pub pending_read_timeout: Duration,
     ingress_failures: Arc<IngressFailures>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
     counters: Arc<TlsFlowCounters>,
 }
 
@@ -444,6 +448,8 @@ impl Default for TlsFlowConfig {
             max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
             pending_read_timeout: crate::DEFAULT_PENDING_READ_TIMEOUT,
             ingress_failures: Arc::default(),
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
             counters: Arc::default(),
         }
     }
@@ -495,6 +501,13 @@ impl TlsFlowConfig {
         self
     }
 
+    /// Screen fully decoded requests before the legacy ingress admission hook.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(mut self, policy: IngressPolicy) -> Self {
+        self.ingress_policy = Some(policy);
+        self
+    }
+
     /// Source address for a dialed socket of a transport whose local address
     /// is `local_addr`, or `None` to let the kernel choose.
     fn outbound_source(&self, local_addr: SocketAddr) -> Option<std::net::IpAddr> {
@@ -514,6 +527,23 @@ impl TlsFlowConfig {
                 lifecycle.write_timeout.min(TLS_RECEIVE_CLOSE_GRACE_MAX)
             }
         }
+    }
+
+    fn admit_parsed_ingress(
+        &self,
+        message: &rvoip_sip_core::Message,
+        source: SocketAddr,
+        writer: &mpsc::Sender<Bytes>,
+    ) -> bool {
+        #[cfg(feature = "sip-policy")]
+        if self
+            .ingress_policy
+            .as_ref()
+            .is_some_and(|policy| policy.discards(message, source))
+        {
+            return false;
+        }
+        self.admit_ingress(message, source, writer)
     }
 
     /// Run the ingress admission hook, if any. Returns `true` when the
@@ -1593,7 +1623,7 @@ impl TlsTransport {
                             }
                             Ok(Some(TlsFrame::Message(message, raw_bytes))) => {
                                 pending.advance(buffer.len());
-                                if !flow.admit_ingress(&message, remote_addr, &tx_for_pong) {
+                                if !flow.admit_parsed_ingress(&message, remote_addr, &tx_for_pong) {
                                     continue;
                                 }
                                 if !enqueue_tls_receive(
@@ -3127,7 +3157,7 @@ mod auth_boundary_tests {
         assert!(Arc::ptr_eq(client.crypto_provider(), &provider));
     }
 
-    fn write_test_certificate() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn write_test_certificate() -> (tempfile::TempDir, PathBuf, PathBuf) {
         use std::io::Write;
 
         let directory = tempfile::tempdir().unwrap();
@@ -4202,6 +4232,9 @@ fn try_parse_tls_frame(
         }
     }
 }
+
+#[cfg(all(test, feature = "sip-policy"))]
+mod policy_tests;
 
 #[cfg(test)]
 mod inbound_framing_tests {

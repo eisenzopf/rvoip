@@ -19,6 +19,8 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::diagnostics;
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     safe_method_label, validate_typed_outbound_message, IngressFailureReason, IngressFailureStats,
     IngressFailures, Transport, TransportEvent, TransportReceiveTiming, TransportType,
@@ -171,6 +173,8 @@ struct UdpTransportInner {
     parse_worker_queue_capacity: usize,
     parse_dispatch: UdpParseDispatch,
     ingress_failures: Arc<IngressFailures>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
 }
 
 #[derive(Debug)]
@@ -275,6 +279,51 @@ impl UdpTransport {
         parse_config: Option<UdpParseConfig>,
         max_datagram_bytes: usize,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        Self::bind_receive(
+            addr,
+            channel_capacity,
+            safe_max_bytes,
+            socket_options,
+            parse_config,
+            max_datagram_bytes,
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await
+    }
+
+    /// Bind with a parsed-request screen installed before receive workers start.
+    #[cfg(feature = "sip-policy")]
+    pub async fn bind_with_ingress_policy(
+        addr: SocketAddr,
+        channel_capacity: Option<usize>,
+        safe_max_bytes: usize,
+        socket_options: UdpSocketOptions,
+        parse_config: Option<UdpParseConfig>,
+        max_datagram_bytes: usize,
+        ingress_policy: Option<IngressPolicy>,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        Self::bind_receive(
+            addr,
+            channel_capacity,
+            safe_max_bytes,
+            socket_options,
+            parse_config,
+            max_datagram_bytes,
+            ingress_policy,
+        )
+        .await
+    }
+
+    async fn bind_receive(
+        addr: SocketAddr,
+        channel_capacity: Option<usize>,
+        safe_max_bytes: usize,
+        socket_options: UdpSocketOptions,
+        parse_config: Option<UdpParseConfig>,
+        max_datagram_bytes: usize,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         // Create the event channel
         let capacity = channel_capacity.unwrap_or(DEFAULT_CHANNEL_CAPACITY);
         let (events_tx, events_rx) = mpsc::channel(capacity);
@@ -317,6 +366,8 @@ impl UdpTransport {
                 parse_worker_queue_capacity,
                 parse_dispatch,
                 ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy,
             }),
         };
 
@@ -361,6 +412,8 @@ impl UdpTransport {
                 parse_worker_queue_capacity: DEFAULT_CHANNEL_CAPACITY,
                 parse_dispatch: UdpParseDispatch::SourceHash,
                 ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy: None,
             }),
         }
     }
@@ -400,8 +453,19 @@ impl UdpTransport {
             let events_tx = self.inner.events_tx.clone();
             let shutdown_rx = self.inner.shutdown_rx.clone();
             let failures = Arc::clone(&self.inner.ingress_failures);
+            #[cfg(feature = "sip-policy")]
+            let ingress_policy = self.inner.ingress_policy.clone();
             worker_handles.push(crate::transport::runtime::spawn_sip_udp_io(async move {
-                udp_parse_worker(worker_id, rx, events_tx, shutdown_rx, &failures).await;
+                udp_parse_worker(
+                    worker_id,
+                    rx,
+                    events_tx,
+                    shutdown_rx,
+                    &failures,
+                    #[cfg(feature = "sip-policy")]
+                    ingress_policy.as_ref(),
+                )
+                .await;
             }));
         }
 
@@ -579,6 +643,7 @@ async fn udp_parse_worker(
     events_tx: mpsc::Sender<TransportEvent>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     failures: &IngressFailures,
+    #[cfg(feature = "sip-policy")] ingress_policy: Option<&IngressPolicy>,
 ) {
     loop {
         tokio::select! {
@@ -592,7 +657,15 @@ async fn udp_parse_worker(
                 let Some(datagram) = maybe_datagram else {
                     break;
                 };
-                process_udp_datagram(worker_id, datagram, &events_tx, failures).await;
+                process_udp_datagram(
+                    worker_id,
+                    datagram,
+                    &events_tx,
+                    failures,
+                    #[cfg(feature = "sip-policy")]
+                    ingress_policy,
+                )
+                .await;
             }
         }
     }
@@ -604,6 +677,7 @@ async fn process_udp_datagram(
     mut datagram: UdpDatagram,
     events_tx: &mpsc::Sender<TransportEvent>,
     failures: &IngressFailures,
+    #[cfg(feature = "sip-policy")] ingress_policy: Option<&IngressPolicy>,
 ) {
     debug!("Received SIP message from {}", datagram.source);
     if let Some(timing) = datagram.timing.as_mut() {
@@ -621,9 +695,15 @@ async fn process_udp_datagram(
     // `panic = "abort"` the process exits as before.
     let source = datagram.source;
     let event = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        udp_datagram_event(datagram, failures)
+        udp_datagram_event(
+            datagram,
+            failures,
+            #[cfg(feature = "sip-policy")]
+            ingress_policy,
+        )
     })) {
-        Ok(event) => event,
+        Ok(Some(event)) => event,
+        Ok(None) => return,
         Err(_) => {
             failures.record(IngressFailureReason::Parse);
             diagnostics::record_udp_parse_failed();
@@ -663,9 +743,13 @@ async fn process_udp_datagram(
 #[cfg(test)]
 const TEST_PANIC_DATAGRAM_PREFIX: &[u8] = b"RVOIP-TEST-PANIC";
 
-/// Frame and parse one datagram into the transport event it produces.
+/// Frame and parse one datagram into any transport event it produces.
 /// Synchronous so the caller can isolate it with `catch_unwind`.
-fn udp_datagram_event(mut datagram: UdpDatagram, failures: &IngressFailures) -> TransportEvent {
+fn udp_datagram_event(
+    mut datagram: UdpDatagram,
+    failures: &IngressFailures,
+    #[cfg(feature = "sip-policy")] ingress_policy: Option<&IngressPolicy>,
+) -> Option<TransportEvent> {
     #[cfg(test)]
     if datagram.packet.starts_with(TEST_PANIC_DATAGRAM_PREFIX) {
         panic!("test-induced panic while handling a UDP datagram");
@@ -701,9 +785,13 @@ fn udp_datagram_event(mut datagram: UdpDatagram, failures: &IngressFailures) -> 
         timing.parse_completed_at = Some(now);
     }
 
-    match parsed {
+    let event = match parsed {
         Ok((message, raw_bytes)) => {
             diagnostics::record_udp_parse_ok();
+            #[cfg(feature = "sip-policy")]
+            if ingress_policy.is_some_and(|policy| policy.discards(&message, datagram.source)) {
+                return None;
+            }
             diagnostics::record_inbound_message(&message, datagram.source, datagram.local_addr);
             TransportEvent::MessageReceived {
                 message,
@@ -744,7 +832,8 @@ fn udp_datagram_event(mut datagram: UdpDatagram, failures: &IngressFailures) -> 
                 }
             }
         }
-    }
+    };
+    Some(event)
 }
 
 fn udp_worker_index(
@@ -1055,7 +1144,15 @@ mod tests {
         };
         let (events_tx, mut events_rx) = mpsc::channel(1);
 
-        process_udp_datagram(0, datagram, &events_tx, &IngressFailures::default()).await;
+        process_udp_datagram(
+            0,
+            datagram,
+            &events_tx,
+            &IngressFailures::default(),
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await;
 
         let event = events_rx.recv().await.expect("UDP parse event");
         let TransportEvent::MessageReceived {
@@ -1087,7 +1184,15 @@ mod tests {
         };
         let (events_tx, mut events_rx) = mpsc::channel(1);
 
-        process_udp_datagram(0, datagram, &events_tx, &IngressFailures::default()).await;
+        process_udp_datagram(
+            0,
+            datagram,
+            &events_tx,
+            &IngressFailures::default(),
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await;
 
         let TransportEvent::MessageReceived { raw_bytes, .. } =
             events_rx.recv().await.expect("UDP parse event")
@@ -1197,7 +1302,15 @@ mod tests {
         };
         let (events_tx, mut events_rx) = mpsc::channel(4);
 
-        process_udp_datagram(0, datagram, &events_tx, &IngressFailures::default()).await;
+        process_udp_datagram(
+            0,
+            datagram,
+            &events_tx,
+            &IngressFailures::default(),
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await;
 
         assert!(
             events_rx.try_recv().is_err(),

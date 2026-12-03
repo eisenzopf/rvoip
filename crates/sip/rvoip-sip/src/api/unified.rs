@@ -2735,6 +2735,10 @@ pub struct Config {
     /// it together with the TLS equivalent in [`Config::sip_tls_flow`].
     pub sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig,
 
+    /// Coordinator-wide early policy for the UDP, TCP and TLS receive paths.
+    #[cfg(feature = "sip-policy")]
+    pub sip_ingress_policy: Option<rvoip_sip_transport::IngressPolicy>,
+
     /// **Dev only.** When `true`, server certs are accepted without
     /// identity verification. Required for self-signed test certs. The
     /// TLS handshake still runs end-to-end (encrypted), but a malicious
@@ -4081,6 +4085,8 @@ impl Config {
                 rvoip_sip_transport::transport::tls::TlsServerClientAuthConfig::default(),
             sip_tls_flow: rvoip_sip_transport::TlsFlowConfig::default(),
             sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig::default(),
+            #[cfg(feature = "sip-policy")]
+            sip_ingress_policy: None,
             #[cfg(feature = "dev-insecure-tls")]
             tls_insecure_skip_verify: false,
             offer_srtp: false,
@@ -4237,6 +4243,8 @@ impl Config {
                 rvoip_sip_transport::transport::tls::TlsServerClientAuthConfig::default(),
             sip_tls_flow: rvoip_sip_transport::TlsFlowConfig::default(),
             sip_tcp_flow: rvoip_sip_transport::TcpFlowConfig::default(),
+            #[cfg(feature = "sip-policy")]
+            sip_ingress_policy: None,
             #[cfg(feature = "dev-insecure-tls")]
             tls_insecure_skip_verify: false,
             offer_srtp: false,
@@ -5890,6 +5898,16 @@ impl Config {
     /// [`Config::sip_tcp_flow`].
     pub fn with_sip_tcp_flow(mut self, flow: rvoip_sip_transport::TcpFlowConfig) -> Self {
         self.sip_tcp_flow = flow;
+        self
+    }
+
+    /// Apply one early SIP policy to the coordinator's UDP, TCP and TLS
+    /// receive paths. The receiving adapters share its listener ID and counters.
+    /// This policy takes precedence over policies supplied in individual stream
+    /// flow configs. The other flow settings still apply.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_sip_ingress_policy(mut self, policy: rvoip_sip_transport::IngressPolicy) -> Self {
+        self.sip_ingress_policy = Some(policy);
         self
     }
 
@@ -15336,6 +15354,16 @@ impl UnifiedCoordinator {
                 "SIP TLS client-only mode enabled; no local endpoint certificate/key required"
             );
         }
+        let tcp_flow = config.sip_tcp_flow.clone();
+        let tls_flow = config.sip_tls_flow.clone();
+        #[cfg(feature = "sip-policy")]
+        let (tcp_flow, tls_flow) = match &config.sip_ingress_policy {
+            Some(policy) => (
+                tcp_flow.with_ingress_policy(policy.clone()),
+                tls_flow.with_ingress_policy(policy.clone()),
+            ),
+            None => (tcp_flow, tls_flow),
+        };
         let transport_config = TransportManagerConfig {
             enable_udp: true,
             enable_tcp: true,
@@ -15361,8 +15389,8 @@ impl UnifiedCoordinator {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             tls_server_client_auth: config.tls_server_client_auth.clone(),
-            tls_flow: config.sip_tls_flow.clone(),
-            tcp_flow: config.sip_tcp_flow.clone(),
+            tls_flow,
+            tcp_flow,
             new_call_admission: config.sip_new_call_admission,
             tls_extra_ca_path: config
                 .tls_extra_ca_path
@@ -15404,6 +15432,15 @@ impl UnifiedCoordinator {
             TransportManager::new(transport_config).await.map_err(|e| {
                 SessionError::InternalError(format!("Failed to create transport manager: {}", e))
             })?;
+
+        #[cfg(feature = "sip-policy")]
+        if let Some(policy) = &config.sip_ingress_policy {
+            transport_manager = transport_manager.with_ingress_policy(
+                rvoip_sip_transport::transport::TransportType::Udp,
+                config.bind_addr,
+                policy.clone(),
+            );
+        }
 
         if let Some(owner_id) = sip_trace_owner_id {
             // SIP_API_DESIGN_2 §12.4 — always install an effective redactor.

@@ -8278,6 +8278,7 @@ dependencies = [
  "rustls-pemfile",
  "rvoip-infra-common",
  "rvoip-sip-core",
+ "rvoip-sip-policy",
  "sha2 0.11.1",
  "socket2 0.6.5",
  "tempfile",
