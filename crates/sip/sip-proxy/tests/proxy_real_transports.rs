@@ -9,6 +9,7 @@
 mod real_transport;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +33,7 @@ struct RunningProxy {
     transport: Arc<dyn Transport>,
     task: JoinHandle<()>,
     local_addr: SocketAddr,
+    route_lookups: Arc<AtomicUsize>,
 }
 
 impl RunningProxy {
@@ -85,7 +87,12 @@ impl RunningProxy {
                 .await
                 .expect("construct transaction manager");
         let transaction_manager = Arc::new(transaction_manager);
-        let route: RouteFn = Arc::new(move |_request| Some(RouteDecision::to(target)));
+        let route_lookups = Arc::new(AtomicUsize::new(0));
+        let observed = route_lookups.clone();
+        let route: RouteFn = Arc::new(move |_request| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Some(RouteDecision::to(target))
+        });
         let proxy =
             StatefulProxy::with_config(transaction_manager.clone(), route, ProxyConfig::default());
         let task = proxy.clone().run(transaction_events);
@@ -95,6 +102,7 @@ impl RunningProxy {
             transport,
             task,
             local_addr,
+            route_lookups,
         }
     }
 
@@ -271,6 +279,125 @@ fn assert_generated_cancel_matches_invite(invite_wire: &[u8], cancel_wire: &[u8]
         "generated CANCEL Route set changed"
     );
     assert_body_and_length(cancel_wire, b"");
+}
+
+#[tokio::test]
+async fn udp_live_protocol_checks_gate_forwarding_and_accept_compact_routing_fields() {
+    let uac = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy = RunningProxy::udp(uas.local_addr().unwrap()).await;
+    let sent_by = uac.local_addr().unwrap();
+    let quiet = Duration::from_millis(75);
+    let fixture = |method: &str, identity: &str, hops| {
+        String::from_utf8(request_wire(
+            method,
+            "sip:bob@example.test",
+            "UDP",
+            sent_by,
+            &format!("z9hG4bK-{identity}"),
+            identity,
+            1,
+            hops,
+            b"",
+        ))
+        .unwrap()
+    };
+
+    // These fields are the response/transaction routing information. Each
+    // absence must stop the request at ingress without creating a transaction.
+    for field in ["Via:", "From:", "To:", "Call-ID:", "CSeq:"] {
+        let identity = format!("fixture-missing-{}", field.trim_end_matches(':'));
+        let wire: String = fixture("OPTIONS", &identity, 70)
+            .split_inclusive("\r\n")
+            .filter(|line| !line.starts_with(field))
+            .collect();
+        udp_send(&uac, wire.as_bytes(), proxy.local_addr).await;
+        tokio::join!(udp_expect_quiet(&uac, quiet), udp_expect_quiet(&uas, quiet));
+        let transactions = proxy.transaction_manager.retention_counts();
+        assert_eq!(transactions.active_transactions_total, 0, "missing {field}");
+        assert_eq!(
+            transactions.compact_non_invite_tombstones, 0,
+            "missing {field}"
+        );
+        assert_eq!(
+            proxy.route_lookups.load(Ordering::Relaxed),
+            0,
+            "missing {field}"
+        );
+    }
+
+    let mismatch = fixture("OPTIONS", "fixture-cseq-method-mismatch", 70)
+        .replace("CSeq: 1 OPTIONS", "CSeq: 1 REGISTER");
+    udp_send(&uac, mismatch.as_bytes(), proxy.local_addr).await;
+    let (bad_request, source) =
+        udp_recv_matching(&uac, |wire| is_response(wire, 400, Method::Register)).await;
+    assert_eq!(source, proxy.local_addr);
+    assert_eq!(
+        header_values(&bad_request, "Call-ID"),
+        ["fixture-cseq-method-mismatch"]
+    );
+    udp_expect_quiet(&uas, quiet).await;
+    assert_eq!(proxy.route_lookups.load(Ordering::Relaxed), 0);
+
+    let exhausted = fixture("INVITE", "fixture-exhausted-forwarding", 0);
+    udp_send(&uac, exhausted.as_bytes(), proxy.local_addr).await;
+    let (hop_limit, source) =
+        udp_recv_matching(&uac, |wire| is_response(wire, 483, Method::Invite)).await;
+    assert_eq!(source, proxy.local_addr);
+    assert_eq!(
+        header_values(&hop_limit, "Call-ID"),
+        ["fixture-exhausted-forwarding"]
+    );
+    udp_expect_quiet(&uas, quiet).await;
+    assert_eq!(proxy.route_lookups.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        proxy
+            .transaction_manager
+            .retention_counts()
+            .client_transactions,
+        0
+    );
+    assert_eq!(
+        proxy
+            .proxy
+            .retention_snapshot()
+            .downstream_slot_reservations,
+        0
+    );
+
+    let mut compact = fixture("OPTIONS", "fixture-compact-forwarding", 1);
+    for (long, short) in [
+        ("Via", "v"),
+        ("From", "f"),
+        ("To", "t"),
+        ("Call-ID", "i"),
+        ("Contact", "m"),
+        ("Content-Length", "l"),
+    ] {
+        compact = compact.replace(&format!("\r\n{long}:"), &format!("\r\n{short}:"));
+    }
+    udp_send(&uac, compact.as_bytes(), proxy.local_addr).await;
+    let (forwarded, source) = udp_recv(&uas).await;
+    assert_eq!(source, proxy.local_addr);
+    let request = parsed_request(&forwarded);
+    assert_eq!(request.method(), Method::Options);
+    assert_eq!(
+        request.call_id().unwrap().as_str(),
+        "fixture-compact-forwarding"
+    );
+    assert_eq!(request.via_headers().len(), 2);
+    assert_eq!(header_values(&forwarded, "Max-Forwards"), ["0"]);
+    assert_eq!(proxy.route_lookups.load(Ordering::Relaxed), 1);
+    let ok = response_wire(&forwarded, 200, "OK", "fixture-compact-uas", b"");
+    udp_send(&uas, &ok, proxy.local_addr).await;
+    let (replied, _) =
+        udp_recv_matching(&uac, |wire| is_response(wire, 200, Method::Options)).await;
+    assert_eq!(
+        header_values(&replied, "Call-ID"),
+        ["fixture-compact-forwarding"]
+    );
+    udp_expect_quiet(&uas, quiet).await;
+    proxy.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

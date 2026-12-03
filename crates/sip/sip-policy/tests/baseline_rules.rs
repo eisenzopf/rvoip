@@ -60,7 +60,9 @@ fn bundled_scanner_classifiers_default_to_observe_on_the_configured_listener() {
         baseline::scanner_observation(REVISION, LISTENER).expect("load distributed baseline");
     let context = ingress(LISTENER);
     for (id, product, would_action) in CLASSIFIERS {
-        let versioned = format!("{}/1.0", product.to_ascii_uppercase());
+        let versioned = format!("{product}/1.0");
+        let mixed_case = format!("{}{}", product[..1].to_ascii_uppercase(), &product[1..]);
+        let mixed_versioned = format!("{mixed_case}/1.0");
         let compact = sip(
             "OPTIONS",
             false,
@@ -72,7 +74,7 @@ fn bundled_scanner_classifiers_default_to_observe_on_the_configured_listener() {
             Some(id)
         );
         for method in ["INVITE", "OPTIONS", "REGISTER"] {
-            for value in [product, versioned.as_str()] {
+            for value in [product, &versioned, &mixed_case, &mixed_versioned] {
                 let message = sip(method, false, INITIAL_TO, &[("User-Agent", value)]);
                 let verdict = policy.screen_message(&message, &context);
                 assert_eq!(verdict.stage, Stage::Ingress);
@@ -96,14 +98,17 @@ fn exact_decoded_user_agent_product_is_the_only_authoritative_classifier_field()
     let policy = baseline::scanner_observation(REVISION, LISTENER).unwrap();
     let context = ingress(LISTENER);
     for (id, product, _) in CLASSIFIERS {
-        let similarly_named_client = format!("{product}-compat/1.0");
+        let prefix_match = format!("{product}-compat/1.0");
+        let suffix_match = format!("Fixture-{product}/1.0");
         let product_inside_version = format!("OrdinarySoftphone/{product}");
         let product_inside_comment = format!("OrdinarySoftphone/1.0 ({product})");
         let cases = [
             Vec::new(),
             vec![("X-User-Agent", product)],
             vec![("Server", product), ("Organization", product)],
-            vec![("User-Agent", &similarly_named_client)],
+            vec![("User-Agent", "ExampleDeskPhone/2.0")],
+            vec![("User-Agent", &prefix_match)],
+            vec![("User-Agent", &suffix_match)],
             vec![("User-Agent", &product_inside_version)],
             vec![("User-Agent", &product_inside_comment)],
         ];

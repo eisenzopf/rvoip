@@ -468,7 +468,7 @@ mod policy_composition {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn established_bye_and_matching_cancel_complete_while_new_calls_are_shed() {
+    async fn dialog_controls_drain_during_shedding_and_recovery_admits_new_calls() {
         let policy = policy();
         let (server, port) = retry_address_in_use("admission server", || {
             let port = probe_udp_port();
@@ -559,6 +559,53 @@ mod policy_composition {
         assert_eq!(gate.stats().invite_transactions, 2);
         assert_eq!(gate.stats().decisions, 3);
         assert_eq!(gate.stats().rejected, 1);
+
+        gate.set_level(AdmissionLevel::open());
+        let (first_retry, second_retry) = tokio::try_join!(
+            caller.invite(None, &target_uri).send(),
+            caller.invite(None, &target_uri).send(),
+        )
+        .expect("recovery callers sent new INVITEs");
+        let first_recovery = incoming(&mut server_events).await;
+        let second_recovery = incoming(&mut server_events).await;
+        assert_ne!(first_recovery, second_recovery);
+        tokio::try_join!(
+            server.accept(&first_recovery).send(),
+            server.accept(&second_recovery).send(),
+        )
+        .expect("the recovered listener accepted both calls");
+
+        let first_session = caller.session(&first_retry);
+        let second_session = caller.session(&second_retry);
+        let (first_active, second_active) = tokio::try_join!(
+            first_session.wait_for_answered(Some(DEADLINE)),
+            second_session.wait_for_answered(Some(DEADLINE)),
+        )
+        .expect("both recovery calls completed setup");
+        tokio::try_join!(
+            first_active.hangup_and_wait(Some(DEADLINE)),
+            second_active.hangup_and_wait(Some(DEADLINE)),
+        )
+        .expect("both recovery calls completed teardown");
+        timeout(DEADLINE, async {
+            while !caller.list_sessions().await.is_empty()
+                || !server.list_sessions().await.is_empty()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("recovery calls drained from both peers");
+
+        let recovered = gate.stats();
+        assert_eq!(
+            (
+                recovered.invite_transactions,
+                recovered.decisions,
+                recovered.rejected
+            ),
+            (4, 5, 1)
+        );
         assert_eq!(policy.stats().discarded, 0);
         caller.shutdown();
         server.shutdown();

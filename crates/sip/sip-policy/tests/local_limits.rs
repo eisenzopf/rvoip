@@ -6,8 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rvoip_sip_policy::{
-    Clock, ConcurrencyDenied, ConcurrencyLimiter, RateDecision, RateLimit, RateLimiter,
-    RateLimiterConfig, VerifiedPrincipal, MAX_PRINCIPAL_COMPONENT_BYTES,
+    baseline, Action, AuthorizationContext, Clock, ConcurrencyDenied, ConcurrencyLimiter,
+    DecisionReason, RateDecision, RateLimit, RateLimiter, RateLimiterConfig, ResolvedRoute,
+    RouteAccess, RouteFacts, RouteOperation, RoutePermission, VerifiedPrincipal,
+    MAX_PRINCIPAL_COMPONENT_BYTES,
 };
 
 #[derive(Clone)]
@@ -410,4 +412,139 @@ fn principal_accounting_remains_until_its_last_live_permit() {
     drop(other);
     let empty = limiter.stats();
     assert_eq!((empty.in_flight, empty.tracked_principals), (0, 0));
+}
+
+#[test]
+fn equal_volume_recovery_and_destination_shift_preserve_independent_rate_and_route_outcomes() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Destination {
+        Published,
+        GrantedRelay,
+        UngrantedRelay,
+    }
+
+    use Destination::{GrantedRelay, Published, UngrantedRelay};
+
+    let clock = FakeClock::new();
+    let burst = RateLimit::new(8, SECOND, 8).unwrap();
+    let source_budget = rate_limiter(&clock, 2, 60 * SECOND, burst, burst);
+    let trunk_budget = rate_limiter(&clock, 1, 60 * SECOND, burst, burst);
+    let authorization = baseline::route_permissions(1).unwrap();
+
+    let tenant = "fixture-tenant";
+    let trunk = principal(tenant, "recovered-trunk");
+    let verified = AuthorizationContext::new(Some(trunk));
+    let published = ResolvedRoute::new(
+        tenant,
+        "published-inbound",
+        RouteOperation::Inbound,
+        RouteAccess::Public,
+    );
+    let granted = ResolvedRoute::new(
+        tenant,
+        "approved-relay",
+        RouteOperation::Relay,
+        RouteAccess::Protected,
+    );
+    let ungranted = ResolvedRoute::new(
+        tenant,
+        "unapproved-relay",
+        RouteOperation::Relay,
+        RouteAccess::Protected,
+    );
+    let grant = RoutePermission::new(trunk, granted);
+
+    let recovery = [
+        Published,
+        Published,
+        Published,
+        Published,
+        Published,
+        Published,
+        GrantedRelay,
+        GrantedRelay,
+    ];
+    let shifted = [
+        Published,
+        Published,
+        UngrantedRelay,
+        GrantedRelay,
+        UngrantedRelay,
+        UngrantedRelay,
+        GrantedRelay,
+        UngrantedRelay,
+    ];
+    let shifted_deliveries = [Published, Published, GrantedRelay, GrantedRelay];
+
+    for (peer, attempts, expected_offered, expected_denied, expected_deliveries) in [
+        (source(1), recovery, (6, 2), 0, recovery.as_slice()),
+        (source(2), shifted, (2, 6), 4, shifted_deliveries.as_slice()),
+    ] {
+        let mut public = 0;
+        let mut protected = 0;
+        let mut denied = 0;
+        let mut downstream = Vec::new();
+        for destination in attempts {
+            assert_eq!(source_budget.check_source(peer), RateDecision::Allowed);
+            assert_eq!(trunk_budget.check_principal(trunk), RateDecision::Allowed);
+
+            let (route, permission, operation, expected_reason) = match destination {
+                Published => {
+                    public += 1;
+                    (
+                        published,
+                        None,
+                        RouteOperation::Inbound,
+                        DecisionReason::PublicInbound,
+                    )
+                }
+                GrantedRelay => {
+                    protected += 1;
+                    (
+                        granted,
+                        Some(grant),
+                        RouteOperation::Relay,
+                        DecisionReason::PermissionGranted,
+                    )
+                }
+                UngrantedRelay => {
+                    protected += 1;
+                    (
+                        ungranted,
+                        Some(grant),
+                        RouteOperation::Relay,
+                        DecisionReason::PermissionMismatch,
+                    )
+                }
+            };
+            let decision = authorization.begin_request().authorize_operations(
+                &verified,
+                &RouteFacts::new(Some(route), permission),
+                &[operation],
+            );
+            assert_eq!(decision.reason, expected_reason);
+            if decision.action == Action::Continue {
+                downstream.push(destination);
+            } else {
+                assert_eq!(decision.action, Action::Deny);
+                denied += 1;
+            }
+        }
+        assert_eq!((public, protected), expected_offered);
+        assert_eq!(public + protected, 8);
+        assert_eq!(denied, expected_denied);
+        assert_eq!(downstream.as_slice(), expected_deliveries);
+        assert_eq!(
+            source_budget.check_source(peer),
+            RateDecision::AggregateLimited
+        );
+        assert_eq!(
+            trunk_budget.check_principal(trunk),
+            RateDecision::AggregateLimited
+        );
+        clock.advance(SECOND);
+    }
+
+    assert_eq!(source_budget.stats().tracked_keys, 2);
+    assert_eq!(trunk_budget.stats().tracked_keys, 1);
 }

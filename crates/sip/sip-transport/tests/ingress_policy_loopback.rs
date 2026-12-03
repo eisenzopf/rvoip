@@ -8,7 +8,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use rvoip_sip_core::types::Response;
 use rvoip_sip_core::{parse_message, Message, Method, StatusCode};
-use rvoip_sip_policy::{Mode, PolicyEngine, PolicyPack, Rule, RuleCondition, RuleScope, Stage};
+use rvoip_sip_policy::{
+    baseline, Mode, PolicyEngine, PolicyPack, Rule, RuleCondition, RuleScope, Stage,
+};
 use rvoip_sip_transport::transport::{tls::TlsRole, TransportType};
 use rvoip_sip_transport::{
     HandshakeAdmissionConfig, IngressAdmissionHook, IngressPolicy, IngressVerdict, TcpFlowConfig,
@@ -248,6 +250,80 @@ async fn udp_screens_once_before_transport_events_or_writes() {
         &ingress,
     )
     .await;
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_applies_all_packaged_baseline_classifier_actions_before_delivery() {
+    let engine = Arc::new(baseline::scanner_observation(17, LISTENER).unwrap());
+    let ingress = IngressPolicy::new(engine.clone(), LISTENER);
+    let (server, mut events) = UdpTransport::bind_with_ingress_policy(
+        ADDRESS,
+        Some(8),
+        1300,
+        Default::default(),
+        None,
+        65_507,
+        Some(ingress.clone()),
+    )
+    .await
+    .unwrap();
+    let mut peer = UdpSocket::bind(ADDRESS).await.unwrap();
+    peer.connect(server.local_addr().unwrap()).await.unwrap();
+
+    let mut evaluated = 0;
+    let mut discarded = 0;
+    let mut would_discard = 0;
+    for mode in [Mode::Observe, Mode::Enforce] {
+        engine.set_mode(mode).unwrap();
+        for (product, discard) in [
+            ("friendly-scanner", true),
+            ("pplsip", true),
+            ("sipcli", false),
+        ] {
+            let call_id = format!("fixture-packaged-{product}-{mode:?}");
+            let wire = String::from_utf8(options(TransportType::Udp, &call_id, product))
+                .unwrap()
+                .replace(";tag=loopback-service\r\n", "\r\n");
+            peer.send_sip(wire.as_bytes()).await;
+            evaluated += 1;
+            if discard && mode == Mode::Enforce {
+                discarded += 1;
+                counts(&ingress, (evaluated, discarded, would_discard)).await;
+                no_downstream_event(&mut events).await;
+                peer.expect_no_write().await;
+            } else {
+                would_discard += u64::from(discard);
+                expect_app_response(
+                    &server,
+                    &mut peer,
+                    &mut events,
+                    TransportType::Udp,
+                    wire.as_bytes(),
+                )
+                .await;
+                counts(&ingress, (evaluated, discarded, would_discard)).await;
+            }
+        }
+    }
+
+    let ordinary = String::from_utf8(options(
+        TransportType::Udp,
+        "fixture-packaged-ordinary",
+        "OrdinaryDeskphone/1.0",
+    ))
+    .unwrap()
+    .replace(";tag=loopback-service\r\n", "\r\n");
+    peer.send_sip(ordinary.as_bytes()).await;
+    expect_app_response(
+        &server,
+        &mut peer,
+        &mut events,
+        TransportType::Udp,
+        ordinary.as_bytes(),
+    )
+    .await;
+    counts(&ingress, (7, 2, 2)).await;
     server.close().await.unwrap();
 }
 

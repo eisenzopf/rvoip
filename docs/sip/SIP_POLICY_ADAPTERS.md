@@ -19,6 +19,8 @@ A custom receive loop can keep `ScreenedRequest.snapshot` through the same reque
 
 Use `IngressPolicy::stats()` for fixed aggregate screening counts. A clone shares the same counters. The bundled registrar and proxy examples count resolver calls with application-owned counters. The existing authentication observer reports listener authentication outcomes. Attach an `AuthFailureObserver` to a native Digest listener or bundled registrar for per-rule failed-proof counts, tracked state counts and dropped observation counts. Custom verifier integrations can consume the returned alert once per failed transaction. [Authentication behavior catalog](../../crates/sip/sip-policy/AUTH_FAILURE_RULES.md)
 
+[Original rule and control qualification](SIP_POLICY_ORIGINAL_RULE_QUALIFICATION.md) records the expected verdicts and measured side effects at these adapters.
+
 ## Run the examples
 
 From the workspace root:
