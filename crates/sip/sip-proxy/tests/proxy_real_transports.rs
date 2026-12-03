@@ -20,7 +20,7 @@ use rvoip_sip_core::{parse_message, Message, Method, Request};
 use rvoip_sip_dialog::transaction::TransactionManager;
 use rvoip_sip_proxy::{ProxyConfig, RouteDecision, RouteFn, StatefulProxy};
 use rvoip_sip_transport::transport::tls::{TlsClientConfig, TlsTransport};
-use rvoip_sip_transport::transport::{TcpTransport, UdpTransport};
+use rvoip_sip_transport::transport::{TcpTransport, TransportType, UdpTransport};
 use rvoip_sip_transport::{Transport, TransportEvent, TransportRoute};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
@@ -934,4 +934,185 @@ async fn sips_live_generated_cancel_copies_invite_and_reuses_the_exact_tls_flow(
     uac.close().await.expect("close TLS UAC");
     uas.close().await.expect("close TLS UAS");
     proxy.shutdown().await;
+}
+
+async fn bind_dialog_peer(
+    kind: TransportType,
+    certs: &TestCertificateFiles,
+) -> (Arc<dyn Transport>, mpsc::Receiver<TransportEvent>) {
+    let address = "127.0.0.1:0".parse().unwrap();
+    match kind {
+        TransportType::Udp => {
+            let (peer, events) = UdpTransport::bind(address, None).await.unwrap();
+            (Arc::new(peer), events)
+        }
+        TransportType::Tcp => {
+            let (peer, events) = TcpTransport::bind(address, Some(16), None).await.unwrap();
+            (Arc::new(peer), events)
+        }
+        TransportType::Tls => {
+            let (peer, events) = TlsTransport::bind_with_client_config(
+                address,
+                certs.certificate(),
+                certs.private_key(),
+                None,
+                TlsClientConfig {
+                    extra_ca_path: Some(certs.ca_certificate().to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            (Arc::new(peer), events)
+        }
+        TransportType::Ws | TransportType::Wss => unreachable!("native proxy fixtures only"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_proxy_options_and_dialog_receive_paths() {
+    const OFFER: &[u8] = b"v=0\r\no=alice 1 1 IN IP4 127.0.0.1\r\ns=loopback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
+    const ANSWER: &[u8] = b"v=0\r\no=bob 2 2 IN IP4 127.0.0.1\r\ns=loopback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4002 RTP/AVP 0\r\n";
+
+    let certs = TestCertificateFiles::create();
+    for kind in [TransportType::Udp, TransportType::Tcp, TransportType::Tls] {
+        let (uac, mut uac_events) = bind_dialog_peer(kind, &certs).await;
+        let (uas, mut uas_events) = bind_dialog_peer(kind, &certs).await;
+        let uas_addr = uas.local_addr().unwrap();
+        let proxy = match kind {
+            TransportType::Udp => RunningProxy::udp(uas_addr).await,
+            TransportType::Tcp => RunningProxy::tcp(uas_addr).await,
+            TransportType::Tls => {
+                RunningProxy::tls(
+                    uas_addr,
+                    certs.ca_certificate(),
+                    certs.certificate(),
+                    certs.private_key(),
+                )
+                .await
+            }
+            TransportType::Ws | TransportType::Wss => unreachable!(),
+        };
+        let target = match kind {
+            TransportType::Udp => format!("sip:bob@{uas_addr}"),
+            TransportType::Tcp => format!("sip:bob@{uas_addr};transport=tcp"),
+            TransportType::Tls => format!("sips:bob@localhost:{}", uas_addr.port()),
+            TransportType::Ws | TransportType::Wss => unreachable!(),
+        };
+        let uac_addr = uac.local_addr().unwrap();
+        let contact = if kind == TransportType::Tls {
+            format!("sips:alice@localhost:{}", uac_addr.port())
+        } else {
+            format!("sip:alice@{uac_addr}")
+        };
+        let mut forwarded_requests = Vec::new();
+        let mut relayed_finals = Vec::new();
+        for (method, branch, call_id, sequence, in_dialog) in [
+            (Method::Options, "options", "options@example.test", 1, false),
+            (Method::Invite, "invite", "call@example.test", 1, false),
+            (Method::Ack, "ack", "call@example.test", 1, true),
+            (Method::Bye, "bye", "call@example.test", 2, true),
+        ] {
+            let (offer, answer) = if method == Method::Invite {
+                (OFFER, ANSWER)
+            } else {
+                (&b""[..], &b""[..])
+            };
+            let request = request_wire(
+                &method.to_string(),
+                &target,
+                &kind.to_string(),
+                uac_addr,
+                &format!("z9hG4bK-policy-path-{branch}"),
+                call_id,
+                sequence,
+                70,
+                offer,
+            );
+            let mut wire = String::from_utf8(request).unwrap().replace(
+                &format!("Contact: <sip:alice@{uac_addr}>"),
+                &format!("Contact: <{contact}>"),
+            );
+            if in_dialog {
+                wire = wire.replace(
+                    "To: \"Bob\" <sip:bob@example.test>\r\n",
+                    "To: \"Bob\" <sip:bob@example.test>;tag=proxy-path-uas\r\n",
+                );
+            }
+            uac.send_message(parse_message(wire.as_bytes()).unwrap(), proxy.local_addr)
+                .await
+                .unwrap_or_else(|error| panic!("{kind} send {method}: {error}"));
+
+            let received = recv_transport_matching(&mut uas_events, |_| true).await;
+            assert_eq!(received.response_route.transport_type, Some(kind));
+            let request = parsed_request(&received.wire);
+            assert_eq!(request.method(), method);
+            assert_eq!(request.call_id().unwrap().to_string(), call_id);
+            assert_eq!(request.cseq().unwrap().sequence(), sequence);
+            assert_eq!(request.via_headers().len(), 2);
+            assert_body_and_length(&received.wire, offer);
+            forwarded_requests.push(method.clone());
+
+            if method == Method::Ack {
+                continue;
+            }
+
+            let response = response_wire(&received.wire, 200, "OK", "proxy-path-uas", answer);
+            let wire = String::from_utf8(response)
+                .unwrap()
+                .replace(
+                    "Content-Type: application/problem+sip",
+                    "Content-Type: application/sdp",
+                )
+                .replace(
+                    "Content-Length:",
+                    &format!("Contact: <{target}>\r\nContent-Length:"),
+                );
+            uas.send_message_via(
+                parse_message(wire.as_bytes()).unwrap(),
+                received.response_route,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{kind} respond to {method}: {error}"));
+
+            let received = recv_transport_matching(&mut uac_events, |wire| {
+                !is_response(wire, 100, Method::Invite)
+            })
+            .await;
+            assert_eq!(received.response_route.transport_type, Some(kind));
+            assert!(is_response(&received.wire, 200, method.clone()));
+            let Message::Response(response) = received.message else {
+                panic!("{kind} expected {method} response");
+            };
+            assert_eq!(response.call_id().unwrap().to_string(), call_id);
+            assert_eq!(response.cseq().unwrap().sequence(), sequence);
+            assert_eq!(response.via_headers().len(), 1);
+            assert_body_and_length(&received.wire, answer);
+            relayed_finals.push(method);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), uas_events.recv())
+                .await
+                .is_err(),
+            "{kind} generated an unexpected downstream delivery"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), uac_events.recv())
+                .await
+                .is_err(),
+            "{kind} generated an unexpected upstream delivery"
+        );
+        assert_eq!(
+            forwarded_requests,
+            [Method::Options, Method::Invite, Method::Ack, Method::Bye]
+        );
+        assert_eq!(
+            relayed_finals,
+            [Method::Options, Method::Invite, Method::Bye]
+        );
+        eprintln!("{kind}: forwarded {forwarded_requests:?}; relayed 200 {relayed_finals:?}");
+        uac.close().await.unwrap();
+        uas.close().await.unwrap();
+        proxy.shutdown().await;
+    }
 }
