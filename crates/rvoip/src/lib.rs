@@ -41,6 +41,7 @@
 //! | Feature | Default | Pulls in |
 //! |---|:---:|---|
 //! | `sip` | ✅ | SIP interop adapter (`rvoip::sip`) — **beta** |
+//! | `sip-policy` | | Standalone evaluator (`rvoip::sip::policy`); implies `sip` |
 //! | `webrtc` | | WebRTC interop adapter (`rvoip::webrtc`) — developer preview |
 //! | `uctp` | | UCTP substrate adapters — QUIC / WebTransport / WebSocket (`rvoip::uctp`) — developer preview |
 //! | `amazon-a2a` | | Amazon Connect A2A external-agent transport (`rvoip::amazon_a2a`) — developer preview |

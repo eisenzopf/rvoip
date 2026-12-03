@@ -8139,6 +8139,7 @@ dependencies = [
  "rvoip-scim",
  "rvoip-sip-core",
  "rvoip-sip-dialog",
+ "rvoip-sip-policy",
  "rvoip-sip-proxy",
  "rvoip-sip-registrar",
  "rvoip-sip-transport",
@@ -8207,6 +8208,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "rvoip-sip-policy"
+version = "0.5.2"
+dependencies = [
+ "rvoip-sip-core",
 ]
 
 [[package]]

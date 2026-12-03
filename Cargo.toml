@@ -29,6 +29,7 @@ members = [
     # umbrella (the umbrella no longer nests them, so no `exclude` needed).
     "crates/sip/rvoip-sip",
     "crates/sip/sip-core",
+    "crates/sip/sip-policy",
     "crates/sip/sip-transport",
     "crates/sip/sip-dialog",
     "crates/sip/sip-proxy",
@@ -222,6 +223,7 @@ collapsible_else_if = "allow"
 # All publishable workspace crates and internal registry requirements move
 # together in one dependency-ordered release.
 rvoip-sip-core      = { path = "crates/sip/sip-core", version = "0.5.2" }
+rvoip-sip-policy    = { path = "crates/sip/sip-policy", version = "0.5.2" }
 rvoip-sip-transport = { path = "crates/sip/sip-transport", version = "0.5.2" }
 rvoip-sip-dialog    = { path = "crates/sip/sip-dialog", version = "0.5.2" }
 rvoip-sip-proxy     = { path = "crates/sip/sip-proxy", version = "0.5.2" }

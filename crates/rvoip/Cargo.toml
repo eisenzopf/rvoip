@@ -77,6 +77,7 @@ default = ["sip"]
 
 # ── Transports / surfaces ──
 sip      = ["dep:rvoip-sip"]
+sip-policy = ["sip", "rvoip-sip/sip-policy"]
 webrtc   = ["dep:rvoip-webrtc", "dep:rvoip-auth-core"]
 uctp     = ["dep:rvoip-uctp", "dep:rvoip-quic", "dep:rvoip-webtransport", "dep:rvoip-websocket"]
 vapi     = ["dep:rvoip-vapi"]
