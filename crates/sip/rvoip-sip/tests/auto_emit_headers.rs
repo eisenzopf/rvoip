@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::CallState;
 use rvoip_sip_core::parser::parse_message;
 use rvoip_sip_core::prelude::{Message, Method, StatusCode};
@@ -24,7 +24,9 @@ use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
-const PAIR: (u16, u16) = (17600, 17601);
+#[path = "support/free_port.rs"]
+mod free_port;
+
 const AUTO_HEADER_NAME: &str = "X-AutoEmit";
 const AUTO_HEADER_VALUE: &str = "operator-trace";
 
@@ -40,14 +42,14 @@ fn cfg_with_auto_emit(name: &str, port: u16) -> Config {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn config_auto_emit_extra_headers_stamps_legacy_bye() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR;
-
     // A raw capture UAS keeps the assertion independent of trace redaction.
     // It establishes one dialog, then reports the parsed BYE header value from
     // the actual datagram before answering 200.
-    let uas = UdpSocket::bind(("127.0.0.1", bob_port))
+    let uas = UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("capture UAS bind");
+    let bob_port = uas.local_addr().expect("capture UAS address").port();
+    let media_port = bob_port.checked_add(1_000).unwrap_or(bob_port - 1_000);
     let (bye_tx, bye_rx) = oneshot::channel();
     let uas_task = tokio::spawn(async move {
         let mut bye_tx = Some(bye_tx);
@@ -75,7 +77,7 @@ async fn config_auto_emit_extra_headers_stamps_legacy_bye() {
                     ));
                     response.body = format!(
                         "v=0\r\no=auto-emit 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n",
-                        bob_port + 1_000
+                        media_port
                     )
                     .into_bytes()
                     .into();
@@ -117,9 +119,10 @@ async fn config_auto_emit_extra_headers_stamps_legacy_bye() {
     });
 
     // Alice carries the auto-emit header.
-    let alice = UnifiedCoordinator::new(cfg_with_auto_emit("alice-ae", alice_port))
-        .await
-        .expect("alice");
+    let (alice, _) = free_port::coordinator_on_free_udp_port("alice", |port| {
+        cfg_with_auto_emit("alice-ae", port)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Establish a call.

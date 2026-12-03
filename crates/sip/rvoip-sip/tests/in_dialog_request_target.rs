@@ -25,6 +25,9 @@ use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
 async fn recv_message(sock: &UdpSocket, within: Duration) -> Option<Message> {
     let mut buf = vec![0u8; 16384];
     let deadline = tokio::time::Instant::now() + within;
@@ -74,14 +77,14 @@ async fn transfer_info_and_notify_target_the_peer_contact_not_its_from_address()
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    // rvoip answers.
-    let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("port probe");
-    let rvoip_port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let mut config = Config::local("bob", rvoip_port);
-    config.media_port_start = 47400;
-    config.media_port_end = 47500;
-    let mut peer = StreamPeer::with_config(config).await.expect("peer");
+    // rvoip answers, on a free loopback port.
+    let (mut peer, rvoip_port) = free_port::on_free_udp_port("peer", |port| {
+        let mut config = Config::local("bob", port);
+        config.media_port_start = 47400;
+        config.media_port_end = 47500;
+        StreamPeer::with_config(config)
+    })
+    .await;
     let rvoip_addr: SocketAddr = format!("127.0.0.1:{rvoip_port}").parse().unwrap();
 
     // The caller's Contact socket (where it really is) and the host its

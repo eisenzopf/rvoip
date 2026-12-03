@@ -27,7 +27,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
 use rvoip_sip::api::headers::SipRequestOptions;
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::types::Credentials;
 use rvoip_sip::CallState;
 
@@ -38,10 +38,9 @@ use rvoip_sip_core::types::headers::{HeaderAccess, HeaderValue};
 
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-const UAS_PORT: u16 = 35240;
-const UAC_PORT: u16 = 35241;
-const LEGACY_UAS_PORT: u16 = 35242;
-const LEGACY_UAC_PORT: u16 = 35243;
+#[path = "support/free_port.rs"]
+mod free_port;
+
 const TRACE_HEADER_NAME: &str = "X-Trace";
 const TRACE_HEADER_VALUE: &str = "trace-bye-cafe";
 const CONTACT_USER: &str = "current-target";
@@ -76,8 +75,8 @@ async fn bye_extras_survive_401_driven_auth_retry() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let uas_addr = format!("127.0.0.1:{UAS_PORT}");
-    let sock = Arc::new(UdpSocket::bind(&uas_addr).await.expect("UAS bind"));
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("UAS bind"));
+    let uas_port = sock.local_addr().expect("UAS address").port();
 
     let bye_count = Arc::new(AtomicU32::new(0));
     let byes_seen: Arc<Mutex<Vec<ByeCapture>>> = Arc::new(Mutex::new(Vec::new()));
@@ -118,10 +117,10 @@ async fn bye_extras_survive_401_driven_auth_retry() {
                     resp.headers.push(TypedHeader::Other(
                         HeaderName::Contact,
                         HeaderValue::Raw(
-                            format!("<sip:{CONTACT_USER}@127.0.0.1:{UAS_PORT}>").into_bytes(),
+                            format!("<sip:{CONTACT_USER}@127.0.0.1:{uas_port}>").into_bytes(),
                         ),
                     ));
-                    attach_pcmu_sdp_answer(&mut resp, UAS_PORT + 1_000);
+                    attach_pcmu_sdp_answer(&mut resp, uas_port.wrapping_add(1_000));
                     let bytes = Message::Response(resp).to_bytes();
                     let _ = sock_task.send_to(&bytes, from).await;
                 }
@@ -175,16 +174,17 @@ async fn bye_extras_survive_401_driven_auth_retry() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", UAC_PORT))
-        .await
-        .expect("UAC coordinator");
+    let (coord, uac_port) = free_port::coordinator_on_free_udp_port("UAC coordinator", |port| {
+        Config::local("alice", port)
+    })
+    .await;
     sleep(Duration::from_millis(150)).await;
 
     // Step 1: place INVITE — must establish a dialog so the BYE goes in-dialog.
     let call_id = coord
         .invite(
-            Some(format!("sip:alice@127.0.0.1:{UAC_PORT}")),
-            format!("sip:bob@127.0.0.1:{UAS_PORT}"),
+            Some(format!("sip:alice@127.0.0.1:{uac_port}")),
+            format!("sip:bob@127.0.0.1:{uas_port}"),
         )
         .with_credentials(Credentials::new("alice", "password").with_realm("testrealm"))
         .send()
@@ -280,7 +280,7 @@ async fn bye_extras_survive_401_driven_auth_retry() {
     // Contact intentionally differs from the INVITE To URI. Both BYEs and
     // Digest's `uri=` value must use the exact current dialog target rather
     // than rebuilding HA2 from the original session remote URI.
-    let contact_uri = format!("sip:{CONTACT_USER}@127.0.0.1:{UAS_PORT}");
+    let contact_uri = format!("sip:{CONTACT_USER}@127.0.0.1:{uas_port}");
     assert_eq!(init_uri, &contact_uri);
     assert_eq!(retry_uri, &contact_uri);
     assert!(
@@ -295,8 +295,12 @@ async fn bye_extras_survive_401_driven_auth_retry() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_hangup_retries_bye_after_401_from_terminating() {
-    let uas_addr = format!("127.0.0.1:{LEGACY_UAS_PORT}");
-    let sock = Arc::new(UdpSocket::bind(&uas_addr).await.expect("legacy UAS bind"));
+    let sock = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("legacy UAS bind"),
+    );
+    let legacy_uas_port = sock.local_addr().expect("UAS address").port();
     let captures: Arc<Mutex<Vec<LegacyByeCapture>>> = Arc::new(Mutex::new(Vec::new()));
 
     let sock_task = Arc::clone(&sock);
@@ -326,10 +330,10 @@ async fn legacy_hangup_retries_bye_after_401_from_terminating() {
                     response.headers.push(TypedHeader::Other(
                         HeaderName::Contact,
                         HeaderValue::Raw(
-                            format!("<sip:legacy-target@127.0.0.1:{LEGACY_UAS_PORT}>").into_bytes(),
+                            format!("<sip:legacy-target@127.0.0.1:{legacy_uas_port}>").into_bytes(),
                         ),
                     ));
-                    attach_pcmu_sdp_answer(&mut response, LEGACY_UAS_PORT + 1_000);
+                    attach_pcmu_sdp_answer(&mut response, legacy_uas_port.wrapping_add(1_000));
                     let _ = sock_task
                         .send_to(&Message::Response(response).to_bytes(), from)
                         .await;
@@ -377,14 +381,16 @@ async fn legacy_hangup_retries_bye_after_401_from_terminating() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", LEGACY_UAC_PORT))
-        .await
-        .expect("legacy UAC coordinator");
+    let (coord, legacy_uac_port) =
+        free_port::coordinator_on_free_udp_port("legacy UAC coordinator", |port| {
+            Config::local("alice", port)
+        })
+        .await;
     sleep(Duration::from_millis(150)).await;
     let call_id = coord
         .invite(
-            Some(format!("sip:alice@127.0.0.1:{LEGACY_UAC_PORT}")),
-            format!("sip:bob@127.0.0.1:{LEGACY_UAS_PORT}"),
+            Some(format!("sip:alice@127.0.0.1:{legacy_uac_port}")),
+            format!("sip:bob@127.0.0.1:{legacy_uas_port}"),
         )
         .with_credentials(Credentials::new("alice", "password").with_realm("testrealm"))
         .send()
@@ -413,7 +419,7 @@ async fn legacy_hangup_retries_bye_after_401_from_terminating() {
     assert_eq!(captured.len(), 2, "expected challenged BYE plus retry");
     assert!(!captured[0].0, "initial legacy BYE must be unauthenticated");
     assert!(captured[1].0, "legacy retry BYE must be authenticated");
-    let target = format!("sip:legacy-target@127.0.0.1:{LEGACY_UAS_PORT}");
+    let target = format!("sip:legacy-target@127.0.0.1:{legacy_uas_port}");
     assert_eq!(captured[0].1, target);
     assert_eq!(captured[1].1, target);
     assert!(captured[1]

@@ -11,10 +11,14 @@ use rvoip_sip::api::headers::options::SipRequestOptions;
 use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
 use rvoip_sip_core::types::header::HeaderName;
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
 async fn boot() -> std::sync::Arc<UnifiedCoordinator> {
-    let coord = UnifiedCoordinator::new(Config::local("case-test", 17070))
-        .await
-        .expect("coordinator");
+    let (coord, _) = free_port::coordinator_on_free_udp_port("coordinator", |port| {
+        Config::local("case-test", port)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     coord
 }

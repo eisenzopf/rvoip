@@ -7,12 +7,13 @@
 
 use std::time::Duration;
 
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip_core::types::headers::TypedHeader;
 use rvoip_sip_core::{parse_message_with_mode, Message, ParseMode, Response};
 use tokio::net::UdpSocket;
 
-const PORT: u16 = 16440;
+#[path = "support/free_port.rs"]
+mod free_port;
 
 const SDP: &str = "v=0\r\n\
 o=carrier 2890844526 2890844526 IN IP4 127.0.0.1\r\n\
@@ -82,9 +83,10 @@ async fn final_response(socket: &UdpSocket, call_id: &str) -> Response {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multipart_invite_bodies_follow_rfc5621() {
-    let coordinator = UnifiedCoordinator::new(Config::local("rfc5621", PORT))
-        .await
-        .expect("coordinator");
+    let (coordinator, port) = free_port::coordinator_on_free_udp_port("coordinator", |port| {
+        Config::local("rfc5621", port)
+    })
+    .await;
     let mut events = coordinator.events().await.expect("events");
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let local = socket.local_addr().unwrap().port();
@@ -95,13 +97,13 @@ async fn multipart_invite_bodies_follow_rfc5621() {
     socket
         .send_to(
             &invite(
-                PORT,
+                port,
                 local,
                 "mixed",
                 "multipart/mixed;boundary=unique-boundary-1",
                 &sdp_and_isup("Content-Disposition: signal;handling=optional\r\n"),
             ),
-            ("127.0.0.1", PORT),
+            ("127.0.0.1", port),
         )
         .await
         .unwrap();
@@ -127,17 +129,17 @@ async fn multipart_invite_bodies_follow_rfc5621() {
         .expect("To tag")
         .to_string();
     let ack = format!(
-        "ACK sip:uas@127.0.0.1:{PORT} SIP/2.0\r\n\
+        "ACK sip:uas@127.0.0.1:{port} SIP/2.0\r\n\
          Via: SIP/2.0/UDP 127.0.0.1:{local};branch=z9hG4bK-mixed-ack\r\n\
          Max-Forwards: 70\r\n\
          From: <sip:carrier@127.0.0.1:{local}>;tag=c-mixed\r\n\
-         To: <sip:uas@127.0.0.1:{PORT}>;tag={to_tag}\r\n\
+         To: <sip:uas@127.0.0.1:{port}>;tag={to_tag}\r\n\
          Call-ID: mixed@rfc5621\r\n\
          CSeq: 1 ACK\r\n\
          Content-Length: 0\r\n\r\n"
     );
     socket
-        .send_to(ack.as_bytes(), ("127.0.0.1", PORT))
+        .send_to(ack.as_bytes(), ("127.0.0.1", port))
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), accepted)
@@ -161,13 +163,13 @@ async fn multipart_invite_bodies_follow_rfc5621() {
     socket
         .send_to(
             &invite(
-                PORT,
+                port,
                 local,
                 "required",
                 "multipart/mixed;boundary=unique-boundary-1",
                 &sdp_and_isup("Content-Disposition: signal\r\n"),
             ),
-            ("127.0.0.1", PORT),
+            ("127.0.0.1", port),
         )
         .await
         .unwrap();
@@ -196,13 +198,13 @@ async fn multipart_invite_bodies_follow_rfc5621() {
     socket
         .send_to(
             &invite(
-                PORT,
+                port,
                 local,
                 "alternative",
                 "multipart/alternative;boundary=alt",
                 &alternative,
             ),
-            ("127.0.0.1", PORT),
+            ("127.0.0.1", port),
         )
         .await
         .unwrap();

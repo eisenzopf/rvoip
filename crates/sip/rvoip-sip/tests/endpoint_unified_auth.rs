@@ -30,38 +30,28 @@ use rvoip_sip::{
 use rvoip_sip_core::types::headers::HeaderAccess;
 use rvoip_sip_core::types::HeaderName;
 
-const BEARER_UAS_PORT: u16 = 36120;
-const BEARER_UAC_PORT: u16 = 36121;
-const DIGEST_UAS_PORT: u16 = 36122;
-const DIGEST_UAC_PORT: u16 = 36123;
+#[path = "support/free_port.rs"]
+mod free_port;
+use free_port::{coordinator_on_free_udp_port, on_free_udp_port};
+
 const BEARER_TOKEN: &str = "local-dev-token";
 const DIGEST_REALM: &str = "pbx.example.com";
 const DIGEST_USERNAME: &str = "1001";
-const DIGEST_PASSWORD: &str = "sip-secret";
-const STREAM_UAS_PORT: u16 = 36140;
-const STREAM_UAC_PORT: u16 = 36141;
-const CALLBACK_UAS_PORT: u16 = 36142;
-const CALLBACK_UAC_PORT: u16 = 36143;
-const STREAM_DIGEST_UAS_PORT: u16 = 36144;
-const STREAM_DIGEST_UAC_PORT: u16 = 36145;
-const CALLBACK_DIGEST_UAS_PORT: u16 = 36146;
-const CALLBACK_DIGEST_UAC_PORT: u16 = 36147;
-const ENDPOINT_BASIC_UAS_PORT: u16 = 36148;
-const ENDPOINT_BASIC_UAC_PORT: u16 = 36149;
-const STREAM_BASIC_UAS_PORT: u16 = 36150;
-const STREAM_BASIC_UAC_PORT: u16 = 36151;
-const CALLBACK_BASIC_UAS_PORT: u16 = 36152;
-const CALLBACK_BASIC_UAC_PORT: u16 = 36153;
-const ENDPOINT_AKA_UAS_PORT: u16 = 36154;
-const ENDPOINT_AKA_UAC_PORT: u16 = 36155;
-const STREAM_DIGEST_PROXY_UAS_PORT: u16 = 36156;
-const STREAM_DIGEST_PROXY_UAC_PORT: u16 = 36157;
-const CALLBACK_DIGEST_PROXY_UAS_PORT: u16 = 36158;
-const CALLBACK_DIGEST_PROXY_UAC_PORT: u16 = 36159;
-const STREAM_AKA_UAS_PORT: u16 = 36160;
-const STREAM_AKA_UAC_PORT: u16 = 36161;
-const CALLBACK_AKA_UAS_PORT: u16 = 36162;
-const CALLBACK_AKA_UAC_PORT: u16 = 36163;
+
+#[path = "support/run_secret.rs"]
+mod run_secret;
+
+/// The SIP digest password seeded into users-core and sent by the UACs.
+fn digest_password() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    run_secret::process_secret(&SLOT)
+}
+
+/// The account password seeded into users-core and sent as Basic auth.
+fn basic_password() -> &'static str {
+    static SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    run_secret::process_secret(&SLOT)
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -72,8 +62,6 @@ async fn endpoint_uac_retries_bearer_invite_against_unified_uas() -> anyhow::Res
         .allow_bearer_over_cleartext(true);
 
     let identity = run_endpoint_invite_auth_flow(
-        BEARER_UAS_PORT,
-        BEARER_UAC_PORT,
         uas_auth,
         SipAuthScheme::Bearer,
         SipAuthSource::Origin,
@@ -99,12 +87,10 @@ async fn endpoint_uac_retries_digest_invite_against_unified_uas() -> anyhow::Res
         .with_digest_provider_algorithm(DigestAlgorithm::SHA256);
 
     let identity = run_endpoint_invite_auth_flow(
-        DIGEST_UAS_PORT,
-        DIGEST_UAC_PORT,
         uas_auth,
         SipAuthScheme::Digest,
         SipAuthSource::Origin,
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await?;
 
@@ -126,12 +112,10 @@ async fn endpoint_uac_retries_digest_proxy_challenge_with_proxy_authorization() 
         .with_digest_provider_algorithm(DigestAlgorithm::SHA256);
 
     let identity = run_endpoint_invite_auth_flow(
-        DIGEST_UAS_PORT + 2,
-        DIGEST_UAC_PORT + 2,
         uas_auth,
         SipAuthScheme::Digest,
         SipAuthSource::Proxy,
-        SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD),
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
     )
     .await?;
 
@@ -157,7 +141,8 @@ async fn users_core_digest_rotation_and_deletion_apply_to_sip_auth_service() -> 
     let method = "INVITE";
     let request_uri = "sip:bob@example.com";
 
-    let initial = digest_authorization_for(&service, DIGEST_PASSWORD, method, request_uri).await?;
+    let initial =
+        digest_authorization_for(&service, digest_password(), method, request_uri).await?;
     let initial_decision = service
         .authenticate_authorization(
             Some(&initial),
@@ -181,7 +166,7 @@ async fn users_core_digest_rotation_and_deletion_apply_to_sip_auth_service() -> 
         .await?;
 
     let old_password =
-        digest_authorization_for(&service, DIGEST_PASSWORD, method, request_uri).await?;
+        digest_authorization_for(&service, digest_password(), method, request_uri).await?;
     let old_password_decision = service
         .authenticate_authorization(
             Some(&old_password),
@@ -246,12 +231,10 @@ async fn endpoint_uac_retries_basic_invite_against_unified_uas() -> anyhow::Resu
         .allow_basic_over_cleartext(true);
 
     let identity = run_endpoint_invite_auth_flow(
-        ENDPOINT_BASIC_UAS_PORT,
-        ENDPOINT_BASIC_UAC_PORT,
         uas_auth,
         SipAuthScheme::Basic,
         SipAuthSource::Origin,
-        SipClientAuth::basic("alice", "SecurePass2024").allow_basic_over_cleartext(true),
+        SipClientAuth::basic("alice", basic_password()).allow_basic_over_cleartext(true),
     )
     .await?;
 
@@ -268,8 +251,6 @@ async fn endpoint_uac_retries_aka_provider_shape_against_unified_uas() -> anyhow
     let uas_auth = SipAuthService::new().with_aka_provider(aka_provider.clone());
 
     let identity = run_endpoint_invite_auth_flow(
-        ENDPOINT_AKA_UAS_PORT,
-        ENDPOINT_AKA_UAC_PORT,
         uas_auth,
         SipAuthScheme::Aka,
         SipAuthSource::Origin,
@@ -287,22 +268,21 @@ async fn endpoint_uac_retries_aka_provider_shape_against_unified_uas() -> anyhow
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn stream_peer_retries_bearer_invite_against_unified_uas() -> anyhow::Result<()> {
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        STREAM_UAS_PORT,
+    let (uas, uas_task, uas_port) = spawn_auth_challenging_uas(
         bearer_uas_auth(),
         SipAuthScheme::Bearer,
         SipAuthSource::Origin,
     )
     .await?;
 
-    let mut peer = StreamPeer::builder()
-        .config(Config::local("stream-auth-uac", STREAM_UAC_PORT).with_signaling_only_media(9))
-        .with_auth(SipClientAuth::bearer_token(BEARER_TOKEN).allow_bearer_over_cleartext(true))
-        .build()
-        .await?;
+    let mut peer = stream_uac(
+        "stream-auth-uac",
+        SipClientAuth::bearer_token(BEARER_TOKEN).allow_bearer_over_cleartext(true),
+    )
+    .await;
 
     let call_id = peer
-        .invite(format!("sip:bob@127.0.0.1:{STREAM_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let handle = peer.wait_for_answered(&call_id).await?;
@@ -328,24 +308,17 @@ async fn stream_peer_retries_digest_invite_against_unified_uas() -> anyhow::Resu
     let uas_auth = SipAuthService::new()
         .with_digest_provider(DIGEST_REALM, provider)
         .with_digest_provider_algorithm(DigestAlgorithm::SHA256);
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        STREAM_DIGEST_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Digest,
-        SipAuthSource::Origin,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Digest, SipAuthSource::Origin).await?;
 
-    let mut peer = StreamPeer::builder()
-        .config(
-            Config::local("stream-digest-uac", STREAM_DIGEST_UAC_PORT).with_signaling_only_media(9),
-        )
-        .with_auth(SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD))
-        .build()
-        .await?;
+    let mut peer = stream_uac(
+        "stream-digest-uac",
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
+    )
+    .await;
 
     let call_id = peer
-        .invite(format!("sip:bob@127.0.0.1:{STREAM_DIGEST_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let handle = peer.wait_for_answered(&call_id).await?;
@@ -371,25 +344,17 @@ async fn stream_peer_retries_digest_proxy_challenge_with_proxy_authorization() -
     let uas_auth = SipAuthService::new()
         .with_digest_provider(DIGEST_REALM, provider)
         .with_digest_provider_algorithm(DigestAlgorithm::SHA256);
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        STREAM_DIGEST_PROXY_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Digest,
-        SipAuthSource::Proxy,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Digest, SipAuthSource::Proxy).await?;
 
-    let mut peer = StreamPeer::builder()
-        .config(
-            Config::local("stream-digest-proxy-uac", STREAM_DIGEST_PROXY_UAC_PORT)
-                .with_signaling_only_media(9),
-        )
-        .with_auth(SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD))
-        .build()
-        .await?;
+    let mut peer = stream_uac(
+        "stream-digest-proxy-uac",
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
+    )
+    .await;
 
     let call_id = peer
-        .invite(format!("sip:bob@127.0.0.1:{STREAM_DIGEST_PROXY_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let handle = peer.wait_for_answered(&call_id).await?;
@@ -414,24 +379,17 @@ async fn stream_peer_retries_basic_invite_against_unified_uas() -> anyhow::Resul
     let uas_auth = SipAuthService::new()
         .with_basic_verifier("users-core", provider)
         .allow_basic_over_cleartext(true);
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        STREAM_BASIC_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Basic,
-        SipAuthSource::Origin,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Basic, SipAuthSource::Origin).await?;
 
-    let mut peer = StreamPeer::builder()
-        .config(
-            Config::local("stream-basic-uac", STREAM_BASIC_UAC_PORT).with_signaling_only_media(9),
-        )
-        .with_auth(SipClientAuth::basic("alice", "SecurePass2024").allow_basic_over_cleartext(true))
-        .build()
-        .await?;
+    let mut peer = stream_uac(
+        "stream-basic-uac",
+        SipClientAuth::basic("alice", basic_password()).allow_basic_over_cleartext(true),
+    )
+    .await;
 
     let call_id = peer
-        .invite(format!("sip:bob@127.0.0.1:{STREAM_BASIC_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let handle = peer.wait_for_answered(&call_id).await?;
@@ -453,22 +411,17 @@ async fn stream_peer_retries_basic_invite_against_unified_uas() -> anyhow::Resul
 async fn stream_peer_retries_aka_provider_shape_against_unified_uas() -> anyhow::Result<()> {
     let aka_provider = Arc::new(StaticAkaProvider);
     let uas_auth = SipAuthService::new().with_aka_provider(aka_provider.clone());
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        STREAM_AKA_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Aka,
-        SipAuthSource::Origin,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Aka, SipAuthSource::Origin).await?;
 
-    let mut peer = StreamPeer::builder()
-        .config(Config::local("stream-aka-uac", STREAM_AKA_UAC_PORT).with_signaling_only_media(9))
-        .with_auth(SipClientAuth::aka(AkaClientConfig::new(aka_provider)))
-        .build()
-        .await?;
+    let mut peer = stream_uac(
+        "stream-aka-uac",
+        SipClientAuth::aka(AkaClientConfig::new(aka_provider)),
+    )
+    .await;
 
     let call_id = peer
-        .invite(format!("sip:bob@127.0.0.1:{STREAM_AKA_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let handle = peer.wait_for_answered(&call_id).await?;
@@ -489,24 +442,24 @@ async fn stream_peer_retries_aka_provider_shape_against_unified_uas() -> anyhow:
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn callback_peer_retries_bearer_invite_against_unified_uas() -> anyhow::Result<()> {
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        CALLBACK_UAS_PORT,
+    let (uas, uas_task, uas_port) = spawn_auth_challenging_uas(
         bearer_uas_auth(),
         SipAuthScheme::Bearer,
         SipAuthSource::Origin,
     )
     .await?;
 
-    let mut config =
-        Config::local("callback-auth-uac", CALLBACK_UAC_PORT).with_signaling_only_media(9);
-    config.auth = Some(SipClientAuth::bearer_token(BEARER_TOKEN).allow_bearer_over_cleartext(true));
-    let peer = CallbackPeer::new(AutoAnswerHandler, config).await?;
+    let peer = callback_uac(
+        "callback-auth-uac",
+        SipClientAuth::bearer_token(BEARER_TOKEN).allow_bearer_over_cleartext(true),
+    )
+    .await;
     let control = peer.control();
     let coord = control.coordinator().clone();
     let peer_task = tokio::spawn(async move { peer.run().await });
 
     let call_id = control
-        .invite(format!("sip:bob@127.0.0.1:{CALLBACK_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let mut events = coord.events_for_session(&call_id).await?;
@@ -534,25 +487,20 @@ async fn callback_peer_retries_basic_invite_against_unified_uas() -> anyhow::Res
     let uas_auth = SipAuthService::new()
         .with_basic_verifier("users-core", provider)
         .allow_basic_over_cleartext(true);
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        CALLBACK_BASIC_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Basic,
-        SipAuthSource::Origin,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Basic, SipAuthSource::Origin).await?;
 
-    let mut config =
-        Config::local("callback-basic-uac", CALLBACK_BASIC_UAC_PORT).with_signaling_only_media(9);
-    config.auth =
-        Some(SipClientAuth::basic("alice", "SecurePass2024").allow_basic_over_cleartext(true));
-    let peer = CallbackPeer::new(AutoAnswerHandler, config).await?;
+    let peer = callback_uac(
+        "callback-basic-uac",
+        SipClientAuth::basic("alice", basic_password()).allow_basic_over_cleartext(true),
+    )
+    .await;
     let control = peer.control();
     let coord = control.coordinator().clone();
     let peer_task = tokio::spawn(async move { peer.run().await });
 
     let call_id = control
-        .invite(format!("sip:bob@127.0.0.1:{CALLBACK_BASIC_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let mut events = coord.events_for_session(&call_id).await?;
@@ -579,24 +527,20 @@ async fn callback_peer_retries_digest_invite_against_unified_uas() -> anyhow::Re
     let uas_auth = SipAuthService::new()
         .with_digest_provider(DIGEST_REALM, provider)
         .with_digest_provider_algorithm(DigestAlgorithm::SHA256);
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        CALLBACK_DIGEST_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Digest,
-        SipAuthSource::Origin,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Digest, SipAuthSource::Origin).await?;
 
-    let mut config =
-        Config::local("callback-digest-uac", CALLBACK_DIGEST_UAC_PORT).with_signaling_only_media(9);
-    config.auth = Some(SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD));
-    let peer = CallbackPeer::new(AutoAnswerHandler, config).await?;
+    let peer = callback_uac(
+        "callback-digest-uac",
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
+    )
+    .await;
     let control = peer.control();
     let coord = control.coordinator().clone();
     let peer_task = tokio::spawn(async move { peer.run().await });
 
     let call_id = control
-        .invite(format!("sip:bob@127.0.0.1:{CALLBACK_DIGEST_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let mut events = coord.events_for_session(&call_id).await?;
@@ -624,26 +568,20 @@ async fn callback_peer_retries_digest_proxy_challenge_with_proxy_authorization(
     let uas_auth = SipAuthService::new()
         .with_digest_provider(DIGEST_REALM, provider)
         .with_digest_provider_algorithm(DigestAlgorithm::SHA256);
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        CALLBACK_DIGEST_PROXY_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Digest,
-        SipAuthSource::Proxy,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Digest, SipAuthSource::Proxy).await?;
 
-    let mut config = Config::local("callback-digest-proxy-uac", CALLBACK_DIGEST_PROXY_UAC_PORT)
-        .with_signaling_only_media(9);
-    config.auth = Some(SipClientAuth::digest(DIGEST_USERNAME, DIGEST_PASSWORD));
-    let peer = CallbackPeer::new(AutoAnswerHandler, config).await?;
+    let peer = callback_uac(
+        "callback-digest-proxy-uac",
+        SipClientAuth::digest(DIGEST_USERNAME, digest_password()),
+    )
+    .await;
     let control = peer.control();
     let coord = control.coordinator().clone();
     let peer_task = tokio::spawn(async move { peer.run().await });
 
     let call_id = control
-        .invite(format!(
-            "sip:bob@127.0.0.1:{CALLBACK_DIGEST_PROXY_UAS_PORT}"
-        ))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let mut events = coord.events_for_session(&call_id).await?;
@@ -667,24 +605,20 @@ async fn callback_peer_retries_digest_proxy_challenge_with_proxy_authorization(
 async fn callback_peer_retries_aka_provider_shape_against_unified_uas() -> anyhow::Result<()> {
     let aka_provider = Arc::new(StaticAkaProvider);
     let uas_auth = SipAuthService::new().with_aka_provider(aka_provider.clone());
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        CALLBACK_AKA_UAS_PORT,
-        uas_auth,
-        SipAuthScheme::Aka,
-        SipAuthSource::Origin,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, SipAuthScheme::Aka, SipAuthSource::Origin).await?;
 
-    let mut config =
-        Config::local("callback-aka-uac", CALLBACK_AKA_UAC_PORT).with_signaling_only_media(9);
-    config.auth = Some(SipClientAuth::aka(AkaClientConfig::new(aka_provider)));
-    let peer = CallbackPeer::new(AutoAnswerHandler, config).await?;
+    let peer = callback_uac(
+        "callback-aka-uac",
+        SipClientAuth::aka(AkaClientConfig::new(aka_provider)),
+    )
+    .await;
     let control = peer.control();
     let coord = control.coordinator().clone();
     let peer_task = tokio::spawn(async move { peer.run().await });
 
     let call_id = control
-        .invite(format!("sip:bob@127.0.0.1:{CALLBACK_AKA_UAS_PORT}"))
+        .invite(format!("sip:bob@127.0.0.1:{uas_port}"))
         .send()
         .await?;
     let mut events = coord.events_for_session(&call_id).await?;
@@ -705,31 +639,26 @@ async fn callback_peer_retries_aka_provider_shape_against_unified_uas() -> anyho
 }
 
 async fn run_endpoint_invite_auth_flow(
-    uas_port: u16,
-    uac_port: u16,
     uas_auth: SipAuthService,
     expected_challenge_scheme: SipAuthScheme,
     challenge_source: SipAuthSource,
     uac_auth: SipClientAuth,
 ) -> anyhow::Result<AuthIdentity> {
-    let (uas, uas_task) = spawn_auth_challenging_uas(
-        uas_port,
-        uas_auth,
-        expected_challenge_scheme,
-        challenge_source,
-    )
-    .await?;
+    let (uas, uas_task, uas_port) =
+        spawn_auth_challenging_uas(uas_auth, expected_challenge_scheme, challenge_source).await?;
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let endpoint = Endpoint::builder()
-        .name("auth-parity-uac")
-        .profile(EndpointProfile::Custom(
-            Config::local("auth-parity-uac", uac_port).with_signaling_only_media(9),
-        ))
-        .auth(uac_auth)
-        .build()
-        .await?;
+    let (endpoint, _) = on_free_udp_port("auth-parity-uac", |port| {
+        Endpoint::builder()
+            .name("auth-parity-uac")
+            .profile(EndpointProfile::Custom(
+                Config::local("auth-parity-uac", port).with_signaling_only_media(9),
+            ))
+            .auth(uac_auth.clone())
+            .build()
+    })
+    .await;
 
     let call = endpoint
         .call_and_wait(
@@ -747,19 +676,43 @@ async fn run_endpoint_invite_auth_flow(
     Ok(identity)
 }
 
+/// A stream-peer UAC with `auth`, on a free loopback port.
+async fn stream_uac(name: &str, auth: SipClientAuth) -> StreamPeer {
+    on_free_udp_port(name, |port| {
+        StreamPeer::builder()
+            .config(Config::local(name, port).with_signaling_only_media(9))
+            .with_auth(auth.clone())
+            .build()
+    })
+    .await
+    .0
+}
+
+/// A callback-peer UAC with `auth`, on a free loopback port.
+async fn callback_uac(name: &str, auth: SipClientAuth) -> CallbackPeer<AutoAnswerHandler> {
+    on_free_udp_port(name, |port| {
+        let mut config = Config::local(name, port).with_signaling_only_media(9);
+        config.auth = Some(auth.clone());
+        CallbackPeer::new(AutoAnswerHandler, config)
+    })
+    .await
+    .0
+}
+
+/// The challenging UAS on a free loopback port; returns that port too.
 async fn spawn_auth_challenging_uas(
-    uas_port: u16,
     uas_auth: SipAuthService,
     expected_challenge_scheme: SipAuthScheme,
     challenge_source: SipAuthSource,
 ) -> anyhow::Result<(
     Arc<UnifiedCoordinator>,
     tokio::task::JoinHandle<std::result::Result<AuthIdentity, SessionError>>,
+    u16,
 )> {
-    let uas = UnifiedCoordinator::new(
-        Config::local("auth-parity-uas", uas_port).with_signaling_only_media(9),
-    )
-    .await?;
+    let (uas, uas_port) = coordinator_on_free_udp_port("auth-parity-uas", |port| {
+        Config::local("auth-parity-uas", port).with_signaling_only_media(9)
+    })
+    .await;
     let mut uas_events = uas.events().await?;
     let task = {
         let uas = uas.clone();
@@ -807,7 +760,7 @@ async fn spawn_auth_challenging_uas(
         })
     };
 
-    Ok((uas, task))
+    Ok((uas, task, uas_port))
 }
 
 fn assert_no_auth_headers(incoming: &rvoip_sip::IncomingCall) -> anyhow::Result<()> {
@@ -964,7 +917,7 @@ async fn seed_users_core() -> anyhow::Result<(TempDir, users_core::Authenticatio
     let user = users
         .create_user(CreateUserRequest {
             username: "alice".to_string(),
-            password: "SecurePass2024".to_string(),
+            password: basic_password().to_string(),
             email: Some("alice@example.com".to_string()),
             display_name: Some("Alice".to_string()),
             roles: vec!["user".to_string()],
@@ -977,7 +930,7 @@ async fn seed_users_core() -> anyhow::Result<(TempDir, users_core::Authenticatio
             sip_username: DIGEST_USERNAME.to_string(),
             realm: DIGEST_REALM.to_string(),
             algorithm: SipDigestAlgorithmFamily::Sha256,
-            password: DIGEST_PASSWORD.to_string(),
+            password: digest_password().to_string(),
         })
         .await?;
 

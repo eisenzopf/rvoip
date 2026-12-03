@@ -85,9 +85,13 @@ impl RingingUas {
 ///   Request Terminated to the original INVITE so the UAC's transaction
 ///   completes cleanly.
 /// - Every captured request is appended to `captured` for assertions.
-pub async fn boot_ringing_uas(port: u16, ring_delay: Duration) -> RingingUas {
-    let addr = format!("127.0.0.1:{port}");
-    let sock = Arc::new(UdpSocket::bind(&addr).await.expect("ringing UAS bind"));
+pub async fn boot_ringing_uas(ring_delay: Duration) -> RingingUas {
+    let sock = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("ringing UAS bind"),
+    );
+    let addr = sock.local_addr().expect("ringing UAS address").to_string();
     let captured = Arc::new(Mutex::new(Vec::<CapturedRequest>::new()));
     let count = Arc::new(AtomicU32::new(0));
 

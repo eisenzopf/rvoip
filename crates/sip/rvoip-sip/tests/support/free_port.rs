@@ -5,7 +5,8 @@
 //! bind the port in between, and the coordinator then fails with
 //! `EADDRINUSE`. A coordinator cannot be handed a pre-bound socket, so
 //! [`retry_address_in_use`] probes again and retries a bind that lost that
-//! race. Files that need only this include it with
+//! race. Files that use the shared `support` scaffolding reach it as
+//! `support::free_port`; files that need only this include it with
 //! `#[path = "support/free_port.rs"] mod free_port;`.
 
 #![allow(dead_code)]
@@ -91,20 +92,71 @@ where
     panic!("{what}: no free loopback port after {ATTEMPTS} probes")
 }
 
+/// Run `start(port)` on a freshly probed loopback UDP port until its bind
+/// does not lose the port to another socket, and return what it started
+/// with the port it bound.
+pub async fn on_free_udp_port<T, F, Fut>(what: &str, mut start: F) -> (T, u16)
+where
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = Result<T, SessionError>>,
+{
+    retry_address_in_use(what, || {
+        let port = probe_udp_port();
+        let started = start(port);
+        async move { started.await.map(|started| (started, port)) }
+    })
+    .await
+}
+
+/// A coordinator built from `configure(port)` on a free loopback UDP port.
+pub async fn coordinator_on_free_udp_port(
+    what: &str,
+    configure: impl Fn(u16) -> Config,
+) -> (Arc<UnifiedCoordinator>, u16) {
+    on_free_udp_port(what, |port| {
+        Box::pin(UnifiedCoordinator::new(configure(port)))
+    })
+    .await
+}
+
 /// Start a coordinator from `configure(tls_port)` on a freshly probed TLS port
 /// and return it with a TLS connection to its listener.
 ///
-/// A coordinator whose TLS listener lost its port still starts (a partial
-/// transport start is not an error), so the bind outcome is not enough. Only
-/// this coordinator's listener can complete a handshake that trusts `root`,
-/// the run's freshly generated identity, so a refused connection or a failed
-/// handshake means the port was lost: the coordinator is shut down and the
-/// start retried on fresh ports.
+/// See [`start_with_owned_tls_port`].
 pub async fn start_with_tls_connection(
     what: &str,
     root: rustls::pki_types::CertificateDer<'static>,
     configure: impl Fn(u16) -> Config,
 ) -> (Arc<UnifiedCoordinator>, TlsStream<TcpStream>, u16) {
+    start_with_owned_tls_port(
+        what,
+        root,
+        |tls_port| Box::pin(UnifiedCoordinator::new(configure(tls_port))),
+        |coordinator: &Arc<UnifiedCoordinator>| coordinator.shutdown(),
+    )
+    .await
+}
+
+/// Run `start(tls_port)` on a freshly probed TLS port until the TLS listener
+/// it started owns that port, and return what it started with a TLS
+/// connection to that listener.
+///
+/// A coordinator whose TLS listener lost its port still starts (a partial
+/// transport start is not an error), so the bind outcome is not enough. Only
+/// this run's listener can complete a handshake that trusts `root`, the run's
+/// freshly generated identity, so a refused connection or a failed handshake
+/// means the port was lost: `stop` releases that attempt and the start is
+/// retried on fresh ports. `start` probes any other port it needs itself.
+pub async fn start_with_owned_tls_port<T, F, Fut>(
+    what: &str,
+    root: rustls::pki_types::CertificateDer<'static>,
+    mut start: F,
+    stop: impl Fn(&T),
+) -> (T, TlsStream<TcpStream>, u16)
+where
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = Result<T, SessionError>>,
+{
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root).expect("trust the test identity");
     let client = Arc::new(
@@ -116,16 +168,17 @@ pub async fn start_with_tls_connection(
         .with_root_certificates(roots)
         .with_no_client_auth(),
     );
+    let stop = &stop;
     retry_address_in_use(what, || {
         let tls_port = probe_tcp_port();
-        let config = configure(tls_port);
+        let started = start(tls_port);
         let client = Arc::clone(&client);
         async move {
-            let coordinator = Box::pin(UnifiedCoordinator::new(config)).await?;
+            let started = started.await?;
             match tls_connect(client, tls_port).await {
-                Ok(stream) => Ok((coordinator, stream, tls_port)),
+                Ok(stream) => Ok((started, stream, tls_port)),
                 Err(error) => {
-                    coordinator.shutdown();
+                    stop(&started);
                     Err(SessionError::IoError(std::io::Error::new(
                         std::io::ErrorKind::AddrInUse,
                         format!("the TLS listener does not own 127.0.0.1:{tls_port}: {error}"),
