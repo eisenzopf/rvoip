@@ -1404,7 +1404,7 @@ mod tests {
             pwd: Credentials::generate().pwd,
         };
         let mut agent = controlling_agent(local);
-        agent.set_remote_credentials(creds("aaaa"));
+        agent.set_remote_credentials(Credentials::generate());
         assert!(sent_checks(&mut agent).is_empty());
         assert!(agent.in_flight.is_empty());
         assert_eq!(agent.state(), IceState::Failed);
