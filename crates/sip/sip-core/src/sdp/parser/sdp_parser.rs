@@ -79,10 +79,11 @@ use super::time_parser::{parse_repeat_time_line, parse_time_description_line};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdpParseMode {
     /// Interoperability mode. Unknown or malformed `a=` attributes are preserved
-    /// as generic attributes, and optional field ordering is not enforced.
+    /// as generic attributes, a malformed `r=` repeat-time line is dropped, and
+    /// optional field ordering is not enforced.
     Lenient,
     /// RFC conformance mode. SDP lines must appear in RFC 8866 order, and typed
-    /// attribute parser errors are returned to the caller.
+    /// attribute and `r=` parser errors are returned to the caller.
     Strict,
 }
 
@@ -388,9 +389,27 @@ fn parse_sdp_with_mode_inner(content: &Bytes, mode: SdpParseMode) -> Result<SdpS
                 }
 
                 let last_timing = session.time_descriptions.last_mut().unwrap();
-                let repeat_time = parse_repeat_time_line(value)
-                    .map_err(|_| bounded_parse_error("repeat-field", line_number, value.len()))?;
-                last_timing.repeat_times.push(repeat_time);
+                match parse_repeat_time_line(value) {
+                    Ok(repeat_time) => last_timing.repeat_times.push(repeat_time),
+                    // Lenient: a malformed r= line is dropped and the rest of
+                    // the body parses. Repeat times carry no media or
+                    // signalling meaning for a call, so they never fail one.
+                    // Log the line number and length only, never the value.
+                    Err(_) if mode == SdpParseMode::Lenient => {
+                        tracing::debug!(
+                            line = line_number,
+                            field_bytes = value.len(),
+                            "dropping malformed SDP r= line"
+                        );
+                    }
+                    Err(_) => {
+                        return Err(bounded_parse_error(
+                            "repeat-field",
+                            line_number,
+                            value.len(),
+                        ))
+                    }
+                }
             }
 
             // z= (Time Zones)
@@ -776,6 +795,7 @@ fn preserve_attribute(key: &str, value: &str) -> ParsedAttribute {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sdp::RepeatTime;
     use bytes::Bytes;
 
     #[test]
@@ -1123,6 +1143,104 @@ m=audio 49170 RTP/AVP 0
             assert_eq!(
                 reparsed.time_descriptions[0].repeat_times,
                 session.time_descriptions[0].repeat_times
+            );
+        }
+    }
+
+    /// A body with `bad_repeat` between a valid `r=` line and two media
+    /// sections.
+    fn sdp_with_bad_repeat(bad_repeat: &str) -> String {
+        format!(
+            "v=0\r\n\
+             o=jdoe 2890844526 2890842807 IN IP4 10.47.16.5\r\n\
+             s=SDP Test\r\n\
+             c=IN IP4 224.2.17.12\r\n\
+             t=2873397496 2873404696\r\n\
+             {bad_repeat}\r\n\
+             r=7d 1h 0 25h\r\n\
+             m=audio 49170 RTP/AVP 0\r\n\
+             a=rtpmap:0 PCMU/8000\r\n\
+             m=video 51372 RTP/AVP 99\r\n\
+             a=rtpmap:99 h263-1998/90000\r\n"
+        )
+    }
+
+    const MALFORMED_REPEATS: &[&str] = &[
+        "r=25x 1h 0",
+        "r=7d 1h 0 25hh",
+        "r=abc",
+        "r=7d 1h",
+        "r=99999999999999999999999 1 0",
+        // One more day than fits in u64 seconds.
+        "r=213503982334602d 1h 0",
+    ];
+
+    #[test]
+    fn test_lenient_drops_malformed_repeat_time_and_keeps_the_rest() {
+        for bad in MALFORMED_REPEATS {
+            let sdp = sdp_with_bad_repeat(bad);
+            let session = parse_sdp(&Bytes::from(sdp.clone()))
+                .unwrap_or_else(|error| panic!("{bad} failed the body: {error}"));
+
+            // Only the valid r= line survives.
+            let timing = &session.time_descriptions[0];
+            assert_eq!(timing.start_time, "2873397496", "{bad}");
+            assert_eq!(
+                timing.repeat_times,
+                vec![RepeatTime {
+                    repeat_interval: 604_800,
+                    active_duration: 3_600,
+                    offsets: vec![0, 90_000],
+                }],
+                "{bad}"
+            );
+
+            // Everything after the dropped line is intact.
+            assert_eq!(session.media_descriptions.len(), 2, "{bad}");
+            assert_eq!(session.media_descriptions[0].media, "audio");
+            assert_eq!(session.media_descriptions[0].port, 49170);
+            assert_eq!(session.media_descriptions[1].media, "video");
+            assert_eq!(session.media_descriptions[1].port, 51372);
+            assert_eq!(
+                session.connection_info.as_ref().unwrap().connection_address,
+                "224.2.17.12"
+            );
+
+            // The dropped line is not re-serialized.
+            let rendered = session.to_string();
+            assert_eq!(rendered.matches("r=").count(), 1, "{rendered}");
+        }
+    }
+
+    #[test]
+    fn test_strict_rejects_malformed_repeat_time() {
+        // The same body with a valid line in place of the bad one is valid in
+        // strict mode, so the error below comes from the r= line.
+        let valid = parse_sdp_strict(&Bytes::from(sdp_with_bad_repeat("r=1d 1h 0"))).unwrap();
+        assert_eq!(valid.time_descriptions[0].repeat_times.len(), 2);
+
+        for bad in MALFORMED_REPEATS {
+            let Err(Error::SdpParsingError(message)) =
+                parse_sdp_strict(&Bytes::from(sdp_with_bad_repeat(bad)))
+            else {
+                panic!("{bad} was not rejected with an SDP parsing error");
+            };
+            let value = bad.trim_start_matches("r=");
+            assert_eq!(
+                message,
+                format!("class=repeat-field; line=6; field_bytes={}", value.len()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_repeat_time_before_any_timing_is_rejected_in_both_modes() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nr=7d 1h 0\r\nt=0 0\r\n";
+        for mode in [SdpParseMode::Lenient, SdpParseMode::Strict] {
+            assert!(
+                parse_sdp_with_mode(&Bytes::from(sdp), mode).is_err(),
+                "{mode:?}"
             );
         }
     }

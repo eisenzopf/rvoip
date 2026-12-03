@@ -8779,10 +8779,11 @@ mod sdp_format_tests {
     }
 
     #[test]
-    fn inbound_offer_preflight_rejects_repeat_interval_overflow() {
+    fn inbound_offer_preflight_ignores_repeat_interval_overflow() {
         // The input that used to panic (sip-core
         // tests/fixtures/sdp-r-overflow.bin): an r= repeat interval too large
-        // for u64. The offer must now be rejected with a 488-class error.
+        // for u64. Lenient SDP parsing drops the malformed r= line, so the
+        // offer is judged on the rest of its body, and nothing panics.
         use rvoip_media_core::relay::controller::MediaSessionController;
         use std::net::{IpAddr, Ipv4Addr};
 
@@ -8799,10 +8800,14 @@ mod sdp_format_tests {
         let repeat = format!("r={}6", "3".repeat(92));
         let malformed = offer.replacen("t=0 0\r\n", &format!("t=0 0\r\n{repeat}\r\n"), 1);
         assert_ne!(malformed, offer, "the r= line must be inserted after t=");
-        assert!(adapter.validate_inbound_sdp_offer(&malformed).is_err());
+        assert!(adapter.validate_inbound_sdp_offer(&malformed).is_ok());
         let overflowing =
             offer.replacen("t=0 0\r\n", "t=0 0\r\nr=99999999999999999999999 1 0\r\n", 1);
-        assert!(adapter.validate_inbound_sdp_offer(&overflowing).is_err());
+        assert!(adapter.validate_inbound_sdp_offer(&overflowing).is_ok());
+
+        // The repeat line is gone; nothing wrapped was stored.
+        let parsed = SdpSession::from_str(&overflowing).unwrap();
+        assert!(parsed.time_descriptions[0].repeat_times.is_empty());
     }
 
     #[cfg(feature = "perf-tests")]
