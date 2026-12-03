@@ -84,6 +84,21 @@ impl<'a> VerifiedPrincipal<'a> {
         }
     }
 
+    /// Canonical issuer of this verified identity.
+    pub fn issuer(self) -> &'a str {
+        self.issuer
+    }
+
+    /// Tenant that owns this verified identity.
+    pub fn tenant_id(self) -> &'a str {
+        self.tenant_id
+    }
+
+    /// Canonical account or trunk identifier in the issuer and tenant namespace.
+    pub fn subject(self) -> &'a str {
+        self.subject
+    }
+
     pub(crate) fn canonical_parts(self) -> (&'a str, &'a str, &'a str) {
         (self.issuer, self.tenant_id, self.subject)
     }
@@ -167,6 +182,10 @@ impl<'a> ResolvedRoute<'a> {
 
     pub(crate) fn is_complete(self) -> bool {
         !self.tenant_id.is_empty() && !self.destination_id.is_empty()
+    }
+
+    pub(crate) fn operation(self) -> RouteOperation {
+        self.operation
     }
 
     pub(crate) fn admits_anonymous(self) -> bool {

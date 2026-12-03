@@ -24,6 +24,8 @@ workspace = true
 rvoip-sip-core.workspace = true
 rvoip-sip-transport = { workspace = true, features = ["dns"] }
 rvoip-sip-dialog.workspace = true
+rvoip-sip-policy = { workspace = true, optional = true }
+rvoip-core-traits = { workspace = true, optional = true }
 
 # External
 tokio.workspace = true
@@ -34,9 +36,16 @@ thiserror.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 
+[features]
+sip-policy = ["dep:rvoip-sip-policy", "dep:rvoip-core-traits"]
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-subscriber = { workspace = true }
+
+[[test]]
+name = "proxy_route_policy"
+required-features = ["sip-policy"]
 
 [package.metadata.docs.rs]
 all-features = true

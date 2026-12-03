@@ -201,6 +201,14 @@ impl SipDigestPolicyBindings {
         Some(principal)
     }
 
+    pub(crate) fn resolve_verified_account(
+        &self,
+        realm: &str,
+        username: &str,
+    ) -> Option<&ProvisionedTrunk> {
+        self.realms.get(realm)?.get(username)
+    }
+
     fn lookup_verified(
         &self,
         identity: &AuthIdentity,
@@ -215,9 +223,7 @@ impl SipDigestPolicyBindings {
         {
             return None;
         }
-        self.realms
-            .get(identity.realm.as_deref()?)?
-            .get(identity.username.as_deref()?)
+        self.resolve_verified_account(identity.realm.as_deref()?, identity.username.as_deref()?)
             .filter(|trunk| trunk.tenant_id() == tenant)
     }
 }

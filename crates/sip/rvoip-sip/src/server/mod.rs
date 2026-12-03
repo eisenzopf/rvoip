@@ -27,6 +27,9 @@
 pub mod b2bua;
 pub mod bridge;
 pub mod contact_resolver;
+/// Route authorization for writes through the bundled registrar.
+#[cfg(feature = "sip-policy")]
+pub mod registration_policy;
 pub mod transfer;
 
 pub use bridge::{sip_bridge, SipBridgeStrategy};

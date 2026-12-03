@@ -602,6 +602,12 @@ An accepted Digest credential without a binding receives 403. The listener rejec
 
 Use `bindings.stats()` for counts of initial challenges, stale nonce challenges, invalid proofs, bound credentials and verified credentials without an applicable binding. Clones of the original bindings share counters. Legacy wire challenges and authentication audit events remain available. [Verified TLS and WSS trunk bindings](../sip-transport/README.md#bind-verified-certificates-to-trunks)
 
+## Authorize bundled REGISTER writes
+
+With `sip-policy`, pass a `SipRegistrationPolicy` to `UnifiedCoordinator::start_registration_server_with_policy` or its remote-endpoint equivalent. Provision the realm and account, then resolve the canonical address of record and supply a grant for `RouteOperation::Register`. Install a pack with `RequireRoutePermission` in Enforce mode. The bundled registrar issues and verifies its own Digest challenge. A policy denial returns 403 before preparing any contact, flow or storage mutation.
+
+The bundled registrar and stateful proxy supply these route hooks. Endpoint, stream and callback builders can use early screening. Their automatic 3xx handling and REFER or transfer-leg helpers are outside the proxy route hook. Applications that own registration storage or originate a new call from an application-handled target can call `PolicySnapshot::authorize_operations` before their side effect. [Stateful proxy authorization](../sip-proxy/README.md#route-authorization)
+
 ## Feature flags
 
 | Flag | Status |

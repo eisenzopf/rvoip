@@ -316,3 +316,37 @@ fn disabled_policy_leaves_existing_ingress_and_authorization_in_control() {
         assert_eq!(decision.revision, None);
     }
 }
+
+#[test]
+fn route_classification_must_match_the_actual_operation() {
+    let engine = policy();
+    let anonymous = AuthorizationContext::new(None);
+    let published = ResolvedRoute::new(
+        TENANT,
+        DESTINATION,
+        RouteOperation::Inbound,
+        RouteAccess::Public,
+    );
+    let facts = RouteFacts::new(Some(published), None);
+    let snapshot = engine.begin_request();
+    assert_authorization(
+        snapshot.authorize_operations(&anonymous, &facts, &[RouteOperation::Inbound]),
+        Action::Continue,
+        DecisionReason::PublicInbound,
+    );
+    assert_authorization(
+        snapshot.authorize_operations(&anonymous, &facts, &[RouteOperation::Redirect]),
+        Action::Deny,
+        DecisionReason::RouteOperationMismatch,
+    );
+
+    engine.set_mode(Mode::Observe).unwrap();
+    let observed = engine.begin_request().authorize_operations(
+        &anonymous,
+        &facts,
+        &[RouteOperation::Transfer],
+    );
+    assert_eq!(observed.action, Action::Continue);
+    assert_eq!(observed.would_action, Some(Action::Deny));
+    assert_eq!(observed.reason, DecisionReason::RouteOperationMismatch);
+}

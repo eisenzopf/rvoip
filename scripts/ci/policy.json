@@ -332,6 +332,7 @@
         "crates/sip/sip-core/**",
         "crates/sip/sip-dialog/**",
         "crates/sip/sip-policy/**",
+        "crates/sip/sip-proxy/**",
         "crates/sip/sip-transport/**"
       ]
     },

@@ -31,6 +31,8 @@
 pub mod error;
 pub mod local_response;
 pub mod proxy;
+#[cfg(feature = "sip-policy")]
+mod route_policy;
 pub mod routing;
 
 pub use error::{ProxyBuildError, ProxyError, ProxyResult};
@@ -39,6 +41,10 @@ pub use proxy::{
     ForkMode, ProxyConfig, ProxyEvent, ProxyRetentionSnapshot, ProxyRuntimeOptions,
     RedirectDecision, RedirectInfo, RedirectInterceptor, RouteDecision, RouteFn, StatefulProxy,
     UriRouteDecision, UriRouteFn,
+};
+#[cfg(feature = "sip-policy")]
+pub use route_policy::{
+    ProxyRouteLookup, ProxyRouteOperation, ProxyRoutePolicy, ProxyRouteResolver, ProxyRouteTarget,
 };
 pub use routing::{
     DefaultProxyResolver, PreloadedRouteFn, PreloadedRoutePolicy, PreparedTarget,

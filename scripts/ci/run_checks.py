@@ -108,6 +108,7 @@ FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
         FeatureRun("rvoip-sip-core", "generated-validation,lenient_parsing"),
         FeatureRun("rvoip-sip-dialog", "generated-validation"),
         FeatureRun("rvoip-sip-transport", "dns,sip-policy"),
+        FeatureRun("rvoip-sip-proxy", "sip-policy", tests=("proxy_route_policy",)),
     ),
     "feature-targets-users-core": (
         FeatureRun("rvoip-users-core", "auth-core,client,postgres"),

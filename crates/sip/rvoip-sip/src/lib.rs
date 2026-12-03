@@ -550,6 +550,8 @@ pub use rvoip_sip_transport::{IngressPolicy, IngressPolicyStats, ScreenedRequest
 /// TLS/WSS principal binding using transport-verified inbound client certificates.
 #[cfg(feature = "sip-policy")]
 pub use rvoip_sip_transport::{TlsPolicyBindingError, TlsPolicyBindings};
+#[cfg(feature = "sip-policy")]
+pub use server::registration_policy::{SipRegistrationPolicy, SipRegistrationRouteResolver};
 
 pub use api::callback_peer::{
     CallHandler, CallHandlerDecision, CallbackPeer, CallbackPeerBuilder, CallbackPeerControl,

@@ -40,6 +40,12 @@ primitives:
 rvoip-sip-proxy = "0.5.2"
 ```
 
+## Route authorization
+
+Enable `sip-policy` and install a `ProxyRoutePolicy` on `StatefulProxy` before serving requests. Load a pack with `RequireRoutePermission` in Enforce mode to apply denials. The application resolver classifies each destination and supplies a grant for the transaction's verified principal. Published inbound routes can receive anonymous traffic. Protected inbound, relay, forwarded REGISTER, followed redirects and REFER targets require grants for the applicable operation.
+
+The proxy checks a resolved SIP next hop before DNS and checks the concrete destination, transport and authority before preparing the downstream leg. Each followed redirect and alternate candidate goes through its own lookup. An active fork uses its pinned route-policy revision and original verified principal. Replies and transaction-owned acknowledgements use their existing routes. A matched end-to-end ACK is checked with its fork identity when available. The resolver receives anonymous context for a stateless request with no matching fork.
+
 ## License
 
 Licensed under the MIT license. See the repository [LICENSE](https://github.com/eisenzopf/rvoip/blob/main/LICENSE).

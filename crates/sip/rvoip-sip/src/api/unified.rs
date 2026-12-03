@@ -15209,7 +15209,25 @@ impl UnifiedCoordinator {
         realm: &str,
         users: std::collections::HashMap<String, String>,
     ) -> Result<Arc<rvoip_sip_registrar::RegistrarService>> {
-        self.start_registration_server_inner(realm, users, false)
+        self.start_registration_server_inner(
+            realm,
+            users,
+            false,
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await
+    }
+
+    /// Start the bundled REGISTER handler with a route permission check.
+    #[cfg(feature = "sip-policy")]
+    pub async fn start_registration_server_with_policy(
+        &self,
+        realm: &str,
+        users: std::collections::HashMap<String, String>,
+        policy: crate::SipRegistrationPolicy,
+    ) -> Result<Arc<rvoip_sip_registrar::RegistrarService>> {
+        self.start_registration_server_inner(realm, users, false, Some(policy))
             .await
     }
 
@@ -15225,7 +15243,25 @@ impl UnifiedCoordinator {
         realm: &str,
         users: std::collections::HashMap<String, String>,
     ) -> Result<Arc<rvoip_sip_registrar::RegistrarService>> {
-        self.start_registration_server_inner(realm, users, true)
+        self.start_registration_server_inner(
+            realm,
+            users,
+            true,
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await
+    }
+
+    /// Start the route-checked registrar for exact TLS/WSS outbound registration flows.
+    #[cfg(feature = "sip-policy")]
+    pub async fn start_remote_endpoint_registration_server_with_policy(
+        &self,
+        realm: &str,
+        users: std::collections::HashMap<String, String>,
+        policy: crate::SipRegistrationPolicy,
+    ) -> Result<Arc<rvoip_sip_registrar::RegistrarService>> {
+        self.start_registration_server_inner(realm, users, true, Some(policy))
             .await
     }
 
@@ -15234,6 +15270,7 @@ impl UnifiedCoordinator {
         realm: &str,
         users: std::collections::HashMap<String, String>,
         require_outbound_tls: bool,
+        #[cfg(feature = "sip-policy")] route_policy: Option<crate::SipRegistrationPolicy>,
     ) -> Result<Arc<rvoip_sip_registrar::RegistrarService>> {
         use crate::adapters::RegistrationAdapter;
         use rvoip_sip_registrar::{api::ServiceMode, types::RegistrarConfig, RegistrarService};
@@ -15269,14 +15306,16 @@ impl UnifiedCoordinator {
         let global_coordinator = self.global_coordinator.clone();
 
         // Create and start the registration adapter
-        let adapter = Arc::new(RegistrationAdapter::with_dialog_adapter(
+        let adapter = RegistrationAdapter::with_dialog_adapter(
             registrar.clone(),
             global_coordinator,
             Arc::clone(&self.dialog_adapter),
             require_outbound_tls,
-        ));
+        );
+        #[cfg(feature = "sip-policy")]
+        let adapter = adapter.with_route_policy(route_policy);
 
-        adapter.start().await.map_err(|e| {
+        Arc::new(adapter).start().await.map_err(|e| {
             SessionError::InternalError(format!("Failed to start registration adapter: {}", e))
         })?;
 

@@ -124,6 +124,8 @@ pub enum DecisionReason {
     PermissionGranted,
     /// The router supplied no complete resolved route.
     MissingRoute,
+    /// The resolved route does not describe an operation the caller would perform.
+    RouteOperationMismatch,
     /// The caller supplied no complete verified identity.
     MissingVerifiedPrincipal,
     /// The application supplied no grant for a protected operation.
@@ -214,6 +216,30 @@ impl PolicySnapshot {
         verified: &AuthorizationContext<'_>,
         facts: &RouteFacts<'_>,
     ) -> Decision {
+        self.authorize_route(verified, facts, None)
+    }
+
+    /// Authorize only routes that describe one of the operations the caller would perform.
+    ///
+    /// Use this at a known side-effect boundary. For example, a redirect
+    /// authorization accepts `[RouteOperation::Redirect]`, even if the
+    /// alternative target is also configured for published inbound calls.
+    /// An empty expected list accepts no operations under the permission rule.
+    pub fn authorize_operations(
+        &self,
+        verified: &AuthorizationContext<'_>,
+        facts: &RouteFacts<'_>,
+        expected: &[RouteOperation],
+    ) -> Decision {
+        self.authorize_route(verified, facts, Some(expected))
+    }
+
+    fn authorize_route(
+        &self,
+        verified: &AuthorizationContext<'_>,
+        facts: &RouteFacts<'_>,
+        expected: Option<&[RouteOperation]>,
+    ) -> Decision {
         let Some(rule_id) = self
             .enabled_pack()
             .and_then(|policy| policy.authorization_rule_id.as_ref())
@@ -221,7 +247,7 @@ impl PolicySnapshot {
             return self.continue_without_rule(Stage::Authorization);
         };
 
-        let reason = route_permission_reason(verified, facts);
+        let reason = route_permission_reason(verified, facts, expected);
         let action = match reason {
             DecisionReason::PublicInbound | DecisionReason::PermissionGranted => Action::Continue,
             _ => Action::Deny,
@@ -277,10 +303,14 @@ impl PolicySnapshot {
 fn route_permission_reason(
     verified: &AuthorizationContext<'_>,
     facts: &RouteFacts<'_>,
+    expected: Option<&[RouteOperation]>,
 ) -> DecisionReason {
     let Some(route) = facts.route.filter(|route| route.is_complete()) else {
         return DecisionReason::MissingRoute;
     };
+    if expected.is_some_and(|operations| !operations.contains(&route.operation())) {
+        return DecisionReason::RouteOperationMismatch;
+    }
     if route.admits_anonymous() {
         return DecisionReason::PublicInbound;
     }
