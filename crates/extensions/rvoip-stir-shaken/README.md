@@ -17,6 +17,12 @@ feature — see the [workspace README](https://github.com/eisenzopf/rvoip) and
   with `ShakenVerifierConfig::with_trust_anchors(TrustStore::from_pem_bundle(..)?)`.
   `ShakenVerifierConfig::danger_accept_any_certificate()` restores the old
   behaviour of trusting any certificate; use it only in tests.
+- `ShakenVerifier` requires the PASSporT `x5u` header to equal the
+  `Identity` header's `info=` URI (RFC 8224 §4.1, exact string
+  comparison). A missing or different `x5u` is reported as `BadInfo`
+  before any certificate is fetched.
+  `ShakenVerifier::new(resolver, config).danger_allow_x5u_info_mismatch(true)`
+  turns the check off.
 - `ReqwestCertResolver` fetches `https://` only, refuses loopback, private,
   link-local and other non-public addresses (checked when it connects, so
   DNS rebinding does not get around it), follows no redirects, and aborts a

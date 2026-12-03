@@ -7,9 +7,11 @@
 //! 1. Splits the compact-form PASSporT JWT into header / payload /
 //!    signature segments, and checks `alg=ES256` and `ppt=shaken`.
 //! 2. Runs the cheap checks that need no network: the `info=` URL
-//!    parses, the PASSporT `orig` / `dest` claims match the SIP
-//!    `From` / `To` URIs, and `iat` is within the configured
-//!    freshness window (default ±60 s per ATIS-1000074 §5.3.1).
+//!    parses, the PASSporT `x5u` header carries the same URI as
+//!    `info=` (RFC 8224 §4.1), the PASSporT `orig` / `dest` claims
+//!    match the SIP `From` / `To` URIs, and `iat` is within the
+//!    configured freshness window (default ±60 s per ATIS-1000074
+//!    §5.3.1).
 //!    These run before any fetch, so a stale or mismatched PASSporT
 //!    never makes the verifier fetch the URL it names.
 //! 3. Fails closed when no STI-CA trust anchors are configured
@@ -145,6 +147,8 @@ impl std::fmt::Debug for ShakenVerifierConfig {
 pub struct ShakenVerifier {
     resolver: Arc<dyn CertResolver>,
     config: ShakenVerifierConfig,
+    /// Set only by [`ShakenVerifier::danger_allow_x5u_info_mismatch`].
+    allow_x5u_info_mismatch: bool,
 }
 
 impl ShakenVerifier {
@@ -161,7 +165,37 @@ impl ShakenVerifier {
                  ShakenVerifierConfig::with_trust_anchors"
             );
         }
-        Self { resolver, config }
+        Self {
+            resolver,
+            config,
+            allow_x5u_info_mismatch: false,
+        }
+    }
+
+    /// **Dangerous.** Stop requiring the PASSporT `x5u` header to
+    /// match the SIP `Identity` header's `info=` URI. Default: off.
+    ///
+    /// RFC 8224 §4.1 requires `x5u` to equal the `info=` URI under
+    /// simple string comparison (RFC 3986 §6.2.1). The JWS signature
+    /// covers `x5u` but not `info=`, so the check is what ties the
+    /// certificate fetched from `info=` to what the signer named. By
+    /// default a PASSporT whose `x5u` is missing or differs from
+    /// `info=` is reported as `BadInfo` before any certificate is
+    /// fetched.
+    ///
+    /// `danger_allow_x5u_info_mismatch(true)` restores the earlier
+    /// behaviour: `x5u` is not compared and the certificate is
+    /// fetched from `info=`. Use it only for interop with a signer
+    /// known to emit differing values.
+    pub fn danger_allow_x5u_info_mismatch(mut self, allow: bool) -> Self {
+        if allow {
+            warn!(
+                "STIR/SHAKEN verifier built with danger_allow_x5u_info_mismatch: the PASSporT \
+                 x5u header is not compared with the Identity info= URL"
+            );
+        }
+        self.allow_x5u_info_mismatch = allow;
+        self
     }
 
     /// Borrow as an `Arc<dyn PASSporTVerifier>` ready to install on
@@ -175,6 +209,7 @@ impl std::fmt::Debug for ShakenVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShakenVerifier")
             .field("config", &self.config)
+            .field("allow_x5u_info_mismatch", &self.allow_x5u_info_mismatch)
             .finish_non_exhaustive()
     }
 }
@@ -276,7 +311,8 @@ impl PASSporTVerifier for ShakenVerifier {
         // Step 2 — resolve the cert URL.
         // Prefer the `info=` from the SIP Identity header
         // (RFC 8224 §4.1) since that's what the SIP spec covers; the
-        // JWS `x5u` is checked for consistency but takes second seat.
+        // JWS `x5u` must carry the same URI (checked just below) and
+        // is used on its own only when `info=` is absent.
         let cert_url_str = match identity.info.as_deref().or(header.x5u.as_deref()) {
             Some(u) => u,
             None => {
@@ -293,6 +329,19 @@ impl PASSporTVerifier for ShakenVerifier {
                 }
             }
         };
+
+        // RFC 8224 §4.1: `x5u` MUST equal the `info=` URI. The
+        // signature covers `x5u` but not `info=`, so without this an
+        // intermediary could point `info=` at a different certificate.
+        // Checked before any fetch.
+        if let Some(info) = identity.info.as_deref() {
+            if !self.allow_x5u_info_mismatch {
+                if let Err(reason) = check_x5u_matches_info(header.x5u.as_deref(), info) {
+                    debug!("STIR/SHAKEN: {}", reason);
+                    return VerificationOutcome::BadInfo { reason };
+                }
+            }
+        }
 
         // Step 2a — cheap checks before any network fetch: the cert
         // URL is attacker-chosen, so a PASSporT that is stale or does
@@ -415,6 +464,26 @@ impl PASSporTVerifier for ShakenVerifier {
             attest: payload.attest,
             origid,
         }
+    }
+}
+
+/// RFC 8224 §4.1: the PASSporT `x5u` header "MUST have a value
+/// equivalent to the quoted URI in the `info` parameter, per the
+/// simple string comparison rules of RFC 3986 §6.2.1". `info` is the
+/// URI with its `<` `>` delimiters already removed (the `Identity`
+/// parser strips them), so this is an exact string comparison; no
+/// case, port or percent-encoding normalisation is applied.
+fn check_x5u_matches_info(x5u: Option<&str>, info: &str) -> Result<(), String> {
+    match x5u {
+        None => Err(format!(
+            "PASSporT x5u header missing; RFC 8224 requires it to equal the Identity info= URI {}",
+            info
+        )),
+        Some(x5u) if x5u == info => Ok(()),
+        Some(x5u) => Err(format!(
+            "PASSporT x5u {} does not match the Identity info= URI {}",
+            x5u, info
+        )),
     }
 }
 
@@ -676,6 +745,49 @@ fn canonical_e164_or_uri(uri: &rvoip_sip_core::types::uri::Uri) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x5u_equal_to_info_passes() {
+        let url = "https://cert.example.org/passport.cer";
+        assert!(check_x5u_matches_info(Some(url), url).is_ok());
+    }
+
+    #[test]
+    fn x5u_different_from_info_fails() {
+        let err = check_x5u_matches_info(
+            Some("https://other.example.org/passport.cer"),
+            "https://cert.example.org/passport.cer",
+        )
+        .unwrap_err();
+        assert!(err.contains("does not match"), "{}", err);
+    }
+
+    #[test]
+    fn x5u_missing_fails() {
+        let err =
+            check_x5u_matches_info(None, "https://cert.example.org/passport.cer").unwrap_err();
+        assert!(err.contains("missing"), "{}", err);
+    }
+
+    #[test]
+    fn x5u_comparison_is_simple_string_comparison() {
+        // RFC 3986 §6.2.1: no case, default-port or path normalisation.
+        let info = "https://cert.example.org/passport.cer";
+        for x5u in [
+            "https://CERT.example.org/passport.cer",
+            "https://cert.example.org:443/passport.cer",
+            "https://cert.example.org/./passport.cer",
+            "https://cert.example.org/passport.cer?",
+            "<https://cert.example.org/passport.cer>",
+        ] {
+            assert!(
+                check_x5u_matches_info(Some(x5u), info).is_err(),
+                "{} must not match {}",
+                x5u,
+                info
+            );
+        }
+    }
 
     #[test]
     fn decode_bundle_strips_pem_armour() {

@@ -32,7 +32,7 @@ use rvoip_stir_shaken::{
     VerifierError,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use url::Url;
 
 const CERT_URL: &str = "https://cert.test.example/p.cer";
@@ -67,11 +67,12 @@ impl TestCertPair {
     }
 }
 
-/// CertResolver stub that always returns the test cert and counts
-/// how often it was asked.
+/// CertResolver stub that always returns the test cert, counts how
+/// often it was asked, and records the URLs it was asked for.
 struct StubResolver {
     cert_der: Vec<u8>,
     fetches: Arc<AtomicUsize>,
+    urls: Arc<Mutex<Vec<String>>>,
 }
 
 impl StubResolver {
@@ -79,14 +80,16 @@ impl StubResolver {
         Self {
             cert_der,
             fetches: Arc::new(AtomicUsize::new(0)),
+            urls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 #[async_trait]
 impl CertResolver for StubResolver {
-    async fn fetch(&self, _url: &Url) -> Result<Vec<u8>, VerifierError> {
+    async fn fetch(&self, url: &Url) -> Result<Vec<u8>, VerifierError> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        self.urls.lock().unwrap().push(url.to_string());
         Ok(self.cert_der.clone())
     }
 }
@@ -426,4 +429,179 @@ async fn extreme_iat_does_not_panic() {
         outcome
     );
     assert_eq!(fetches.load(Ordering::SeqCst), 0);
+}
+
+/// A different certificate URL from `CERT_URL`, for the `info=` / `x5u`
+/// agreement tests.
+const OTHER_CERT_URL: &str = "https://other.test.example/p.cer";
+
+/// Sign a fresh PASSporT for the standard test TNs by hand, with the
+/// given JWS protected header, so a test can control `x5u` directly.
+/// The key is the one generated for `pair` at run time.
+fn hand_signed_jwt(pair: &TestCertPair, header_json: &str) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    let iat = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload = format!(
+        r#"{{"iat":{},"orig":{{"tn":"+15551234567"}},"dest":{{"tn":["+15559876543"]}},"attest":"A","origid":"{}"}}"#,
+        iat,
+        uuid::Uuid::new_v4()
+    );
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
+        URL_SAFE_NO_PAD.encode(payload.as_bytes())
+    );
+    let key =
+        jsonwebtoken::EncodingKey::from_ec_pem(pair.private_key_pem.as_bytes()).expect("test key");
+    let signature = jsonwebtoken::crypto::sign(
+        signing_input.as_bytes(),
+        &key,
+        jsonwebtoken::Algorithm::ES256,
+    )
+    .expect("sign");
+    format!("{}.{}", signing_input, signature)
+}
+
+fn identity_with_info(jwt: String, info: &str) -> Identity {
+    Identity::with_params(
+        jwt,
+        Some(info.to_string()),
+        Some("ES256".to_string()),
+        Some("shaken".to_string()),
+    )
+}
+
+async fn verify_with(verifier: &ShakenVerifier, identity: &Identity) -> VerificationOutcome {
+    let request = build_invite("+15551234567", "+15559876543");
+    verifier
+        .verify(&Bytes::from_static(b"INVITE\r\n\r\n"), identity, &request)
+        .await
+}
+
+#[tokio::test]
+async fn x5u_matching_info_verifies() {
+    let pair = TestCertPair::generate();
+    let header = format!(
+        r#"{{"alg":"ES256","typ":"passport","ppt":"shaken","x5u":"{}"}}"#,
+        CERT_URL
+    );
+    let identity = identity_with_info(hand_signed_jwt(&pair, &header), CERT_URL);
+    let stub = StubResolver::new(pair.cert_der);
+    let urls = stub.urls.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+
+    let outcome = verify_with(&verifier, &identity).await;
+    assert!(outcome.is_valid(), "expected Valid, got {:?}", outcome);
+    assert_eq!(*urls.lock().unwrap(), vec![CERT_URL.to_string()]);
+}
+
+#[tokio::test]
+async fn x5u_differing_from_info_is_bad_info_before_any_fetch() {
+    // Correctly signed PASSporT (x5u = CERT_URL), but the Identity
+    // header's info= names a different certificate URL.
+    let pair = TestCertPair::generate();
+    let mut identity = signed_identity(&pair, 0).await;
+    identity.info = Some(OTHER_CERT_URL.to_string());
+    let stub = StubResolver::new(pair.cert_der);
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+
+    let outcome = verify_with(&verifier, &identity).await;
+    assert!(
+        matches!(outcome, VerificationOutcome::BadInfo { ref reason } if reason.contains("x5u")),
+        "expected BadInfo naming x5u, got {:?}",
+        outcome
+    );
+    assert_eq!(outcome.reject_status(), Some(436));
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        0,
+        "x5u/info= mismatch must not fetch"
+    );
+}
+
+#[tokio::test]
+async fn x5u_differing_only_in_case_is_bad_info() {
+    // RFC 8224 §4.1 uses simple string comparison (RFC 3986 §6.2.1).
+    let pair = TestCertPair::generate();
+    let header = r#"{"alg":"ES256","typ":"passport","ppt":"shaken","x5u":"https://CERT.test.example/p.cer"}"#;
+    let identity = identity_with_info(hand_signed_jwt(&pair, header), CERT_URL);
+    let verifier = ShakenVerifier::new(
+        Arc::new(StubResolver::new(pair.cert_der)),
+        self_signed_test_config(),
+    );
+
+    let outcome = verify_with(&verifier, &identity).await;
+    assert!(
+        matches!(outcome, VerificationOutcome::BadInfo { .. }),
+        "expected BadInfo, got {:?}",
+        outcome
+    );
+}
+
+#[tokio::test]
+async fn missing_x5u_is_bad_info_before_any_fetch() {
+    let pair = TestCertPair::generate();
+    let header = r#"{"alg":"ES256","typ":"passport","ppt":"shaken"}"#;
+    let identity = identity_with_info(hand_signed_jwt(&pair, header), CERT_URL);
+    let stub = StubResolver::new(pair.cert_der);
+    let fetches = stub.fetches.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config());
+
+    let outcome = verify_with(&verifier, &identity).await;
+    assert!(
+        matches!(outcome, VerificationOutcome::BadInfo { ref reason } if reason.contains("x5u")),
+        "expected BadInfo naming x5u, got {:?}",
+        outcome
+    );
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        0,
+        "missing x5u must not fetch"
+    );
+}
+
+#[tokio::test]
+async fn x5u_info_mismatch_opt_out_restores_previous_behaviour() {
+    let pair = TestCertPair::generate();
+
+    // x5u differs from info=: verifies, and the certificate is fetched
+    // from info=, as before the check existed.
+    let mut mismatched = signed_identity(&pair, 0).await;
+    mismatched.info = Some(OTHER_CERT_URL.to_string());
+    // x5u absent: verifies too.
+    let header = r#"{"alg":"ES256","typ":"passport","ppt":"shaken"}"#;
+    let no_x5u = identity_with_info(hand_signed_jwt(&pair, header), CERT_URL);
+
+    let stub = StubResolver::new(pair.cert_der);
+    let urls = stub.urls.clone();
+    let verifier = ShakenVerifier::new(Arc::new(stub), self_signed_test_config())
+        .danger_allow_x5u_info_mismatch(true);
+
+    let outcome = verify_with(&verifier, &mismatched).await;
+    assert!(outcome.is_valid(), "expected Valid, got {:?}", outcome);
+    let outcome = verify_with(&verifier, &no_x5u).await;
+    assert!(outcome.is_valid(), "expected Valid, got {:?}", outcome);
+    assert_eq!(
+        *urls.lock().unwrap(),
+        vec![OTHER_CERT_URL.to_string(), CERT_URL.to_string()],
+        "the certificate is fetched from info="
+    );
+
+    // Passing false keeps the check on.
+    let verifier = ShakenVerifier::new(
+        Arc::new(StubResolver::new(Vec::new())),
+        self_signed_test_config(),
+    )
+    .danger_allow_x5u_info_mismatch(false);
+    let outcome = verify_with(&verifier, &mismatched).await;
+    assert!(
+        matches!(outcome, VerificationOutcome::BadInfo { .. }),
+        "expected BadInfo, got {:?}",
+        outcome
+    );
 }
