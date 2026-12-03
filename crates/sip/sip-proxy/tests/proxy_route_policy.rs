@@ -1207,10 +1207,15 @@ async fn offline_analyzer_failure_keeps_live_proxy_authorization_unchanged() {
         Some(gate.clone()),
     )
     .await;
+    let key_parts = [
+        *uuid::Uuid::new_v4().as_bytes(),
+        *uuid::Uuid::new_v4().as_bytes(),
+    ];
+    let fixture_key = key_parts.as_flattened().try_into().expect("32 key bytes");
     let (sink, receiver) = TelemetrySink::channel_with_clock(
         TelemetryConfig::new(16, SamplingRate::new(1, 1).unwrap())
             .unwrap()
-            .with_key(1, [41; 32]),
+            .with_key(1, fixture_key),
         UNIX_EPOCH + Duration::from_millis(START_MS),
         Instant::now,
     );

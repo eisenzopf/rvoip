@@ -5,7 +5,7 @@ mod governance;
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rvoip_sip_core::Method;
@@ -27,6 +27,9 @@ use rvoip_sip_policy::{
 const START_MS: u64 = 1_760_000_000_000;
 const WIDTH_MS: u64 = 60_000;
 const SEED: u64 = 0x285c_5d24_9777_4ad9;
+
+// Separately constructed training and holdout captures use the same cohort key.
+static CAPTURE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 const POLICY_REVISION: u64 = 31;
 const TENANT_A: &str = "synthetic-tenant-a";
 const TENANT_B: &str = "synthetic-tenant-b";
@@ -149,7 +152,7 @@ impl Capture {
         let config =
             TelemetryConfig::new(capacity, SamplingRate::new(sampling.0, sampling.1).unwrap())
                 .unwrap()
-                .with_key(fixture.epoch, [0xb1; 32])
+                .with_key(fixture.epoch, *CAPTURE_KEY.get_or_init(rand::random))
                 .with_sampling_seed(seed);
         let (sink, receiver) = TelemetrySink::channel_with_clock(
             config,
@@ -573,7 +576,10 @@ fn rotation_and_absent_reference_do_not_create_comparable_pattern_windows() {
     let mut capture = Capture::full(A);
     let reference = capture.collect_window(0, HEALTHY, Mode::Enforce);
     let first = capture.collect_window(1, PATTERN, Mode::Enforce);
-    capture.sink.rotate_key(A.epoch + 1, [0xd1; 32]).unwrap();
+    capture
+        .sink
+        .rotate_key(A.epoch + 1, rand::random())
+        .unwrap();
     let second = capture.collect_window(2, PATTERN, Mode::Enforce);
     let third = capture.collect_window(3, PATTERN, Mode::Enforce);
     let plan =

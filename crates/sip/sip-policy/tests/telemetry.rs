@@ -281,7 +281,7 @@ fn exported_details_drop_all_untrusted_fields_and_keep_route_outcomes() {
         &clock,
         16,
         SamplingRate::new(1, 1).unwrap(),
-        Some((3, [0x5a; 32])),
+        Some((3, rand::random())),
     );
     let scope = sink.tenant_scope(19, TENANT).unwrap();
     let screened = screen(Mode::Observe);
@@ -376,12 +376,8 @@ fn exported_details_drop_all_untrusted_fields_and_keep_route_outcomes() {
 #[test]
 fn rotating_keys_cannot_join_tenants_or_unscoped_or_previous_events() {
     let clock = ManualClock::new();
-    let (sink, receiver) = channel(
-        &clock,
-        16,
-        SamplingRate::new(1, 1).unwrap(),
-        Some((3, [0x5a; 32])),
-    );
+    let key = rand::random();
+    let (sink, receiver) = channel(&clock, 16, SamplingRate::new(1, 1).unwrap(), Some((3, key)));
     let a = sink.tenant_scope(41, TENANT).unwrap();
     let same_scope = sink.tenant_scope(41, TENANT).unwrap();
     let b = sink.tenant_scope(41, OTHER_TENANT).unwrap();
@@ -458,8 +454,8 @@ fn rotating_keys_cannot_join_tenants_or_unscoped_or_previous_events() {
     assert_eq!(records[6].would_action, None);
     assert_eq!(records[6].outcome, TelemetryOutcome::Deny);
 
-    assert!(sink.rotate_key(3, [1; 32]).is_err());
-    assert!(sink.rotate_key(2, [2; 32]).is_err());
+    assert!(sink.rotate_key(3, rand::random()).is_err());
+    assert!(sink.rotate_key(2, rand::random()).is_err());
     a.record_authorization(
         &Method::Invite,
         TelemetryTransport::Udp,
@@ -467,7 +463,7 @@ fn rotating_keys_cannot_join_tenants_or_unscoped_or_previous_events() {
         &tenant_a_route,
         &decision_a,
     );
-    sink.rotate_key(8, [0x5a; 32]).unwrap();
+    sink.rotate_key(8, key).unwrap();
     assert_eq!(receiver.try_recv().unwrap(), records[4]);
     clock.set(60_000);
     a.record_authorization(
@@ -505,9 +501,9 @@ fn invalid_configuration_or_excess_scope_count_cannot_expand_the_telemetry_state
     let clock = ManualClock::new();
     let (without_key, _) = channel(&clock, 1, all, None);
     assert!(without_key.tenant_scope(1, TENANT).is_err());
-    assert!(without_key.rotate_key(1, [1; 32]).is_err());
+    assert!(without_key.rotate_key(1, rand::random()).is_err());
 
-    let (configured, _) = channel(&clock, 1, all, Some((1, [1; 32])));
+    let (configured, _) = channel(&clock, 1, all, Some((1, rand::random())));
     assert!(configured.tenant_scope(1, "").is_err());
     assert!(configured
         .tenant_scope(1, "a".repeat(MAX_TELEMETRY_IDENTITY_BYTES + 1))

@@ -5043,6 +5043,7 @@ dependencies = [
  "rvoip-sip-transport",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

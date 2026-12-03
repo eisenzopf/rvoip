@@ -29,7 +29,6 @@ const TENANT: &str = "example-tenant";
 const ACCOUNT: &str = "alice";
 const TRUNK: &str = "branch-office";
 const OTHER: &str = "other-account";
-const PASSWORD: &str = "local-example-only";
 const DEADLINE: Duration = Duration::from_secs(3);
 
 struct Routes(Arc<AtomicUsize>);
@@ -107,6 +106,7 @@ async fn register(
     client: &UdpSocket,
     server: SocketAddr,
     account: &str,
+    password: &str,
 ) -> Result<StatusCode, Box<dyn Error>> {
     let initial = exchange(client, server, account, 1, None).await?;
     assert_eq!(initial.status(), StatusCode::Unauthorized);
@@ -116,7 +116,7 @@ async fn register(
     let challenge = DigestAuthenticator::parse_challenge(&header)?;
     let uri = format!("sip:{server}");
     let computed = DigestAuth::compute_response_with_state(
-        account, PASSWORD, &challenge, "REGISTER", &uri, 1, None,
+        account, password, &challenge, "REGISTER", &uri, 1, None,
     )?;
     let proof = DigestAuth::format_authorization_with_state(account, &challenge, &uri, &computed);
     Ok(exchange(client, server, account, 2, Some(&proof))
@@ -138,20 +138,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ACCOUNT,
         ProvisionedTrunk::new(ISSUER, TENANT, TRUNK)?,
     )?;
+    let password = uuid::Uuid::new_v4().to_string();
     let checks = Arc::new(AtomicUsize::new(0));
     let registrar = coordinator
         .start_registration_server_with_policy(
             REALM,
             HashMap::from([
-                (ACCOUNT.to_owned(), PASSWORD.to_owned()),
-                (OTHER.to_owned(), PASSWORD.to_owned()),
+                (ACCOUNT.to_owned(), password.clone()),
+                (OTHER.to_owned(), password.clone()),
             ]),
             SipRegistrationPolicy::new(policy_engine()?, bindings, Routes(Arc::clone(&checks))),
         )
         .await?;
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
 
-    assert_eq!(register(&client, addr, ACCOUNT).await?, StatusCode::Ok);
+    assert_eq!(
+        register(&client, addr, ACCOUNT, &password).await?,
+        StatusCode::Ok
+    );
     let aor = AddressOfRecord::from_user_domain(ACCOUNT, REALM)?;
     let contact = timeout(DEADLINE, async {
         loop {
@@ -170,7 +174,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         format!("sip:{ACCOUNT}@{}", client.local_addr()?)
     );
 
-    assert_eq!(register(&client, addr, OTHER).await?, StatusCode::Forbidden);
+    assert_eq!(
+        register(&client, addr, OTHER, &password).await?,
+        StatusCode::Forbidden
+    );
     assert!(matches!(
         registrar
             .lookup_aor(&AddressOfRecord::from_user_domain(OTHER, REALM)?)

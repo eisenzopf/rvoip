@@ -35,6 +35,7 @@ use rvoip_sip_registrar::{
 };
 use tokio::net::UdpSocket;
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 
 const REALM: &str = "registration-policy.invalid";
 const ISSUER: &str = "test-trunk-provisioning";
@@ -42,8 +43,6 @@ const TENANT: &str = "tenant-local";
 const FOREIGN_TENANT: &str = "tenant-foreign";
 const LOCAL_ACCOUNT: &str = "local-account";
 const FOREIGN_ACCOUNT: &str = "foreign-account";
-const LOCAL_SECRET: &str = "fixture-local-password";
-const FOREIGN_SECRET: &str = "fixture-foreign-password";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Default)]
@@ -205,6 +204,12 @@ fn existing_contact(uri: &str) -> ContactInfo {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
+    let local_password = Uuid::new_v4().to_string();
+    let foreign_password = Uuid::new_v4().to_string();
+    assert!(
+        local_password != foreign_password,
+        "fixture credentials must differ"
+    );
     let (server, server_addr) = retry_address_in_use("start local policy registrar", || async {
         let addr = SocketAddr::from(([127, 0, 0, 1], probe_udp_port()));
         let mut config = Config::on("registrar", addr.ip(), addr.port());
@@ -249,8 +254,8 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
         .start_registration_server_with_policy(
             REALM,
             HashMap::from([
-                (LOCAL_ACCOUNT.to_owned(), LOCAL_SECRET.to_owned()),
-                (FOREIGN_ACCOUNT.to_owned(), FOREIGN_SECRET.to_owned()),
+                (LOCAL_ACCOUNT.to_owned(), local_password.clone()),
+                (FOREIGN_ACCOUNT.to_owned(), foreign_password.clone()),
             ]),
             policy,
         )
@@ -301,7 +306,7 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
         (old_contact.as_str(), 0, "foreign-removal"),
     ] {
         let response = client
-            .authenticate(&foreign_aor, contact, call_id, expires, FOREIGN_SECRET)
+            .authenticate(&foreign_aor, contact, call_id, expires, &foreign_password)
             .await;
         assert_eq!(response.status(), StatusCode::Forbidden);
         assert_eq!(registrar.lookup_aor(&foreign_aor).await.unwrap(), before);
@@ -314,7 +319,7 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
             &local_contact,
             "allowed-register",
             300,
-            LOCAL_SECRET,
+            &local_password,
         )
         .await;
     assert_eq!(allowed.status(), StatusCode::Ok);
@@ -374,6 +379,12 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registrar_observes_one_completed_digest_failure_for_a_retransmitted_request() {
+    let local_password = Uuid::new_v4().to_string();
+    let wrong_password = Uuid::new_v4().to_string();
+    assert!(
+        local_password != wrong_password,
+        "fixture credentials must differ"
+    );
     let (server, server_addr) = retry_address_in_use("start observed registrar", || async {
         let addr = SocketAddr::from(([127, 0, 0, 1], probe_udp_port()));
         let mut config = Config::on("registrar-observation", addr.ip(), addr.port());
@@ -387,7 +398,7 @@ async fn registrar_observes_one_completed_digest_failure_for_a_retransmitted_req
     };
     let observer = Arc::new(AuthFailureObserver::new(
         AuthFailureObserverConfig::default(),
-        [42; 32],
+        rand::random(),
     ));
     let bindings = SipDigestPolicyBindings::new()
         .with_account(
@@ -408,7 +419,7 @@ async fn registrar_observes_one_completed_digest_failure_for_a_retransmitted_req
     let registrar = server
         .start_registration_server_with_policy(
             REALM,
-            HashMap::from([(LOCAL_ACCOUNT.to_owned(), LOCAL_SECRET.to_owned())]),
+            HashMap::from([(LOCAL_ACCOUNT.to_owned(), local_password.clone())]),
             policy,
         )
         .await
@@ -430,7 +441,7 @@ async fn registrar_observes_one_completed_digest_failure_for_a_retransmitted_req
     let uri = format!("sip:{server_addr}");
     let response = DigestAuth::compute_response_with_state(
         LOCAL_ACCOUNT,
-        "fixture-deliberately-incorrect",
+        &wrong_password,
         &challenge,
         "REGISTER",
         &uri,
@@ -461,7 +472,13 @@ async fn registrar_observes_one_completed_digest_failure_for_a_retransmitted_req
     assert!(resolver.observed.lock().unwrap().is_empty());
 
     let granted = client
-        .authenticate(&aor, &contact, "granted-after-failure", 300, LOCAL_SECRET)
+        .authenticate(
+            &aor,
+            &contact,
+            "granted-after-failure",
+            300,
+            &local_password,
+        )
         .await;
     assert_eq!(granted.status(), StatusCode::Ok);
     assert_eq!(

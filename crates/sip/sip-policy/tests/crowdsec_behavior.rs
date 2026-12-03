@@ -94,7 +94,7 @@ fn observer(
     targets: usize,
 ) -> AuthFailureObserver {
     let config = AuthFailureObserverConfig::new(groups, transactions, targets).unwrap();
-    AuthFailureObserver::with_clock(config, [7; 32], clock.clone())
+    AuthFailureObserver::with_clock(config, rand::random(), clock.clone())
 }
 
 fn fail(
@@ -310,8 +310,9 @@ fn rotation_keeps_live_target_identity_and_does_not_change_transaction_tokens() 
     }
     let matcher_token = detector.transaction_id("local matcher fixture");
     clock.set(5_000);
-    detector.rotate_target_key([8; 32]).unwrap();
-    assert!(detector.rotate_target_key([9; 32]).is_err());
+    detector.rotate_target_key(rand::random()).unwrap();
+    let next_key = rand::random();
+    assert!(detector.rotate_target_key(next_key).is_err());
     assert_eq!(
         detector.transaction_id("local matcher fixture"),
         matcher_token
@@ -337,9 +338,9 @@ fn rotation_keeps_live_target_identity_and_does_not_change_transaction_tokens() 
     assert_eq!(detector.stats().targets, 0);
 
     clock.set(64_999);
-    assert!(detector.rotate_target_key([9; 32]).is_err());
+    assert!(detector.rotate_target_key(next_key).is_err());
     clock.set(65_000);
-    assert!(detector.rotate_target_key([9; 32]).is_ok());
+    assert!(detector.rotate_target_key(next_key).is_ok());
     assert_eq!(
         detector.transaction_id("local matcher fixture"),
         matcher_token

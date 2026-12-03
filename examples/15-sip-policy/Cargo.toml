@@ -17,14 +17,15 @@ rvoip-sip-transport = { version = "0.5.2", path = "../../crates/sip/sip-transpor
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"], optional = true }
 libc = { version = "0.2", optional = true }
 serde_json = { version = "1", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 
 [features]
 default = ["endpoint", "registrar", "edge"]
 endpoint = ["dep:rvoip-sip", "dep:tokio"]
-registrar = ["dep:rvoip-sip", "dep:rvoip-sip-registrar", "dep:tokio"]
+registrar = ["dep:rvoip-sip", "dep:rvoip-sip-registrar", "dep:tokio", "dep:uuid"]
 proxy = ["dep:rvoip-sip-dialog", "dep:rvoip-sip-proxy", "dep:rvoip-sip-transport", "dep:tokio"]
 
-edge = ["proxy", "dep:rvoip-sip", "tokio/signal"]
+edge = ["proxy", "dep:rvoip-sip", "dep:uuid", "tokio/signal"]
 edge-load = ["edge", "dep:libc", "dep:serde_json"]
 edge-system-allocator = ["edge-load", "rvoip-sip/perf-system-allocator"]
 

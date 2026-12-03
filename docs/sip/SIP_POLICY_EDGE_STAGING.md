@@ -64,7 +64,7 @@ each. The fixture reconciles those aggregate counts against revision-
 tagged details and exact backend arrivals. The four prior demos and
 the new two-node fixture passed together on Rust 1.95.0.
 
-Fixture SHA-256 `aec8767a60d9b3f0bb33e2d51ea54dfc07dda476d5d21a210728ae103c6ad2c9`.
+Wire fixture SHA-256 at the recorded run `aec8767a60d9b3f0bb33e2d51ea54dfc07dda476d5d21a210728ae103c6ad2c9`.
 Aggregate example log SHA-256 `1e46fa3e8945ca50476d92396b609e143614f6ab19a5919309c2493af7b36414`.
 
 ## Release workload

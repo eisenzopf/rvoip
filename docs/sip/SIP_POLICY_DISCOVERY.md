@@ -88,7 +88,7 @@ counts and the candidate's quoted evidence.
 The integration target passed all eight tests on Rust 1.95.0 for
 `aarch64-apple-darwin`. Both standalone feature runs passed 71 integration
 tests and one doctest. They each retained one intentionally ignored
-external verification test. The synthetic fixture SHA-256 is
+external verification test. The synthetic fixture at the recorded run had SHA-256
 `ab5a9aeeba6e0ceada37d909a63dfe14afe26b11e86ed1b5dd28d646170118aa`.
 
 ```sh

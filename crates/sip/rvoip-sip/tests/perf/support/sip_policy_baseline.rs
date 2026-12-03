@@ -48,7 +48,7 @@ mod telemetry {
         let saturated = SATURATED.get_or_init(|| {
             let config = TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap())
                 .unwrap()
-                .with_key(1, [42; 32]);
+                .with_key(1, rand::random());
             let (sink, receiver) = TelemetrySink::channel(config);
             let scope = sink.tenant_scope(1, "benchmark-tenant").unwrap();
             Saturated {

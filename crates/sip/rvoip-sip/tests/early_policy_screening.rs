@@ -435,7 +435,6 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
 
     const LISTENER: &str = "private-listener-canary-8a1";
     const TENANT: &str = "private-tenant-canary-4ea";
-    const PASSWORD: &str = "private-secret-canary-0b1";
     const PHONE: &str = "+12025550131";
     const REQUEST_ID: &str = "private-call-id-canary-fca";
     const USER_AGENT: &str = "private-agent-canary-d00";
@@ -456,6 +455,7 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
         }
     }
 
+    let password = uuid::Uuid::new_v4().to_string();
     let logs = Capture::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -468,7 +468,7 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
 
     let config = TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap())
         .unwrap()
-        .with_key(1, [0x5a; 32]);
+        .with_key(1, rand::random());
     let (sink, receiver) =
         TelemetrySink::channel_with_clock(config, SystemTime::now(), Instant::now);
     let scope = sink.tenant_scope(1, TENANT).unwrap();
@@ -517,7 +517,7 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
              CSeq: 1 OPTIONS\r\n\
              Max-Forwards: 70\r\n\
              User-Agent: {MATCHED} {USER_AGENT}\r\n\
-             Authorization: Bearer {PASSWORD}\r\n\
+             Authorization: Bearer {password}\r\n\
              X-Test-Privacy: {CUSTOM_HEADER}\r\n\
              Content-Type: application/sdp\r\n\
              Content-Length: {}\r\n\r\n{BODY}",
@@ -627,7 +627,7 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
     for (label, canary) in [
         ("listener", LISTENER),
         ("tenant", TENANT),
-        ("password", PASSWORD),
+        ("password", password.as_str()),
         ("phone", PHONE),
         ("call ID", REQUEST_ID),
         ("agent", USER_AGENT),

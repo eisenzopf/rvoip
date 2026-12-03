@@ -8216,6 +8216,7 @@ version = "0.5.2"
 dependencies = [
  "arc-swap",
  "hmac 0.13.0",
+ "rand 0.10.4",
  "rvoip-sip-core",
  "serde",
  "serde_json",

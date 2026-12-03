@@ -270,12 +270,13 @@ mod unix {
         let protected = UdpSocket::bind(LOOPBACK).await?;
         let public_backend = backend.local_addr()?;
         let protected_backend = protected.local_addr()?;
+        let password = uuid::Uuid::new_v4().to_string();
         let config = || {
             let mut config = EdgeConfig::loopback(
                 public_backend,
                 protected_backend,
                 "stage-fixture-trunk",
-                "stage-local-benchmark-fixture",
+                password.as_str(),
             );
             config.telemetry_capacity = 1;
             config

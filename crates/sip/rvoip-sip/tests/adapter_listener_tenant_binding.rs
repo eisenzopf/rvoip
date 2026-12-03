@@ -27,6 +27,7 @@ use serial_test::serial;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::UdpSocket;
+use uuid::Uuid;
 
 const TENANT: &str = "bridgefu-test";
 
@@ -268,10 +269,10 @@ async fn trusted_cidr_reaches_sip_adapter_with_exact_policy_tenant() {
 #[serial]
 async fn digest_reaches_sip_adapter_stamped_with_policy_tenant() {
     let bind = reserve_udp_addr();
+    let password = Uuid::new_v4().to_string();
     let policy = SipListenerAuthPolicy::authenticated_for_tenant(
         TENANT,
-        SipAuthService::digest("bridgefu-listener")
-            .with_digest_user("alice", "correct horse battery staple"),
+        SipAuthService::digest("bridgefu-listener").with_digest_user("alice", password.as_str()),
     )
     .expect("tenant policy");
     let adapter = SipAdapter::from_config_with_listener_auth(signaling_config(bind), policy)
@@ -324,13 +325,7 @@ async fn digest_reaches_sip_adapter_stamped_with_policy_tenant() {
 
     let uri = format!("sip:bridge@{}:{};transport=udp", bind.ip(), bind.port());
     let computed = DigestAuth::compute_response_with_state(
-        "alice",
-        "correct horse battery staple",
-        &challenge,
-        "INVITE",
-        &uri,
-        1,
-        None,
+        "alice", &password, &challenge, "INVITE", &uri, 1, None,
     )
     .expect("Digest response");
     let authorization =
@@ -367,7 +362,7 @@ async fn digest_reaches_sip_adapter_stamped_with_policy_tenant() {
 async fn rate_limited_listener_emits_bounded_503_retry_after_on_wire() {
     let bind = reserve_udp_addr();
     let service = SipAuthService::digest("bridgefu-listener")
-        .with_digest_user("alice", "correct horse battery staple")
+        .with_digest_user("alice", Uuid::new_v4().to_string())
         .with_rate_limiter(Arc::new(AlwaysDenyAuthRateLimiter {
             retry_after: Some(Duration::from_secs(86_400)),
         }));
@@ -686,20 +681,25 @@ mod provisioned_digest {
     const REALM: &str = "digest-fixture-stale=true";
     const ISSUER: &str = "fixture-trunk-registry";
     const ACCOUNT: &str = "fixture-digest-a";
-    const PASSWORD: &str = "synthetic-a-password";
     const TRUNK: &str = "fixture-trunk-a";
     const OTHER_TENANT: &str = "fixture-tenant-b";
     const OTHER_ACCOUNT: &str = "fixture-digest-b";
-    const OTHER_PASSWORD: &str = "synthetic-b-password";
     const OTHER_TRUNK: &str = "fixture-trunk-b";
 
-    fn digest_service() -> SipAuthService {
-        SipAuthService::new()
+    fn digest_fixture() -> (SipAuthService, String, String) {
+        let password = Uuid::new_v4().to_string();
+        let other_password = Uuid::new_v4().to_string();
+        assert!(
+            password != other_password,
+            "fixture credentials must differ"
+        );
+        let service = SipAuthService::new()
             .with_digest_service(
                 SipDigestAuthService::new(REALM).with_algorithm(DigestAlgorithm::SHA256),
             )
-            .with_digest_user(ACCOUNT, PASSWORD)
-            .with_digest_user(OTHER_ACCOUNT, OTHER_PASSWORD)
+            .with_digest_user(ACCOUNT, password.as_str())
+            .with_digest_user(OTHER_ACCOUNT, other_password.as_str());
+        (service, password, other_password)
     }
 
     fn bindings(account: &str, tenant: &str, trunk: &str) -> SipDigestPolicyBindings {
@@ -821,16 +821,16 @@ mod provisioned_digest {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn final_digest_failure_is_observed_once_without_changing_native_authentication() {
-        let service = digest_service();
+        let (service, password, other_password) = digest_fixture();
         let account_bindings = bindings(ACCOUNT, TENANT, TRUNK);
         let observer = Arc::new(AuthFailureObserver::new(
             AuthFailureObserverConfig::default(),
-            [23; 32],
+            rand::random(),
         ));
         let (sink, _receiver) = TelemetrySink::channel(
             TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap())
                 .unwrap()
-                .with_key(1, [20; 32]),
+                .with_key(1, rand::random()),
         );
         let telemetry = sink.tenant_scope(7, TENANT).unwrap();
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -850,7 +850,7 @@ mod provisioned_digest {
         let issued = challenge(&final_response(&client, CALL, 1).await);
         assert_eq!(observer.stats().recorded, 0);
 
-        let wrong = answer(&issued, address, ACCOUNT, "synthetic-wrong-password");
+        let wrong = answer(&issued, address, ACCOUNT, &other_password);
         let (prefix, value) = wrong.split_once("response=\"").unwrap();
         let (_, suffix) = value.split_once('"').unwrap();
         let malformed = format!("{prefix}response=\"fixture-short-proof\"{suffix}");
@@ -859,7 +859,7 @@ mod provisioned_digest {
         assert_no_authenticated_event(&mut events).await;
         assert_eq!(observer.stats().recorded, 0);
 
-        let wrong = answer(&retry, address, ACCOUNT, "synthetic-wrong-password");
+        let wrong = answer(&retry, address, ACCOUNT, &other_password);
         send(&client, address, CALL, 3, Some(&wrong)).await;
         let retry = challenge(&final_response(&client, CALL, 3).await);
         for _ in 0..3 {
@@ -874,7 +874,7 @@ mod provisioned_digest {
         );
         assert_eq!((failed.volume_alerts, failed.enumeration_alerts), (0, 0));
 
-        let valid = answer(&retry, address, ACCOUNT, PASSWORD);
+        let valid = answer(&retry, address, ACCOUNT, &password);
         send(&client, address, CALL, 4, Some(&valid)).await;
         let verified = next_authenticated_principal(&mut events).await;
         assert_eq!(verified.method, AuthenticationMethod::SipDigest);
@@ -884,7 +884,7 @@ mod provisioned_digest {
 
         send(&client, address, CALL, 5, Some(&valid)).await;
         let replay_challenge = challenge(&final_response(&client, CALL, 5).await);
-        let foreign = answer(&replay_challenge, address, OTHER_ACCOUNT, OTHER_PASSWORD);
+        let foreign = answer(&replay_challenge, address, OTHER_ACCOUNT, &other_password);
         send(&client, address, CALL, 6, Some(&foreign)).await;
         assert_eq!(
             final_response(&client, CALL, 6).await.status(),
@@ -908,7 +908,7 @@ mod provisioned_digest {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn correct_digest_from_a_changed_source_binds_the_provisioned_trunk() {
-        let service = digest_service();
+        let (service, password, other_password) = digest_fixture();
         let bindings = bindings(ACCOUNT, TENANT, TRUNK);
         let ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -937,12 +937,7 @@ mod provisioned_digest {
             (1, 0, 0, 0)
         );
 
-        let incorrect = answer(
-            &first_challenge,
-            first_addr,
-            ACCOUNT,
-            "synthetic-incorrect-password",
-        );
+        let incorrect = answer(&first_challenge, first_addr, ACCOUNT, &other_password);
         send(&first_client, first_addr, CALL, 2, Some(&incorrect)).await;
         let retry = challenge(&final_response(&first_client, CALL, 2).await);
         let stats = bindings.stats();
@@ -957,7 +952,7 @@ mod provisioned_digest {
         );
         assert_no_authenticated_event(&mut first_events).await;
 
-        let correct = answer(&retry, moved_addr, ACCOUNT, PASSWORD);
+        let correct = answer(&retry, moved_addr, ACCOUNT, &password);
         send(&moved_client, moved_addr, CALL, 3, Some(&correct)).await;
         let verified = next_authenticated_principal(&mut moved_events).await;
         assert_eq!(verified.method, AuthenticationMethod::SipDigest);
@@ -982,7 +977,7 @@ mod provisioned_digest {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn another_tenants_valid_digest_proof_is_authentic_but_never_bound_locally() {
-        let service = digest_service();
+        let (service, _, other_password) = digest_fixture();
         let local = bindings(ACCOUNT, TENANT, TRUNK);
         let foreign = bindings(OTHER_ACCOUNT, OTHER_TENANT, OTHER_TRUNK);
         assert!(
@@ -998,7 +993,7 @@ mod provisioned_digest {
         const BLOCKED: &str = "fixture-foreign-denied";
         send(&client, address, BLOCKED, 1, None).await;
         let denied_challenge = challenge(&final_response(&client, BLOCKED, 1).await);
-        let denied_proof = answer(&denied_challenge, address, OTHER_ACCOUNT, OTHER_PASSWORD);
+        let denied_proof = answer(&denied_challenge, address, OTHER_ACCOUNT, &other_password);
         send(&client, address, BLOCKED, 2, Some(&denied_proof)).await;
         assert_eq!(
             final_response(&client, BLOCKED, 2).await.status_code(),
@@ -1025,7 +1020,7 @@ mod provisioned_digest {
             &allowed_challenge,
             own_address,
             OTHER_ACCOUNT,
-            OTHER_PASSWORD,
+            &other_password,
         );
         send(&client, own_address, ALLOWED, 2, Some(&allowed_proof)).await;
         let verified = next_authenticated_principal(&mut own_events).await;

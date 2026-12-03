@@ -20,8 +20,6 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 const USER: &str = "staging-digest-trunk";
-const PASSWORD: &str = "fixture-password-only";
-const WRONG_PASSWORD: &str = "different-fixture-password";
 const LEGITIMATE_PRODUCT: &str = "StagingPhone/1.0";
 const REPLACEMENT_PRODUCT: &str = "EdgeRevisionTwoFixture";
 const DEADLINE: Duration = Duration::from_secs(3);
@@ -199,14 +197,14 @@ struct StagedNode {
 }
 
 impl StagedNode {
-    async fn start(name: &'static str, bind: SocketAddr) -> Self {
+    async fn start(name: &'static str, bind: SocketAddr, password: &str) -> Self {
         let published = Backend::bind(bind).await;
         let protected = Backend::bind(bind).await;
         let mut config = EdgeConfig::loopback(
             published.socket.local_addr().unwrap(),
             protected.socket.local_addr().unwrap(),
             USER,
-            PASSWORD,
+            password,
         );
         config.public_bind = bind;
         config.trunk_bind = bind;
@@ -479,13 +477,18 @@ async fn two_edge_nodes_preserve_route_authorization_during_scanner_skew_and_rol
         "the test must actually change the source IP"
     );
 
-    let mut a = StagedNode::start("a", clients.bind).await;
-    let mut b = StagedNode::start("b", clients.bind).await;
+    let password = uuid::Uuid::new_v4().to_string();
+    let wrong_password = format!("wrong-{password}");
+    let mut a = StagedNode::start("a", clients.bind, &password).await;
+    let mut b = StagedNode::start("b", clients.bind, &password).await;
     assert_ne!(a.edge.public_addr(), b.edge.public_addr());
     assert_ne!(a.edge.trunk_addr(), b.edge.trunk_addr());
     let initial = INITIAL_SCANNER_REVISION;
-    let moved = (&clients.moved, PASSWORD, StatusCode::Ok);
-    let passive = [(&clients.original, PASSWORD, StatusCode::Ok), moved];
+    let moved = (&clients.moved, password.as_str(), StatusCode::Ok);
+    let passive = [
+        (&clients.original, password.as_str(), StatusCode::Ok),
+        moved,
+    ];
     for node in [&mut a, &mut b] {
         node.phase(
             "passive",
@@ -505,7 +508,11 @@ async fn two_edge_nodes_preserve_route_authorization_during_scanner_skew_and_rol
     a.edge.set_scanner_mode(Mode::Enforce).unwrap();
     let skew = [
         moved,
-        (&clients.original, WRONG_PASSWORD, StatusCode::Unauthorized),
+        (
+            &clients.original,
+            wrong_password.as_str(),
+            StatusCode::Unauthorized,
+        ),
     ];
     a.phase(
         "skew",
