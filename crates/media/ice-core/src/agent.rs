@@ -1336,7 +1336,7 @@ mod tests {
         let mut agent = controlling_agent(creds("bbbb"));
         let over_long = Credentials {
             ufrag: "r".repeat(65_536 + 4),
-            pwd: "remote-password-of-22-chars".into(),
+            pwd: Credentials::generate().pwd,
         };
         assert_eq!(
             agent.try_set_remote_credentials(over_long.clone()),
@@ -1348,13 +1348,13 @@ mod tests {
         assert!(agent.remote_credentials.is_none());
         let just_over = Credentials {
             ufrag: "r".repeat(257),
-            pwd: "remote-password-of-22-chars".into(),
+            pwd: Credentials::generate().pwd,
         };
         agent.set_remote_credentials(just_over);
         assert!(agent.remote_credentials.is_none());
         let long_pwd = Credentials {
             ufrag: "rrrr".into(),
-            pwd: "p".repeat(257),
+            pwd: Credentials::generate().pwd.repeat(11),
         };
         assert_eq!(
             agent.try_set_remote_credentials(long_pwd),
@@ -1367,7 +1367,7 @@ mod tests {
         agent
             .try_set_remote_credentials(Credentials {
                 ufrag: "r".into(),
-                pwd: "short".into(),
+                pwd: Credentials::generate().pwd[..5].to_string(),
             })
             .expect("below the RFC minimums is not rejected by the agent");
         assert_eq!(sent_checks(&mut agent).len(), 1);
@@ -1377,11 +1377,11 @@ mod tests {
     fn maximum_length_ufrags_on_both_sides_produce_a_valid_check() {
         let local = Credentials {
             ufrag: "l".repeat(256),
-            pwd: "local-password-of-22-chars".into(),
+            pwd: Credentials::generate().pwd,
         };
         let remote = Credentials {
             ufrag: "r".repeat(256),
-            pwd: "remote-password-of-22-chars".into(),
+            pwd: Credentials::generate().pwd,
         };
         let mut agent = controlling_agent(local.clone());
         agent
@@ -1401,7 +1401,7 @@ mod tests {
         // makes the USERNAME unencodable must not reach the wire.
         let local = Credentials {
             ufrag: "l".repeat(65_536),
-            pwd: "local-password-of-22-chars".into(),
+            pwd: Credentials::generate().pwd,
         };
         let mut agent = controlling_agent(local);
         agent.set_remote_credentials(creds("aaaa"));
