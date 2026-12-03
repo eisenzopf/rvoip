@@ -40,6 +40,7 @@ SOURCE_FILES = (
     "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs",
     "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs",
     "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs",
+    "crates/sip/rvoip-sip/tests/perf/support/env.rs",
     "scripts/bench/sip_policy_baseline.py",
 )
 
@@ -94,6 +95,7 @@ def collect_metrics(report, log):
         "udp_worker_queue_full": number(policy.get("udp_worker_queue_full")),
         "tls_verified_test_ca": result.get("tls_verified_test_ca"),
         "reported_allocator": report["environment"]["global_allocator"],
+        "saturated_telemetry": policy.get("saturated_telemetry"),
     }
 
 
@@ -112,6 +114,17 @@ def check_report(report, metrics, args):
         if args.transport == "udp"
         else metrics.get("tls_verified_test_ca") is True
     )
+    telemetry_ok = True
+    if args.saturated_telemetry:
+        telemetry = metrics["saturated_telemetry"] or {}
+        offered = telemetry.get("offered", 0)
+        telemetry_ok = (
+            offered >= EXPECTED_CALLS
+            and telemetry.get("sampled") == offered
+            and telemetry.get("enqueued") == 1
+            and telemetry.get("dropped_full") == offered - 1
+            and telemetry.get("dropped_disconnected") == 0
+        )
     return (
         report["scenario"] == SCENARIOS[args.transport]
         and report["load"] == expected_load
@@ -120,6 +133,7 @@ def check_report(report, metrics, args):
         and set(environment["cargo_features"]) == set(args.features.split(","))
         and environment["global_allocator"] == ("system" if args.allocation_diagnostics else "mimalloc")
         and transport_ok
+        and telemetry_ok
     )
 
 
@@ -173,10 +187,13 @@ def run_workload(args, repo, output):
         RVOIP_PERF_BUILD_FEATURES=args.features,
         RVOIP_PERF_SIP_POLICY_BASELINE="1",
     )
-    if args.diagnostics or args.allocation_diagnostics:
+    diagnostics = args.diagnostics or args.allocation_diagnostics or args.saturated_telemetry
+    if diagnostics:
         settings["RVOIP_PERF_SIP_POLICY_DIAGNOSTICS"] = "1"
     if args.allocation_diagnostics:
         settings["RVOIP_PERF_SIP_POLICY_COUNT_ALLOCATIONS"] = "1"
+    if args.saturated_telemetry:
+        settings["RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED"] = "1"
     base_env = {k: v for k, v in os.environ.items() if not k.startswith("RVOIP_PERF_")}
     runs = []
     for index in range(MEASURED_RUNS + 1):
@@ -197,7 +214,7 @@ def run_workload(args, repo, output):
             and metrics.get("semantic_errors") == 0
             and (args.transport == "udp" or metrics.get("tls_verified_test_ca") is True)
         )
-        queue_ok = not (args.diagnostics or args.allocation_diagnostics) or (
+        queue_ok = not diagnostics or (
             (metrics.get("transaction_dispatch_queue_samples") or 0) > 0
             and metrics.get("transaction_dispatch_queue_depth_max") is not None
             and metrics.get("transaction_dispatch_backpressure_samples") == 0
@@ -276,6 +293,10 @@ def main():
         help="require the test-only Rust system allocator counter",
     )
     parser.add_argument("--diagnostics", action="store_true", help="enable transaction queue samples")
+    parser.add_argument(
+        "--saturated-telemetry", action="store_true",
+        help="require an undrained, capacity-one policy telemetry detail queue",
+    )
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
     output = args.out.resolve()

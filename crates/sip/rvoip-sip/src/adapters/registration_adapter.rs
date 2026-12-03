@@ -293,7 +293,7 @@ impl RegistrationAdapter {
             .route_policy
             .as_ref()
             .map(|policy| (policy, policy.begin_request()));
-        let evaluation = self
+        let evaluation = match self
             .registrar
             .verify_register_request_detailed(
                 &username,
@@ -303,14 +303,41 @@ impl RegistrationAdapter {
                 aor.as_str(),
             )
             .await
-            .map_err(Self::registrar_authentication_failure)?;
+        {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                #[cfg(feature = "sip-policy")]
+                if let (Some((policy, _)), Some(_)) = (&policy_request, request) {
+                    policy.record_authentication(
+                        transport_context,
+                        rvoip_sip_policy::telemetry::TelemetryAuthOutcome::Unavailable,
+                    );
+                }
+                return Err(Self::registrar_authentication_failure(error));
+            }
+        };
         #[cfg(feature = "sip-policy")]
         if let (Some((policy, _)), Some(failed_target), Some(_)) =
             (&policy_request, evaluation.failed_target(), request)
         {
             policy.observe_failed_proof(transport_context, failed_target);
         }
+        #[cfg(feature = "sip-policy")]
+        let (failed_proof, stale_challenge) = (
+            evaluation.failed_target().is_some(),
+            evaluation.is_stale_challenge(),
+        );
         let authentication = evaluation.into_outcome();
+        #[cfg(feature = "sip-policy")]
+        if let (Some((policy, _)), Some(_)) = (&policy_request, request) {
+            policy.observe_authentication(
+                transport_context,
+                &authentication,
+                authorization.is_some(),
+                failed_proof,
+                stale_challenge,
+            );
+        }
 
         if matches!(
             authentication,
@@ -318,7 +345,8 @@ impl RegistrationAdapter {
         ) {
             #[cfg(feature = "sip-policy")]
             if let Some((policy, snapshot)) = policy_request {
-                let decision = policy.authorize(&snapshot, &aor, &authentication);
+                let decision =
+                    policy.authorize(&snapshot, &aor, &authentication, transport_context);
                 if decision.action == rvoip_sip_policy::Action::Deny {
                     let response =
                         crate::api::respond::register_response::RegisterResponseEventFields {

@@ -37,7 +37,7 @@ uuid.workspace = true
 sha2.workspace = true
 
 [features]
-sip-policy = ["dep:rvoip-sip-policy", "dep:rvoip-core-traits"]
+sip-policy = ["dep:rvoip-sip-policy", "dep:rvoip-core-traits", "rvoip-sip-transport/sip-policy"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }

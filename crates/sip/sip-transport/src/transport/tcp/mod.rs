@@ -369,7 +369,7 @@ impl TcpTransport {
                             #[cfg(feature = "sip-policy")]
                             if ingress_policy
                                 .as_ref()
-                                .is_some_and(|policy| policy.discards(&message, peer_addr))
+                                .is_some_and(|policy| policy.discards(&message, peer_addr, TransportType::Tcp))
                             {
                                 continue;
                             }

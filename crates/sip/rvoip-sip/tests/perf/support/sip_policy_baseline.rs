@@ -3,6 +3,56 @@
 use rvoip_sip::Config;
 use serde_json::{json, Value};
 
+#[cfg(feature = "sip-policy")]
+mod telemetry {
+    use rvoip_sip::policy::baseline;
+    use rvoip_sip::policy::telemetry::{
+        SamplingRate, TelemetryConfig, TelemetryReceiver, TelemetryScope, TelemetrySink,
+    };
+    use rvoip_sip::{Config, IngressPolicy};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    const LISTENER: &str = "benchmark-sip-telemetry";
+    static SATURATED: OnceLock<Saturated> = OnceLock::new();
+
+    struct Saturated {
+        sink: TelemetrySink,
+        scope: TelemetryScope,
+        _receiver: Mutex<TelemetryReceiver>,
+    }
+
+    pub(super) fn configure(config: Config) -> Config {
+        let saturated = SATURATED.get_or_init(|| {
+            let config = TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap())
+                .unwrap()
+                .with_key(1, [42; 32]);
+            let (sink, receiver) = TelemetrySink::channel(config);
+            let scope = sink.tenant_scope(1, "benchmark-tenant").unwrap();
+            Saturated {
+                sink,
+                scope,
+                _receiver: Mutex::new(receiver),
+            }
+        });
+        let engine = Arc::new(baseline::scanner_observation(1, LISTENER).unwrap());
+        config.with_sip_ingress_policy(
+            IngressPolicy::new(engine, LISTENER).with_telemetry(saturated.scope.clone()),
+        )
+    }
+
+    pub(super) fn snapshot() -> Option<Value> {
+        let stats = SATURATED.get()?.sink.stats();
+        Some(json!({
+            "offered": stats.offered,
+            "sampled": stats.sampled,
+            "enqueued": stats.enqueued,
+            "dropped_full": stats.dropped_full,
+            "dropped_disconnected": stats.dropped_disconnected,
+        }))
+    }
+}
+
 #[cfg(feature = "perf-system-allocator")]
 mod allocation {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -70,6 +120,14 @@ pub fn configure(mut config: Config) -> Config {
         config.sip_transaction_dispatch_workers = Some(2);
         config.sip_transaction_dispatch_queue_capacity = Some(256);
     }
+    if enabled("RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED") {
+        #[cfg(feature = "sip-policy")]
+        {
+            config = telemetry::configure(config);
+        }
+        #[cfg(not(feature = "sip-policy"))]
+        panic!("the saturated telemetry workload requires the sip-policy build feature");
+    }
     if enabled("RVOIP_PERF_SIP_POLICY_DIAGNOSTICS") {
         config
             .with_sip_transaction_timing_diagnostics(true)
@@ -103,7 +161,12 @@ impl Point {
         let sip = rvoip_sip_dialog::diagnostics::snapshot();
         let transport = rvoip_sip_transport::diagnostics::snapshot();
         let queue_samples = sip.transaction_dispatch_queue.count;
+        #[cfg(feature = "sip-policy")]
+        let telemetry = telemetry::snapshot();
+        #[cfg(not(feature = "sip-policy"))]
+        let telemetry: Option<Value> = None;
         json!({
+            "saturated_telemetry": telemetry,
             "transaction_dispatch_queue_depth_max": (queue_samples > 0)
                 .then_some(sip.transaction_dispatch_queue_depth_max),
             "transaction_dispatch_queue_samples": queue_samples,

@@ -789,7 +789,9 @@ fn udp_datagram_event(
         Ok((message, raw_bytes)) => {
             diagnostics::record_udp_parse_ok();
             #[cfg(feature = "sip-policy")]
-            if ingress_policy.is_some_and(|policy| policy.discards(&message, datagram.source)) {
+            if ingress_policy.is_some_and(|policy| {
+                policy.discards(&message, datagram.source, TransportType::Udp)
+            }) {
                 return None;
             }
             diagnostics::record_inbound_message(&message, datagram.source, datagram.local_addr);

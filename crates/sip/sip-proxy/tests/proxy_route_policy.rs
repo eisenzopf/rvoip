@@ -18,9 +18,12 @@ use rvoip_sip_dialog::transaction::{
     SipRequestAuthorization, SipRequestIngressAuthorizer, SipRequestIngressContext,
     TransactionManager,
 };
+use rvoip_sip_policy::telemetry::{
+    SamplingRate, TelemetryConfig, TelemetryOutcome, TelemetrySink, TelemetryStage,
+};
 use rvoip_sip_policy::{
-    Mode, PolicyEngine, PolicyPack, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation,
-    RoutePermission, Rule, RuleCondition, Stage, VerifiedPrincipal,
+    DecisionReason, Mode, PolicyEngine, PolicyPack, ResolvedRoute, RouteAccess, RouteFacts,
+    RouteOperation, RoutePermission, Rule, RuleCondition, Stage, VerifiedPrincipal,
 };
 use rvoip_sip_proxy::{
     ProxyConfig, ProxyRouteLookup, ProxyRouteOperation, ProxyRoutePolicy, ProxyRouteResolver,
@@ -453,6 +456,100 @@ async fn anonymous_public_inbound_only_and_wrong_tenant_protected_routes() {
     named_anonymous.no_branches().await;
     assert_eq!(named_anonymous.routes.calls().len(), 1);
     assert_eq!(named_anonymous.routes.calls()[0].verified, None);
+}
+
+#[tokio::test]
+async fn route_decision_counts_and_forwarding_survive_a_full_and_disconnected_detail_queue() {
+    let harness = WireHarness::start(None).await;
+    let (telemetry, details) =
+        TelemetrySink::channel(TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap()).unwrap());
+    let scope = telemetry.scope(1).unwrap();
+    harness.proxy.set_route_policy(Some(
+        ProxyRoutePolicy::new(harness.engine.clone(), harness.routes.clone())
+            .with_telemetry(scope.clone()),
+    ));
+
+    for (call_id, target) in [
+        ("denied-fill-queue", PROTECTED),
+        ("denied-while-full", RELAY),
+    ] {
+        harness.send(Method::Invite, call_id, target, None).await;
+        harness.upstream_final(call_id, StatusCode::Forbidden).await;
+    }
+    harness.no_branches().await;
+
+    let call_id = "allowed-while-full";
+    harness.send(Method::Options, call_id, PUBLIC, None).await;
+    let request = harness.forwarded(call_id, Method::Options, PUBLIC).await;
+    harness.reply(&request, StatusCode::Ok, None).await;
+    harness.upstream_final(call_id, StatusCode::Ok).await;
+
+    let full = telemetry.stats();
+    assert_eq!(
+        full.count(TelemetryStage::Authorization, TelemetryOutcome::Deny),
+        2
+    );
+    assert_eq!(
+        full.count(TelemetryStage::Authorization, TelemetryOutcome::Continue),
+        2
+    );
+    assert_eq!((full.offered, full.sampled, full.not_sampled), (4, 4, 0));
+    assert_eq!(
+        (full.enqueued, full.dropped_full, full.dropped_disconnected),
+        (1, 3, 0)
+    );
+
+    let detail = details.try_recv().unwrap();
+    assert_eq!(detail.stage, TelemetryStage::Authorization);
+    assert_eq!(detail.outcome, TelemetryOutcome::Deny);
+    assert_eq!(detail.route_operation, Some(RouteOperation::Inbound));
+    assert_eq!(detail.route_access, Some(RouteAccess::Protected));
+    assert_eq!(
+        detail.reason,
+        Some(DecisionReason::MissingVerifiedPrincipal)
+    );
+    assert!(matches!(
+        details.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    drop(details);
+
+    let call_id = "denied-after-disconnect";
+    harness.send(Method::Invite, call_id, PROTECTED, None).await;
+    harness.upstream_final(call_id, StatusCode::Forbidden).await;
+    assert_eq!(harness.dns.calls().await, [PUBLIC]);
+    no_datagram(&harness.target).await;
+
+    let call_id = "allowed-after-disconnect";
+    harness.send(Method::Options, call_id, PUBLIC, None).await;
+    let request = harness.forwarded(call_id, Method::Options, PUBLIC).await;
+    harness.reply(&request, StatusCode::Ok, None).await;
+    harness.upstream_final(call_id, StatusCode::Ok).await;
+    assert_eq!(harness.dns.calls().await, [PUBLIC, PUBLIC]);
+    no_datagram(&harness.target).await;
+
+    // A permitted URI route evaluates the next-hop URI and the concrete
+    // socket. A denied URI stops after its first check, before DNS.
+    let stats = telemetry.stats();
+    assert_eq!(stats, scope.stats());
+    assert_eq!(
+        stats.count(TelemetryStage::Authorization, TelemetryOutcome::Deny),
+        3
+    );
+    assert_eq!(
+        stats.count(TelemetryStage::Authorization, TelemetryOutcome::Continue),
+        4
+    );
+    assert_eq!((stats.offered, stats.sampled, stats.not_sampled), (7, 7, 0));
+    assert_eq!(
+        (
+            stats.enqueued,
+            stats.dropped_full,
+            stats.dropped_disconnected
+        ),
+        (1, 3, 3)
+    );
+    assert_eq!(harness.routes.calls().len(), 7);
 }
 
 #[tokio::test]

@@ -98,6 +98,7 @@ pub enum RegisterAuthentication {
 pub struct RegisterAuthenticationEvaluation {
     outcome: RegisterAuthentication,
     failed_target: Option<FailedRegisterDigestTarget>,
+    stale_challenge: bool,
 }
 
 impl RegisterAuthenticationEvaluation {
@@ -106,6 +107,11 @@ impl RegisterAuthenticationEvaluation {
     /// This is a lookup selector for configured targets, not a verified identity.
     pub fn failed_target(&self) -> Option<&FailedRegisterDigestTarget> {
         self.failed_target.as_ref()
+    }
+
+    /// Whether this evaluation issued a stale Digest nonce challenge.
+    pub fn is_stale_challenge(&self) -> bool {
+        self.stale_challenge
     }
 
     /// Recover the compatible authorization decision and SIP challenge.
@@ -119,6 +125,7 @@ impl From<RegisterAuthentication> for RegisterAuthenticationEvaluation {
         Self {
             outcome,
             failed_target: None,
+            stale_challenge: false,
         }
     }
 }
@@ -875,7 +882,11 @@ impl RegistrarService {
     }
 
     fn register_challenge_evaluation(&self, stale: bool) -> RegisterAuthenticationEvaluation {
-        RegisterAuthentication::Challenge(self.issue_register_digest_challenge(stale)).into()
+        RegisterAuthenticationEvaluation {
+            outcome: RegisterAuthentication::Challenge(self.issue_register_digest_challenge(stale)),
+            failed_target: None,
+            stale_challenge: stale,
+        }
     }
 
     fn register_failed_proof_evaluation(
@@ -892,6 +903,7 @@ impl RegistrarService {
         RegisterAuthenticationEvaluation {
             outcome: RegisterAuthentication::Challenge(self.issue_register_digest_challenge(false)),
             failed_target,
+            stale_challenge: false,
         }
     }
 

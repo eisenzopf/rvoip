@@ -676,6 +676,10 @@ mod provisioned_digest {
     use rvoip_sip::{DigestAlgorithm, DigestChallenge, SipDigestAuthService};
     use rvoip_sip_core::Response;
     use rvoip_sip_policy::auth_failure::{AuthFailureObserver, AuthFailureObserverConfig};
+    use rvoip_sip_policy::telemetry::{
+        SamplingRate, TelemetryConfig, TelemetryOutcome, TelemetryScope, TelemetrySink,
+        TelemetryStage,
+    };
     use rvoip_sip_policy::ProvisionedTrunk;
     use std::net::Ipv6Addr;
 
@@ -714,6 +718,7 @@ mod provisioned_digest {
         service: &SipAuthService,
         bindings: &SipDigestPolicyBindings,
         observer: Option<Arc<AuthFailureObserver>>,
+        telemetry: Option<TelemetryScope>,
     ) -> (
         Arc<SipAdapter>,
         SocketAddr,
@@ -728,6 +733,11 @@ mod provisioned_digest {
             policy
                 .with_auth_failure_observer("fixture-native-digest", observer)
                 .unwrap()
+        } else {
+            policy
+        };
+        let policy = if let Some(telemetry) = telemetry {
+            policy.with_telemetry(telemetry).unwrap()
         } else {
             policy
         };
@@ -817,6 +827,12 @@ mod provisioned_digest {
             AuthFailureObserverConfig::default(),
             [23; 32],
         ));
+        let (sink, _receiver) = TelemetrySink::channel(
+            TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap())
+                .unwrap()
+                .with_key(1, [20; 32]),
+        );
+        let telemetry = sink.tenant_scope(7, TENANT).unwrap();
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let (adapter, address, mut events) = start(
             loopback,
@@ -824,6 +840,7 @@ mod provisioned_digest {
             &service,
             &account_bindings,
             Some(observer.clone()),
+            Some(telemetry.clone()),
         )
         .await;
         let client = UdpSocket::bind((loopback, 0)).await.unwrap();
@@ -875,6 +892,16 @@ mod provisioned_digest {
         );
         assert_no_authenticated_event(&mut events).await;
         assert_eq!(observer.stats().recorded, 1);
+        let stats = telemetry.stats();
+        assert_eq!(
+            (stats.offered, stats.enqueued, stats.dropped_full),
+            (6, 1, 5)
+        );
+        let count = |outcome| stats.count(TelemetryStage::Authentication, outcome);
+        assert_eq!(count(TelemetryOutcome::InitialChallenge), 1);
+        assert_eq!(count(TelemetryOutcome::VerifiedFailure), 1);
+        assert_eq!(count(TelemetryOutcome::Authenticated), 1);
+        assert_eq!(count(TelemetryOutcome::Rejected), 3);
         shut_down(&adapter).await;
     }
 
@@ -886,9 +913,9 @@ mod provisioned_digest {
         let ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let (first, first_addr, mut first_events) =
-            start(ipv4, TENANT, &service, &bindings, None).await;
+            start(ipv4, TENANT, &service, &bindings, None, None).await;
         let (moved, moved_addr, mut moved_events) =
-            start(ipv6, TENANT, &service, &bindings, None).await;
+            start(ipv6, TENANT, &service, &bindings, None, None).await;
         let first_client = UdpSocket::bind((ipv4, 0)).await.unwrap();
         let moved_client = UdpSocket::bind((ipv6, 0)).await.unwrap();
         assert_ne!(
@@ -966,7 +993,7 @@ mod provisioned_digest {
         );
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let (restricted, address, mut blocked_events) =
-            start(loopback, TENANT, &service, &local, None).await;
+            start(loopback, TENANT, &service, &local, None, None).await;
         let client = UdpSocket::bind((loopback, 0)).await.unwrap();
         const BLOCKED: &str = "fixture-foreign-denied";
         send(&client, address, BLOCKED, 1, None).await;
@@ -990,7 +1017,7 @@ mod provisioned_digest {
         assert_no_authenticated_event(&mut blocked_events).await;
 
         let (authorized, own_address, mut own_events) =
-            start(loopback, OTHER_TENANT, &service, &foreign, None).await;
+            start(loopback, OTHER_TENANT, &service, &foreign, None, None).await;
         const ALLOWED: &str = "fixture-foreign-own-listener";
         send(&client, own_address, ALLOWED, 1, None).await;
         let allowed_challenge = challenge(&final_response(&client, ALLOWED, 1).await);

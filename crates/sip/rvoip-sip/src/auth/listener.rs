@@ -8,6 +8,8 @@ use super::{DigestAuthenticator, SipDigestPolicyBindings};
 use rvoip_sip_dialog::transaction::SipRequestRejectionCommit;
 #[cfg(feature = "sip-policy")]
 use rvoip_sip_policy::auth_failure::{AuthFailureObserver, AuthFailureScope};
+#[cfg(feature = "sip-policy")]
+use rvoip_sip_policy::telemetry::{TelemetryAuthOutcome, TelemetryScope};
 
 use super::{
     SipAuthContext, SipAuthService, SipAuthSource, SipPrincipalAuthDecision,
@@ -201,6 +203,8 @@ pub struct SipListenerAuthPolicy {
     digest_policy_bindings: Option<SipDigestPolicyBindings>,
     #[cfg(feature = "sip-policy")]
     auth_failure_observer: Option<DigestFailureObserver>,
+    #[cfg(feature = "sip-policy")]
+    telemetry: Option<TelemetryScope>,
     trusted_sources: Vec<(IpNet, AuthenticatedPrincipal)>,
     mtls_principals: HashMap<String, AuthenticatedPrincipal>,
     /// Per-source request budget, checked before every other mechanism. The
@@ -399,6 +403,17 @@ impl SipListenerAuthPolicy {
         self
     }
 
+    /// Observe completed listener authentication evaluations.
+    ///
+    /// A tenant-scoped handle must match the configured listener tenant.
+    /// Counts include competing evaluations made before transaction publication.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_telemetry(mut self, telemetry: TelemetryScope) -> crate::errors::Result<Self> {
+        self.validate_telemetry(&telemetry)?;
+        self.telemetry = Some(telemetry);
+        Ok(self)
+    }
+
     /// Report every admission decision to `observer`.
     pub fn with_ingress_observer(mut self, observer: Arc<dyn SipIngressObserver>) -> Self {
         self.observer = Some(observer);
@@ -428,6 +443,10 @@ impl SipListenerAuthPolicy {
         #[cfg(feature = "sip-policy")]
         if let Some(bindings) = &self.digest_policy_bindings {
             self.validate_digest_policy_bindings(bindings)?;
+        }
+        #[cfg(feature = "sip-policy")]
+        if let Some(telemetry) = &self.telemetry {
+            self.validate_telemetry(telemetry)?;
         }
         #[cfg(feature = "sip-policy")]
         if let Some(observer) = &self.auth_failure_observer {
@@ -488,6 +507,21 @@ impl SipListenerAuthPolicy {
             ));
         }
         bindings.validate_tenant(tenant)
+    }
+
+    #[cfg(feature = "sip-policy")]
+    fn validate_telemetry(&self, telemetry: &TelemetryScope) -> crate::errors::Result<()> {
+        if telemetry.is_tenant_scoped()
+            && !self
+                .tenant
+                .as_deref()
+                .is_some_and(|tenant| telemetry.matches_tenant(tenant))
+        {
+            return Err(crate::errors::SessionError::ConfigError(
+                "SIP authentication telemetry scope must match the listener tenant".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn into_authorizer(self) -> Option<Arc<dyn SipRequestIngressAuthorizer>> {
@@ -591,7 +625,22 @@ impl SipListenerAuthPolicy {
         request: &rvoip_sip_core::Request,
         context: &SipRequestIngressContext,
         decision: &SipRequestAuthorization,
+        #[cfg(feature = "sip-policy")] telemetry_outcome: Option<TelemetryAuthOutcome>,
     ) {
+        #[cfg(feature = "sip-policy")]
+        if let Some(telemetry) = &self.telemetry {
+            let outcome = telemetry_outcome.unwrap_or(match decision {
+                SipRequestAuthorization::Authorized { .. } => TelemetryAuthOutcome::Authenticated,
+                SipRequestAuthorization::Rejected(_) => TelemetryAuthOutcome::Rejected,
+                SipRequestAuthorization::Dropped { .. } => TelemetryAuthOutcome::RateLimited,
+            });
+            telemetry.record_authentication(
+                &request.method,
+                context.transport_type.into(),
+                context.source.ip(),
+                outcome,
+            );
+        }
         let Some(observer) = &self.observer else {
             return;
         };
@@ -643,6 +692,7 @@ impl SipListenerAuthPolicy {
         #[cfg(feature = "sip-policy")] rejection_commit: Option<
             &mut Option<SipRequestRejectionCommit>,
         >,
+        #[cfg(feature = "sip-policy")] telemetry_outcome: Option<&mut Option<TelemetryAuthOutcome>>,
     ) -> SipRequestAuthorization {
         if !self.within_source_budget(context) {
             return SipRequestAuthorization::Dropped {
@@ -757,6 +807,23 @@ impl SipListenerAuthPolicy {
             }) => {
                 #[cfg(feature = "sip-policy")]
                 {
+                    if let Some(outcome) = telemetry_outcome {
+                        *outcome = Some(match digest_observation {
+                            DigestObservation::InitialChallenge => {
+                                TelemetryAuthOutcome::InitialChallenge
+                            }
+                            DigestObservation::StaleChallenge => {
+                                TelemetryAuthOutcome::StaleChallenge
+                            }
+                            DigestObservation::FailedProof => TelemetryAuthOutcome::VerifiedFailure,
+                            DigestObservation::None
+                                if authorization.is_none() && !challenges.is_empty() =>
+                            {
+                                TelemetryAuthOutcome::InitialChallenge
+                            }
+                            _ => TelemetryAuthOutcome::Rejected,
+                        });
+                    }
                     if let Some(bindings) = &self.digest_policy_bindings {
                         bindings.observe(digest_observation);
                     }
@@ -773,6 +840,10 @@ impl SipListenerAuthPolicy {
                 Self::rejection_from_challenges(challenges)
             }
             Ok(SipPrincipalAuthEvaluation::RateLimited { retry_after }) => {
+                #[cfg(feature = "sip-policy")]
+                if let Some(outcome) = telemetry_outcome {
+                    *outcome = Some(TelemetryAuthOutcome::RateLimited);
+                }
                 let seconds = bounded_auth_retry_after_secs(retry_after);
                 SipRequestAuthorization::Rejected(
                     SipRequestRejection::new(StatusCode::ServiceUnavailable)
@@ -782,10 +853,16 @@ impl SipListenerAuthPolicy {
                         .with_reason("SIP listener authentication rate limited"),
                 )
             }
-            Err(error) => SipRequestAuthorization::Rejected(
-                SipRequestRejection::new(StatusCode::ServiceUnavailable)
-                    .with_reason(format!("SIP listener authentication unavailable: {error}")),
-            ),
+            Err(error) => {
+                #[cfg(feature = "sip-policy")]
+                if let Some(outcome) = telemetry_outcome {
+                    *outcome = Some(TelemetryAuthOutcome::Unavailable);
+                }
+                SipRequestAuthorization::Rejected(
+                    SipRequestRejection::new(StatusCode::ServiceUnavailable)
+                        .with_reason(format!("SIP listener authentication unavailable: {error}")),
+                )
+            }
         }
     }
 }
@@ -850,15 +927,25 @@ impl SipRequestIngressAuthorizer for SipListenerAuthPolicy {
         request: &rvoip_sip_core::Request,
         context: &SipRequestIngressContext,
     ) -> SipRequestAuthorization {
+        #[cfg(feature = "sip-policy")]
+        let mut telemetry_outcome = None;
         let decision = self
             .decide(
                 request,
                 context,
                 #[cfg(feature = "sip-policy")]
                 None,
+                #[cfg(feature = "sip-policy")]
+                self.telemetry.as_ref().map(|_| &mut telemetry_outcome),
             )
             .await;
-        self.observe(request, context, &decision);
+        self.observe(
+            request,
+            context,
+            &decision,
+            #[cfg(feature = "sip-policy")]
+            telemetry_outcome,
+        );
         decision
     }
 
@@ -869,10 +956,16 @@ impl SipRequestIngressAuthorizer for SipListenerAuthPolicy {
         context: &SipRequestIngressContext,
     ) -> (SipRequestAuthorization, Option<SipRequestRejectionCommit>) {
         let mut rejection_commit = None;
+        let mut telemetry_outcome = None;
         let decision = self
-            .decide(request, context, Some(&mut rejection_commit))
+            .decide(
+                request,
+                context,
+                Some(&mut rejection_commit),
+                self.telemetry.as_ref().map(|_| &mut telemetry_outcome),
+            )
             .await;
-        self.observe(request, context, &decision);
+        self.observe(request, context, &decision, telemetry_outcome);
         (decision, rejection_commit)
     }
 }

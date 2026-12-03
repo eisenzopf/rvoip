@@ -2,6 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rvoip_sip_core::{Method, Request, Uri};
+use rvoip_sip_policy::telemetry::{TelemetryScope, TelemetryTransport};
 use rvoip_sip_policy::{
     Action, AuthorizationContext, Mode, PolicyEngine, PolicySnapshot, ProvisionedTrunk, RouteFacts,
     RouteOperation, VerifiedPrincipal,
@@ -85,6 +86,7 @@ pub trait ProxyRouteResolver: Send + Sync {
 pub struct ProxyRoutePolicy {
     engine: Arc<PolicyEngine>,
     resolver: Arc<dyn ProxyRouteResolver>,
+    telemetry: Option<TelemetryScope>,
 }
 
 impl fmt::Debug for ProxyRoutePolicy {
@@ -98,7 +100,19 @@ impl fmt::Debug for ProxyRoutePolicy {
 impl ProxyRoutePolicy {
     /// Install a policy engine and synchronous lookups for candidate routes.
     pub fn new(engine: Arc<PolicyEngine>, resolver: Arc<dyn ProxyRouteResolver>) -> Self {
-        Self { engine, resolver }
+        Self {
+            engine,
+            resolver,
+            telemetry: None,
+        }
+    }
+
+    /// Observe each evaluated route candidate through a configured scope.
+    ///
+    /// Use a listener-only scope for a proxy shared by several tenants.
+    pub fn with_telemetry(mut self, telemetry: TelemetryScope) -> Self {
+        self.telemetry = Some(telemetry);
+        self
     }
 
     pub(crate) fn pin(&self, principal: Option<ProvisionedTrunk>) -> ProxyRequestPolicy {
@@ -106,6 +120,7 @@ impl ProxyRoutePolicy {
             principal,
             snapshot: self.engine.begin_request(),
             resolver: self.resolver.clone(),
+            telemetry: self.telemetry.clone(),
         }
     }
 }
@@ -115,6 +130,7 @@ pub(crate) struct ProxyRequestPolicy {
     principal: Option<ProvisionedTrunk>,
     snapshot: PolicySnapshot,
     resolver: Arc<dyn ProxyRouteResolver>,
+    telemetry: Option<TelemetryScope>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +177,19 @@ impl ProxyRequestPolicy {
             &facts,
             operation.expected(),
         );
+        if let Some(telemetry) = &self.telemetry {
+            let transport = match target {
+                Some(ProxyRouteTarget::Socket(route)) => route.transport_type.map(Into::into),
+                _ => None,
+            };
+            telemetry.record_authorization(
+                &request.method,
+                transport.unwrap_or(TelemetryTransport::Unknown),
+                None,
+                &facts,
+                &decision,
+            );
+        }
         if decision.action != Action::Continue {
             return ProxyRouteAuthorization::Denied;
         }

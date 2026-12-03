@@ -585,7 +585,7 @@ impl TlsFlowConfig {
         if self
             .ingress_policy
             .as_ref()
-            .is_some_and(|policy| policy.discards(message, context.source))
+            .is_some_and(|policy| policy.discards(message, context.source, TransportType::Tls))
         {
             return None;
         }

@@ -216,6 +216,24 @@ impl SipDigestPolicyBindings {
         Ok(())
     }
 
+    pub(crate) fn validate_telemetry_scope(
+        &self,
+        scope: &rvoip_sip_policy::telemetry::TelemetryScope,
+    ) -> Result<()> {
+        if scope.is_tenant_scoped()
+            && self
+                .realms
+                .values()
+                .flat_map(|accounts| accounts.values())
+                .any(|trunk| !scope.matches_tenant(trunk.tenant_id()))
+        {
+            return Err(SessionError::ConfigError(
+                "SIP Digest telemetry scope must match the provisioned tenant".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn observe(&self, outcome: DigestObservation) {
         let counter = match outcome {
             DigestObservation::None => return,

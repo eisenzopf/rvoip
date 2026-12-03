@@ -1,9 +1,11 @@
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rvoip_infra_common::events::cross_crate::SipTransportContext;
+use rvoip_sip_core::Method;
 use rvoip_sip_policy::auth_failure::{AuthFailureObserver, AuthFailureScope};
+use rvoip_sip_policy::telemetry::{TelemetryAuthOutcome, TelemetryScope, TelemetryTransport};
 use rvoip_sip_policy::{
     AuthorizationContext, Decision, Mode, PolicyEngine, PolicySnapshot, RouteFacts, RouteOperation,
     VerifiedPrincipal,
@@ -33,6 +35,7 @@ pub struct SipRegistrationPolicy {
     bindings: SipDigestPolicyBindings,
     resolver: Arc<dyn SipRegistrationRouteResolver>,
     auth_failure_observer: Option<DigestFailureObserver>,
+    telemetry: Option<TelemetryScope>,
 }
 
 impl fmt::Debug for SipRegistrationPolicy {
@@ -59,6 +62,7 @@ impl SipRegistrationPolicy {
             bindings,
             resolver: Arc::new(resolver),
             auth_failure_observer: None,
+            telemetry: None,
         }
     }
 
@@ -74,6 +78,57 @@ impl SipRegistrationPolicy {
         self.bindings.validate_tenant(scope.tenant_id())?;
         self.auth_failure_observer = Some(DigestFailureObserver::new(scope, observer));
         Ok(self)
+    }
+
+    /// Observe native REGISTER authentication and route decisions.
+    ///
+    /// Tenant-scoped export requires the installed account bindings to belong
+    /// to that tenant. For a mixed-tenant registrar use a listener-only scope.
+    pub fn with_telemetry(mut self, telemetry: TelemetryScope) -> crate::errors::Result<Self> {
+        self.bindings.validate_telemetry_scope(&telemetry)?;
+        self.telemetry = Some(telemetry);
+        Ok(self)
+    }
+
+    pub(crate) fn observe_authentication(
+        &self,
+        context: Option<&SipTransportContext>,
+        authentication: &RegisterAuthentication,
+        credential_present: bool,
+        failed_proof: bool,
+        stale_challenge: bool,
+    ) {
+        if self.telemetry.is_none() {
+            return;
+        }
+        let outcome = match authentication {
+            RegisterAuthentication::Anonymous => TelemetryAuthOutcome::Anonymous,
+            RegisterAuthentication::Verified(_) => TelemetryAuthOutcome::Authenticated,
+            RegisterAuthentication::Challenge(_) if failed_proof => {
+                TelemetryAuthOutcome::VerifiedFailure
+            }
+            RegisterAuthentication::Challenge(_) if !credential_present => {
+                TelemetryAuthOutcome::InitialChallenge
+            }
+            RegisterAuthentication::Challenge(_) if stale_challenge => {
+                TelemetryAuthOutcome::StaleChallenge
+            }
+            _ => TelemetryAuthOutcome::Rejected,
+        };
+        self.record_authentication(context, outcome);
+    }
+
+    pub(crate) fn record_authentication(
+        &self,
+        context: Option<&SipTransportContext>,
+        outcome: TelemetryAuthOutcome,
+    ) {
+        if let Some(telemetry) = &self.telemetry {
+            let (transport, source) = telemetry_transport(context);
+            if let Some(source) = source {
+                telemetry.record_authentication(&Method::Register, transport, source, outcome);
+            }
+        }
     }
 
     pub(crate) fn observe_failed_proof(
@@ -104,6 +159,7 @@ impl SipRegistrationPolicy {
         snapshot: &PolicySnapshot,
         aor: &AddressOfRecord,
         authentication: &RegisterAuthentication,
+        transport_context: Option<&SipTransportContext>,
     ) -> Decision {
         let principal = match authentication {
             RegisterAuthentication::Verified(proof) => self
@@ -117,10 +173,37 @@ impl SipRegistrationPolicy {
         } else {
             self.resolver.resolve(aor, principal)
         };
-        snapshot.authorize_operations(
+        let decision = snapshot.authorize_operations(
             &AuthorizationContext::new(principal),
             &facts,
             &[RouteOperation::Register],
-        )
+        );
+        if let Some(telemetry) = &self.telemetry {
+            let (transport, source) = telemetry_transport(transport_context);
+            telemetry.record_authorization(&Method::Register, transport, source, &facts, &decision);
+        }
+        decision
     }
+}
+
+fn telemetry_transport(
+    context: Option<&SipTransportContext>,
+) -> (TelemetryTransport, Option<IpAddr>) {
+    let Some(context) = context else {
+        return (TelemetryTransport::Unknown, None);
+    };
+    let transport = match context.transport.as_str() {
+        "UDP" | "Udp" => TelemetryTransport::Udp,
+        "TCP" | "Tcp" => TelemetryTransport::Tcp,
+        "TLS" | "Tls" => TelemetryTransport::Tls,
+        "WS" | "Ws" => TelemetryTransport::Ws,
+        "WSS" | "Wss" => TelemetryTransport::Wss,
+        _ => TelemetryTransport::Unknown,
+    };
+    let source = context
+        .remote_addr
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|remote| remote.ip());
+    (transport, source)
 }

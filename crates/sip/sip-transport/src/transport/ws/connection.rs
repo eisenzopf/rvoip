@@ -354,11 +354,17 @@ impl WebSocketConnection {
         let error = match parse_message_with_mode(&raw_bytes, ParseMode::Strict) {
             Ok(message) => {
                 #[cfg(feature = "sip-policy")]
-                if self
-                    .ingress_policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.discards(&message, self.peer_addr))
-                {
+                if self.ingress_policy.as_ref().is_some_and(|policy| {
+                    policy.discards(
+                        &message,
+                        self.peer_addr,
+                        if self.secure {
+                            super::super::TransportType::Wss
+                        } else {
+                            super::super::TransportType::Ws
+                        },
+                    )
+                }) {
                     return Ok(None);
                 }
                 return Ok(Some((message, raw_bytes)));

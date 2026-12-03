@@ -32,6 +32,7 @@
 
 pub mod auth_failure;
 pub mod baseline;
+pub mod telemetry;
 
 mod context;
 mod limits;
@@ -44,7 +45,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rvoip_sip_core::Message;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use pack::CompiledPack;
 use user_agent::Products;
@@ -85,7 +86,7 @@ where
 }
 
 /// Action returned to the caller after policy evaluation.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Action {
@@ -98,7 +99,8 @@ pub enum Action {
 }
 
 /// Whether a decision is evaluating a configured policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Mode {
     /// The caller uses its existing behavior.
@@ -110,7 +112,8 @@ pub enum Mode {
 }
 
 /// Stable reason explaining the action at this stage.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DecisionReason {
     /// The engine is disabled for this request.

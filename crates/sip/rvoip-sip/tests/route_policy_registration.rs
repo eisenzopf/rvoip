@@ -14,6 +14,9 @@ use free_port::{probe_udp_port, retry_address_in_use};
 use rvoip_sip::policy::auth_failure::{
     AuthFailureObserver, AuthFailureObserverConfig, AuthFailureScope,
 };
+use rvoip_sip::policy::telemetry::{
+    SamplingRate, TelemetryConfig, TelemetryOutcome, TelemetrySink, TelemetryStage,
+};
 use rvoip_sip::policy::{
     PolicyEngine, PolicyPack, ProvisionedTrunk, ResolvedRoute, RouteAccess, RouteFacts,
     RouteOperation, RoutePermission, Rule, RuleCondition, Stage, VerifiedPrincipal,
@@ -236,6 +239,12 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
     ))
     .unwrap();
     let resolver = RegistrarRoutes::default();
+    let (sink, _receiver) =
+        TelemetrySink::channel(TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap()).unwrap());
+    let telemetry = sink.scope(8).unwrap();
+    let policy = SipRegistrationPolicy::new(Arc::new(engine), bindings, resolver.clone())
+        .with_telemetry(telemetry.clone())
+        .unwrap();
     let registrar = server
         .start_registration_server_with_policy(
             REALM,
@@ -243,7 +252,7 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
                 (LOCAL_ACCOUNT.to_owned(), LOCAL_SECRET.to_owned()),
                 (FOREIGN_ACCOUNT.to_owned(), FOREIGN_SECRET.to_owned()),
             ]),
-            SipRegistrationPolicy::new(Arc::new(engine), bindings, resolver.clone()),
+            policy,
         )
         .await
         .expect("install bundled registration policy");
@@ -331,6 +340,33 @@ async fn registrar_authorizes_digest_bound_routes_before_preparing_mutations() {
             (FOREIGN_ACCOUNT.to_owned(), true),
             (LOCAL_ACCOUNT.to_owned(), true),
         ]
+    );
+    let stats = telemetry.stats();
+    assert_eq!(
+        (stats.offered, stats.enqueued, stats.dropped_full),
+        (10, 1, 9)
+    );
+    assert_eq!(
+        stats.count(
+            TelemetryStage::Authentication,
+            TelemetryOutcome::InitialChallenge
+        ),
+        4
+    );
+    assert_eq!(
+        stats.count(
+            TelemetryStage::Authentication,
+            TelemetryOutcome::Authenticated
+        ),
+        3
+    );
+    assert_eq!(
+        stats.count(TelemetryStage::Authorization, TelemetryOutcome::Deny),
+        2
+    );
+    assert_eq!(
+        stats.count(TelemetryStage::Authorization, TelemetryOutcome::Continue),
+        1
     );
     registrar.shutdown().await.unwrap();
     server.shutdown_gracefully(Some(IO_TIMEOUT)).await.unwrap();

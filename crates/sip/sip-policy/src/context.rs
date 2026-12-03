@@ -1,6 +1,8 @@
 use std::fmt;
 use std::net::SocketAddr;
 
+use serde::{Deserialize, Serialize};
+
 /// Listener observations supplied by the transport adapter for one SIP message.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -28,7 +30,8 @@ impl fmt::Debug for IngressContext<'_> {
 }
 
 /// Result of transaction lookup, supplied by the transaction owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum TransactionMatch {
     /// The stack classified the message as a new transaction.
@@ -130,7 +133,8 @@ impl<'a> AuthorizationContext<'a> {
 }
 
 /// Application operation for which a destination was resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RouteOperation {
     /// Deliver to an inbound destination.
@@ -146,7 +150,8 @@ pub enum RouteOperation {
 }
 
 /// Access classification configured by the route resolver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RouteAccess {
     /// A published inbound destination can accept anonymous delivery.
@@ -182,6 +187,18 @@ impl<'a> ResolvedRoute<'a> {
 
     pub(crate) fn is_complete(self) -> bool {
         !self.tenant_id.is_empty() && !self.destination_id.is_empty()
+    }
+
+    pub(crate) fn tenant_id(self) -> &'a str {
+        self.tenant_id
+    }
+
+    pub(crate) fn destination_id(self) -> &'a str {
+        self.destination_id
+    }
+
+    pub(crate) fn access(self) -> RouteAccess {
+        self.access
     }
 
     pub(crate) fn operation(self) -> RouteOperation {

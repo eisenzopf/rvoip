@@ -29,6 +29,10 @@ fn loopback(port: u16) -> SocketAddr {
 }
 
 fn policy() -> IngressPolicy {
+    policy_on_listener("loopback-ingress")
+}
+
+fn policy_on_listener(listener: &str) -> IngressPolicy {
     let pack = PolicyPack::new(
         SCHEMA_VERSION,
         1,
@@ -41,10 +45,7 @@ fn policy() -> IngressPolicy {
             },
         )],
     );
-    IngressPolicy::new(
-        Arc::new(PolicyEngine::compile(pack).unwrap()),
-        "loopback-ingress",
-    )
+    IngressPolicy::new(Arc::new(PolicyEngine::compile(pack).unwrap()), listener)
 }
 
 fn request(
@@ -418,4 +419,225 @@ async fn early_screen_and_listener_observer_each_run_once_at_their_boundary() {
     assert_eq!(ingress.stats().evaluated, 2);
     assert_eq!(ingress.stats().discarded, 1);
     server.shutdown_gracefully(Some(STEP)).await.unwrap();
+}
+
+#[tokio::test]
+async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() {
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+    use std::time::{Instant, SystemTime};
+
+    use rvoip_sip::policy::telemetry::{
+        SamplingRate, TelemetryConfig, TelemetryMethod, TelemetryOutcome, TelemetrySink,
+        TelemetryStage,
+    };
+    use rvoip_sip::{Config, UnifiedCoordinator};
+
+    const LISTENER: &str = "private-listener-canary-8a1";
+    const TENANT: &str = "private-tenant-canary-4ea";
+    const PASSWORD: &str = "private-secret-canary-0b1";
+    const PHONE: &str = "+12025550131";
+    const REQUEST_ID: &str = "private-call-id-canary-fca";
+    const USER_AGENT: &str = "private-agent-canary-d00";
+    const CUSTOM_HEADER: &str = "private-header-canary-3e0";
+    const BODY: &str = "private-sdp-canary-43d";
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let logs = Capture::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+
+    let config = TelemetryConfig::new(1, SamplingRate::new(1, 1).unwrap())
+        .unwrap()
+        .with_key(1, [0x5a; 32]);
+    let (sink, receiver) =
+        TelemetrySink::channel_with_clock(config, SystemTime::now(), Instant::now);
+    let scope = sink.tenant_scope(1, TENANT).unwrap();
+    let installed = policy_on_listener(LISTENER).with_telemetry(scope.clone());
+    let (mut callee, destination) = free_port::retry_address_in_use("telemetry callee", || {
+        let destination = loopback(free_port::probe_tcp_port());
+        let ingress = installed.clone();
+        async move {
+            let callee = Endpoint::builder()
+                .name("callee")
+                .bind_addr(destination)
+                .transport(EndpointTransport::Tcp)
+                .signaling_only_media(4000)
+                .with_sip_ingress_policy(ingress)
+                .configure(|config| {
+                    *config = config
+                        .clone()
+                        .with_sip_tcp_flow(rvoip_sip_transport::TcpFlowConfig::default());
+                })
+                .build()
+                .await?;
+            Ok((callee, destination))
+        }
+    })
+    .await;
+    let caller = free_port::retry_address_in_use("telemetry caller", || async {
+        UnifiedCoordinator::new(
+            Config::local("caller", free_port::probe_udp_port()).with_signaling_only_media(4002),
+        )
+        .await
+    })
+    .await;
+    let target = format!("sip:callee@{destination};transport=tcp");
+    let mut denied = timeout(STEP, TcpStream::connect(destination))
+        .await
+        .unwrap()
+        .unwrap();
+    let from = denied.local_addr().unwrap();
+    let canary = |attempt: usize| {
+        format!(
+            "OPTIONS sip:{PHONE}@{destination} SIP/2.0\r\n\
+             Via: SIP/2.0/TCP {from};branch=z9hG4bK-privacy-{attempt}\r\n\
+             From: <sip:{PHONE}@{from}>;tag=fixture\r\n\
+             To: <sip:{PHONE}@{destination}>\r\n\
+             Call-ID: {REQUEST_ID}-{attempt}@example.invalid\r\n\
+             CSeq: 1 OPTIONS\r\n\
+             Max-Forwards: 70\r\n\
+             User-Agent: {MATCHED} {USER_AGENT}\r\n\
+             Authorization: Bearer {PASSWORD}\r\n\
+             X-Test-Privacy: {CUSTOM_HEADER}\r\n\
+             Content-Type: application/sdp\r\n\
+             Content-Length: {}\r\n\r\n{BODY}",
+            BODY.len(),
+        )
+    };
+
+    async fn silent_drop(
+        client: &mut TcpStream,
+        ingress: &IngressPolicy,
+        wire: &str,
+        discard_count: u64,
+    ) {
+        timeout(STEP, client.write_all(wire.as_bytes()))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(STEP, async {
+            while ingress.stats().discarded < discard_count {
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("privacy canary reached ingress screening");
+        assert_eq!(ingress.stats().discarded, discard_count);
+        let mut byte = [0];
+        assert!(
+            timeout(QUIET, client.read(&mut byte)).await.is_err(),
+            "expected the policy drop to remain silent and retain the flow"
+        );
+    }
+
+    async fn complete_call(caller: &Arc<UnifiedCoordinator>, callee: &mut Endpoint, uri: &str) {
+        timeout(STEP, async {
+            let outgoing = caller.invite(None, uri).send().await.unwrap();
+            callee
+                .wait_for_incoming()
+                .await
+                .unwrap()
+                .answer()
+                .await
+                .unwrap();
+            let confirmed = caller
+                .session(&outgoing)
+                .wait_for_answered(Some(STEP))
+                .await
+                .unwrap();
+            confirmed.hangup_and_wait(Some(STEP)).await.unwrap();
+        })
+        .await
+        .expect("normal call completed while telemetry could not enqueue");
+    }
+
+    silent_drop(&mut denied, &installed, &canary(1), 1).await;
+    complete_call(&caller, &mut callee, &target).await;
+    silent_drop(&mut denied, &installed, &canary(2), 2).await;
+    let full = scope.stats();
+    assert_eq!(full.offered, 5);
+    assert_eq!(full.sampled, 5);
+    assert_eq!(full.enqueued, 1);
+    assert_eq!(full.dropped_full, 4);
+    assert_eq!(full.dropped_disconnected, 0);
+    assert_eq!(
+        full.count(TelemetryStage::Ingress, TelemetryOutcome::Continue),
+        3
+    );
+    assert_eq!(
+        full.count(TelemetryStage::Ingress, TelemetryOutcome::Discard),
+        2
+    );
+    let detail = receiver.try_recv().unwrap();
+    assert_eq!(detail.stage, TelemetryStage::Ingress);
+    assert_eq!(detail.outcome, TelemetryOutcome::Discard);
+    assert_eq!(detail.method, Some(TelemetryMethod::Options));
+    assert!(receiver.try_recv().is_err());
+
+    drop(receiver);
+    complete_call(&caller, &mut callee, &target).await;
+    silent_drop(&mut denied, &installed, &canary(3), 3).await;
+    assert_eq!(installed.stats().evaluated, 9);
+    assert_eq!(installed.stats().discarded, 3);
+    let disconnected = scope.stats();
+    assert_eq!(disconnected.offered, 9);
+    assert_eq!(disconnected.sampled, 9);
+    assert_eq!(disconnected.enqueued, 1);
+    assert_eq!(disconnected.dropped_full, 4);
+    assert_eq!(disconnected.dropped_disconnected, 4);
+    assert_eq!(
+        disconnected.count(TelemetryStage::Ingress, TelemetryOutcome::Continue),
+        6
+    );
+    assert_eq!(
+        disconnected.count(TelemetryStage::Ingress, TelemetryOutcome::Discard),
+        3
+    );
+    assert_eq!(sink.stats().offered, disconnected.offered);
+
+    callee.shutdown().await.unwrap();
+    caller.shutdown_gracefully(Some(STEP)).await.unwrap();
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("SIP TCP transport bound to")
+            || logs.contains("Added TCP transport bound to"),
+        "capture missing TCP log, number of INFO lines captured: {}",
+        logs.lines().count(),
+    );
+    let json = serde_json::to_string(&detail).unwrap();
+    let debug = format!("{detail:?}{installed:?}{scope:?}");
+    for (label, canary) in [
+        ("listener", LISTENER),
+        ("tenant", TENANT),
+        ("password", PASSWORD),
+        ("phone", PHONE),
+        ("call ID", REQUEST_ID),
+        ("agent", USER_AGENT),
+        ("extension header", CUSTOM_HEADER),
+        ("SDP content", BODY),
+    ] {
+        for (surface, output) in [("INFO logs", &logs), ("JSON", &json), ("Debug", &debug)] {
+            assert!(!output.contains(canary), "{label} appeared in {surface}");
+        }
+    }
 }
