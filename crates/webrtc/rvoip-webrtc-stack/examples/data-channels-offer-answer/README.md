@@ -5,7 +5,7 @@ data-channels-offer-answer is an example of two webrtc-rs instances communicatin
 The SDP offer and answer are exchanged automatically over HTTP.
 The `data-channels-answer` side acts like a HTTP server and should therefore be ran first.
 
-This packaged stack and `hyper` v0.14 both use Tokio.
+This packaged stack and `hyper` 1 both use Tokio.
 
 ## Instructions
 

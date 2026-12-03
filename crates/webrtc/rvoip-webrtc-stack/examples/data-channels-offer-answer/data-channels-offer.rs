@@ -6,6 +6,9 @@
 //! Usage:
 //!   cargo run --example offer -- [--offer-address 0.0.0.0:50000] [--answer-address localhost:60000] [-d]
 
+#[path = "../util/signal.rs"]
+mod signal;
+
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +17,10 @@ use anyhow::Result;
 use bytes::BytesMut;
 use clap::Parser;
 use futures::FutureExt;
-use hyper::{Body, Client, Method, Request};
-use signal::get_local_ip;
+use hyper::{Method, Request};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use signal::{Body, get_local_ip};
 use webrtc::data_channel::DataChannelEvent;
 use webrtc::peer_connection::{
     MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
@@ -200,7 +205,10 @@ async fn async_main(cli: Cli) -> Result<()> {
         .uri(format!("http://{}/sdp", cli.answer_address))
         .header("content-type", "application/json; charset=utf-8")
         .body(Body::from(payload))?;
-    Client::new().request(req).await?;
+    Client::builder(TokioExecutor::new())
+        .build_http()
+        .request(req)
+        .await?;
 
     // Wait for the answer SDP
     let answer_str = sdp_rx

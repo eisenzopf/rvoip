@@ -6,11 +6,15 @@
 //! - ICE candidate exchange via HTTP endpoints
 //! - Real-time messaging between browser and Rust server
 
+#[path = "../util/signal.rs"]
+mod signal;
+
 use anyhow::Result;
 use futures::FutureExt;
-use hyper::service::{make_service_fn, service_fn};
-use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, StatusCode};
 use log::{error, info};
+use signal::Body;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,18 +114,7 @@ async fn async_main() -> Result<()> {
     info!("Signaling server started on http://{}", addr);
 
     let state_clone = state.clone();
-    runtime.spawn(Box::pin(async move {
-        let make_svc = make_service_fn(move |_| {
-            let state = state_clone.clone();
-            async move {
-                Ok::<_, hyper::Error>(service_fn(move |req| handle_request(req, state.clone())))
-            }
-        });
-        let server = Server::bind(&addr).serve(make_svc);
-        if let Err(e) = server.await {
-            error!("HTTP server error: {}", e);
-        }
-    }));
+    signal::spawn_server(addr, move |req| handle_request(req, state_clone.clone())).await;
 
     // Main loop: process offers and ICE candidates forwarded from HTTP handlers
     let mut peer_connection: Option<Arc<dyn PeerConnection>> = None;
@@ -208,7 +201,7 @@ async fn async_main() -> Result<()> {
 // ── HTTP request handler ───────────────────────────────────────────────────────
 
 async fn handle_request(
-    req: Request<Body>,
+    req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<Body>, hyper::Error> {
     match (req.method(), req.uri().path()) {
@@ -220,7 +213,7 @@ async fn handle_request(
 
         // Handle SDP offer → return answer with ICE candidates
         (&Method::POST, "/offer") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = signal::read_body(req).await?;
             let body_str = String::from_utf8_lossy(&body_bytes);
 
             let offer: RTCSessionDescription = match serde_json::from_str(&body_str) {
@@ -264,7 +257,7 @@ async fn handle_request(
 
         // Handle trickle ICE candidate from browser
         (&Method::POST, "/candidate") => {
-            let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+            let body_bytes = signal::read_body(req).await?;
             let body_str = String::from_utf8_lossy(&body_bytes);
 
             let candidate: RTCIceCandidateInit = match serde_json::from_str(&body_str) {
@@ -286,7 +279,7 @@ async fn handle_request(
 
             Ok(Response::builder()
                 .status(StatusCode::OK)
-                .body(Body::empty())
+                .body(Body::default())
                 .unwrap())
         }
 

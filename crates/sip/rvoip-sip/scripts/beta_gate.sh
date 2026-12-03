@@ -1724,13 +1724,6 @@ run_dependency_audit() {
 - paths: `rvoip-rtp-core` -> `dtls` 0.17.3 -> `x25519-dalek` 2.0.1; dev-only via the `webrtc` 0.14 dev-dependency -> `dtls` 0.13 -> the same `x25519-dalek`.
 - reason: 4.0.0-4.1.3 use the affected AVX-512 backend only when built with a nightly toolchain on an AVX-512IFMA/VL CPU, and rvoip builds on stable; the only use is x25519 key agreement, whose x-only multiplication is unaffected.
 - remove when: `dtls` ships on `x25519-dalek` / `curve25519-dalek` >= 5.1.
-
-- advisory: `RUSTSEC-2026-0258`
-- package: `h2` 0.3.27
-- status: accepted, dev-only
-- path: `rvoip-webrtc-stack` dev-dependency `rtc-signal` 0.21 -> `hyper` 0.14.32 -> `h2` 0.3.27. It is only used by that crate's examples and two interop tests. Shipped code uses `h2` 0.4.16 / `hyper` 1. `deny.toml` excludes dev-dependencies, so only this audit sees it.
-- reason: a low-severity HTTP/2 denial of service (unbounded empty DATA frames). It is patched only in `h2` >= 0.4.16, which `hyper` 0.14 cannot use, and `rtc-signal`'s latest release (0.21.2) is still on `hyper` 0.14. Nothing that ships depends on it.
-- remove when: the `rtc-signal` dev-dependency is replaced by an in-tree helper, or `rtc-signal` moves to `hyper` 1.
 EOF
   run_gate_continue "dependency advisory audit" env SECURITY_DIR="$security_dir" bash -c '
     set -euo pipefail
@@ -1740,9 +1733,9 @@ EOF
       exit 127
     fi
     set +e
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0258 > "$SECURITY_DIR/cargo-audit.txt" 2>&1
+    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 > "$SECURITY_DIR/cargo-audit.txt" 2>&1
     audit_status=$?
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0258 --json > "$SECURITY_DIR/cargo-audit.json" 2> "$SECURITY_DIR/cargo-audit-json.stderr"
+    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --json > "$SECURITY_DIR/cargo-audit.json" 2> "$SECURITY_DIR/cargo-audit-json.stderr"
     json_status=$?
     set -e
     {
