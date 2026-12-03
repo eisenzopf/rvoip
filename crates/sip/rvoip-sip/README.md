@@ -560,6 +560,30 @@ separate listener labels. The coordinator-wide policy takes precedence over
 screens in the TCP and TLS flow configs. Enforced ingress discards happen before SIP traces,
 transactions and incoming-call events. [Transport setup and screening order](../sip-transport/README.md#early-sip-screening)
 
+### New-call overload admission
+
+Use `Config::with_sip_new_call_admission` to enable the existing gate for
+new dialog-forming INVITEs. The early SIP screen runs first. The transaction
+matcher still handles requests belonging to existing transactions. A matched
+CANCEL, ACK or BYE can complete while the new-call gate sheds fresh INVITEs.
+
+Read `UnifiedCoordinator::new_call_admission().stats()` to distinguish
+`invite_packets`, `invite_transactions` and `decisions`. The packet count
+includes each eligible INVITE that reached admission, including retransmissions.
+The transaction count records successful new dialog-forming INVITE transaction
+allocations. `decisions` counts gate verdicts while admission is enabled.
+A stateless rejection creates no server transaction. The ingress policy
+adapter counts screened-out SIP packets.
+
+With automatic TLS admission, the reader attaches the deciding gate's
+identity to each request it admits. Dispatch accepts that receipt for the
+same gate instance. A TLS request passed by an application hook without
+that receipt still goes through dispatch admission. The TLS reader keeps up
+to 4,096 recent decisions for 32 seconds so exact retransmissions can retain
+the first decision and rejected peers can ACK the stateless 503. If the
+replay cache is full, a request without a stored decision continues to
+transaction dispatch for matching and admission.
+
 ## Feature flags
 
 | Flag | Status |

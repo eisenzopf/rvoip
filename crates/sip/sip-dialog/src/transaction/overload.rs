@@ -18,18 +18,27 @@
 //! Over UDP, TCP and WebSocket the gate runs on the transaction manager's
 //! dispatch path, before the request can create a server transaction. Over
 //! TLS it can run earlier still, on the connection reader before the request
-//! enters the bounded transport event queue: see
-//! [`NewCallAdmission::tls_ingress_hook`].
+//! enters the bounded transport event queue. That path consults the managed
+//! transaction registry and remembers recent decisions so retransmissions
+//! do not consume additional new-call capacity.
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rvoip_sip_core::prelude::*;
 use rvoip_sip_core::types::retry_after::RetryAfter;
-use rvoip_sip_transport::{IngressAdmissionHook, IngressVerdict, Transport, TransportRoute};
+use rvoip_sip_transport::transport::TransportType;
+use rvoip_sip_transport::{
+    IngressAdmissionHook, IngressAdmissionId, IngressVerdict, Transport, TransportRoute,
+};
 use sha2::{Digest, Sha256};
+
+use super::authorization::SipRequestIngressContext;
+use super::manager::{ServerTransactionMatchKey, ServerTransactionMatchRegistry};
 
 /// To-tag prefix of every stateless overload 503 sent by this crate. An ACK
 /// carrying it acknowledges such a 503 and is absorbed.
@@ -39,6 +48,9 @@ const OVERLOAD_TO_TAG_DOMAIN: &[u8] = b"rvoip-overload-503-v1";
 /// Past this budget the 503 is dropped and counted; the peer's own
 /// retransmission gets another chance.
 const OVERLOAD_REJECT_SEND_BUDGET: Duration = Duration::from_millis(25);
+/// Default 64 * T1 transaction window. Expiry never extends on replay.
+const TLS_ADMISSION_REPLAY_TTL: Duration = Duration::from_secs(32);
+const MAX_TLS_ADMISSION_REPLAYS: usize = 4096;
 
 /// How a [`NewCallAdmission`] gate applies its decisions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,6 +222,12 @@ pub struct NewCallAdmissionStats {
     pub level: AdmissionLevel,
     /// Current rate limit.
     pub rate_limit: Option<NewCallRateLimit>,
+    /// Answerable, dialog-forming INVITE packets reaching this gate layer,
+    /// including retransmissions, even while the gate is off.
+    pub invite_packets: u64,
+    /// Successfully allocated server transactions for dialog-forming INVITEs.
+    /// Includes transactions used to send validation or authorization failures.
+    pub invite_transactions: u64,
     /// New INVITEs decided while the mode was not [`AdmissionMode::Off`].
     pub decisions: u64,
     /// New INVITEs rejected under [`AdmissionMode::Enforce`].
@@ -219,15 +237,15 @@ pub struct NewCallAdmissionStats {
     pub would_reject: u64,
     /// Rejections, or would-be rejections, caused by the rate limit.
     pub rate_limited: u64,
-    /// Rejections answered directly by a TLS connection reader (a subset of
-    /// `rejected`).
+    /// New INVITEs rejected directly by a TLS connection reader (a subset
+    /// of `rejected`). Replaying a 503 for the same INVITE adds only a packet.
     pub tls_ingress_rejected: u64,
     /// ACKs for stateless overload 503s absorbed before the transaction user.
     pub acks_absorbed: u64,
     /// Stateless 503s that could not be sent within their budget.
     pub reject_sends_dropped: u64,
-    /// True once [`NewCallAdmission::tls_ingress_hook`] was attached to a TLS
-    /// transport.
+    /// True once [`NewCallAdmission::tls_ingress_hook`] was requested.
+    /// This reports configuration and does not prove a message used the hook.
     pub tls_ingress_attached: bool,
 }
 
@@ -241,8 +259,8 @@ impl NewCallAdmissionStats {
 
 /// A transaction manager's new-call admission gate.
 ///
-/// All state is atomics, so deciding is lock-free and an application may
-/// change the mode, level and rate limit at any time from any thread.
+/// The new-call limiter and its control settings are atomic. The TLS hook
+/// shares a short, bounded replay cache across its readers.
 #[derive(Debug)]
 pub struct NewCallAdmission {
     mode: AtomicU8,
@@ -261,6 +279,8 @@ pub struct NewCallAdmission {
     /// `Retry-After` for rate-limit rejections (0 omits it).
     rate_retry_after_secs: AtomicU32,
     epoch: Instant,
+    invite_packets: AtomicU64,
+    invite_transactions: AtomicU64,
     decisions: AtomicU64,
     rejected: AtomicU64,
     would_reject: AtomicU64,
@@ -269,6 +289,77 @@ pub struct NewCallAdmission {
     acks_absorbed: AtomicU64,
     reject_sends_dropped: AtomicU64,
     tls_ingress_attached: AtomicBool,
+    tls_admission_id: IngressAdmissionId,
+    tls_replay: Mutex<TlsAdmissionReplay>,
+    tls_match_registry: OnceLock<Weak<ServerTransactionMatchRegistry>>,
+}
+
+type ReplayKey = [u8; 32];
+
+#[derive(Default)]
+struct TlsAdmissionReplay {
+    entries: HashMap<ReplayKey, AdmissionDecision>,
+    expiries: VecDeque<(Instant, ReplayKey)>,
+}
+
+impl std::fmt::Debug for TlsAdmissionReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsAdmissionReplay")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl TlsAdmissionReplay {
+    fn discard_expired(&mut self, now: Instant) {
+        while let Some(&(inserted, key)) = self.expiries.front() {
+            if now.saturating_duration_since(inserted) < TLS_ADMISSION_REPLAY_TTL {
+                break;
+            }
+            self.expiries.pop_front();
+            self.entries.remove(&key);
+        }
+    }
+
+    fn get_or_decide(
+        &mut self,
+        key: ReplayKey,
+        now: Instant,
+        decide: impl FnOnce() -> AdmissionDecision,
+    ) -> Option<(AdmissionDecision, bool)> {
+        self.discard_expired(now);
+        if let Some(&decision) = self.entries.get(&key) {
+            return Some((decision, false));
+        }
+        if self.entries.len() >= MAX_TLS_ADMISSION_REPLAYS {
+            return None;
+        }
+        let decision = decide();
+        self.entries.insert(key, decision);
+        self.expiries.push_back((now, key));
+        Some((decision, true))
+    }
+}
+
+fn replay_key(match_key: &ServerTransactionMatchKey) -> ReplayKey {
+    struct Fingerprint(Sha256);
+
+    impl Hasher for Fingerprint {
+        fn finish(&self) -> u64 {
+            let digest = self.0.clone().finalize();
+            let mut prefix = [0; 8];
+            prefix.copy_from_slice(&digest[..8]);
+            u64::from_ne_bytes(prefix)
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+    }
+
+    let mut fingerprint = Fingerprint(Sha256::new());
+    match_key.hash(&mut fingerprint);
+    fingerprint.0.finalize().into()
 }
 
 impl Default for NewCallAdmission {
@@ -292,6 +383,8 @@ impl NewCallAdmission {
             rate_burst_bits: AtomicU64::new(0),
             rate_retry_after_secs: AtomicU32::new(0),
             epoch: Instant::now(),
+            invite_packets: AtomicU64::new(0),
+            invite_transactions: AtomicU64::new(0),
             decisions: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             would_reject: AtomicU64::new(0),
@@ -300,6 +393,9 @@ impl NewCallAdmission {
             acks_absorbed: AtomicU64::new(0),
             reject_sends_dropped: AtomicU64::new(0),
             tls_ingress_attached: AtomicBool::new(false),
+            tls_admission_id: IngressAdmissionId::allocate(),
+            tls_replay: Mutex::default(),
+            tls_match_registry: OnceLock::new(),
         };
         gate.set_rate_limit(config.rate_limit);
         gate
@@ -446,6 +542,8 @@ impl NewCallAdmission {
             mode: self.mode(),
             level: self.level(),
             rate_limit: self.rate_limit(),
+            invite_packets: self.invite_packets.load(Ordering::Relaxed),
+            invite_transactions: self.invite_transactions.load(Ordering::Relaxed),
             decisions: self.decisions.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
             would_reject: self.would_reject.load(Ordering::Relaxed),
@@ -463,8 +561,9 @@ impl NewCallAdmission {
     /// [`TlsFlowConfig::with_ingress_admission`](rvoip_sip_transport::TlsFlowConfig::with_ingress_admission).
     /// New INVITEs are then decided, and rejected statelessly, before they
     /// enter the bounded transport event queue, and ACKs for those 503s are
-    /// absorbed there. TLS requests that pass are not decided a second time
-    /// by the transaction layer.
+    /// absorbed there. A passed request carries a receipt for the exact
+    /// gate that decided it. If replay tracking is full, an unmarked pass
+    /// delegates admission to the transaction layer.
     ///
     /// [`TransportManager`](crate::transaction::transport::TransportManager)
     /// attaches this hook itself when its
@@ -474,32 +573,117 @@ impl NewCallAdmission {
     pub fn tls_ingress_hook(self: &Arc<Self>) -> IngressAdmissionHook {
         self.tls_ingress_attached.store(true, Ordering::Release);
         let gate = Arc::clone(self);
-        IngressAdmissionHook::new(move |message, _source| gate.ingress_verdict(message))
+        IngressAdmissionHook::with_context(move |message, context| {
+            let Message::Request(request) = message else {
+                return IngressVerdict::Pass;
+            };
+            if !context.fully_decoded || !matches!(request.method(), Method::Invite | Method::Ack) {
+                return IngressVerdict::Pass;
+            }
+            let ingress = SipRequestIngressContext {
+                source: context.source,
+                destination: context.destination,
+                transport_type: TransportType::Tls,
+                flow_id: Some(context.flow_id),
+                connection_metadata: context.connection_metadata.cloned(),
+            };
+            gate.tls_ingress_verdict(request, &ingress)
+        })
     }
 
-    pub(crate) fn tls_ingress_attached(&self) -> bool {
+    fn tls_ingress_attached(&self) -> bool {
         self.tls_ingress_attached.load(Ordering::Acquire)
     }
 
-    pub(crate) fn ingress_verdict(&self, message: &Message) -> IngressVerdict {
-        let Message::Request(request) = message else {
+    pub(super) fn bind_tls_match_registry(&self, registry: Weak<ServerTransactionMatchRegistry>) {
+        let _ = self.tls_match_registry.set(registry);
+    }
+
+    pub(super) fn already_charged_at_tls_ingress(
+        &self,
+        context: &SipRequestIngressContext,
+    ) -> bool {
+        context.transport_type == TransportType::Tls
+            && context
+                .flow_id
+                .and_then(|flow_id| flow_id.ingress_admission_id())
+                == Some(self.tls_admission_id)
+    }
+
+    fn tls_ingress_verdict(
+        &self,
+        request: &Request,
+        ingress: &SipRequestIngressContext,
+    ) -> IngressVerdict {
+        let new_dialog_invite = is_new_dialog_invite(request);
+        let overload_ack = matches_stateless_reject_ack(request);
+        if !(new_dialog_invite || overload_ack)
+            || !rvoip_sip_core::validation::is_answerable(request)
+        {
+            return IngressVerdict::Pass;
+        }
+        let Some(mut match_key) = ServerTransactionMatchKey::from_request(request, ingress) else {
             return IngressVerdict::Pass;
         };
-        if is_overload_reject_ack(request) {
-            self.record_ack_absorbed();
-            return IngressVerdict::Absorb;
+        if overload_ack {
+            match_key = match_key.for_invite_ack(request);
         }
-        if !is_new_dialog_invite(request) {
+        if self
+            .tls_match_registry
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|registry| registry.contains_exact(&match_key))
+        {
+            // Preserve the transaction manager's handling of existing
+            // requests, including an ACK racing publication.
             return IngressVerdict::Pass;
         }
-        match self.decide(call_id_of(request)) {
-            AdmissionDecision::Admit => IngressVerdict::Pass,
+
+        let key = replay_key(&match_key);
+        let mut replay = match self.tls_replay.lock() {
+            Ok(replay) => replay,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let now = Instant::now();
+        if overload_ack {
+            replay.discard_expired(now);
+            if matches!(
+                replay.entries.get(&key),
+                Some(AdmissionDecision::Reject { .. })
+            ) {
+                self.record_ack_absorbed();
+                return IngressVerdict::Absorb;
+            }
+            return IngressVerdict::Pass;
+        }
+        let Some((decision, first)) =
+            replay.get_or_decide(key, now, || self.decide(call_id_of(request)))
+        else {
+            // With no receipt the transaction manager owns accounting and
+            // evaluation. A saturated cache cannot grant permission.
+            return IngressVerdict::Pass;
+        };
+        drop(replay);
+
+        self.record_invite_packet();
+        match decision {
+            AdmissionDecision::Admit => IngressVerdict::PassWithAdmission(self.tls_admission_id),
             AdmissionDecision::Reject { retry_after_secs } => {
-                self.tls_ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                if first {
+                    self.tls_ingress_rejected.fetch_add(1, Ordering::Relaxed);
+                }
                 let response = build_overload_response(request, retry_after_secs);
                 IngressVerdict::Respond(Bytes::from(Message::Response(response).to_bytes()))
             }
         }
+    }
+
+    pub(super) fn record_invite_packet(&self) {
+        self.invite_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_invite_transaction(&self) {
+        self.invite_transactions.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_ack_absorbed(&self) {
@@ -534,14 +718,18 @@ pub fn is_new_dialog_invite(request: &Request) -> bool {
     request.method() == Method::Invite && request.to().is_some_and(|to| to.tag().is_none())
 }
 
-/// True when `request` is an ACK for a stateless overload 503 from this
-/// crate.
+/// Check whether the request is an ACK whose To tag has the overload prefix.
 pub fn is_overload_reject_ack(request: &Request) -> bool {
     request.method() == Method::Ack
         && request
             .to()
             .and_then(|to| to.tag())
             .is_some_and(|tag| tag.starts_with(OVERLOAD_TO_TAG_PREFIX))
+}
+
+pub(super) fn matches_stateless_reject_ack(request: &Request) -> bool {
+    is_overload_reject_ack(request)
+        && request.to().and_then(|to| to.tag()) == Some(overload_to_tag(request).as_str())
 }
 
 /// Deterministic local To tag for a rejection of `request`, so every
@@ -871,18 +1059,31 @@ mod tests {
         let _hook = gate.tls_ingress_hook();
         assert!(gate.stats().tls_ingress_attached);
 
-        // Open gate: the INVITE passes, in-dialog requests are never decided.
+        let context = SipRequestIngressContext::new(
+            "127.0.0.1:5060".parse().unwrap(),
+            "127.0.0.1:5061".parse().unwrap(),
+            TransportType::Tls,
+        )
+        .with_flow_id(rvoip_sip_transport::TransportFlowId::from_process_local_value(42).unwrap());
+        let second_context = context.clone().with_flow_id(
+            rvoip_sip_transport::TransportFlowId::from_process_local_value(43).unwrap(),
+        );
+
+        let first_invite = invite(None);
+        for level in [AdmissionLevel::open(), AdmissionLevel::closed(Some(9))] {
+            gate.set_level(level);
+            assert!(matches!(
+                gate.tls_ingress_verdict(&first_invite, &context),
+                IngressVerdict::PassWithAdmission(_)
+            ));
+        }
         assert!(matches!(
-            gate.ingress_verdict(&Message::Request(invite(None))),
-            IngressVerdict::Pass
-        ));
-        gate.set_level(AdmissionLevel::closed(Some(9)));
-        assert!(matches!(
-            gate.ingress_verdict(&Message::Request(invite(Some("remote")))),
+            gate.tls_ingress_verdict(&invite(Some("remote")), &second_context),
             IngressVerdict::Pass
         ));
 
-        let IngressVerdict::Respond(bytes) = gate.ingress_verdict(&Message::Request(invite(None)))
+        let IngressVerdict::Respond(bytes) =
+            gate.tls_ingress_verdict(&first_invite, &second_context)
         else {
             panic!("a closed gate must answer a new INVITE");
         };
@@ -895,13 +1096,83 @@ mod tests {
             .header(&HeaderName::RetryAfter)
             .is_some_and(|header| header.to_string().contains('9')));
 
+        gate.set_level(AdmissionLevel::open());
+        assert_eq!(
+            gate.tls_ingress_verdict(&first_invite, &second_context),
+            IngressVerdict::Respond(bytes)
+        );
+
+        let ack = ack_for(&response);
         assert!(matches!(
-            gate.ingress_verdict(&Message::Request(ack_for(&response))),
+            gate.tls_ingress_verdict(&ack, &context),
+            IngressVerdict::Pass
+        ));
+        assert!(matches!(
+            gate.tls_ingress_verdict(&ack, &second_context),
             IngressVerdict::Absorb
         ));
         let stats = gate.stats();
+        assert_eq!(stats.invite_packets, 4);
+        assert_eq!(stats.decisions, 2);
         assert_eq!(stats.tls_ingress_rejected, 1);
         assert_eq!(stats.rejected, 1);
         assert_eq!(stats.acks_absorbed, 1);
+    }
+
+    #[test]
+    fn tls_replay_cache_keeps_recent_entries_at_capacity_and_reuses_expired_capacity() {
+        let gate = gate(AdmissionMode::Enforce);
+        gate.set_level(AdmissionLevel::closed(Some(6)));
+        let mut replay = gate.tls_replay.lock().unwrap();
+        let now = Instant::now();
+        let key = |index: usize| {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(index as u64).to_ne_bytes());
+            key
+        };
+        for index in 0..MAX_TLS_ADMISSION_REPLAYS {
+            assert_eq!(
+                replay.get_or_decide(key(index), now, || AdmissionDecision::Admit),
+                Some((AdmissionDecision::Admit, true))
+            );
+        }
+        drop(replay);
+        let context = SipRequestIngressContext::new(
+            "127.0.0.1:5060".parse().unwrap(),
+            "127.0.0.1:5061".parse().unwrap(),
+            TransportType::Tls,
+        )
+        .with_flow_id(rvoip_sip_transport::TransportFlowId::from_process_local_value(42).unwrap());
+        assert_eq!(
+            gate.tls_ingress_verdict(&invite(None), &context),
+            IngressVerdict::Pass,
+            "the unmarked request belongs to transaction dispatch at capacity"
+        );
+        assert_eq!(gate.stats().invite_packets, 0);
+        assert_eq!(gate.stats().decisions, 0);
+
+        let mut replay = gate.tls_replay.lock().unwrap();
+        let extra = key(MAX_TLS_ADMISSION_REPLAYS);
+        let before_expiry = now + TLS_ADMISSION_REPLAY_TTL - Duration::from_millis(1);
+        assert_eq!(
+            replay.get_or_decide(extra, before_expiry, || panic!(
+                "full cache defers new keys"
+            )),
+            None
+        );
+        assert_eq!(
+            replay.get_or_decide(key(0), before_expiry, || panic!(
+                "replay must reuse its decision"
+            )),
+            Some((AdmissionDecision::Admit, false))
+        );
+        assert_eq!(
+            replay.get_or_decide(extra, now + TLS_ADMISSION_REPLAY_TTL, || {
+                AdmissionDecision::Admit
+            }),
+            Some((AdmissionDecision::Admit, true))
+        );
+        assert_eq!(replay.entries.len(), 1);
+        assert_eq!(replay.expiries.len(), 1);
     }
 }

@@ -24,13 +24,14 @@ pub use resolver::{
 pub use transport::tcp::{TcpFlowConfig, TcpTransport};
 pub use transport::tls::{
     IngressAdmissionHook, IngressVerdict, TlsClientAuthMode, TlsClientConfig, TlsFlowConfig,
-    TlsFlowStats, TlsReceiveBackpressurePolicy, TlsServerClientAuthConfig, TlsTransport,
+    TlsFlowStats, TlsIngressContext, TlsReceiveBackpressurePolicy, TlsServerClientAuthConfig,
+    TlsTransport,
 };
 pub use transport::udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
 pub use transport::ws::WebSocketTransport;
 pub use transport::{
-    transport_authority_for_request, HandshakeAdmissionConfig, IngressFailureReason,
-    IngressFailureStats, TlsPeerIdentity, Transport, TransportAuthority,
+    transport_authority_for_request, HandshakeAdmissionConfig, IngressAdmissionId,
+    IngressFailureReason, IngressFailureStats, TlsPeerIdentity, Transport, TransportAuthority,
     TransportConnectionMetadata, TransportEvent, TransportFlowId, TransportReceiveTiming,
     TransportRoute, DEFAULT_MAX_STREAM_MESSAGE_BYTES, DEFAULT_PENDING_READ_TIMEOUT,
 };

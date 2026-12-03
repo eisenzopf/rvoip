@@ -919,6 +919,14 @@ impl TransactionManager {
                     return Ok(());
                 }
 
+                if crate::transaction::overload::is_new_dialog_invite(&request)
+                    && !self
+                        .new_call_admission
+                        .already_charged_at_tls_ingress(ingress_context)
+                {
+                    self.new_call_admission.record_invite_packet();
+                }
+
                 // Special handling for ACK to 2xx responses
                 if request.method() == Method::Ack {
                     // ACK requests matching a 2xx response are end-to-end and don't have a transaction
@@ -1068,13 +1076,8 @@ impl TransactionManager {
     ) -> Option<Option<u32>> {
         use crate::transaction::overload::AdmissionDecision;
 
-        // A TLS request has already passed the gate on its connection reader
-        // when the gate's ingress hook is attached; deciding again would
-        // charge the rate limit twice.
         let gate = &self.new_call_admission;
-        let decided_at_tls_ingress =
-            ingress_context.transport_type == TransportType::Tls && gate.tls_ingress_attached();
-        if !decided_at_tls_ingress {
+        if !gate.already_charged_at_tls_ingress(ingress_context) {
             match gate.decide(crate::transaction::overload::call_id_of(request)) {
                 AdmissionDecision::Admit => {}
                 AdmissionDecision::Reject { retry_after_secs } => return Some(retry_after_secs),
@@ -1117,6 +1120,7 @@ impl TransactionManager {
     ) -> Result<()> {
         let wire_key = crate::transaction::utils::transaction_key_from_request(&request);
         let match_key = super::ServerTransactionMatchKey::from_request(&request, ingress_context);
+        let new_dialog_invite = crate::transaction::overload::is_new_dialog_invite(&request);
 
         // An independently completed CANCEL transaction owns its retransmits.
         // Resolve it before proxy unmatched-CANCEL handling so a late duplicate
@@ -1220,7 +1224,6 @@ impl TransactionManager {
         // refused here with a stateless 503, before any transaction, dialog,
         // session or media state is allocated. Retransmissions of admitted
         // INVITEs matched their transaction above.
-        let new_dialog_invite = crate::transaction::overload::is_new_dialog_invite(&request);
         if new_dialog_invite {
             if let Some(retry_after_secs) =
                 self.new_dialog_invite_rejection(&request, ingress_context)
@@ -1387,6 +1390,9 @@ impl TransactionManager {
             }
             Err(error) => return Err(error),
         };
+        if new_dialog_invite {
+            self.new_call_admission.record_invite_transaction();
+        }
         if let Some(started) = create_started {
             diagnostics::record_server_transaction_create(started.elapsed());
         }
@@ -1759,13 +1765,6 @@ impl TransactionManager {
     ) -> Result<()> {
         debug!("Processing ACK request with dialog-based matching");
 
-        // The ACK for a stateless overload 503 belongs to no transaction and
-        // must not reach the TU; its To tag identifies it.
-        if crate::transaction::overload::is_overload_reject_ack(&request) {
-            self.new_call_admission.record_ack_absorbed();
-            return Ok(());
-        }
-
         // First try direct branch-based matching for non-2xx ACKs. Only a
         // server INVITE in Completed/Confirmed owns such an ACK. Treating an
         // arbitrary same-branch ACK as transaction-owned can consume a 2xx
@@ -1880,6 +1879,13 @@ impl TransactionManager {
             .map_err(|e| Error::Other(format!("Failed to emit AckRequest event: {}", e)))?;
 
             debug!("Emitted AckRequest event for dialog-core to handle 2xx ACK");
+            return Ok(());
+        }
+
+        // Stateless overload ACKs have no transaction. Recognize the exact
+        // generated tag only after giving both existing match paths priority.
+        if crate::transaction::overload::matches_stateless_reject_ack(&request) {
+            self.new_call_admission.record_ack_absorbed();
             return Ok(());
         }
 

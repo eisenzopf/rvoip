@@ -42,9 +42,9 @@ use crate::transport::{
         OutboundDialCoordinator, TransportTaskSet,
     },
     send_control_event, stream_read_size, transport_authority_for_request,
-    validate_typed_outbound_message, HandshakeAdmissionConfig, IngressFailureReason,
-    IngressFailureStats, IngressFailures, PendingFrameRead, TlsPeerIdentity, Transport,
-    TransportAuthority, TransportConnectionMetadata, TransportEvent, TransportFlowId,
+    validate_typed_outbound_message, HandshakeAdmissionConfig, IngressAdmissionId,
+    IngressFailureReason, IngressFailureStats, IngressFailures, PendingFrameRead, TlsPeerIdentity,
+    Transport, TransportAuthority, TransportConnectionMetadata, TransportEvent, TransportFlowId,
     TransportRoute, TransportType,
 };
 
@@ -337,12 +337,43 @@ pub enum TlsReceiveBackpressurePolicy {
     Close,
 }
 
+/// Transport observations for one message submitted to a TLS ingress hook.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct TlsIngressContext<'a> {
+    /// Remote socket address of the TLS flow.
+    pub source: SocketAddr,
+    /// Receiving socket address of the TLS flow.
+    pub destination: SocketAddr,
+    /// Exact flow carrying the message.
+    pub flow_id: TransportFlowId,
+    /// Verified mutual TLS client certificate information when available.
+    pub connection_metadata: Option<&'a TransportConnectionMetadata>,
+    /// Whether the request is fully decoded. A recovered 400 envelope is not.
+    pub fully_decoded: bool,
+}
+
+impl fmt::Debug for TlsIngressContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsIngressContext")
+            .field("flow_id", &self.flow_id)
+            .field("fully_decoded", &self.fully_decoded)
+            .field(
+                "connection_metadata_present",
+                &self.connection_metadata.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// Decision of an [`IngressAdmissionHook`] for one parsed inbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IngressVerdict {
     /// Deliver the message to the transaction layer as usual.
     Pass,
+    /// Deliver this message together with the identity of its admission owner.
+    PassWithAdmission(IngressAdmissionId),
     /// Drop the message without a reply, for example the ACK for a stateless
     /// rejection the hook already sent.
     Absorb,
@@ -354,7 +385,7 @@ pub enum IngressVerdict {
 }
 
 type IngressAdmissionFn =
-    dyn Fn(&rvoip_sip_core::Message, SocketAddr) -> IngressVerdict + Send + Sync;
+    dyn Fn(&rvoip_sip_core::Message, &TlsIngressContext<'_>) -> IngressVerdict + Send + Sync;
 
 /// Application hook the TLS reader consults for every parsed message
 /// *before* the message enters the bounded transport event queue.
@@ -372,11 +403,26 @@ impl IngressAdmissionHook {
     where
         F: Fn(&rvoip_sip_core::Message, SocketAddr) -> IngressVerdict + Send + Sync + 'static,
     {
+        Self::with_context(move |message, context| hook(message, context.source))
+    }
+
+    /// Wrap a hook that also receives the transport's exact flow information.
+    pub fn with_context<F>(hook: F) -> Self
+    where
+        F: Fn(&rvoip_sip_core::Message, &TlsIngressContext<'_>) -> IngressVerdict
+            + Send
+            + Sync
+            + 'static,
+    {
         Self(Arc::new(hook))
     }
 
-    fn verdict(&self, message: &rvoip_sip_core::Message, source: SocketAddr) -> IngressVerdict {
-        (self.0)(message, source)
+    fn verdict(
+        &self,
+        message: &rvoip_sip_core::Message,
+        context: &TlsIngressContext<'_>,
+    ) -> IngressVerdict {
+        (self.0)(message, context)
     }
 }
 
@@ -532,33 +578,35 @@ impl TlsFlowConfig {
     fn admit_parsed_ingress(
         &self,
         message: &rvoip_sip_core::Message,
-        source: SocketAddr,
+        context: &TlsIngressContext<'_>,
         writer: &mpsc::Sender<Bytes>,
-    ) -> bool {
+    ) -> Option<TransportFlowId> {
         #[cfg(feature = "sip-policy")]
         if self
             .ingress_policy
             .as_ref()
-            .is_some_and(|policy| policy.discards(message, source))
+            .is_some_and(|policy| policy.discards(message, context.source))
         {
-            return false;
+            return None;
         }
-        self.admit_ingress(message, source, writer)
+        self.admit_ingress(message, context, writer)
     }
 
-    /// Run the ingress admission hook, if any. Returns `true` when the
-    /// message continues to the transport event queue.
+    /// Apply the hook and return a flow identity for the admitted event.
     fn admit_ingress(
         &self,
         message: &rvoip_sip_core::Message,
-        source: SocketAddr,
+        context: &TlsIngressContext<'_>,
         writer: &mpsc::Sender<Bytes>,
-    ) -> bool {
+    ) -> Option<TransportFlowId> {
         let Some(hook) = self.ingress_admission.as_ref() else {
-            return true;
+            return Some(context.flow_id);
         };
-        let counter = match hook.verdict(message, source) {
-            IngressVerdict::Pass => return true,
+        let counter = match hook.verdict(message, context) {
+            IngressVerdict::Pass => return Some(context.flow_id),
+            IngressVerdict::PassWithAdmission(id) => {
+                return Some(context.flow_id.with_ingress_admission(id))
+            }
             IngressVerdict::Absorb => &self.counters.ingress_absorbed,
             // Best effort by design: a full writer must never stall reads.
             IngressVerdict::Respond(response) => match writer.try_send(response) {
@@ -567,7 +615,7 @@ impl TlsFlowConfig {
             },
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        false
+        None
     }
 
     fn apply_socket_options(&self, stream: &TcpStream) {
@@ -1515,6 +1563,13 @@ impl TlsTransport {
         let mut tmp = vec![0u8; 8192];
         let tx_for_pong = tx.clone();
         let established_at = tokio::time::Instant::now();
+        let ingress_context = TlsIngressContext {
+            source: remote_addr,
+            destination: local_addr,
+            flow_id,
+            connection_metadata: connection_metadata.as_ref(),
+            fully_decoded: true,
+        };
         'connection: loop {
             let deadline = lifecycle.next_deadline(*activity_rx.borrow(), established_at);
             let read_size = stream_read_size(buffer.len(), flow.max_message_bytes, tmp.len());
@@ -1601,7 +1656,14 @@ impl TlsTransport {
                             Ok(Some(TlsFrame::MalformedRequest(request))) => {
                                 pending.advance(buffer.len());
                                 let message = rvoip_sip_core::Message::Request(request.clone());
-                                if !flow.admit_ingress(&message, remote_addr, &tx_for_pong) {
+                                let recovered_context = TlsIngressContext {
+                                    fully_decoded: false,
+                                    ..ingress_context
+                                };
+                                if flow
+                                    .admit_ingress(&message, &recovered_context, &tx_for_pong)
+                                    .is_none()
+                                {
                                     continue;
                                 }
                                 // Best effort: a 400 is never worth stalling reads.
@@ -1623,9 +1685,13 @@ impl TlsTransport {
                             }
                             Ok(Some(TlsFrame::Message(message, raw_bytes))) => {
                                 pending.advance(buffer.len());
-                                if !flow.admit_parsed_ingress(&message, remote_addr, &tx_for_pong) {
+                                let Some(message_flow_id) = flow.admit_parsed_ingress(
+                                    &message,
+                                    &ingress_context,
+                                    &tx_for_pong,
+                                ) else {
                                     continue;
-                                }
+                                };
                                 if !enqueue_tls_receive(
                                     &event_tx,
                                     TransportEvent::MessageReceived {
@@ -1633,7 +1699,7 @@ impl TlsTransport {
                                         source: remote_addr,
                                         destination: local_addr,
                                         transport_type: TransportType::Tls,
-                                        flow_id: Some(flow_id),
+                                        flow_id: Some(message_flow_id),
                                         raw_bytes: Some(raw_bytes),
                                         timing: None,
                                         connection_metadata: connection_metadata.clone(),

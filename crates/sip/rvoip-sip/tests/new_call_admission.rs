@@ -298,3 +298,269 @@ async fn early_reject_answers_invites_at_the_admission_limit_statelessly() {
 
     coordinator.shutdown();
 }
+
+#[cfg(feature = "sip-policy")]
+mod policy_composition {
+    use super::*;
+    use rvoip_sip::policy::{PolicyEngine, PolicyPack, Rule, RuleCondition, Stage, SCHEMA_VERSION};
+    use rvoip_sip::{CallId, CallState, Event, EventReceiver, IngressPolicy};
+    use rvoip_sip_core::builder::SimpleResponseBuilder;
+    use rvoip_sip_core::{Request, StatusCode};
+    use rvoip_sip_dialog::transaction::transport::{TransportManager, TransportManagerConfig};
+    use rvoip_sip_dialog::transaction::{TransactionEvent, TransactionKey, TransactionManager};
+    use rvoip_sip_transport::transport::TransportType;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use tokio::time::{sleep, timeout};
+
+    const POLICY_PRODUCT: &str = "AdmissionFixture";
+    const QUIET: Duration = Duration::from_millis(80);
+
+    fn policy() -> IngressPolicy {
+        let rule = Rule::new(
+            "test.product",
+            Stage::Ingress,
+            RuleCondition::UserAgentProduct {
+                product: POLICY_PRODUCT.to_owned(),
+                version: None,
+            },
+        );
+        let engine = PolicyEngine::compile(PolicyPack::new(SCHEMA_VERSION, 1, vec![rule])).unwrap();
+        IngressPolicy::new(Arc::new(engine), "admission-fixture")
+    }
+
+    async fn next_invite(
+        events: &mut mpsc::Receiver<TransactionEvent>,
+    ) -> (TransactionKey, Request) {
+        loop {
+            let event = events.recv().await.expect("transaction event lane closed");
+            if let TransactionEvent::InviteRequest {
+                transaction_id,
+                request,
+                ..
+            } = event
+            {
+                return (transaction_id, request);
+            }
+        }
+    }
+
+    async fn ringing(socket: &UdpSocket, call_id: &str) -> String {
+        timeout(DEADLINE, async {
+            let mut bytes = [0; 4096];
+            loop {
+                let len = socket.recv(&mut bytes).await.unwrap();
+                let text = String::from_utf8(bytes[..len].to_vec()).unwrap();
+                if text.starts_with("SIP/2.0 180") && header(&text, "Call-ID") == Some(call_id) {
+                    return text;
+                }
+            }
+        })
+        .await
+        .expect("the INVITE transaction did not send 180")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_udp_packets_create_one_invite_transaction_and_replay_its_response() {
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let policy = policy();
+        let (manager, transport_events) = TransportManager::new(TransportManagerConfig {
+            bind_addresses: vec![bind],
+            enable_tcp: false,
+            enable_ws: false,
+            new_call_admission: NewCallAdmissionConfig::new(AdmissionMode::Enforce),
+            ..TransportManagerConfig::default()
+        })
+        .await
+        .unwrap();
+        let mut manager = manager.with_ingress_policy(TransportType::Udp, bind, policy.clone());
+        manager.initialize().await.unwrap();
+        let target = manager
+            .default_transport()
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let gate = manager.new_call_admission();
+        let (transactions, mut events) =
+            TransactionManager::with_transport_manager(manager, transport_events, Some(16))
+                .await
+                .unwrap();
+        let socket = UdpSocket::bind(bind).await.unwrap();
+        socket.connect(target).await.unwrap();
+        let local = socket.local_addr().unwrap();
+
+        let discarded = invite("UDP", target, local, "policy-discarded").replace(
+            "Content-Length: 0",
+            &format!("User-Agent: {POLICY_PRODUCT}\r\nContent-Length: 0"),
+        );
+        socket.send(discarded.as_bytes()).await.unwrap();
+        wait_for(|| policy.stats().discarded == 1).await;
+        assert_eq!(gate.stats().invite_packets, 0);
+        assert_eq!(gate.stats().invite_transactions, 0);
+        assert_eq!(gate.stats().decisions, 0);
+        assert_eq!(transactions.retention_counts().server_transactions, 0);
+        let mut bytes = [0; 4096];
+        assert!(timeout(QUIET, socket.recv(&mut bytes)).await.is_err());
+
+        let wire = invite("UDP", target, local, "repeated-admitted");
+        socket.send(wire.as_bytes()).await.unwrap();
+        let (id, request) = timeout(DEADLINE, next_invite(&mut events))
+            .await
+            .expect("first INVITE did not produce a transaction");
+        assert_eq!(request.call_id().unwrap().value(), "repeated-admitted");
+        let response =
+            SimpleResponseBuilder::response_from_request(&request, StatusCode::Ringing, None)
+                .build();
+        transactions.send_response(&id, response).await.unwrap();
+        let first = ringing(&socket, "repeated-admitted").await;
+
+        for _ in 0..2 {
+            socket.send(wire.as_bytes()).await.unwrap();
+            let replay = ringing(&socket, "repeated-admitted").await;
+            assert_eq!(replay, first, "the transaction replays its original 180");
+        }
+        assert!(timeout(QUIET, next_invite(&mut events)).await.is_err());
+        let after_repeats = gate.stats();
+        assert_eq!(after_repeats.invite_packets, 3);
+        assert_eq!(after_repeats.invite_transactions, 1);
+        assert_eq!(after_repeats.decisions, 1);
+        assert_eq!(transactions.retention_counts().server_transactions, 1);
+
+        let distinct = invite("UDP", target, local, "distinct-admitted");
+        socket.send(distinct.as_bytes()).await.unwrap();
+        let (distinct_id, request) = timeout(DEADLINE, next_invite(&mut events))
+            .await
+            .expect("distinct INVITE did not produce a transaction");
+        assert_ne!(distinct_id, id);
+        assert_eq!(request.call_id().unwrap().value(), "distinct-admitted");
+        assert_eq!(transactions.retention_counts().server_transactions, 2);
+        assert_eq!(gate.stats().invite_packets, 4);
+        assert_eq!(gate.stats().invite_transactions, 2);
+        assert_eq!(gate.stats().decisions, 2);
+        assert_eq!(gate.stats().rejected, 0);
+        assert_eq!(policy.stats().evaluated, 5);
+        assert_eq!(policy.stats().discarded, 1);
+        transactions.shutdown().await;
+    }
+
+    async fn next_event(
+        events: &mut EventReceiver,
+        mut matches: impl FnMut(&Event) -> bool,
+    ) -> Event {
+        timeout(DEADLINE, async {
+            loop {
+                let event = events.next().await.expect("SIP event lane closed");
+                if matches(&event) {
+                    return event;
+                }
+            }
+        })
+        .await
+        .expect("expected SIP lifecycle event")
+    }
+
+    async fn incoming(events: &mut EventReceiver) -> CallId {
+        match next_event(events, |event| matches!(event, Event::IncomingCall { .. })).await {
+            Event::IncomingCall { call_id, .. } => call_id,
+            _ => unreachable!(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn established_bye_and_matching_cancel_complete_while_new_calls_are_shed() {
+        let policy = policy();
+        let (server, port) = retry_address_in_use("admission server", || {
+            let port = probe_udp_port();
+            let server_config = Config::local("appliance", port)
+                .with_signaling_only_media(4000)
+                .with_auto_180_ringing(true)
+                .with_sip_ingress_policy(policy.clone())
+                .with_sip_new_call_admission(NewCallAdmissionConfig::new(AdmissionMode::Enforce));
+            async move {
+                Box::pin(UnifiedCoordinator::new(server_config))
+                    .await
+                    .map(|server| (server, port))
+            }
+        })
+        .await;
+        let caller = retry_address_in_use("admission caller", || {
+            let config = Config::local("caller", probe_udp_port()).with_signaling_only_media(4002);
+            Box::pin(UnifiedCoordinator::new(config))
+        })
+        .await;
+        let mut server_events = server.events().await.unwrap();
+        let gate = server.new_call_admission();
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        let target_uri = format!("sip:appliance@{target}");
+
+        let first = caller.invite(None, &target_uri).send().await.unwrap();
+        let established = incoming(&mut server_events).await;
+        server.accept(&established).send().await.unwrap();
+        let active = caller
+            .session(&first)
+            .wait_for_answered(Some(DEADLINE))
+            .await
+            .unwrap();
+        next_event(
+            &mut server_events,
+            |event| matches!(event, Event::CallEstablished { call_id } if call_id == &established),
+        )
+        .await;
+
+        let pending = caller.invite(None, &target_uri).send().await.unwrap();
+        let ringing = incoming(&mut server_events).await;
+        timeout(DEADLINE, async {
+            while caller.session(&pending).state().await.unwrap() != CallState::Ringing {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second INVITE entered Ringing");
+
+        gate.set_level(AdmissionLevel::closed(Some(6)));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local = socket.local_addr().unwrap();
+        let wire = invite("UDP", target, local, "new-while-closed");
+        socket.send_to(wire.as_bytes(), target).await.unwrap();
+        let refusal = recv_final(&socket).await;
+        assert!(refusal.starts_with("SIP/2.0 503"), "{refusal}");
+        assert_eq!(header(&refusal, "Retry-After"), Some("6"));
+
+        caller
+            .session(&pending)
+            .hangup_and_wait(Some(DEADLINE))
+            .await
+            .expect("matching CANCEL completed during shedding");
+        next_event(
+            &mut server_events,
+            |event| matches!(event, Event::CallCancelled { call_id } if call_id == &ringing),
+        )
+        .await;
+        active
+            .hangup_and_wait(Some(DEADLINE))
+            .await
+            .expect("established BYE completed during shedding");
+        next_event(
+            &mut server_events,
+            |event| matches!(event, Event::CallEnded { call_id, .. } if call_id == &established),
+        )
+        .await;
+        timeout(DEADLINE, async {
+            while !caller.list_sessions().await.is_empty()
+                || !server.list_sessions().await.is_empty()
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both peers drained their calls");
+        assert!(gate.level().closed);
+        assert_eq!(gate.stats().invite_transactions, 2);
+        assert_eq!(gate.stats().decisions, 3);
+        assert_eq!(gate.stats().rejected, 1);
+        assert_eq!(policy.stats().discarded, 0);
+        caller.shutdown();
+        server.shutdown();
+    }
+}
