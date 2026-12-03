@@ -3,9 +3,10 @@ use std::time::Instant;
 use rvoip_sip_core::types::headers::{HeaderAccess, HeaderName};
 use rvoip_sip_core::{parse_message, Message};
 use rvoip_sip_policy::{
-    Action, AuthorizationContext, Decision, DecisionReason, IngressContext, Mode, PolicyEngine,
-    PolicyPack, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation, RoutePermission, Rule,
-    RuleCondition, Stage, TransactionContext, TransactionMatch, VerifiedPrincipal,
+    Action, AuthorizationContext, Decision, DecisionReason, IngressContext, Mode, PackError,
+    PolicyEngine, PolicyPack, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation,
+    RoutePermission, Rule, RuleCondition, Stage, TransactionContext, TransactionMatch,
+    VerifiedPrincipal,
 };
 
 const RULE_ID: &str = "route.require-permission";
@@ -61,7 +62,7 @@ fn assert_authorization(decision: Decision, action: Action, reason: DecisionReas
 #[test]
 fn rejects_route_permission_condition_before_authorization() {
     for stage in [Stage::Ingress, Stage::Transaction] {
-        let Err(error) = PolicyEngine::compile(permission_pack(stage)) else {
+        let Err(PackError::Stage(error)) = PolicyEngine::compile(permission_pack(stage)) else {
             panic!("a permission rule must require authorization facts");
         };
         assert_eq!(error.rule_id.as_ref(), RULE_ID);

@@ -18,3 +18,5 @@ workspace = true
 
 [dependencies]
 rvoip-sip-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

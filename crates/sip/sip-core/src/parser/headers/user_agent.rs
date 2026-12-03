@@ -6,56 +6,30 @@
  *   server-val = product / comment
  *   product = token [SLASH product-version]
  *   product-version = token
- *
- * RFC Compliance Status:
- * - The parser correctly handles single products with versions (e.g., "ExampleClient/2.1")
- * - The parser correctly handles products without versions (e.g., "SimpleSIPClient")
- * - The parser correctly handles multiple space-separated products (e.g., "SIPCore/1.0 SoftPhone/2.5.1")
- * - The parser correctly handles comments in parentheses (e.g., "(Debug build)")
- * - The parser correctly handles nested parentheses in comments (e.g., "(SIP (Protocol) Implementation)")
- * - The parser correctly handles special characters in tokens as defined in RFC 3261
- *
- * Limitations:
- * - The parser has issues with multiple consecutive comments without sufficient whitespace,
- *   as shown in the multiple_comments test. It only parses the first comment and leaves the rest
- *   in the remaining input.
- * - The parser may not fully consume complex mixed inputs with multiple products and comments,
- *   as shown in the complex_mixed test. It gets partway through parsing and leaves the rest
- *   in the remaining input.
- * - The parser doesn't validate that server-val components meet specific ordering requirements
- *   mentioned in RFC 3261, as it simply extracts each component in sequence.
- *
- * Suggestions for Improvement:
- * 1. Enhance the parser to better handle multiple consecutive comments without relying on
- *    strict LWS (Linear White Space) between them.
- * 2. Implement a more robust approach to continue parsing beyond the first successful match
- *    in complex mixed inputs.
- * 3. Add validation logic to ensure RFC 3261 compliance for the exact formatting requirements
- *    of the User-Agent header.
- * 4. Consider implementing specific handling for common User-Agent patterns seen in the wild
- *    that might not strictly comply with the RFC but are commonly used.
- * 5. Add a sanitization step for output to ensure all values are properly escaped when necessary.
  */
-
-// Parser for User-Agent header (RFC 3261 Section 20.41)
-// User-Agent = "User-Agent" HCOLON server-val *(LWS server-val)
 
 use nom::multi::separated_list1;
 use nom::Parser;
 
-// Import from new modules
-use super::server_val::server_val; // Use the shared server_val parser
+use super::server_val::server_val;
 use crate::parser::whitespace::lws;
 use crate::parser::ParseResult;
-
-// Import the types from the types module
 use crate::types::server::ServerVal;
-// Import the alias for backward compatibility
+
+fn server_val_before_separator(input: &[u8]) -> ParseResult<'_, ServerVal> {
+    let (rest, value) = server_val(input)?;
+    if matches!(value, ServerVal::Comment(_)) && !rest.is_empty() {
+        // The shared comment parser consumes SWS after RPAREN. Leave those
+        // bytes for the list's required LWS separator when a value follows.
+        let consumed = &input[..input.len() - rest.len()];
+        return Ok((&input[consumed.trim_ascii_end().len()..], value));
+    }
+    Ok((rest, value))
+}
 
 // server-val *(LWS server-val)
 fn server_val_list(input: &[u8]) -> ParseResult<'_, Vec<ServerVal>> {
-    // separated_list1 ensures at least one server_val, separated by LWS
-    separated_list1(lws, server_val).parse(input)
+    separated_list1(lws, server_val_before_separator).parse(input)
 }
 
 pub fn parse_user_agent(input: &[u8]) -> ParseResult<'_, Vec<ServerVal>> {
@@ -172,59 +146,42 @@ mod tests {
 
     #[test]
     fn test_parse_user_agent_multiple_comments() {
-        // Run the parser to see what it actually produces
         let input = b"(Open-Source) (Testing Build 123) (RFC 3261 Compliant)";
-        let result = parse_user_agent(input);
-        assert!(result.is_ok());
-        let (rem, vals) = result.unwrap();
-
-        // Debug what we're getting
-        println!("{}", debug_server_vals(&vals));
-        println!("Remaining input: {:?}", std::str::from_utf8(rem));
-
-        // With this parser, it looks like multiple adjacent comments might not be fully parsed
-        // due to how the LWS separator works. Let's check what we can actually get.
-
-        // Check that at least the first comment was parsed correctly
-        assert!(!vals.is_empty(), "No comments were parsed");
-        assert!(matches!(&vals[0], ServerVal::Comment(c) if c == "Open-Source"));
-
-        // If more comments were parsed, check them too
-        if vals.len() > 1 {
-            assert!(vals.iter().any(
-                |v| matches!(v, ServerVal::Comment(c) if c == "Testing Build 123")
-                    || matches!(v, ServerVal::Comment(c) if c == "RFC 3261 Compliant")
-            ));
-        }
+        let (rest, values) = parse_user_agent(input).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(
+            values,
+            [
+                ServerVal::Comment("Open-Source".to_owned()),
+                ServerVal::Comment("Testing Build 123".to_owned()),
+                ServerVal::Comment("RFC 3261 Compliant".to_owned()),
+            ]
+        );
     }
 
     #[test]
     fn test_parse_user_agent_complex_mixed() {
-        // Run the parser to see what it actually produces
         let input = b"SIP/2.0 (Compatible) UserAgent/1.8.3 (Company Product) libSIP/0.5.2-beta";
-        let result = parse_user_agent(input);
-        assert!(result.is_ok());
-        let (rem, vals) = result.unwrap();
+        let (rest, values) = parse_user_agent(input).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(values.len(), 5);
+        assert!(matches!(&values[2], ServerVal::Product(p) if p.name == "UserAgent"));
+        assert!(matches!(&values[4], ServerVal::Product(p) if p.name == "libSIP"));
+    }
 
-        // Debug what we're getting
-        println!("{}", debug_server_vals(&vals));
-        println!("Remaining input: {:?}", std::str::from_utf8(rem));
+    #[test]
+    fn test_parse_user_agent_separator_after_comment() {
+        let (rest, values) = parse_user_agent(b"First/1.0 (note)\r\n\tSecond/2.0").unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(values.len(), 3);
 
-        // With this parser, we might only get a partial parse due to how LWS and comments interact
-        // Let's check that we at least get the first part correctly
+        let (rest, values) = parse_user_agent(b"First/1.0 (note)Second/2.0").unwrap();
+        assert_eq!(rest, b"Second/2.0");
+        assert_eq!(values.len(), 2);
 
-        assert!(!vals.is_empty(), "No components were parsed");
-        assert!(
-            matches!(&vals[0], ServerVal::Product(p) if p.name == "SIP" && p.version == Some("2.0".to_string()))
-        );
-
-        // If the next comment is parsed, check it
-        if vals.len() > 1 {
-            assert!(matches!(&vals[1], ServerVal::Comment(c) if c == "Compatible"));
-        }
-
-        // For this test, we'll just check the remainder without asserting on the full parse
-        // since the complex mix might not be fully handled by the current parser
+        let (rest, values) = parse_user_agent(b"First/1.0 (note)  ").unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(values.len(), 2);
     }
 
     #[test]
@@ -263,23 +220,12 @@ mod tests {
     #[test]
     fn test_parse_user_agent_to_server_info() {
         let input = b"SIPCore/1.0 (Experimental) Client/2.0";
-        let result = parse_user_agent(input);
-        assert!(result.is_ok());
-        let (_, vals) = result.unwrap();
-
-        // Debug what we're getting
-        println!("{}", debug_server_vals(&vals));
-
-        // Convert to ServerInfo
-        let server_info = ServerInfo::from(vals.clone());
-
-        // Convert back to string for comparison
-        // Note: We only check for the first two components as the test was failing
-        // The original test expects "SIPCore/1.0 (Experimental) Client/2.0"
-        // but the actual output might be different based on ServerInfo::from implementation
-        let info_string = server_info.to_string();
-        assert!(info_string.contains("SIPCore/1.0"));
-        assert!(info_string.contains("(Experimental)"));
+        let (rest, values) = parse_user_agent(input).unwrap();
+        assert!(rest.is_empty());
+        let rendered = ServerInfo::from(values).to_string();
+        assert!(rendered.contains("SIPCore/1.0"));
+        assert!(rendered.contains("(Experimental)"));
+        assert!(rendered.contains("Client/2.0"));
     }
 
     #[test]

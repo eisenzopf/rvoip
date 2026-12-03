@@ -32,18 +32,27 @@
 
 mod context;
 mod pack;
+mod user_agent;
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rvoip_sip_core::Message;
+use serde::Deserialize;
+
+use pack::CompiledPack;
+use user_agent::Products;
 
 pub use context::{
     AuthorizationContext, IngressContext, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation,
     RoutePermission, TransactionContext, TransactionMatch, VerifiedPrincipal,
 };
-pub use pack::{PolicyPack, Rule, RuleCondition, RuleStageError, Stage};
+pub use pack::{
+    PackError, PolicyPack, Rule, RuleCondition, RuleScope, RuleStageError, Stage,
+    MAX_IDENTIFIER_BYTES, MAX_PACK_BYTES, MAX_PRIORITY, MAX_RULES, MAX_TOKEN_BYTES, SCHEMA_VERSION,
+};
+pub use user_agent::{MAX_SCREENED_HEADERS, MAX_USER_AGENT_BYTES, MAX_USER_AGENT_VALUES};
 
 /// Monotonic time source for policy evaluation.
 pub trait Clock: Send + Sync {
@@ -64,11 +73,14 @@ where
 }
 
 /// Action returned to the caller after policy evaluation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Action {
     /// Proceed to the application's remaining checks for this operation.
     Continue,
+    /// Silently discard a message at ingress.
+    Discard,
     /// Reject the operation before its protected side effects.
     Deny,
 }
@@ -91,6 +103,10 @@ pub enum DecisionReason {
     PolicyDisabled,
     /// No configured rule applies at this stage.
     NoMatchingRule,
+    /// A configured User-Agent product matched.
+    UserAgentProduct,
+    /// A request exceeded an applicable ingress rule's inspection budget.
+    InspectionLimit,
     /// The router explicitly resolved a published inbound destination.
     PublicInbound,
     /// The supplied permission matches the verified identity and exact route.
@@ -129,7 +145,7 @@ pub struct Decision {
 /// Evaluates SIP messages and independently supplied application facts.
 pub struct PolicyEngine {
     clock: Box<dyn Clock>,
-    policy: Option<PolicyPack>,
+    policy: Option<CompiledPack>,
 }
 
 impl fmt::Debug for PolicyEngine {
@@ -158,29 +174,61 @@ impl PolicyEngine {
         }
     }
 
-    /// Validate a pack and enable its rule using the system monotonic clock.
-    pub fn compile(pack: PolicyPack) -> Result<Self, RuleStageError> {
+    /// Compile a pack for evaluation using the system monotonic clock.
+    pub fn compile(pack: PolicyPack) -> Result<Self, PackError> {
         Self::compile_with_clock(pack, Instant::now)
     }
 
-    /// Validate a pack before enabling it with a caller-provided clock.
+    /// Compile a pack for evaluation using a caller-provided clock.
     pub fn compile_with_clock(
         pack: PolicyPack,
         clock: impl Clock + 'static,
-    ) -> Result<Self, RuleStageError> {
-        pack.validate()?;
+    ) -> Result<Self, PackError> {
+        let policy = pack.compile()?;
         Ok(Self {
             clock: Box::new(clock),
-            policy: Some(pack),
+            policy: Some(policy),
         })
     }
 
-    /// Screen a decoded message using only wire data and observed ingress.
+    /// Screen a decoded SIP request using the ingress listener and typed headers.
     ///
-    /// The authorization rule runs after route lookup. It leaves this stage
-    /// open and cannot establish identity from the parsed message.
-    pub fn screen_message(&self, _message: &Message, _ingress: &IngressContext<'_>) -> Decision {
-        self.continue_without_rule(Stage::Ingress)
+    /// An applicable User-Agent rule can inspect the request up to the
+    /// documented bounds. Generic values that the SIP parser preserved without
+    /// a typed User-Agent are outside product matching. Requests over the
+    /// inspection limits continue with
+    /// [`DecisionReason::InspectionLimit`] for the application's handling.
+    pub fn screen_message(&self, message: &Message, ingress: &IngressContext<'_>) -> Decision {
+        let (Some(policy), Message::Request(request)) = (&self.policy, message) else {
+            return self.continue_without_rule(Stage::Ingress);
+        };
+        let mut relevant = policy
+            .ingress_rules
+            .iter()
+            .filter(|rule| rule.scope.contains(ingress.listener_id))
+            .peekable();
+        if relevant.peek().is_none() {
+            return self.continue_without_rule(Stage::Ingress);
+        }
+        let Some(products) = Products::inspect(request) else {
+            return self.decision(
+                Stage::Ingress,
+                Action::Continue,
+                DecisionReason::InspectionLimit,
+                None,
+            );
+        };
+        let Some(rule) =
+            relevant.find(|rule| products.contains(&rule.product, rule.version.as_deref()))
+        else {
+            return self.continue_without_rule(Stage::Ingress);
+        };
+        self.decision(
+            Stage::Ingress,
+            rule.action,
+            DecisionReason::UserAgentProduct,
+            Some(Arc::clone(&rule.id)),
+        )
     }
 
     /// Evaluate transaction admission using the stack's transaction match.
@@ -201,43 +249,54 @@ impl PolicyEngine {
         verified: &AuthorizationContext<'_>,
         facts: &RouteFacts<'_>,
     ) -> Decision {
-        let Some(policy) = &self.policy else {
+        let Some(rule_id) = self
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.authorization_rule_id.as_ref())
+        else {
             return self.continue_without_rule(Stage::Authorization);
         };
 
-        let reason = match policy.rule.condition {
-            RuleCondition::RequireRoutePermission => route_permission_reason(verified, facts),
-        };
+        let reason = route_permission_reason(verified, facts);
         let action = match reason {
             DecisionReason::PublicInbound | DecisionReason::PermissionGranted => Action::Continue,
             _ => Action::Deny,
         };
-        Decision {
-            stage: Stage::Authorization,
+        self.decision(
+            Stage::Authorization,
             action,
             reason,
-            rule_id: Some(Arc::clone(&policy.rule.id)),
-            mode: Mode::Enforce,
-            revision: Some(policy.revision),
-            evaluated_at: self.clock.now(),
-        }
+            Some(Arc::clone(rule_id)),
+        )
     }
 
     fn continue_without_rule(&self, stage: Stage) -> Decision {
-        let (mode, reason, revision) = match &self.policy {
-            Some(policy) => (
-                Mode::Enforce,
-                DecisionReason::NoMatchingRule,
-                Some(policy.revision),
-            ),
-            None => (Mode::Disabled, DecisionReason::PolicyDisabled, None),
+        let reason = if self.policy.is_some() {
+            DecisionReason::NoMatchingRule
+        } else {
+            DecisionReason::PolicyDisabled
         };
+        self.decision(stage, Action::Continue, reason, None)
+    }
+
+    fn decision(
+        &self,
+        stage: Stage,
+        action: Action,
+        reason: DecisionReason,
+        rule_id: Option<Arc<str>>,
+    ) -> Decision {
+        let revision = self.policy.as_ref().map(|policy| policy.revision);
         Decision {
             stage,
-            action: Action::Continue,
+            action,
             reason,
-            rule_id: None,
-            mode,
+            rule_id,
+            mode: if revision.is_some() {
+                Mode::Enforce
+            } else {
+                Mode::Disabled
+            },
             revision,
             evaluated_at: self.clock.now(),
         }
