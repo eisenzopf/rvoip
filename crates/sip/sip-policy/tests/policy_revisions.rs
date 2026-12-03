@@ -294,6 +294,53 @@ fn readers_see_complete_revisions_during_valid_and_invalid_publication() {
 }
 
 #[test]
+fn rejected_reload_preserves_active_and_pinned_revisions() {
+    let engine = PolicyEngine::compile(policy_pack(1)).unwrap();
+    let message = parse_message(&options(PRODUCT)).unwrap();
+    let held = engine.begin_request();
+
+    engine.reload(policy_pack(2), Mode::Observe).unwrap();
+    assert_policy_decisions(
+        decisions(&engine.begin_request(), &message),
+        2,
+        Mode::Observe,
+    );
+
+    let invalid = PolicyPack::new(SCHEMA_VERSION + 1, 3, Vec::new());
+    assert!(matches!(
+        engine.reload(invalid, Mode::Disabled),
+        Err(ReloadError::InvalidPack(
+            PackError::UnsupportedSchema { .. }
+        ))
+    ));
+    assert_policy_decisions(
+        decisions(&engine.begin_request(), &message),
+        2,
+        Mode::Observe,
+    );
+    assert_policy_decisions(decisions(&held, &message), 1, Mode::Enforce);
+    engine.rollback().unwrap();
+    assert_policy_decisions(
+        decisions(&engine.begin_request(), &message),
+        1,
+        Mode::Observe,
+    );
+    engine.rollback().unwrap();
+
+    // A successful revision 3 moves revision 1 out of rollback history.
+    engine.reload(policy_pack(3), Mode::Enforce).unwrap();
+    assert_eq!(engine.live_revisions(), 3);
+    assert_policy_decisions(decisions(&held, &message), 1, Mode::Enforce);
+    drop(held);
+    assert_eq!(engine.live_revisions(), 2);
+    assert_policy_decisions(
+        decisions(&engine.begin_request(), &message),
+        3,
+        Mode::Enforce,
+    );
+}
+
+#[test]
 fn live_bound_includes_evicted_pins_and_releases_capacity_after_drop() {
     assert_eq!(MAX_LIVE_REVISIONS, 4);
     let engine = PolicyEngine::compile(policy_pack(1)).unwrap();

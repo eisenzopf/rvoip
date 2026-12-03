@@ -61,3 +61,7 @@ Apply `Decision.action` at the corresponding stage. Disabled continues through e
 A reload validates the new pack before publishing it atomically. Each installed revision must be newer than every revision previously installed in the engine. A rejected reload leaves the published state and rollback target intact. Use `set_mode` to change enforcement for new requests and `rollback` to restore the previous compiled pack with the current mode. The former active pack becomes the new rollback target.
 
 The engine retains at most four distinct compiled revisions, including the active pack, one rollback target, and packs held by requests. At the limit, a reload can replace a rollback target that has no other owner, or it returns `ReloadError::RevisionCapacity` for retry after a request releases its handle. Mode changes and rollback reuse existing packs. The count covers retained compiled revisions across request lifetimes.
+
+## License
+
+Released under the [MIT license](LICENSE).
