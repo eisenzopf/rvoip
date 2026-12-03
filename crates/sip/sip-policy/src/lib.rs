@@ -30,10 +30,20 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::net::SocketAddr;
+mod context;
+mod pack;
+
+use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 
 use rvoip_sip_core::Message;
+
+pub use context::{
+    AuthorizationContext, IngressContext, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation,
+    RoutePermission, TransactionContext, TransactionMatch, VerifiedPrincipal,
+};
+pub use pack::{PolicyPack, Rule, RuleCondition, RuleStageError, Stage};
 
 /// Monotonic time source for policy evaluation.
 pub trait Clock: Send + Sync {
@@ -53,48 +63,84 @@ where
     }
 }
 
-/// Listener observations supplied by the caller for one SIP message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct IngressContext<'a> {
-    /// Application-defined identity of the receiving listener.
-    pub listener_id: &'a str,
-    /// Remote socket address observed by the receiving transport.
-    pub source: SocketAddr,
-}
-
-impl<'a> IngressContext<'a> {
-    /// Describe the listener and remote socket for the received message.
-    pub fn new(listener_id: &'a str, source: SocketAddr) -> Self {
-        Self {
-            listener_id,
-            source,
-        }
-    }
-}
-
 /// Action returned to the caller after policy evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Action {
-    /// Proceed to the application's normal authentication and routing checks.
+    /// Proceed to the application's remaining checks for this operation.
     Continue,
+    /// Reject the operation before its protected side effects.
+    Deny,
 }
 
-/// Result of screening one SIP message.
+/// Whether a decision is evaluating a configured policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mode {
+    /// The caller uses its existing behavior.
+    Disabled,
+    /// Apply the configured policy action.
+    Enforce,
+}
+
+/// Stable reason explaining the action at this stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecisionReason {
+    /// No policy pack is installed.
+    PolicyDisabled,
+    /// No configured rule applies at this stage.
+    NoMatchingRule,
+    /// The router explicitly resolved a published inbound destination.
+    PublicInbound,
+    /// The supplied permission matches the verified identity and exact route.
+    PermissionGranted,
+    /// The router supplied no complete resolved route.
+    MissingRoute,
+    /// The caller supplied no complete verified identity.
+    MissingVerifiedPrincipal,
+    /// The application supplied no grant for a protected operation.
+    MissingPermission,
+    /// The supplied grant belongs to a different principal or route.
+    PermissionMismatch,
+}
+
+/// Result of evaluating one processing stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 #[non_exhaustive]
 pub struct Decision {
-    /// Action for the caller to apply.
+    /// Stage that produced the action.
+    pub stage: Stage,
+    /// Effective action for the caller to apply.
     pub action: Action,
+    /// Reason that explains the decision.
+    pub reason: DecisionReason,
+    /// Rule identifier when a configured rule produced the decision.
+    pub rule_id: Option<Arc<str>>,
+    /// Mode applied to the decision.
+    pub mode: Mode,
+    /// Active policy revision, if installed.
+    pub revision: Option<u64>,
     /// Instant supplied by the engine's clock for this evaluation.
     pub evaluated_at: Instant,
 }
 
-/// Evaluates borrowed SIP messages with application-supplied ingress context.
+/// Evaluates SIP messages and independently supplied application facts.
 pub struct PolicyEngine {
     clock: Box<dyn Clock>,
+    policy: Option<PolicyPack>,
+}
+
+impl fmt::Debug for PolicyEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyEngine")
+            .field(
+                "revision",
+                &self.policy.as_ref().map(|policy| policy.revision),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PolicyEngine {
@@ -108,17 +154,118 @@ impl PolicyEngine {
     pub fn with_clock(clock: impl Clock + 'static) -> Self {
         Self {
             clock: Box::new(clock),
+            policy: None,
         }
     }
 
-    /// Screen a decoded SIP message before delivering it to the application.
+    /// Validate a pack and enable its rule using the system monotonic clock.
+    pub fn compile(pack: PolicyPack) -> Result<Self, RuleStageError> {
+        Self::compile_with_clock(pack, Instant::now)
+    }
+
+    /// Validate a pack before enabling it with a caller-provided clock.
+    pub fn compile_with_clock(
+        pack: PolicyPack,
+        clock: impl Clock + 'static,
+    ) -> Result<Self, RuleStageError> {
+        pack.validate()?;
+        Ok(Self {
+            clock: Box::new(clock),
+            policy: Some(pack),
+        })
+    }
+
+    /// Screen a decoded message using only wire data and observed ingress.
     ///
-    /// The inert engine returns `Action::Continue` for every message and
-    /// borrows the message and context only for the duration of the call.
+    /// The authorization rule runs after route lookup. It leaves this stage
+    /// open and cannot establish identity from the parsed message.
     pub fn screen_message(&self, _message: &Message, _ingress: &IngressContext<'_>) -> Decision {
+        self.continue_without_rule(Stage::Ingress)
+    }
+
+    /// Evaluate transaction admission using the stack's transaction match.
+    ///
+    /// An authorization-only pack continues at this stage. The application's
+    /// existing transaction and overload checks still run.
+    pub fn admit_transaction(&self, _context: &TransactionContext<'_>) -> Decision {
+        self.continue_without_rule(Stage::Transaction)
+    }
+
+    /// Evaluate the application's verified identity and independently resolved route.
+    ///
+    /// An installed authorization rule permits published inbound delivery.
+    /// Other operations require a grant matching the verified principal and
+    /// exact route. The caller applies the result before the protected effect.
+    pub fn authorize(
+        &self,
+        verified: &AuthorizationContext<'_>,
+        facts: &RouteFacts<'_>,
+    ) -> Decision {
+        let Some(policy) = &self.policy else {
+            return self.continue_without_rule(Stage::Authorization);
+        };
+
+        let reason = match policy.rule.condition {
+            RuleCondition::RequireRoutePermission => route_permission_reason(verified, facts),
+        };
+        let action = match reason {
+            DecisionReason::PublicInbound | DecisionReason::PermissionGranted => Action::Continue,
+            _ => Action::Deny,
+        };
         Decision {
-            action: Action::Continue,
+            stage: Stage::Authorization,
+            action,
+            reason,
+            rule_id: Some(Arc::clone(&policy.rule.id)),
+            mode: Mode::Enforce,
+            revision: Some(policy.revision),
             evaluated_at: self.clock.now(),
         }
+    }
+
+    fn continue_without_rule(&self, stage: Stage) -> Decision {
+        let (mode, reason, revision) = match &self.policy {
+            Some(policy) => (
+                Mode::Enforce,
+                DecisionReason::NoMatchingRule,
+                Some(policy.revision),
+            ),
+            None => (Mode::Disabled, DecisionReason::PolicyDisabled, None),
+        };
+        Decision {
+            stage,
+            action: Action::Continue,
+            reason,
+            rule_id: None,
+            mode,
+            revision,
+            evaluated_at: self.clock.now(),
+        }
+    }
+}
+
+fn route_permission_reason(
+    verified: &AuthorizationContext<'_>,
+    facts: &RouteFacts<'_>,
+) -> DecisionReason {
+    let Some(route) = facts.route.filter(|route| route.is_complete()) else {
+        return DecisionReason::MissingRoute;
+    };
+    if route.admits_anonymous() {
+        return DecisionReason::PublicInbound;
+    }
+    let Some(principal) = verified
+        .principal
+        .filter(|principal| principal.is_complete())
+    else {
+        return DecisionReason::MissingVerifiedPrincipal;
+    };
+    let Some(permission) = facts.permission else {
+        return DecisionReason::MissingPermission;
+    };
+    if permission.matches(principal, route) {
+        DecisionReason::PermissionGranted
+    } else {
+        DecisionReason::PermissionMismatch
     }
 }
