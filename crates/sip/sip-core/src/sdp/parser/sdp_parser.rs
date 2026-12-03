@@ -849,6 +849,11 @@ a=rtpmap:99 h263-1998/90000
         assert_eq!(timing.start_time, "2873397496");
         assert_eq!(timing.stop_time, "2873404696");
         assert_eq!(timing.repeat_times.len(), 1);
+        // r=7d 1h 0 25h: typed-time units are scaled to seconds.
+        let repeat = &timing.repeat_times[0];
+        assert_eq!(repeat.repeat_interval, 604_800);
+        assert_eq!(repeat.active_duration, 3_600);
+        assert_eq!(repeat.offsets, vec![0, 90_000]);
 
         assert_eq!(session.media_descriptions.len(), 2);
         let audio = &session.media_descriptions[0];
@@ -1089,6 +1094,37 @@ r=604800 3600 90000 180000
         let r2 = &time_desc.repeat_times[1];
         assert_eq!(r2.offsets[0], 90000);
         assert_eq!(r2.offsets[1], 180000);
+    }
+
+    #[test]
+    fn test_parse_repeat_time_typed_units_in_both_modes() {
+        // RFC 8866 §5.10: "r=7d 1h 0 25h" is the same as
+        // "r=604800 3600 0 90000".
+        let sdp_str = "\
+v=0
+o=jdoe 2890844526 2890842807 IN IP4 10.47.16.5
+s=SDP Test
+c=IN IP4 224.2.17.12
+t=2873397496 2873404696
+r=7d 1h 0 25h
+m=audio 49170 RTP/AVP 0
+";
+        for mode in [SdpParseMode::Lenient, SdpParseMode::Strict] {
+            let session = parse_sdp_with_mode(&Bytes::from(sdp_str), mode).unwrap();
+            let repeat = &session.time_descriptions[0].repeat_times[0];
+            assert_eq!(repeat.repeat_interval, 604_800, "{mode:?}");
+            assert_eq!(repeat.active_duration, 3_600, "{mode:?}");
+            assert_eq!(repeat.offsets, vec![0, 90_000], "{mode:?}");
+
+            // Serialized in seconds, and the meaning survives a round trip.
+            let rendered = session.to_string();
+            assert!(rendered.contains("r=604800 3600 0 90000\r\n"), "{rendered}");
+            let reparsed = parse_sdp_with_mode(&Bytes::from(rendered), mode).unwrap();
+            assert_eq!(
+                reparsed.time_descriptions[0].repeat_times,
+                session.time_descriptions[0].repeat_times
+            );
+        }
     }
 
     #[test]
@@ -1353,6 +1389,8 @@ a=rtpmap:0 PCMU/8000
         assert_eq!(session.phones, vec!["+1 555 0100", "+1 555 0101"]);
         assert_eq!(session.phone.as_deref(), Some("+1 555 0100"));
         assert_eq!(session.time_zones.len(), 1);
+        // z= is kept verbatim, negative typed-time offset included.
+        assert_eq!(session.time_zones[0].raw, "2882844526 -1h 2898848070 0");
         assert_eq!(
             session.encryption_key.as_ref().map(|key| key.raw.as_str()),
             Some("prompt")
@@ -1373,6 +1411,7 @@ a=rtpmap:0 PCMU/8000
         assert_eq!(reparsed.emails.len(), 2);
         assert_eq!(reparsed.media_descriptions[0].connection_infos.len(), 2);
         assert_eq!(reparsed.media_descriptions[0].port_count, Some(2));
+        assert_eq!(reparsed.time_zones, session.time_zones);
     }
 
     #[test]
