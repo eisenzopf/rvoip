@@ -143,7 +143,12 @@ impl Rule {
         self
     }
 
-    pub(crate) fn with_initial_request_scope(mut self) -> Self {
+    /// Restrict an ingress product rule to an initial INVITE, REGISTER or OPTIONS.
+    ///
+    /// These requests must carry one parsed To header without a tag. This
+    /// restriction leaves dialog controls to the application's normal SIP path.
+    #[must_use]
+    pub fn with_initial_request_scope(mut self) -> Self {
         self.initial_request_only = true;
         self
     }
@@ -166,6 +171,12 @@ impl Rule {
             return Err(PackError::InvalidPriority {
                 rule_id: Arc::clone(&self.id),
                 priority: self.priority,
+            });
+        }
+        if self.initial_request_only && self.stage != Stage::Ingress {
+            return Err(PackError::InvalidScope {
+                rule_id: Arc::clone(&self.id),
+                detail: "initial request scope is available only at ingress",
             });
         }
         if let RuleScope::Listener { listener_id } = &self.scope {

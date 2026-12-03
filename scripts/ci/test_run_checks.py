@@ -123,7 +123,16 @@ class RunChecksTests(unittest.TestCase):
             sip_policy,
             [
                 (
-                    ["cargo", "test", "--release", "--locked", "--test", "demos"],
+                    [
+                        "cargo",
+                        "test",
+                        "--release",
+                        "--locked",
+                        "--test",
+                        "demos",
+                        "--test",
+                        "edge_staging",
+                    ],
                     Path("/workspace/examples/15-sip-policy"),
                     None,
                 )

@@ -15,12 +15,18 @@ rvoip-sip-proxy = { version = "0.5.2", path = "../../crates/sip/sip-proxy", feat
 rvoip-sip-registrar = { version = "0.5.2", path = "../../crates/sip/sip-registrar", optional = true }
 rvoip-sip-transport = { version = "0.5.2", path = "../../crates/sip/sip-transport", features = ["sip-policy"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"], optional = true }
+libc = { version = "0.2", optional = true }
+serde_json = { version = "1", optional = true }
 
 [features]
-default = ["endpoint", "registrar", "proxy"]
+default = ["endpoint", "registrar", "edge"]
 endpoint = ["dep:rvoip-sip", "dep:tokio"]
 registrar = ["dep:rvoip-sip", "dep:rvoip-sip-registrar", "dep:tokio"]
 proxy = ["dep:rvoip-sip-dialog", "dep:rvoip-sip-proxy", "dep:rvoip-sip-transport", "dep:tokio"]
+
+edge = ["proxy", "dep:rvoip-sip", "tokio/signal"]
+edge-load = ["edge", "dep:libc", "dep:serde_json"]
+edge-system-allocator = ["edge-load", "rvoip-sip/perf-system-allocator"]
 
 [[bin]]
 name = "policy-standalone"
@@ -40,3 +46,13 @@ required-features = ["registrar"]
 name = "policy-proxy"
 path = "src/bin/policy-proxy.rs"
 required-features = ["proxy"]
+
+[[bin]]
+name = "policy-edge"
+path = "src/bin/policy-edge.rs"
+required-features = ["edge"]
+
+[[bin]]
+name = "policy-edge-load"
+path = "src/bin/policy-edge-load.rs"
+required-features = ["edge-load"]

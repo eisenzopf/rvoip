@@ -545,7 +545,20 @@ def specialty_commands(
         directory = root / "examples" / example
         if example == "15-sip-policy":
             return [
-                (["cargo", "test", "--release", "--locked", "--test", "demos"], directory, None)
+                (
+                    [
+                        "cargo",
+                        "test",
+                        "--release",
+                        "--locked",
+                        "--test",
+                        "demos",
+                        "--test",
+                        "edge_staging",
+                    ],
+                    directory,
+                    None,
+                )
             ]
         return [
             (["cargo", "build", "--release", "--locked"], directory, None),

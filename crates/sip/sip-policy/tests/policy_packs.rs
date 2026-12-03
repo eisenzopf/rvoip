@@ -429,6 +429,10 @@ fn rejects_invalid_ids_priorities_scopes_stages_actions_and_patterns() {
     assert!(
         matches!(single_error(permission_rule(RULE_ID).with_scope(listener_scope(LISTENER))), PackError::InvalidScope { rule_id, .. } if rule_id.as_ref() == RULE_ID)
     );
+    assert!(matches!(
+        single_error(permission_rule(RULE_ID).with_initial_request_scope()),
+        PackError::InvalidScope { rule_id, .. } if rule_id.as_ref() == RULE_ID
+    ));
     let wrong_stage = Rule::new(
         RULE_ID,
         Stage::Transaction,

@@ -1,5 +1,8 @@
 //! The same versioned policy pack is compiled by all four examples.
 
+#[cfg(feature = "edge")]
+pub mod edge;
+
 use std::sync::Arc;
 
 use rvoip_sip_policy::{PackError, PolicyEngine, PolicyPack};

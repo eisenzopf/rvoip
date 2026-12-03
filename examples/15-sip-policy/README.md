@@ -23,3 +23,20 @@ All four consumers load [the same JSON pack](policy-pack.json). It silently disc
 | [Stateful proxy](src/bin/policy-proxy.rs) | Native early screening followed by route authorization. The proxy silently discards the matching request, answers the anonymous protected request with 403, and forwards anonymous OPTIONS to the published route. |
 
 The examples assert their wire outcomes and count one evaluation per received request or applicable route lookup. The ingress counters and the resolver observations are synchronous in-process evidence. [Application coverage and trust boundaries](../../docs/sip/SIP_POLICY_ADAPTERS.md)
+
+## Two-node Edge staging
+
+Run the local integration target to start two configured Edge nodes and
+compare anonymous, Digest and screened traffic across reload and rollback.
+
+```sh
+cargo test --locked --manifest-path examples/Cargo.toml -p sip-policy-examples \
+  --test edge_staging
+```
+
+The `policy-edge` executable runs a single configured service until
+interrupted. It takes public bind, trunk bind, public backend and trunk
+backend socket addresses. Set `RVOIP_EDGE_TRUNK_USER` and
+`RVOIP_EDGE_TRUNK_PASSWORD` for the provisioned test credential. The
+staging service binds and forwards to explicitly provisioned loopback
+addresses. [Edge configuration, scope and results](../../docs/sip/SIP_POLICY_EDGE_STAGING.md)
