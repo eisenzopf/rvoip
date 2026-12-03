@@ -16,7 +16,7 @@ use dashmap::DashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-pub use rvoip_media_core::relay::controller::{BridgeError, BridgeHandle};
+pub use rvoip_media_core::relay::controller::{BridgeError, BridgeHandle, TelephoneEventFormat};
 
 pub mod cross_handle;
 pub mod frame_pump;
