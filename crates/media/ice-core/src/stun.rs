@@ -42,6 +42,16 @@ const ATTR_ICE_CONTROLLING: u16 = 0x802A;
 /// RFC 8489 §14.7: the CRC-32 is XORed with this before transmission.
 const FINGERPRINT_XOR: u32 = 0x5354_554E;
 
+/// Longest USERNAME value, in bytes, that [`StunMessage::try_encode`]
+/// writes.
+///
+/// RFC 8489 §14.3 keeps USERNAME to a few hundred bytes. An ICE check's
+/// USERNAME is `remote_ufrag:local_ufrag`, and RFC 8445 §5.3 allows each
+/// ufrag up to 256 characters, so the longest legal ICE username is
+/// 256 + 1 + 256 = 513 bytes. The cap is that: every pair of legal ICE
+/// credentials encodes, and nothing longer is put on the wire.
+pub const MAX_USERNAME_LEN: usize = 513;
+
 /// STUN message class.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessageClass {
@@ -151,13 +161,37 @@ impl StunMessage {
     /// Encode, optionally appending MESSAGE-INTEGRITY (HMAC-SHA1 with
     /// `integrity_key`, the short-term-credential password) and FINGERPRINT.
     ///
+    /// Returns an empty buffer when the message cannot be encoded (see
+    /// [`Self::try_encode`] for the cases and the reason); a caller that
+    /// needs to tell that apart from a sent message should use
+    /// [`Self::try_encode`].
+    #[must_use]
+    pub fn encode(&self, integrity_key: Option<&[u8]>, fingerprint: bool) -> Vec<u8> {
+        self.try_encode(integrity_key, fingerprint)
+            .unwrap_or_default()
+    }
+
+    /// Encode, optionally appending MESSAGE-INTEGRITY (HMAC-SHA1 with
+    /// `integrity_key`, the short-term-credential password) and FINGERPRINT.
+    ///
     /// ICE connectivity checks require both; plain server-discovery Binding
     /// requests carry neither. The two length-field rewrites this performs
     /// are the RFC 8489 §14.5/§14.7 rules: the integrity HMAC is computed as
     /// if MESSAGE-INTEGRITY were the final attribute, and the fingerprint
     /// CRC as if FINGERPRINT were.
-    #[must_use]
-    pub fn encode(&self, integrity_key: Option<&[u8]>, fingerprint: bool) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// [`StunError::Malformed`] when the message would not be valid on the
+    /// wire: a USERNAME longer than [`MAX_USERNAME_LEN`] bytes, an
+    /// ERROR-CODE outside 300-699, an attribute value too long for its
+    /// 16-bit length field, or a message body too long for the header's
+    /// 16-bit length field. Nothing is truncated or wrapped.
+    pub fn try_encode(
+        &self,
+        integrity_key: Option<&[u8]>,
+        fingerprint: bool,
+    ) -> Result<Vec<u8>, StunError> {
         let mut buffer = Vec::with_capacity(128);
         let type_code: u16 = match self.class {
             MessageClass::Request => 0x0001,
@@ -171,11 +205,15 @@ impl StunMessage {
         buffer.extend_from_slice(&self.transaction_id.0);
 
         for attribute in &self.attributes {
-            encode_attribute(&mut buffer, &self.transaction_id, attribute);
+            encode_attribute(&mut buffer, &self.transaction_id, attribute)?;
         }
+        // Every length written below is at most the final body length, so
+        // checking that one value up front covers all three rewrites.
+        let trailer_len = usize::from(integrity_key.is_some()) * 24 + usize::from(fingerprint) * 8;
+        body_length(buffer.len() - HEADER_LEN + trailer_len)?;
 
         if let Some(key) = integrity_key {
-            let length_through_integrity = (buffer.len() - HEADER_LEN + 24) as u16;
+            let length_through_integrity = body_length(buffer.len() - HEADER_LEN + 24)?;
             buffer[2..4].copy_from_slice(&length_through_integrity.to_be_bytes());
             let mut mac = Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
             mac.update(&buffer);
@@ -188,7 +226,7 @@ impl StunMessage {
         if fingerprint {
             // The CRC is computed over a header whose length already counts
             // the FINGERPRINT attribute itself (RFC 8489 §14.7).
-            let length_through_fingerprint = (buffer.len() - HEADER_LEN + 8) as u16;
+            let length_through_fingerprint = body_length(buffer.len() - HEADER_LEN + 8)?;
             buffer[2..4].copy_from_slice(&length_through_fingerprint.to_be_bytes());
             let crc = crc32(&buffer) ^ FINGERPRINT_XOR;
             buffer.extend_from_slice(&ATTR_FINGERPRINT.to_be_bytes());
@@ -196,23 +234,47 @@ impl StunMessage {
             buffer.extend_from_slice(&crc.to_be_bytes());
         } else {
             // No fingerprint: the header length is simply what was written.
-            let final_length = (buffer.len() - HEADER_LEN) as u16;
+            let final_length = body_length(buffer.len() - HEADER_LEN)?;
             buffer[2..4].copy_from_slice(&final_length.to_be_bytes());
         }
-        buffer
+        Ok(buffer)
     }
 }
 
-fn encode_attribute(buffer: &mut Vec<u8>, txn: &TransactionId, attribute: &Attribute) {
+/// The header's message-length field: the body must fit in 16 bits.
+fn body_length(len: usize) -> Result<u16, StunError> {
+    u16::try_from(len).map_err(|_| StunError::Malformed("message too long"))
+}
+
+fn encode_attribute(
+    buffer: &mut Vec<u8>,
+    txn: &TransactionId,
+    attribute: &Attribute,
+) -> Result<(), StunError> {
     let (attr_type, value): (u16, Vec<u8>) = match attribute {
-        Attribute::Username(name) => (ATTR_USERNAME, name.as_bytes().to_vec()),
+        Attribute::Username(name) => {
+            if name.len() > MAX_USERNAME_LEN {
+                return Err(StunError::Malformed("USERNAME too long"));
+            }
+            (ATTR_USERNAME, name.as_bytes().to_vec())
+        }
         Attribute::Priority(priority) => (ATTR_PRIORITY, priority.to_be_bytes().to_vec()),
         Attribute::UseCandidate => (ATTR_USE_CANDIDATE, Vec::new()),
         Attribute::IceControlling(tie) => (ATTR_ICE_CONTROLLING, tie.to_be_bytes().to_vec()),
         Attribute::IceControlled(tie) => (ATTR_ICE_CONTROLLED, tie.to_be_bytes().to_vec()),
         Attribute::XorMappedAddress(addr) => (ATTR_XOR_MAPPED_ADDRESS, encode_xor_addr(addr, txn)),
         Attribute::ErrorCode { code, reason } => {
-            let mut value = vec![0, 0, (code / 100) as u8, (code % 100) as u8];
+            // RFC 8489 §14.8: a 3-bit class (3-6) and a number (0-99). A
+            // code outside 300-699 has no encoding; casting it would write
+            // some other code.
+            let (true, Ok(class), Ok(number)) = (
+                (300..700).contains(code),
+                u8::try_from(code / 100),
+                u8::try_from(code % 100),
+            ) else {
+                return Err(StunError::Malformed("ERROR-CODE out of range"));
+            };
+            let mut value = vec![0, 0, class, number];
             value.extend_from_slice(reason.as_bytes());
             (ATTR_ERROR_CODE, value)
         }
@@ -222,13 +284,19 @@ fn encode_attribute(buffer: &mut Vec<u8>, txn: &TransactionId, attribute: &Attri
             types.iter().flat_map(|t| t.to_be_bytes()).collect(),
         ),
     };
+    // The attribute length field is 16 bits (RFC 8489 §14); a longer value
+    // would wrap it and desynchronise every attribute that follows.
+    let value_len =
+        u16::try_from(value.len()).map_err(|_| StunError::Malformed("attribute too long"))?;
     buffer.extend_from_slice(&attr_type.to_be_bytes());
-    buffer.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buffer.extend_from_slice(&value_len.to_be_bytes());
     buffer.extend_from_slice(&value);
     // Attributes are padded to 32-bit boundaries; padding bytes are ignored
-    // by receivers, zero is the conventional fill.
+    // by receivers, zero is the conventional fill. The length field above
+    // carries the unpadded length.
     let padding = (4 - value.len() % 4) % 4;
     buffer.extend_from_slice(&[0_u8; 3][..padding]);
+    Ok(())
 }
 
 fn encode_xor_addr(addr: &SocketAddr, txn: &TransactionId) -> Vec<u8> {
@@ -649,6 +717,143 @@ mod tests {
             .encode(Some(b"pw"), true);
         let parsed = parse(&encoded).expect("parse");
         assert_eq!(parsed.error, Some((487, "Role Conflict".into())));
+    }
+
+    fn request_with(attribute: Attribute) -> StunMessage {
+        StunMessage::binding(MessageClass::Request, TransactionId::random()).with(attribute)
+    }
+
+    #[test]
+    fn the_longest_legal_ice_username_roundtrips() {
+        // Two 256-character ufrags (the RFC 8445 maximum) joined by ':'.
+        let username = format!("{}:{}", "r".repeat(256), "l".repeat(256));
+        assert_eq!(username.len(), MAX_USERNAME_LEN);
+        let encoded = request_with(Attribute::Username(username.clone()))
+            .try_encode(Some(PWD), true)
+            .expect("a legal ICE username encodes");
+        let parsed = parse(&encoded).expect("roundtrip parse");
+        assert_eq!(parsed.username, Some(username.as_str()));
+        assert!(parsed.verify_integrity(PWD));
+    }
+
+    #[test]
+    fn an_over_long_username_is_rejected_not_written() {
+        let username = "u".repeat(MAX_USERNAME_LEN + 1);
+        assert_eq!(
+            request_with(Attribute::Username(username))
+                .try_encode(Some(PWD), true)
+                .unwrap_err(),
+            StunError::Malformed("USERNAME too long")
+        );
+        // Past 65535 bytes the old 16-bit cast wrapped the attribute length
+        // (65_537 was written as 1) and the message came out malformed.
+        let wrapping = request_with(Attribute::Username("u".repeat(65_537)));
+        assert_eq!(
+            wrapping.try_encode(Some(PWD), true).unwrap_err(),
+            StunError::Malformed("USERNAME too long")
+        );
+        assert!(wrapping.encode(Some(PWD), true).is_empty());
+    }
+
+    #[test]
+    fn an_attribute_too_long_for_its_length_field_is_rejected() {
+        for len in [65_536, 65_537, 70_000] {
+            let message = request_with(Attribute::Software("s".repeat(len)));
+            assert_eq!(
+                message.try_encode(None, false).unwrap_err(),
+                StunError::Malformed("attribute too long"),
+                "{len}-byte SOFTWARE"
+            );
+            assert!(message.encode(None, false).is_empty());
+        }
+        let reason = "r".repeat(65_536);
+        assert_eq!(
+            request_with(Attribute::ErrorCode { code: 400, reason })
+                .try_encode(None, false)
+                .unwrap_err(),
+            StunError::Malformed("attribute too long")
+        );
+        let types = vec![0x8000_u16; 32_768];
+        assert_eq!(
+            request_with(Attribute::UnknownAttributes(types))
+                .try_encode(None, false)
+                .unwrap_err(),
+            StunError::Malformed("attribute too long")
+        );
+    }
+
+    #[test]
+    fn a_body_too_long_for_the_header_length_is_rejected() {
+        // Each attribute fits its own length field; together they do not
+        // fit the header's.
+        let two_halves = request_with(Attribute::Software("a".repeat(40_000)))
+            .with(Attribute::Software("b".repeat(40_000)));
+        assert_eq!(
+            two_halves.try_encode(None, false).unwrap_err(),
+            StunError::Malformed("message too long")
+        );
+        // A body that fits alone but not with MESSAGE-INTEGRITY and
+        // FINGERPRINT appended.
+        let near_limit = request_with(Attribute::Software("c".repeat(65_532 - 4)));
+        let plain = near_limit.try_encode(None, false).expect("exactly fits");
+        assert_eq!(plain.len(), HEADER_LEN + 65_532);
+        assert_eq!(
+            u16::from_be_bytes([plain[2], plain[3]]),
+            65_532,
+            "the header length is the body length"
+        );
+        assert_eq!(
+            near_limit.try_encode(Some(PWD), true).unwrap_err(),
+            StunError::Malformed("message too long")
+        );
+    }
+
+    #[test]
+    fn padding_and_lengths_stay_exact_for_every_value_length() {
+        for len in 0..12 {
+            let software = "x".repeat(len);
+            let encoded = request_with(Attribute::Software(software))
+                .try_encode(Some(PWD), true)
+                .expect("encode");
+            assert_eq!((encoded.len() - HEADER_LEN) % 4, 0);
+            // The attribute length field is the unpadded length.
+            assert_eq!(
+                usize::from(u16::from_be_bytes([
+                    encoded[HEADER_LEN + 2],
+                    encoded[HEADER_LEN + 3]
+                ])),
+                len
+            );
+            let parsed = parse(&encoded).expect("fingerprint and length agree");
+            assert!(parsed.verify_integrity(PWD));
+        }
+    }
+
+    #[test]
+    fn error_codes_outside_300_to_699_are_rejected() {
+        for code in [0, 299, 700, 1_000, u16::MAX] {
+            assert_eq!(
+                request_with(Attribute::ErrorCode {
+                    code,
+                    reason: String::new()
+                })
+                .try_encode(None, false)
+                .unwrap_err(),
+                StunError::Malformed("ERROR-CODE out of range"),
+                "code {code}"
+            );
+        }
+        for code in [300, 487, 699] {
+            let encoded =
+                StunMessage::binding(MessageClass::ErrorResponse, TransactionId::random())
+                    .with(Attribute::ErrorCode {
+                        code,
+                        reason: "r".into(),
+                    })
+                    .try_encode(None, true)
+                    .expect("in range");
+            assert_eq!(parse(&encoded).unwrap().error, Some((code, "r".into())));
+        }
     }
 
     const PWD: &[u8] = b"the-short-term-password";

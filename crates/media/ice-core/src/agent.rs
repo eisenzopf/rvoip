@@ -22,18 +22,60 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::candidate::{pair_priority, prflx_priority, Candidate, CandidateKind};
-use crate::stun::{parse, Attribute, MessageClass, ParsedMessage, StunMessage, TransactionId};
+use crate::stun::{
+    parse, Attribute, MessageClass, ParsedMessage, StunError, StunMessage, TransactionId,
+};
 
 /// Short-term ICE credentials (RFC 8445 §5.3).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Credentials {
-    /// Username fragment, at least 4 characters.
+    /// Username fragment, 4 to 256 characters.
     pub ufrag: String,
-    /// Password, at least 22 characters.
+    /// Password, 22 to 256 characters.
     pub pwd: String,
 }
 
+/// RFC 8445 §5.3 / RFC 8839 §5.4 bounds on `ice-ufrag` and `ice-pwd`.
+const UFRAG_LEN: std::ops::RangeInclusive<usize> = 4..=256;
+const PWD_LEN: std::ops::RangeInclusive<usize> = 22..=256;
+
 impl Credentials {
+    /// Check the RFC 8445 §5.3 length bounds: ufrag 4 to 256 characters,
+    /// pwd 22 to 256.
+    ///
+    /// The ufrags of both sides make up the USERNAME of every check, so an
+    /// out-of-range one cannot be put on the wire as a valid STUN message.
+    /// Lengths are counted in bytes, which equals characters for the ASCII
+    /// `ice-char` set the RFC defines.
+    ///
+    /// # Errors
+    ///
+    /// [`StunError::Malformed`] naming the field that is out of range.
+    pub fn validate(&self) -> Result<(), StunError> {
+        if !UFRAG_LEN.contains(&self.ufrag.len()) {
+            return Err(StunError::Malformed("ICE ufrag length out of range"));
+        }
+        if !PWD_LEN.contains(&self.pwd.len()) {
+            return Err(StunError::Malformed("ICE pwd length out of range"));
+        }
+        Ok(())
+    }
+
+    /// The upper bounds alone, which is what the agent enforces on remote
+    /// credentials: past them the USERNAME of a check cannot be encoded.
+    /// The lower bounds are a signaling rule (the SDP parser applies them)
+    /// and are not re-imposed here, so short credentials that worked keep
+    /// working.
+    fn check_maximums(&self) -> Result<(), StunError> {
+        if self.ufrag.len() > *UFRAG_LEN.end() {
+            return Err(StunError::Malformed("ICE ufrag too long"));
+        }
+        if self.pwd.len() > *PWD_LEN.end() {
+            return Err(StunError::Malformed("ICE pwd too long"));
+        }
+        Ok(())
+    }
+
     /// Generate spec-sized random credentials.
     #[must_use]
     pub fn generate() -> Self {
@@ -397,7 +439,30 @@ impl IceAgent {
 
     /// Provide the peer's credentials (from its SDP). Checks received before
     /// this are answered immediately and their pairing deferred to here.
+    ///
+    /// Credentials longer than the RFC 8445 §5.3 maximums (a ufrag or pwd
+    /// over 256 characters) are ignored and logged: the agent then behaves
+    /// as if none had arrived, answering checks but sending none. Use
+    /// [`Self::try_set_remote_credentials`] to receive the error, and
+    /// [`Credentials::validate`] for the full RFC check including minimums.
     pub fn set_remote_credentials(&mut self, credentials: Credentials) {
+        if let Err(error) = self.try_set_remote_credentials(credentials) {
+            tracing::warn!(%error, "ignoring the peer's ICE credentials");
+        }
+    }
+
+    /// [`Self::set_remote_credentials`], reporting out-of-range credentials
+    /// instead of logging them.
+    ///
+    /// # Errors
+    ///
+    /// [`StunError::Malformed`] when the ufrag or pwd is longer than 256
+    /// characters; the agent's state is then unchanged.
+    pub fn try_set_remote_credentials(
+        &mut self,
+        credentials: Credentials,
+    ) -> Result<(), StunError> {
+        credentials.check_maximums()?;
         self.remote_credentials = Some(credentials);
         let early = std::mem::take(&mut self.early_checks);
         for check in early {
@@ -408,6 +473,7 @@ impl IceAgent {
                 check.use_candidate,
             );
         }
+        Ok(())
     }
 
     /// Restart ICE (RFC 8445 §9): new credentials, all checks forgotten.
@@ -936,7 +1002,24 @@ impl IceAgent {
             }
             IceRole::Controlled => message.with(Attribute::IceControlled(self.config.tie_breaker)),
         };
-        let payload = message.encode(Some(remote.pwd.as_bytes()), true);
+        // Remote credentials were validated on arrival, but the local ufrag
+        // comes from the config unchecked; a USERNAME that cannot be encoded
+        // is never sent rather than sent malformed, and the pair fails as a
+        // check that went unanswered would.
+        let payload = match message.try_encode(Some(remote.pwd.as_bytes()), true) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::warn!(%error, "ICE check not sent");
+                if !consent {
+                    if let Some(pair) = self.pairs.iter_mut().find(|p| p.key() == key) {
+                        pair.state = CheckState::Failed;
+                        pair.valid = false;
+                    }
+                    self.evaluate_failure();
+                }
+                return;
+            }
+        };
         self.transmits.push_back(Transmit {
             from: key.0,
             to: key.1,
@@ -1207,5 +1290,123 @@ mod tests {
         assert_eq!(prflx_count(&agent), 0);
         assert!(agent.pairs.is_empty());
         assert!(agent.triggered.is_empty());
+    }
+
+    const REMOTE: &str = "203.0.113.9:6000";
+
+    /// A controlling agent with one local and one remote candidate, so the
+    /// first `handle_timeout` sends a check once remote credentials exist.
+    fn controlling_agent(local: Credentials) -> IceAgent {
+        let mut agent = IceAgent::new(AgentConfig::full(IceRole::Controlling, local));
+        agent.add_local_candidate(Candidate::host(LOCAL.parse().unwrap(), 1, 65_535));
+        agent.add_remote_candidate(Candidate::host(REMOTE.parse().unwrap(), 1, 65_535));
+        agent
+    }
+
+    fn sent_checks(agent: &mut IceAgent) -> Vec<Vec<u8>> {
+        agent.handle_timeout(Instant::now());
+        std::iter::from_fn(|| agent.poll_transmit())
+            .map(|transmit| transmit.payload)
+            .collect()
+    }
+
+    #[test]
+    fn credential_bounds_follow_rfc_8445() {
+        let ok = |ufrag: &str, pwd: &str| {
+            Credentials {
+                ufrag: ufrag.into(),
+                pwd: pwd.into(),
+            }
+            .validate()
+        };
+        let pwd = "p".repeat(22);
+        assert_eq!(ok("abcd", &pwd), Ok(()));
+        assert_eq!(ok(&"u".repeat(256), &"p".repeat(256)), Ok(()));
+        assert!(Credentials::generate().validate().is_ok());
+        let ufrag_err = Err(StunError::Malformed("ICE ufrag length out of range"));
+        let pwd_err = Err(StunError::Malformed("ICE pwd length out of range"));
+        assert_eq!(ok("abc", &pwd), ufrag_err);
+        assert_eq!(ok(&"u".repeat(257), &pwd), ufrag_err);
+        assert_eq!(ok("abcd", &"p".repeat(21)), pwd_err);
+        assert_eq!(ok("abcd", &"p".repeat(257)), pwd_err);
+    }
+
+    #[test]
+    fn an_over_long_remote_ufrag_is_rejected() {
+        let mut agent = controlling_agent(creds("bbbb"));
+        let over_long = Credentials {
+            ufrag: "r".repeat(65_536 + 4),
+            pwd: "remote-password-of-22-chars".into(),
+        };
+        assert_eq!(
+            agent.try_set_remote_credentials(over_long.clone()),
+            Err(StunError::Malformed("ICE ufrag too long"))
+        );
+        assert!(agent.remote_credentials.is_none());
+        // The infallible setter ignores them the same way.
+        agent.set_remote_credentials(over_long);
+        assert!(agent.remote_credentials.is_none());
+        let just_over = Credentials {
+            ufrag: "r".repeat(257),
+            pwd: "remote-password-of-22-chars".into(),
+        };
+        agent.set_remote_credentials(just_over);
+        assert!(agent.remote_credentials.is_none());
+        let long_pwd = Credentials {
+            ufrag: "rrrr".into(),
+            pwd: "p".repeat(257),
+        };
+        assert_eq!(
+            agent.try_set_remote_credentials(long_pwd),
+            Err(StunError::Malformed("ICE pwd too long"))
+        );
+        // No check goes out on credentials the agent refused.
+        assert!(sent_checks(&mut agent).is_empty());
+        // Short credentials are a signaling-layer rule and still accepted
+        // here, as before.
+        agent
+            .try_set_remote_credentials(Credentials {
+                ufrag: "r".into(),
+                pwd: "short".into(),
+            })
+            .expect("below the RFC minimums is not rejected by the agent");
+        assert_eq!(sent_checks(&mut agent).len(), 1);
+    }
+
+    #[test]
+    fn maximum_length_ufrags_on_both_sides_produce_a_valid_check() {
+        let local = Credentials {
+            ufrag: "l".repeat(256),
+            pwd: "local-password-of-22-chars".into(),
+        };
+        let remote = Credentials {
+            ufrag: "r".repeat(256),
+            pwd: "remote-password-of-22-chars".into(),
+        };
+        let mut agent = controlling_agent(local.clone());
+        agent
+            .try_set_remote_credentials(remote.clone())
+            .expect("RFC-sized credentials are accepted");
+        let checks = sent_checks(&mut agent);
+        assert_eq!(checks.len(), 1);
+        let parsed = parse(&checks[0]).expect("the check is well-formed");
+        let expected = format!("{}:{}", remote.ufrag, local.ufrag);
+        assert_eq!(parsed.username, Some(expected.as_str()));
+        assert!(parsed.verify_integrity(remote.pwd.as_bytes()));
+    }
+
+    #[test]
+    fn an_unencodable_local_ufrag_fails_the_pair_instead_of_sending_malformed_stun() {
+        // The local config is not validated on construction; a ufrag that
+        // makes the USERNAME unencodable must not reach the wire.
+        let local = Credentials {
+            ufrag: "l".repeat(65_536),
+            pwd: "local-password-of-22-chars".into(),
+        };
+        let mut agent = controlling_agent(local);
+        agent.set_remote_credentials(creds("aaaa"));
+        assert!(sent_checks(&mut agent).is_empty());
+        assert!(agent.in_flight.is_empty());
+        assert_eq!(agent.state(), IceState::Failed);
     }
 }
