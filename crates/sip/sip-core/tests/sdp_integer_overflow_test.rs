@@ -1,6 +1,9 @@
 //! Regression tests: SDP integers that do not fit their target type must
-//! produce a parse error, never a panic. The workspace release profile uses
-//! `panic = "abort"`, so a panic in the SDP parser would end the process.
+//! never panic and never be stored wrapped. The workspace release profile
+//! uses `panic = "abort"`, so a panic in the SDP parser would end the process.
+//!
+//! For `r=` lines, strict parsing rejects the body and lenient parsing (the
+//! default, used by `SdpSession::from_str`) drops the line and keeps the rest.
 //!
 //! `fixtures/sdp-r-overflow.bin` is the input that used to panic, kept byte
 //! for byte: an `r=` line whose repeat interval does not fit in u64.
@@ -64,8 +67,14 @@ fn overflow_fixture_alone_is_rejected_by_both_parsers() {
     assert!(parse_sdp_strict(&bytes).is_err());
 }
 
+/// Asserts lenient parsing accepted `session` with no repeat time stored.
+fn assert_repeat_dropped(session: &SdpSession) {
+    assert_eq!(session.time_descriptions.len(), 1);
+    assert!(session.time_descriptions[0].repeat_times.is_empty());
+}
+
 #[test]
-fn overflow_fixture_after_session_header_is_rejected() {
+fn overflow_fixture_after_session_header_is_dropped_lenient_rejected_strict() {
     // The mandatory session lines followed by the fixture's lines.
     let mut mixed = String::from(SESSION_HEAD);
     for line in fixture_text().lines() {
@@ -73,27 +82,28 @@ fn overflow_fixture_after_session_header_is_rejected() {
         mixed.push_str("\r\n");
     }
     let bytes = Bytes::from(mixed);
-    assert!(parse_sdp(&bytes).is_err());
+    assert_repeat_dropped(&parse_sdp(&bytes).unwrap());
     assert!(parse_sdp_strict(&bytes).is_err());
 }
 
 #[test]
-fn overflow_fixture_in_a_full_offer_is_rejected_by_from_str() {
+fn overflow_fixture_in_a_full_offer_is_dropped_by_from_str() {
     // `SdpSession::from_str` is the first step of rvoip-sip's
     // `validate_inbound_sdp_offer` and `negotiate_sdp_as_uas`.
-    assert!(SdpSession::from_str(&offer_with(fixture_text())).is_err());
+    let session = SdpSession::from_str(&offer_with(fixture_text())).unwrap();
+    assert_repeat_dropped(&session);
+    assert_eq!(session.media_descriptions.len(), 1);
 }
 
 #[test]
-fn repeat_interval_overflowing_u64_is_rejected_not_panicking() {
+fn repeat_interval_overflowing_u64_is_dropped_or_rejected_not_panicking() {
     let sdp = sdp_with_repeat(&format!("r={OVERFLOWING} 1 0"));
-    // Lenient parsing may drop the line or reject the body; either is fine.
-    let _ = parse_sdp(&sdp);
+    assert_repeat_dropped(&parse_sdp(&sdp).unwrap());
     assert!(parse_sdp_strict(&sdp).is_err());
 
     let offer = offer_with(&format!("r={OVERFLOWING} 1 0"));
-    assert!(SdpSession::from_str(&offer).is_err());
-    assert!(parse_sdp(&Bytes::from(offer.clone())).is_err());
+    assert_repeat_dropped(&SdpSession::from_str(&offer).unwrap());
+    assert_repeat_dropped(&parse_sdp(&Bytes::from(offer.clone())).unwrap());
     assert!(parse_sdp_strict(&Bytes::from(offer)).is_err());
 }
 
@@ -115,18 +125,21 @@ fn repeat_fields_overflowing_u64_never_panic() {
 }
 
 #[test]
-fn overflow_in_any_repeat_field_or_unit_is_rejected() {
+fn overflow_in_any_repeat_field_or_unit_is_never_stored() {
     for line in [
         format!("r={OVERFLOWING}d 1h 0"),
         format!("r=7d {OVERFLOWING} 0"),
         format!("r=7d {OVERFLOWING}h 0"),
         format!("r=7d 1h 0 {OVERFLOWING}"),
         format!("r=7d 1h 0 {OVERFLOWING}m"),
+        format!("r={}d 1 0", u64::MAX / 2),
     ] {
         assert!(
-            SdpSession::from_str(&offer_with(&line)).is_err(),
-            "{line} was accepted"
+            parse_sdp_strict(&sdp_with_repeat(&line)).is_err(),
+            "{line} was accepted in strict mode"
         );
+        assert_repeat_dropped(&parse_sdp(&sdp_with_repeat(&line)).unwrap());
+        assert_repeat_dropped(&SdpSession::from_str(&offer_with(&line)).unwrap());
     }
 }
 
