@@ -1,11 +1,13 @@
 //! Verify the distributed baseline with parsed SIP and trusted route facts.
 
+use rvoip_sip_core::builder::SimpleResponseBuilder;
 use rvoip_sip_core::types::headers::HeaderValue;
-use rvoip_sip_core::{parse_message, HeaderName, Message, Request, TypedHeader};
+use rvoip_sip_core::{parse_message, HeaderName, Message, Request, StatusCode, TypedHeader};
 use rvoip_sip_policy::{
-    baseline, Action, AuthorizationContext, DecisionReason, IngressContext, Mode, ResolvedRoute,
-    RouteAccess, RouteFacts, RouteOperation, RoutePermission, Stage, VerifiedPrincipal,
-    MAX_SCREENED_HEADERS,
+    baseline, Action, AuthorizationContext, DecisionReason, IngressContext, Mode, PackError,
+    PolicyEngine, PolicyPack, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation,
+    RoutePermission, Rule, RuleCondition, RuleScope, Stage, VerifiedPrincipal,
+    MAX_SCREENED_HEADERS, SCHEMA_VERSION,
 };
 
 const LISTENER: &str = "public-fixture";
@@ -431,4 +433,189 @@ fn distributed_catalog_has_a_fixture_for_every_rule_id() {
     fixture_ids.push(ROUTE_RULE);
     fixture_ids.sort_unstable();
     assert_eq!(catalog_ids, fixture_ids);
+}
+
+#[test]
+fn optional_et_pack_is_absent_and_decoded_observation_cannot_change_route_authority() {
+    let provenance: serde_json::Value =
+        serde_json::from_str(include_str!("../RULE_PROVENANCE.json")).unwrap();
+    assert!(provenance["packs"].as_array().unwrap().is_empty());
+
+    let optional = empty_et_observe_engine();
+
+    const APPROXIMATION_ID: &str = "fixture-unshipped-asterisk-product";
+    let compile_input = |product: &str| {
+        PolicyPack::single(
+            REVISION,
+            Rule::new(
+                APPROXIMATION_ID,
+                Stage::Ingress,
+                RuleCondition::UserAgentProduct {
+                    product: product.to_owned(),
+                    version: None,
+                },
+            )
+            .with_scope(RuleScope::Listener {
+                listener_id: LISTENER.to_owned(),
+            }),
+        )
+    };
+    assert!(matches!(
+        PolicyEngine::compile(compile_input("Asterisk PBX")),
+        Err(PackError::InvalidPattern {
+            field: "product",
+            ..
+        })
+    ));
+
+    // A single complete product cannot represent the ET raw two-token match.
+    // Keep this deliberately incomplete approximation confined to the fixture.
+    let approximation = PolicyEngine::default();
+    approximation
+        .reload(compile_input("Asterisk"), Mode::Observe)
+        .unwrap();
+    let original = baseline::scanner_observation(REVISION, LISTENER).unwrap();
+    let authorization = baseline::route_permissions(REVISION).unwrap();
+    let ingress = ingress(LISTENER);
+
+    let invite = sip("INVITE", false, INITIAL_TO, &[]);
+    let register = sip("REGISTER", false, INITIAL_TO, &[]);
+    let Message::Request(register_request) = &register else {
+        unreachable!();
+    };
+    let challenge = SimpleResponseBuilder::response_from_request(
+        register_request,
+        StatusCode::Unauthorized,
+        None,
+    )
+    .header(TypedHeader::Other(
+        HeaderName::WwwAuthenticate,
+        HeaderValue::Raw(
+            b"Digest realm=\"fixture.invalid\", nonce=\"fixture-nonce\", qop=\"auth\"".to_vec(),
+        ),
+    ))
+    .build();
+    let response = parse_message(&Message::Response(challenge).to_bytes()).unwrap();
+    for (message, case) in [
+        (&invite, "ordinary INVITE"),
+        (&register, "ordinary REGISTER"),
+        (&response, "ordinary 401 challenge"),
+    ] {
+        assert_empty_et_observation(&optional, &ingress, message, case);
+    }
+
+    for (user_agent, original_match, approximation_match) in [
+        ("Asterisk PBX", false, true),
+        ("asterisk pbx", false, true),
+        ("Asterisk", false, true),
+        ("ExampleDeskPhone/2.0", false, false),
+        ("friendly-scanner", true, false),
+    ] {
+        let request = sip("OPTIONS", false, INITIAL_TO, &[("User-Agent", user_agent)]);
+        assert_empty_et_observation(&optional, &ingress, &request, user_agent);
+
+        let shipped = original.screen_message(&request, &ingress);
+        let approximate = approximation.screen_message(&request, &ingress);
+        for (decision, expected_rule) in [
+            (
+                shipped,
+                original_match.then_some("baseline-friendly-scanner"),
+            ),
+            (approximate, approximation_match.then_some(APPROXIMATION_ID)),
+        ] {
+            assert_eq!(decision.mode, Mode::Observe);
+            assert_eq!(decision.action, Action::Continue);
+            assert_eq!(decision.rule_id.as_deref(), expected_rule, "{user_agent}");
+            let would_action = if expected_rule.is_some() {
+                Action::Discard
+            } else {
+                Action::Continue
+            };
+            assert_eq!(decision.would_action, Some(would_action), "{user_agent}");
+        }
+
+        assert_exact_et_route_authorization(&authorization);
+    }
+}
+
+fn empty_et_observe_engine() -> PolicyEngine {
+    let optional = PolicyEngine::default();
+    optional
+        .reload(
+            PolicyPack::new(SCHEMA_VERSION, REVISION, Vec::new()),
+            Mode::Observe,
+        )
+        .unwrap();
+    optional
+}
+
+fn assert_empty_et_observation(
+    optional: &PolicyEngine,
+    ingress: &IngressContext<'_>,
+    message: &Message,
+    case: impl std::fmt::Display,
+) {
+    let decision = optional.screen_message(message, ingress);
+    assert_eq!(decision.stage, Stage::Ingress);
+    assert_eq!(decision.mode, Mode::Observe);
+    assert_eq!(decision.revision, Some(REVISION));
+    assert_eq!(decision.action, Action::Continue, "{case}");
+    assert_eq!(decision.would_action, Some(Action::Continue));
+    assert_eq!(decision.reason, DecisionReason::NoMatchingRule);
+    assert_eq!(decision.rule_id, None);
+}
+
+fn assert_exact_et_route_authorization(authorization: &PolicyEngine) {
+    let principal = VerifiedPrincipal::new("fixture-issuer", "fixture-tenant", "fixture-trunk");
+    let verified = AuthorizationContext::new(Some(principal));
+    let route = ResolvedRoute::new(
+        "fixture-tenant",
+        "protected-destination",
+        RouteOperation::Inbound,
+        RouteAccess::Protected,
+    );
+    let grant = RoutePermission::new(principal, route);
+    let revision = authorization.begin_request();
+    for (permission, action, reason) in [
+        (None, Action::Deny, DecisionReason::MissingPermission),
+        (
+            Some(grant),
+            Action::Continue,
+            DecisionReason::PermissionGranted,
+        ),
+    ] {
+        let result = revision.authorize_operations(
+            &verified,
+            &RouteFacts::new(Some(route), permission),
+            &[RouteOperation::Inbound],
+        );
+        assert_eq!(result.action, action);
+        assert_eq!(result.reason, reason);
+        assert_eq!(result.rule_id.as_deref(), Some(ROUTE_RULE));
+    }
+}
+
+#[test]
+#[ignore = "requires the temporary SIP corpus generated for the offline ET qualification"]
+fn empty_et_observe_replays_shared_offline_payloads() {
+    let path = std::env::var_os("RVOIP_SIP_POLICY_ET_REPLAY")
+        .expect("set RVOIP_SIP_POLICY_ET_REPLAY to the generated sip-payloads.json");
+    let source = std::fs::read_to_string(path).expect("read the local UTF-8 SIP corpus");
+    let payloads: Vec<String> =
+        serde_json::from_str(&source).expect("the corpus must be a JSON array of SIP strings");
+    assert!(!payloads.is_empty());
+
+    let optional = empty_et_observe_engine();
+    let authorization = baseline::route_permissions(REVISION).unwrap();
+    let ingress = ingress(LISTENER);
+    for (index, payload) in payloads.iter().enumerate() {
+        let message = parse_message(payload.as_bytes())
+            .unwrap_or_else(|_| panic!("shared SIP payload {index} failed decoding"));
+        assert_empty_et_observation(&optional, &ingress, &message, index);
+        assert_exact_et_route_authorization(&authorization);
+    }
+    eprintln!(
+        "{} shared SIP messages produced zero imported alerts.",
+        payloads.len()
+    );
 }
