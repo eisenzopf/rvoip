@@ -5,21 +5,43 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "sip-policy")]
 mod telemetry {
-    use rvoip_sip::policy::baseline;
     use rvoip_sip::policy::telemetry::{
         SamplingRate, TelemetryConfig, TelemetryReceiver, TelemetryScope, TelemetrySink,
     };
-    use rvoip_sip::{Config, IngressPolicy};
+    use rvoip_sip::policy::{
+        baseline, Mode, PolicyEngine, PolicyPack, RateLimit, RateLimiter, RateLimiterConfig, Rule,
+        RuleCondition, RuleScope, Stage,
+    };
+    use rvoip_sip::{Config, IngressPolicy, IngressPolicyStats};
     use serde_json::{json, Value};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
 
     const LISTENER: &str = "benchmark-sip-telemetry";
+    static INSTALLED: OnceLock<IngressPolicy> = OnceLock::new();
     static SATURATED: OnceLock<Saturated> = OnceLock::new();
 
     struct Saturated {
         sink: TelemetrySink,
         scope: TelemetryScope,
+        engine: Arc<PolicyEngine>,
         _receiver: Mutex<TelemetryReceiver>,
+    }
+
+    pub(super) fn configure_installed(config: Config) -> Config {
+        let policy = INSTALLED.get_or_init(|| {
+            IngressPolicy::new(
+                Arc::new(baseline::scanner_observation(1, LISTENER).unwrap()),
+                LISTENER,
+            )
+        });
+        config.with_sip_ingress_policy(policy.clone())
+    }
+
+    pub(super) fn installed_stats() -> Option<IngressPolicyStats> {
+        INSTALLED.get().map(IngressPolicy::stats)
     }
 
     pub(super) fn configure(config: Config) -> Config {
@@ -32,13 +54,101 @@ mod telemetry {
             Saturated {
                 sink,
                 scope,
+                engine: Arc::new(baseline::scanner_observation(1, LISTENER).unwrap()),
                 _receiver: Mutex::new(receiver),
             }
         });
-        let engine = Arc::new(baseline::scanner_observation(1, LISTENER).unwrap());
         config.with_sip_ingress_policy(
-            IngressPolicy::new(engine, LISTENER).with_telemetry(saturated.scope.clone()),
+            IngressPolicy::new(Arc::clone(&saturated.engine), LISTENER)
+                .with_telemetry(saturated.scope.clone()),
         )
+    }
+
+    pub(super) struct Stress {
+        stop: mpsc::Sender<()>,
+        worker: JoinHandle<Value>,
+    }
+
+    impl Stress {
+        pub(super) fn start() -> Option<Self> {
+            if !super::enabled("RVOIP_PERF_SIP_POLICY_QUALIFICATION_STRESS") {
+                return None;
+            }
+            let engine = Arc::clone(
+                &SATURATED
+                    .get()
+                    .expect("qualification stress requires saturated telemetry")
+                    .engine,
+            );
+            let (stop, halt) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let second = Duration::from_secs(1);
+                let rate = RateLimiterConfig::new(
+                    RateLimit::new(1_000, second, 32).unwrap(),
+                    RateLimit::new(10, second, 1).unwrap(),
+                    64,
+                    2 * second,
+                )
+                .unwrap();
+                let sources = RateLimiter::new(rate, Instant::now);
+                let rule = Rule::new(
+                    "benchmark.fixture",
+                    Stage::Ingress,
+                    RuleCondition::UserAgentProduct {
+                        product: "BenchmarkFixtureDiscardOnly".to_owned(),
+                        version: None,
+                    },
+                )
+                .with_scope(RuleScope::Listener {
+                    listener_id: LISTENER.to_owned(),
+                });
+                let mut published = 0;
+                let mut reload_errors = 0;
+                let mut attempts = 0;
+                let mut peak_tracked_sources = 0;
+                let mut revision = 2;
+                loop {
+                    if engine
+                        .reload(PolicyPack::single(revision, rule.clone()), Mode::Observe)
+                        .is_ok()
+                    {
+                        published += 1;
+                    } else {
+                        reload_errors += 1;
+                    }
+                    revision += 1;
+                    // Exercise a local budget table using synthetic metadata.
+                    // SIP sockets only send the ordinary loopback workload.
+                    for _ in 0..8 {
+                        let octet = (attempts % 254 + 1) as u8;
+                        let _ = sources.check_source(IpAddr::V4(Ipv4Addr::new(192, 0, 2, octet)));
+                        attempts += 1;
+                    }
+                    peak_tracked_sources = peak_tracked_sources.max(sources.stats().tracked_keys);
+                    if !matches!(
+                        halt.recv_timeout(Duration::from_millis(50)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+                json!({
+                    "successful_reloads": published,
+                    "reload_errors": reload_errors,
+                    "source_attempts": attempts,
+                    "peak_tracked_sources": peak_tracked_sources,
+                    "source_saturation_count": sources.stats().saturation_count,
+                })
+            });
+            Some(Self { stop, worker })
+        }
+
+        pub(super) fn finish(self) -> Value {
+            self.stop
+                .send(())
+                .expect("qualification worker still running");
+            self.worker.join().expect("qualification worker completed")
+        }
     }
 
     pub(super) fn snapshot() -> Option<Value> {
@@ -115,10 +225,22 @@ pub fn selected() -> bool {
     enabled("RVOIP_PERF_SIP_POLICY_BASELINE")
 }
 
+fn installed_policy_selected() -> bool {
+    enabled("RVOIP_PERF_SIP_POLICY_INSTALLED")
+}
+
 pub fn configure(mut config: Config) -> Config {
     if selected() {
         config.sip_transaction_dispatch_workers = Some(2);
         config.sip_transaction_dispatch_queue_capacity = Some(256);
+    }
+    if installed_policy_selected() {
+        #[cfg(feature = "sip-policy")]
+        {
+            config = telemetry::configure_installed(config);
+        }
+        #[cfg(not(feature = "sip-policy"))]
+        panic!("the installed policy workload requires the sip-policy build feature");
     }
     if enabled("RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED") {
         #[cfg(feature = "sip-policy")]
@@ -139,21 +261,36 @@ pub fn configure(mut config: Config) -> Config {
 
 pub struct Point {
     allocations_at_start: Option<u64>,
+    #[cfg(feature = "sip-policy")]
+    installed_at_start: Option<rvoip_sip::IngressPolicyStats>,
+    #[cfg(feature = "sip-policy")]
+    stress: Option<telemetry::Stress>,
 }
 
 impl Point {
     pub fn begin() -> Option<Self> {
-        if !enabled("RVOIP_PERF_SIP_POLICY_DIAGNOSTICS") {
+        let diagnostics = enabled("RVOIP_PERF_SIP_POLICY_DIAGNOSTICS");
+        if !diagnostics && !installed_policy_selected() {
             return None;
         }
-        rvoip_sip_dialog::diagnostics::reset();
-        rvoip_sip_transport::diagnostics::reset();
+        if diagnostics {
+            rvoip_sip_dialog::diagnostics::reset();
+            rvoip_sip_transport::diagnostics::reset();
+        }
         Some(Self {
             allocations_at_start: allocation_count(),
+            #[cfg(feature = "sip-policy")]
+            installed_at_start: telemetry::installed_stats(),
+            #[cfg(feature = "sip-policy")]
+            stress: telemetry::Stress::start(),
         })
     }
 
     pub fn finish(self) -> Value {
+        #[cfg(feature = "sip-policy")]
+        let qualification_stress = self.stress.map(telemetry::Stress::finish);
+        #[cfg(not(feature = "sip-policy"))]
+        let qualification_stress: Option<Value> = None;
         let allocations = self
             .allocations_at_start
             .zip(allocation_count())
@@ -165,8 +302,23 @@ impl Point {
         let telemetry = telemetry::snapshot();
         #[cfg(not(feature = "sip-policy"))]
         let telemetry: Option<Value> = None;
+        #[cfg(feature = "sip-policy")]
+        let installed_policy = self
+            .installed_at_start
+            .zip(telemetry::installed_stats())
+            .map(|(start, end)| {
+                json!({
+                    "evaluated": end.evaluated.wrapping_sub(start.evaluated),
+                    "discarded": end.discarded.wrapping_sub(start.discarded),
+                    "would_discard": end.would_discard.wrapping_sub(start.would_discard),
+                })
+            });
+        #[cfg(not(feature = "sip-policy"))]
+        let installed_policy: Option<Value> = None;
         json!({
+            "installed_policy": installed_policy,
             "saturated_telemetry": telemetry,
+            "qualification_stress": qualification_stress,
             "transaction_dispatch_queue_depth_max": (queue_samples > 0)
                 .then_some(sip.transaction_dispatch_queue_depth_max),
             "transaction_dispatch_queue_samples": queue_samples,

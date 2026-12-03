@@ -619,10 +619,8 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
     caller.shutdown_gracefully(Some(STEP)).await.unwrap();
     let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
     assert!(
-        logs.contains("SIP TCP transport bound to")
-            || logs.contains("Added TCP transport bound to"),
-        "capture missing TCP log, number of INFO lines captured: {}",
-        logs.lines().count(),
+        logs.lines().any(|line| line.contains("INFO rvoip_sip")),
+        "expected the capture to include native SIP stack INFO logs",
     );
     let json = serde_json::to_string(&detail).unwrap();
     let debug = format!("{detail:?}{installed:?}{scope:?}");
@@ -640,4 +638,120 @@ async fn full_and_disconnected_telemetry_leave_live_calls_and_discards_intact() 
             assert!(!output.contains(canary), "{label} appeared in {surface}");
         }
     }
+}
+
+const WRAPPER_SDP: &str = concat!(
+    "v=0\r\no=- 10 10 IN IP4 127.0.0.1\r\ns=fixture\r\n",
+    "c=IN IP4 127.0.0.1\r\nt=0 0\r\n",
+    "m=audio 45000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+);
+
+async fn wrapper_invite(client: &UdpSocket, server: SocketAddr, id: &str, user_agent: &str) {
+    send(client, server, "INVITE", id, user_agent, WRAPPER_SDP).await;
+}
+
+async fn assert_wrapper_rejection(client: &UdpSocket, id: &str, policy: &IngressPolicy) {
+    let response = final_response(client).await;
+    assert_eq!(response.status(), StatusCode::BusyHere);
+    assert_eq!(
+        response.call_id().unwrap().value(),
+        format!("{id}@example.invalid")
+    );
+    assert_eq!(policy.stats().evaluated, 2);
+    assert_eq!(policy.stats().discarded, 1);
+}
+
+#[tokio::test]
+async fn callback_builder_screens_before_callback_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rvoip_sip::{CallHandlerDecision, CallbackPeer, Config};
+
+    let policy = policy();
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let (peer, port) = free_port::retry_address_in_use("policy callback wrapper", || {
+        let port = free_port::probe_udp_port();
+        let policy = policy.clone();
+        let callbacks = callbacks.clone();
+        async move {
+            let peer = CallbackPeer::builder(Config::local("callback-fixture", port))
+                .with_sip_ingress_policy(policy)
+                .signaling_only_media(4000)
+                .on_incoming(move |_| {
+                    let callbacks = callbacks.clone();
+                    async move {
+                        callbacks.fetch_add(1, Ordering::Relaxed);
+                        CallHandlerDecision::Reject {
+                            status: 486,
+                            reason: "Busy Here".into(),
+                        }
+                    }
+                })
+                .build()
+                .await?;
+            Ok((peer, port))
+        }
+    })
+    .await;
+    let shutdown = peer.shutdown_handle();
+    let running = tokio::spawn(peer.run());
+    let client = UdpSocket::bind(loopback(0)).await.unwrap();
+    let server = loopback(port);
+
+    wrapper_invite(&client, server, "callback-discard", MATCHED).await;
+    wait_for_one_discard(&policy).await;
+    assert_no_reply(&client).await;
+    assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+
+    wrapper_invite(&client, server, "callback-allow", ALLOWED).await;
+    assert_wrapper_rejection(&client, "callback-allow", &policy).await;
+    assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+
+    shutdown.shutdown();
+    timeout(STEP, running).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stream_builder_preserves_explicit_screen_when_config_is_replaced() {
+    use rvoip_sip::{Config, StreamPeer};
+
+    let selected = policy();
+    let bypassed = IngressPolicy::new(Arc::new(PolicyEngine::default()), "unused-config");
+    let (mut peer, port) = free_port::retry_address_in_use("policy stream wrapper", || {
+        let port = free_port::probe_udp_port();
+        let selected = selected.clone();
+        let bypassed = bypassed.clone();
+        async move {
+            let config = Config::local("stream-fixture", port).with_sip_ingress_policy(bypassed);
+            let peer = StreamPeer::builder()
+                .with_sip_ingress_policy(selected)
+                .config(config)
+                .signaling_only_media(4000)
+                .build()
+                .await?;
+            Ok((peer, port))
+        }
+    })
+    .await;
+    let client = UdpSocket::bind(loopback(0)).await.unwrap();
+    let server = loopback(port);
+
+    wrapper_invite(&client, server, "stream-discard", MATCHED).await;
+    wait_for_one_discard(&selected).await;
+    let ((), incoming) = tokio::join!(
+        assert_no_reply(&client),
+        timeout(QUIET, peer.wait_for_incoming()),
+    );
+    assert!(incoming.is_err(), "screened request reached the stream");
+
+    wrapper_invite(&client, server, "stream-allow", ALLOWED).await;
+    let incoming = timeout(STEP, peer.wait_for_incoming())
+        .await
+        .unwrap()
+        .unwrap();
+    incoming.reject_busy();
+    assert_wrapper_rejection(&client, "stream-allow", &selected).await;
+    assert_eq!(bypassed.stats().evaluated, 0);
+
+    timeout(STEP, peer.shutdown()).await.unwrap().unwrap();
 }

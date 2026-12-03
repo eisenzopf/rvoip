@@ -1243,3 +1243,119 @@ async fn live_proxy_options_and_dialog_receive_paths() {
         proxy.shutdown().await;
     }
 }
+
+#[cfg(feature = "sip-policy")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_tcp_and_verified_tls_routes_deny_before_backend_connect() {
+    use rvoip_sip_policy::{baseline, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation};
+    use rvoip_sip_proxy::{
+        ProxyRouteLookup, ProxyRouteOperation, ProxyRoutePolicy, ProxyRouteResolver,
+        ProxyRouteTarget,
+    };
+
+    struct ProtectedBackend {
+        address: SocketAddr,
+        transport: TransportType,
+        checks: AtomicUsize,
+    }
+
+    impl ProxyRouteResolver for ProtectedBackend {
+        fn resolve<'a>(&'a self, query: ProxyRouteLookup<'a>) -> RouteFacts<'a> {
+            assert_eq!(query.operation, ProxyRouteOperation::Forward);
+            assert_eq!(query.request.method(), Method::Invite);
+            assert!(query.principal.is_none());
+            let ProxyRouteTarget::Socket(route) = query.target else {
+                panic!("expected the concrete downstream stream route");
+            };
+            assert_eq!(route.destination, self.address);
+            assert_eq!(route.transport_type, Some(self.transport));
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            RouteFacts::new(
+                Some(ResolvedRoute::new(
+                    "fictional-tenant",
+                    "protected-loopback-destination",
+                    RouteOperation::Relay,
+                    RouteAccess::Protected,
+                )),
+                None,
+            )
+        }
+    }
+
+    let certs = TestCertificateFiles::create();
+    for kind in [TransportType::Tcp, TransportType::Tls] {
+        // This socket observes even a TCP dial before a possible TLS handshake.
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (uac, mut events) = bind_dialog_peer(kind, &certs).await;
+        let proxy = match kind {
+            TransportType::Tcp => RunningProxy::tcp(backend_addr).await,
+            TransportType::Tls => {
+                RunningProxy::tls(
+                    backend_addr,
+                    certs.ca_certificate(),
+                    certs.certificate(),
+                    certs.private_key(),
+                )
+                .await
+            }
+            _ => unreachable!("stream policy test uses TCP and TLS"),
+        };
+        let resolver = Arc::new(ProtectedBackend {
+            address: backend_addr,
+            transport: kind,
+            checks: AtomicUsize::new(0),
+        });
+        proxy.proxy.set_route_policy(Some(ProxyRoutePolicy::new(
+            Arc::new(baseline::route_permissions(1).unwrap()),
+            resolver.clone(),
+        )));
+        let target = if kind == TransportType::Tls {
+            format!("sips:protected@localhost:{}", backend_addr.port())
+        } else {
+            format!("sip:protected@{backend_addr};transport=tcp")
+        };
+        let call_id = "protected-stream@example.test";
+        let invite = request_wire(
+            "INVITE",
+            &target,
+            &kind.to_string(),
+            uac.local_addr().unwrap(),
+            "z9hG4bK-protected-stream",
+            call_id,
+            1,
+            70,
+            b"",
+        );
+        uac.send_message(parse_message(&invite).unwrap(), proxy.local_addr)
+            .await
+            .unwrap();
+        let reply = recv_transport_matching(&mut events, |wire| {
+            matches!(parse_message(wire), Ok(Message::Response(reply)) if reply.status_code() >= 200)
+        })
+        .await;
+        assert_eq!(reply.response_route.transport_type, Some(kind));
+        assert!(is_response(&reply.wire, 403, Method::Invite));
+        let Message::Response(response) = reply.message else {
+            unreachable!("matched a SIP response");
+        };
+        assert_eq!(response.call_id().unwrap().value(), call_id);
+        assert_eq!(response.cseq().unwrap().sequence(), 1);
+        assert_eq!(resolver.checks.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), backend.accept())
+                .await
+                .is_err(),
+            "{kind} policy denial opened a backend connection"
+        );
+        assert_eq!(
+            proxy
+                .transaction_manager
+                .retention_counts()
+                .client_transactions,
+            0
+        );
+        uac.close().await.unwrap();
+        proxy.shutdown().await;
+    }
+}

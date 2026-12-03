@@ -1,7 +1,8 @@
 //! Authorization before the native proxy resolves or creates a downstream leg.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,26 +13,34 @@ use rvoip_core_traits::identity::{
 use rvoip_sip_core::builder::{SimpleRequestBuilder, SimpleResponseBuilder};
 use rvoip_sip_core::types::headers::{HeaderName, HeaderValue};
 use rvoip_sip_core::types::refer_to::ReferTo;
-use rvoip_sip_core::{parse_message, Message, Method, Request, StatusCode, TypedHeader};
+use rvoip_sip_core::{parse_message, Message, Method, Request, StatusCode, TypedHeader, Uri};
+use rvoip_sip_dialog::transaction::manager::TransactionManagerRetentionCounts;
 use rvoip_sip_dialog::transaction::transport::{TransportManager, TransportManagerConfig};
 use rvoip_sip_dialog::transaction::{
     SipRequestAuthorization, SipRequestIngressAuthorizer, SipRequestIngressContext,
     TransactionManager,
 };
 use rvoip_sip_policy::telemetry::{
-    SamplingRate, TelemetryConfig, TelemetryOutcome, TelemetrySink, TelemetryStage,
+    SamplingRate, TelemetryConfig, TelemetryOutcome, TelemetryReceiver, TelemetrySink,
+    TelemetryStage,
 };
 use rvoip_sip_policy::{
-    DecisionReason, Mode, PolicyEngine, PolicyPack, ResolvedRoute, RouteAccess, RouteFacts,
-    RouteOperation, RoutePermission, Rule, RuleCondition, Stage, VerifiedPrincipal,
+    ConcurrencyDenied, ConcurrencyLimiter, DecisionReason, Mode, PolicyEngine, PolicyPack,
+    RateDecision, RateLimit, RateLimiter, RateLimiterConfig, ReloadError, ResolvedRoute,
+    RouteAccess, RouteFacts, RouteOperation, RoutePermission, Rule, RuleCondition, Stage,
+    VerifiedPrincipal, MAX_LIVE_REVISIONS, SCHEMA_VERSION,
 };
 use rvoip_sip_proxy::{
     ProxyConfig, ProxyRouteLookup, ProxyRouteOperation, ProxyRoutePolicy, ProxyRouteResolver,
     ProxyRouteTarget, ProxyRuntimeOptions, ProxyTarget, StatefulProxy, UriRouteDecision,
     UriRouteFn,
 };
-use rvoip_sip_transport::{resolver::ResolvedTarget, transport::TransportType};
+use rvoip_sip_transport::{
+    resolver::{ResolvedTarget, Resolver, ResolverError},
+    transport::TransportType,
+};
 use tokio::net::UdpSocket;
+use tokio::sync::Barrier;
 use tokio::time::timeout;
 
 #[path = "support/routing.rs"]
@@ -182,8 +191,41 @@ impl ProxyRouteResolver for RouteOracle {
     }
 }
 
+struct ResolveGate {
+    armed: AtomicBool,
+    entered: Barrier,
+    resume: Barrier,
+}
+
+impl ResolveGate {
+    fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(true),
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        }
+    }
+}
+
+struct GatedResolver {
+    dns: Arc<CannedResolver>,
+    gate: Arc<ResolveGate>,
+}
+
+#[async_trait]
+impl Resolver for GatedResolver {
+    async fn resolve(&self, uri: &Uri) -> Result<Vec<ResolvedTarget>, ResolverError> {
+        if uri.to_string() == PUBLIC && self.gate.armed.swap(false, Ordering::Relaxed) {
+            self.gate.entered.wait().await;
+            self.gate.resume.wait().await;
+        }
+        self.dns.resolve(uri).await
+    }
+}
+
 struct WireHarness {
     proxy: Arc<StatefulProxy>,
+    transactions: Arc<TransactionManager>,
     engine: Arc<PolicyEngine>,
     address: SocketAddr,
     caller: UdpSocket,
@@ -202,12 +244,20 @@ impl WireHarness {
     }
 
     async fn with_authorizer(authorizer: Option<FixtureAuthorizer>) -> Self {
+        Self::with_config(authorizer, LOOPBACK.parse().unwrap(), None).await
+    }
+
+    async fn with_config(
+        authorizer: Option<FixtureAuthorizer>,
+        bind: SocketAddr,
+        resolution_gate: Option<Arc<ResolveGate>>,
+    ) -> Self {
         let (mut transport, input) = TransportManager::new(TransportManagerConfig {
             enable_udp: true,
             enable_tcp: false,
             enable_ws: false,
             enable_tls: false,
-            bind_addresses: vec![LOOPBACK.parse().unwrap()],
+            bind_addresses: vec![bind],
             ..Default::default()
         })
         .await
@@ -241,11 +291,19 @@ impl WireHarness {
                 request.uri().clone(),
             )))
         });
+        let resolver: Arc<dyn Resolver> = match resolution_gate {
+            Some(gate) => Arc::new(GatedResolver {
+                dns: dns.clone(),
+                gate,
+            }),
+            None => dns.clone(),
+        };
+        let transactions = Arc::new(tm);
         let proxy = StatefulProxy::with_uri_routes(
-            Arc::new(tm),
+            transactions.clone(),
             route_fn,
             ProxyConfig::default(),
-            ProxyRuntimeOptions::default().with_resolver(dns.clone()),
+            ProxyRuntimeOptions::default().with_resolver(resolver),
         );
         let routes = Arc::new(RouteOracle {
             allowed_socket: target.local_addr().unwrap(),
@@ -257,6 +315,7 @@ impl WireHarness {
         let task = proxy.clone().run(events);
         Self {
             proxy,
+            transactions,
             engine,
             address,
             caller: UdpSocket::bind(LOOPBACK).await.unwrap(),
@@ -762,4 +821,309 @@ async fn explicitly_granted_redirect_creates_one_new_branch() {
             verified: Some(TENANT),
         })
     );
+}
+
+const LIFECYCLE_SDP: &str = concat!(
+    "v=0\r\n",
+    "o=fixture 1 1 IN IP4 127.0.0.1\r\n",
+    "s=loopback\r\n",
+    "c=IN IP4 127.0.0.1\r\n",
+    "t=0 0\r\n",
+    "m=audio 4000 RTP/AVP 0\r\n",
+);
+const LIFECYCLE_PEER_TAG: &str = "policy-lifecycle-peer";
+
+async fn send_lifecycle_call_request(harness: &WireHarness, method: Method) {
+    let caller = harness.caller.local_addr().unwrap();
+    let from = format!("sip:caller@{caller}");
+    let tag = (method != Method::Invite).then_some(LIFECYCLE_PEER_TAG);
+    let sequence = if method == Method::Bye { 2 } else { 1 };
+    let mut builder = SimpleRequestBuilder::new(method.clone(), PUBLIC)
+        .unwrap()
+        .from("Fixture caller", &from, Some("lifecycle-origin"))
+        .to("Fixture backend", PUBLIC, tag)
+        .call_id("policy-lifecycle-dialog")
+        .cseq(sequence)
+        .contact(&from, None)
+        .via_socket_addr(caller, "UDP", Some(&format!("z9hG4bK-lifecycle-{method}")))
+        .max_forwards(70);
+    if method == Method::Invite {
+        builder = builder.content_type("application/sdp").body(LIFECYCLE_SDP);
+    }
+    let wire = Message::Request(builder.build()).to_bytes();
+    assert_eq!(
+        harness
+            .caller
+            .send_to(&wire, harness.address)
+            .await
+            .unwrap(),
+        wire.len()
+    );
+}
+
+fn install_lifecycle_policy(harness: &WireHarness) -> (TelemetrySink, TelemetryReceiver) {
+    let (telemetry, details) =
+        TelemetrySink::channel(TelemetryConfig::new(2, SamplingRate::new(1, 1).unwrap()).unwrap());
+    harness.proxy.set_route_policy(Some(
+        ProxyRoutePolicy::new(harness.engine.clone(), harness.routes.clone())
+            .with_telemetry(telemetry.scope(1).unwrap()),
+    ));
+    (telemetry, details)
+}
+
+async fn complete_lifecycle_options(harness: &WireHarness, call_id: &str) {
+    harness.send(Method::Options, call_id, PUBLIC, None).await;
+    let request = harness.forwarded(call_id, Method::Options, PUBLIC).await;
+    harness.reply(&request, StatusCode::Ok, None).await;
+    harness.upstream_final(call_id, StatusCode::Ok).await;
+}
+
+async fn stop_lifecycle_proxy(harness: &mut WireHarness) {
+    timeout(DEADLINE, harness.transactions.shutdown())
+        .await
+        .expect("transaction manager shutdown deadline");
+    assert_eq!(
+        harness.transactions.retention_counts(),
+        TransactionManagerRetentionCounts::default()
+    );
+    // The test owns the proxy event task. Its manager and transport have
+    // already shut down and drained their resources.
+    harness.task.abort();
+    let _ = (&mut harness.task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_dialog_survives_reload_churn_telemetry_loss_and_listener_restart() {
+    const REVISION: u64 = 8;
+    const CALL_ID: &str = "policy-lifecycle-dialog";
+    let gate = Arc::new(ResolveGate::new());
+    let mut harness = WireHarness::with_config(
+        Some(FixtureAuthorizer(TENANT, AuthenticationMethod::SipDigest)),
+        LOOPBACK.parse().unwrap(),
+        Some(gate.clone()),
+    )
+    .await;
+    let (telemetry, details) = install_lifecycle_policy(&harness);
+    let verified = VerifiedPrincipal::new(ISSUER, TENANT, TRUNK);
+    let concurrency = ConcurrencyLimiter::new(2, 1).unwrap();
+    let permit = concurrency.try_reserve(verified).unwrap();
+
+    send_lifecycle_call_request(&harness, Method::Invite).await;
+    timeout(DEADLINE, gate.entered.wait())
+        .await
+        .expect("authorized INVITE entered the local resolver");
+    assert_eq!(
+        harness.transactions.retention_counts().server_transactions,
+        1
+    );
+    assert_eq!(telemetry.stats().offered, 1);
+    no_datagram(&harness.target).await;
+
+    let phase = Arc::new(Barrier::new(3));
+    let valid = {
+        let engine = harness.engine.clone();
+        let phase = phase.clone();
+        tokio::spawn(async move {
+            for revision in 2..=REVISION {
+                phase.wait().await;
+                engine
+                    .reload(require_permission(revision), Mode::Enforce)
+                    .unwrap();
+                phase.wait().await;
+            }
+        })
+    };
+    let invalid = {
+        let engine = harness.engine.clone();
+        let phase = phase.clone();
+        tokio::spawn(async move {
+            for _ in 2..=REVISION {
+                phase.wait().await;
+                let invalid = PolicyPack::new(SCHEMA_VERSION + 1, REVISION + 1, Vec::new());
+                assert!(matches!(
+                    engine.reload(invalid, Mode::Disabled),
+                    Err(ReloadError::InvalidPack(_))
+                ));
+                phase.wait().await;
+            }
+        })
+    };
+    timeout(DEADLINE, async {
+        for expected in 2..=REVISION {
+            phase.wait().await;
+            phase.wait().await;
+            assert_eq!(harness.engine.begin_request().revision(), Some(expected));
+            assert_eq!(harness.engine.begin_request().mode(), Mode::Enforce);
+            assert!(harness.engine.live_revisions() <= MAX_LIVE_REVISIONS);
+        }
+        valid.await.unwrap();
+        invalid.await.unwrap();
+    })
+    .await
+    .expect("concurrent reload work completed while the INVITE was held");
+
+    // Charge out-of-band documentation addresses only. All SIP sockets
+    // and DNS answers in this fixture stay on local loopback.
+    let epoch = std::time::Instant::now();
+    let seconds = Arc::new(AtomicU64::new(0));
+    let clock = {
+        let seconds = seconds.clone();
+        move || epoch + Duration::from_secs(seconds.load(Ordering::Relaxed))
+    };
+    let tick = Duration::from_secs(1);
+    let limiter_config = RateLimiterConfig::new(
+        RateLimit::new(16, tick, 16).unwrap(),
+        RateLimit::new(1, tick, 1).unwrap(),
+        4,
+        tick,
+    )
+    .unwrap();
+    let limiter = RateLimiter::new(limiter_config, clock.clone());
+    for octet in 1..=64 {
+        let source = Ipv4Addr::new(192, 0, 2, octet).into();
+        let expected = match octet {
+            1..=4 => RateDecision::Allowed,
+            5..=16 => RateDecision::AllowedAggregateFallback,
+            _ => RateDecision::AggregateLimited,
+        };
+        assert_eq!(limiter.check_source(source), expected);
+    }
+    assert_eq!(limiter.stats().tracked_keys, 4);
+    assert_eq!(limiter.stats().saturation_count, 60);
+    assert_eq!(concurrency.in_flight(), 1);
+    assert!(matches!(
+        concurrency.try_reserve(verified),
+        Err(ConcurrencyDenied::PrincipalLimit)
+    ));
+
+    timeout(DEADLINE, gate.resume.wait()).await.unwrap();
+    let invite = harness.forwarded(CALL_ID, Method::Invite, PUBLIC).await;
+    assert_eq!(invite.body(), LIFECYCLE_SDP.as_bytes());
+    let answer = SimpleResponseBuilder::response_from_request(&invite, StatusCode::Ok, None)
+        .to("Fixture backend", PUBLIC, Some(LIFECYCLE_PEER_TAG))
+        .contact(PUBLIC, None)
+        .content_type("application/sdp")
+        .body(LIFECYCLE_SDP)
+        .build();
+    let wire = Message::Response(answer).to_bytes();
+    harness
+        .target
+        .send_to(&wire, harness.address)
+        .await
+        .unwrap();
+    harness.upstream_final(CALL_ID, StatusCode::Ok).await;
+    for _ in 0..2 {
+        let decision = details.try_recv().expect("pinned URI and socket decisions");
+        assert_eq!(decision.revision, Some(1));
+        assert_eq!(decision.outcome, TelemetryOutcome::Continue);
+    }
+
+    send_lifecycle_call_request(&harness, Method::Ack).await;
+    harness.forwarded(CALL_ID, Method::Ack, PUBLIC).await;
+    details.try_iter().for_each(drop);
+    complete_lifecycle_options(&harness, "current-revision-options").await;
+    let blocked_dns = harness.dns.calls().await;
+    harness
+        .send(Method::Invite, "denied-while-active", UNCLASSIFIED, None)
+        .await;
+    harness
+        .upstream_final("denied-while-active", StatusCode::Forbidden)
+        .await;
+    assert_eq!(harness.dns.calls().await, blocked_dns);
+    no_datagram(&harness.target).await;
+    assert_eq!(telemetry.stats().dropped_full, 1);
+    for _ in 0..2 {
+        let decision = details
+            .try_recv()
+            .expect("current URI and socket decisions");
+        assert_eq!(decision.revision, Some(REVISION));
+        assert_eq!(decision.outcome, TelemetryOutcome::Continue);
+    }
+
+    harness.engine.rollback().unwrap();
+    assert_eq!(
+        harness.engine.begin_request().revision(),
+        Some(REVISION - 1)
+    );
+    assert!(matches!(
+        harness
+            .engine
+            .reload(require_permission(REVISION), Mode::Enforce),
+        Err(ReloadError::NonIncreasingRevision { .. })
+    ));
+    harness
+        .send(Method::Invite, "denied-after-rollback", UNCLASSIFIED, None)
+        .await;
+    harness
+        .upstream_final("denied-after-rollback", StatusCode::Forbidden)
+        .await;
+    assert_eq!(harness.dns.calls().await, blocked_dns);
+    no_datagram(&harness.target).await;
+    let denied = details.try_recv().expect("rollback route denial");
+    assert_eq!(denied.revision, Some(REVISION - 1));
+    assert_eq!(denied.outcome, TelemetryOutcome::Deny);
+    drop(details);
+
+    send_lifecycle_call_request(&harness, Method::Bye).await;
+    let bye = harness.forwarded(CALL_ID, Method::Bye, PUBLIC).await;
+    assert_eq!(bye.cseq().unwrap().sequence(), 2);
+    harness.reply(&bye, StatusCode::Ok, None).await;
+    harness.upstream_final(CALL_ID, StatusCode::Ok).await;
+    let final_stats = telemetry.stats();
+    assert_eq!(final_stats.dropped_disconnected, 2);
+    assert_eq!(
+        final_stats.count(TelemetryStage::Authorization, TelemetryOutcome::Deny),
+        2
+    );
+    assert_eq!(
+        final_stats.sampled,
+        final_stats.enqueued + final_stats.dropped_full + final_stats.dropped_disconnected
+    );
+    assert!(permit.release());
+    assert_eq!(concurrency.in_flight(), 0);
+    assert_eq!(concurrency.stats().tracked_principals, 0);
+    seconds.store(1, Ordering::Relaxed);
+    assert_eq!(limiter.stats().tracked_keys, 0);
+
+    let original_address = harness.address;
+    let prior_engine = harness.engine.clone();
+    stop_lifecycle_proxy(&mut harness).await;
+    drop(harness);
+    assert!(prior_engine.live_revisions() <= 2);
+
+    let mut restarted = WireHarness::with_config(
+        Some(FixtureAuthorizer(TENANT, AuthenticationMethod::SipDigest)),
+        original_address,
+        None,
+    )
+    .await;
+    let (fresh_telemetry, _receiver) = install_lifecycle_policy(&restarted);
+    assert_eq!(restarted.address, original_address);
+    assert_eq!(restarted.engine.begin_request().revision(), Some(1));
+    assert_eq!(restarted.engine.live_revisions(), 1);
+    assert_eq!(
+        restarted.transactions.retention_counts(),
+        TransactionManagerRetentionCounts::default()
+    );
+    assert_eq!(fresh_telemetry.stats().offered, 0);
+    let fresh_limiter = RateLimiter::new(limiter_config, clock);
+    assert_eq!(fresh_limiter.stats().tracked_keys, 0);
+    assert_eq!(fresh_limiter.stats().saturation_count, 0);
+
+    complete_lifecycle_options(&restarted, "after-restart").await;
+    restarted
+        .send(Method::Invite, "denied-after-restart", UNCLASSIFIED, None)
+        .await;
+    restarted
+        .upstream_final("denied-after-restart", StatusCode::Forbidden)
+        .await;
+    assert_eq!(restarted.dns.calls().await, [PUBLIC]);
+    no_datagram(&restarted.target).await;
+    assert_eq!(
+        fresh_telemetry
+            .stats()
+            .count(TelemetryStage::Authorization, TelemetryOutcome::Deny),
+        1
+    );
+    stop_lifecycle_proxy(&mut restarted).await;
 }
