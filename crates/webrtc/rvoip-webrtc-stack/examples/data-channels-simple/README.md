@@ -2,7 +2,7 @@
 
 This is a minimal example of a **WebRTC DataChannel** using **Rust (sansio RTC)** as the signaling server.
 
-This packaged stack and `hyper` v0.14 both use Tokio.
+This packaged stack and `hyper` 1 both use Tokio.
 
 ## Features
 

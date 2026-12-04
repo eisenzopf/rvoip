@@ -1,19 +1,19 @@
 [package]
 name = "sip-policy-examples"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 rust-version = "1.95"
 publish = false
 autobins = false
 
 [dependencies]
-rvoip-sip-core = { version = "0.5.2", path = "../../crates/sip/sip-core" }
-rvoip-sip-policy = { version = "0.5.2", path = "../../crates/sip/sip-policy" }
-rvoip-sip = { version = "0.5.2", path = "../../crates/sip/rvoip-sip", features = ["sip-policy"], optional = true }
-rvoip-sip-dialog = { version = "0.5.2", path = "../../crates/sip/sip-dialog", features = ["sip-policy"], optional = true }
-rvoip-sip-proxy = { version = "0.5.2", path = "../../crates/sip/sip-proxy", features = ["sip-policy"], optional = true }
-rvoip-sip-registrar = { version = "0.5.2", path = "../../crates/sip/sip-registrar", optional = true }
-rvoip-sip-transport = { version = "0.5.2", path = "../../crates/sip/sip-transport", features = ["sip-policy"], optional = true }
+rvoip-sip-core = { version = "0.5.3", path = "../../crates/sip/sip-core" }
+rvoip-sip-policy = { version = "0.5.3", path = "../../crates/sip/sip-policy" }
+rvoip-sip = { version = "0.5.3", path = "../../crates/sip/rvoip-sip", features = ["sip-policy"], optional = true }
+rvoip-sip-dialog = { version = "0.5.3", path = "../../crates/sip/sip-dialog", features = ["sip-policy"], optional = true }
+rvoip-sip-proxy = { version = "0.5.3", path = "../../crates/sip/sip-proxy", features = ["sip-policy"], optional = true }
+rvoip-sip-registrar = { version = "0.5.3", path = "../../crates/sip/sip-registrar", optional = true }
+rvoip-sip-transport = { version = "0.5.3", path = "../../crates/sip/sip-transport", features = ["sip-policy"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"], optional = true }
 libc = { version = "0.2", optional = true }
 serde_json = { version = "1", optional = true }

@@ -24,13 +24,8 @@ const TENANT: &str = "edge";
 const SUBJECT: &str = "carrier-proxy";
 const REMOTE_TARGET: &str = "sip:carrier@10.0.0.9:6000";
 
-fn port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+#[path = "support/free_port.rs"]
+mod free_port;
 
 fn header<'a>(message: &'a str, name: &str) -> &'a str {
     message
@@ -146,33 +141,35 @@ impl Fixture {
         let key = directory.path().join("key.pem");
         std::fs::write(&cert, identity.cert.pem()).unwrap();
         std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
-        let tls_port = port();
         let proxy_reservation = tokio::net::TcpSocket::new_v4().unwrap();
         proxy_reservation.bind(([127, 0, 0, 1], 0).into()).unwrap();
         let proxy = proxy_reservation.local_addr().unwrap();
 
-        let mut config = Config::local("gateway", port());
-        config.sip_tls_mode = SipTlsMode::ClientAndServer;
-        config.tls_bind_addr = Some(([127, 0, 0, 1], tls_port).into());
-        config.tls_advertised_addr = config.tls_bind_addr;
-        config.sip_advertised_addr = config.tls_bind_addr;
-        config.tls_cert_path = Some(cert.clone());
-        config.tls_key_path = Some(key);
-        // Renewal dials the proxy's fixed listener and verifies its
-        // certificate, which this self-signed CA issued for "localhost".
-        config.tls_extra_ca_path = Some(cert);
-        let mut policy = SipTlsProxyFlowPolicy::new(ISSUER, TENANT, SUBJECT, proxy);
-        match case {
-            Case::Renewal => policy = policy.with_renewal_authority("localhost"),
-            Case::WrongSubject => policy.subject = "another-proxy".into(),
-            Case::WrongTenant => policy.tenant = "another-edge".into(),
-            Case::WrongSource => policy.proxy_endpoint.set_ip("127.0.0.2".parse().unwrap()),
-            _ => {}
-        }
-        if case != Case::Disabled {
-            config = config.with_sip_tls_proxy_flow_policies([policy]);
-        }
-        config.validate().unwrap();
+        let configure = |tls_port: u16| {
+            let mut config = Config::local("gateway", free_port::probe_udp_port());
+            config.sip_tls_mode = SipTlsMode::ClientAndServer;
+            config.tls_bind_addr = Some(([127, 0, 0, 1], tls_port).into());
+            config.tls_advertised_addr = config.tls_bind_addr;
+            config.sip_advertised_addr = config.tls_bind_addr;
+            config.tls_cert_path = Some(cert.clone());
+            config.tls_key_path = Some(key.clone());
+            // Renewal dials the proxy's fixed listener and verifies its
+            // certificate, which this self-signed CA issued for "localhost".
+            config.tls_extra_ca_path = Some(cert.clone());
+            let mut policy = SipTlsProxyFlowPolicy::new(ISSUER, TENANT, SUBJECT, proxy);
+            match case {
+                Case::Renewal => policy = policy.with_renewal_authority("localhost"),
+                Case::WrongSubject => policy.subject = "another-proxy".into(),
+                Case::WrongTenant => policy.tenant = "another-edge".into(),
+                Case::WrongSource => policy.proxy_endpoint.set_ip("127.0.0.2".parse().unwrap()),
+                _ => {}
+            }
+            if case != Case::Disabled {
+                config = config.with_sip_tls_proxy_flow_policies([policy]);
+            }
+            config.validate().unwrap();
+            config
+        };
 
         let principal = AuthenticatedPrincipal {
             subject: SUBJECT.into(),
@@ -190,12 +187,23 @@ impl Fixture {
             method: AuthenticationMethod::ApiKey,
             assurance: IdentityAssurance::Anonymous,
         };
-        let auth = SipListenerAuthPolicy::enabled_for_tenant(TENANT)
-            .unwrap()
-            .with_trusted_cidr("127.0.0.1/32".parse().unwrap(), principal);
-        let endpoint = Box::pin(UnifiedCoordinator::new_with_listener_auth(config, auth))
-            .await
-            .unwrap();
+        // The TLS listener must own its probed port: only this run's
+        // identity completes the ownership handshake.
+        let (endpoint, _, tls_port) = free_port::start_with_owned_tls_port(
+            "gateway",
+            identity.cert.der().clone(),
+            |tls_port| {
+                let auth = SipListenerAuthPolicy::enabled_for_tenant(TENANT)
+                    .unwrap()
+                    .with_trusted_cidr("127.0.0.1/32".parse().unwrap(), principal.clone());
+                Box::pin(UnifiedCoordinator::new_with_listener_auth(
+                    configure(tls_port),
+                    auth,
+                ))
+            },
+            |endpoint: &Arc<UnifiedCoordinator>| endpoint.shutdown(),
+        )
+        .await;
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -477,16 +485,19 @@ async fn outbound_bye_reuses_invite_connection(retain: bool) -> bool {
 
     let key = directory.path().join("key.pem");
     std::fs::write(&key, identity.signing_key.serialize_pem()).unwrap();
-    let mut config = Config::local("gateway", port());
-    config.sip_tls_mode = SipTlsMode::ClientAndServer;
-    config.tls_bind_addr = Some(([127, 0, 0, 1], port()).into());
-    config.tls_advertised_addr = config.tls_bind_addr;
-    config.sip_advertised_addr = config.tls_bind_addr;
-    config.tls_cert_path = Some(cert.clone());
-    config.tls_key_path = Some(key);
-    config.tls_extra_ca_path = Some(cert);
-    let config = config.with_sip_retain_outbound_tls_flow(retain);
-    let endpoint = Box::pin(UnifiedCoordinator::new(config)).await.unwrap();
+    let (endpoint, _, _) =
+        free_port::start_with_tls_connection("gateway", identity.cert.der().clone(), |tls_port| {
+            let mut config = Config::local("gateway", free_port::probe_udp_port());
+            config.sip_tls_mode = SipTlsMode::ClientAndServer;
+            config.tls_bind_addr = Some(([127, 0, 0, 1], tls_port).into());
+            config.tls_advertised_addr = config.tls_bind_addr;
+            config.sip_advertised_addr = config.tls_bind_addr;
+            config.tls_cert_path = Some(cert.clone());
+            config.tls_key_path = Some(key.clone());
+            config.tls_extra_ca_path = Some(cert.clone());
+            config.with_sip_retain_outbound_tls_flow(retain)
+        })
+        .await;
 
     let target = format!("sips:carrier@localhost:{}", carrier.port());
     let (call, mut wire) = tokio::time::timeout(DEADLINE, async {

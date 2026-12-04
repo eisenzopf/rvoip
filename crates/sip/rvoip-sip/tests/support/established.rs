@@ -6,6 +6,9 @@
 //! wires both together: alice INVITEs bob, the test waits for
 //! `CallAnswered`, and an [`EstablishedCall`] is returned with both
 //! event receivers ready for mid-dialog wire-trace assertions.
+//!
+//! Every peer binds a free loopback port (see `support::free_port`), so
+//! tests and concurrent runs of the suite never share one.
 
 #![allow(dead_code)]
 
@@ -17,6 +20,7 @@ use rvoip_sip::api::events::{CallId, Event};
 use rvoip_sip::api::stream_peer::EventReceiver;
 use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
 
+use super::free_port::{coordinator_on_free_udp_port, on_free_udp_port};
 use super::handlers::AutoAccept;
 use super::traces::{receiver_config, wait_for_inbound_method};
 
@@ -26,6 +30,8 @@ pub struct CallbackReceiver {
     pub coord: Arc<UnifiedCoordinator>,
     pub task: tokio::task::JoinHandle<()>,
     pub shutdown: ShutdownHandle,
+    /// The loopback UDP port its SIP transport bound.
+    pub port: u16,
 }
 
 impl CallbackReceiver {
@@ -37,20 +43,23 @@ impl CallbackReceiver {
 }
 
 /// Boots a `CallbackPeer` whose handler auto-accepts every inbound
-/// INVITE. The returned `coord` is the underlying `UnifiedCoordinator`
-/// (use `coord.events()` to subscribe to bob's wire-trace stream).
-pub async fn boot_callback_receiver(port: u16, name: &str) -> CallbackReceiver {
-    boot_callback_receiver_with_handler(AutoAccept, port, name).await
+/// INVITE, on a free loopback port. The returned `coord` is the underlying
+/// `UnifiedCoordinator` (use `coord.events()` to subscribe to bob's
+/// wire-trace stream).
+pub async fn boot_callback_receiver(name: &str) -> CallbackReceiver {
+    boot_callback_receiver_with_handler(AutoAccept, name).await
 }
 
-pub async fn boot_callback_receiver_with_handler<H: CallHandler>(
+/// [`boot_callback_receiver`] with `handler`; a start that loses its probed
+/// port is retried with a clone of it.
+pub async fn boot_callback_receiver_with_handler<H: CallHandler + Clone>(
     handler: H,
-    port: u16,
     name: &str,
 ) -> CallbackReceiver {
-    let bob = CallbackPeer::new(handler, receiver_config(name, port))
-        .await
-        .expect("callback peer");
+    let (bob, port) = on_free_udp_port("callback peer", |port| {
+        CallbackPeer::new(handler.clone(), receiver_config(name, port))
+    })
+    .await;
     let coord = bob.coordinator().clone();
     let shutdown = bob.shutdown_handle();
     let task = tokio::spawn(async move {
@@ -61,28 +70,25 @@ pub async fn boot_callback_receiver_with_handler<H: CallHandler>(
         coord,
         task,
         shutdown,
+        port,
     }
 }
 
-/// Boots a plain `UnifiedCoordinator` configured with sip_trace enabled.
-/// The standard alice side of a §10 two-coordinator test.
-pub async fn boot_unified_caller(port: u16, name: &str) -> Arc<UnifiedCoordinator> {
-    let coord = UnifiedCoordinator::new(receiver_config(name, port))
-        .await
-        .expect("unified caller coordinator");
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    coord
+/// Boots a plain `UnifiedCoordinator` configured with sip_trace enabled on
+/// a free loopback port, and returns it with that port. The standard alice
+/// side of a §10 two-coordinator test.
+pub async fn boot_unified_caller(name: &str) -> (Arc<UnifiedCoordinator>, u16) {
+    boot_unified_caller_with(|port| receiver_config(name, port)).await
 }
 
-/// Boots a plain `UnifiedCoordinator` with a caller-supplied [`Config`]
-/// (e.g. with `auto_emit_extra_headers` populated). Sleeps briefly so
-/// the transport is bound before the caller dispatches a request.
-pub async fn boot_unified_caller_with_config(cfg: Config) -> Arc<UnifiedCoordinator> {
-    let coord = UnifiedCoordinator::new(cfg)
-        .await
-        .expect("unified caller coordinator");
+/// [`boot_unified_caller`] with a caller-built [`Config`] for the probed
+/// port (e.g. with `auto_emit_extra_headers` populated).
+pub async fn boot_unified_caller_with(
+    configure: impl Fn(u16) -> Config,
+) -> (Arc<UnifiedCoordinator>, u16) {
+    let started = coordinator_on_free_udp_port("unified caller coordinator", configure).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
-    coord
+    started
 }
 
 /// Polls `events` for a `CallAnswered` matching `target_call_id`,
@@ -133,25 +139,21 @@ impl EstablishedCall {
     }
 }
 
-/// Boots alice + bob, INVITEs from alice to bob's port, waits for
-/// `CallAnswered`, drains bob's inbound INVITE trace so a subsequent
-/// in-dialog assertion doesn't false-match it, and returns the live
-/// [`EstablishedCall`] handle.
-///
-/// `port_a` and `port_b` MUST be distinct and free.
-pub async fn establish_call(port_a: u16, port_b: u16) -> EstablishedCall {
-    establish_call_with_handler(AutoAccept, port_a, port_b).await
+/// Boots alice + bob on free loopback ports, INVITEs from alice to bob's
+/// port, waits for `CallAnswered`, drains bob's inbound INVITE trace so a
+/// subsequent in-dialog assertion doesn't false-match it, and returns the
+/// live [`EstablishedCall`] handle.
+pub async fn establish_call() -> EstablishedCall {
+    establish_call_with_handler(AutoAccept).await
 }
 
-pub async fn establish_call_with_handler<H: CallHandler>(
-    handler: H,
-    port_a: u16,
-    port_b: u16,
-) -> EstablishedCall {
-    let bob = boot_callback_receiver_with_handler(handler, port_b, "bob").await;
+pub async fn establish_call_with_handler<H: CallHandler + Clone>(handler: H) -> EstablishedCall {
+    // Bob holds his port before alice probes, so they never share one.
+    let bob = boot_callback_receiver_with_handler(handler, "bob").await;
+    let port_b = bob.port;
     let mut bob_events = bob.coord.events().await.expect("bob events");
 
-    let alice = boot_unified_caller(port_a, "alice").await;
+    let (alice, port_a) = boot_unified_caller("alice").await;
     let mut alice_events = alice.events().await.expect("alice events");
 
     let target = format!("sip:bob@127.0.0.1:{}", port_b);

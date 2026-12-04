@@ -4,7 +4,7 @@ play-from-disk-renegotiation demonstrates WebRTC.rs's renegotiation abilities.
 
 For a simpler example of playing a file from disk we also have [examples/play-from-disk](/examples/play-from-disk)
 
-This packaged stack and `hyper` v0.14 both use Tokio.
+This packaged stack and `hyper` 1 both use Tokio.
 
 ## Instructions
 

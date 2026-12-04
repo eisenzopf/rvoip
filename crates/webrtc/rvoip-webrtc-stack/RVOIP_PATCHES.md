@@ -69,3 +69,14 @@ this crate is adapted to that API without otherwise moving its own `webrtc`
 - `SettingEngineBuilder` is re-exported from `webrtc::peer_connection`, and
   tests and examples build `SettingEngine` through it. A relay-only ICE policy
   now needs a TURN server, so the policy test configures one.
+
+## Examples: in-tree signaling helper on hyper 1
+
+Upstream's examples import the `rtc-signal` crate for SDP signaling and use
+`hyper` 0.14 directly for their HTTP servers and client. rvoip replaces both
+dev-dependencies with `examples/util/signal.rs`, which each example (and the
+`data_channels_interop` test) includes with `#[path]`. It provides the same
+`encode`, `decode`, `must_read_stdin`, `get_local_ip` and `http_sdp_server`
+helpers, plus a small hyper 1 HTTP/1.1 server (`serve`, `spawn_server`) that
+the browser-facing examples use. Routes, ports and flags are unchanged. The
+`signal_util` test covers the helpers.

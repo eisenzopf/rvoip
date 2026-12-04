@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
-use rvoip_sip::api::unified::{Config, UnifiedCoordinator};
+use rvoip_sip::api::unified::Config;
 use rvoip_sip::SipClientAuth;
 
 use rvoip_sip_core::parser::parse_message;
@@ -22,8 +22,8 @@ use rvoip_sip_core::types::headers::{HeaderAccess, HeaderValue};
 
 use rvoip_sip_dialog::transaction::utils::response_builders::create_response;
 
-const UAS_PORT: u16 = 36200;
-const UAC_PORT: u16 = 36201;
+#[path = "support/free_port.rs"]
+mod free_port;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invite_repeated_www_authenticate_headers_are_negotiated_together() {
@@ -32,11 +32,8 @@ async fn invite_repeated_www_authenticate_headers_are_negotiated_together() {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
-    let sock = Arc::new(
-        UdpSocket::bind(format!("127.0.0.1:{UAS_PORT}"))
-            .await
-            .expect("UAS bind"),
-    );
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("UAS bind"));
+    let uas_port = sock.local_addr().expect("UAS address").port();
     let invite_count = Arc::new(AtomicU32::new(0));
     let retry_authorization: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
@@ -92,7 +89,7 @@ async fn invite_repeated_www_authenticate_headers_are_negotiated_together() {
                         resp.headers.push(TypedHeader::Other(
                             HeaderName::Contact,
                             HeaderValue::Raw(
-                                format!("<sip:bob@127.0.0.1:{UAS_PORT}>").into_bytes(),
+                                format!("<sip:bob@127.0.0.1:{uas_port}>").into_bytes(),
                             ),
                         ));
                         let _ = sock_task
@@ -111,9 +108,10 @@ async fn invite_repeated_www_authenticate_headers_are_negotiated_together() {
         }
     });
 
-    let coord = UnifiedCoordinator::new(Config::local("alice", UAC_PORT))
-        .await
-        .expect("UAC coordinator");
+    let (coord, uac_port) = free_port::coordinator_on_free_udp_port("UAC coordinator", |port| {
+        Config::local("alice", port)
+    })
+    .await;
     sleep(Duration::from_millis(150)).await;
 
     let auth = SipClientAuth::any([
@@ -122,8 +120,8 @@ async fn invite_repeated_www_authenticate_headers_are_negotiated_together() {
     ]);
     let call_id = coord
         .invite(
-            Some(format!("sip:alice@127.0.0.1:{UAC_PORT}")),
-            format!("sip:bob@127.0.0.1:{UAS_PORT}"),
+            Some(format!("sip:alice@127.0.0.1:{uac_port}")),
+            format!("sip:bob@127.0.0.1:{uas_port}"),
         )
         .with_auth(auth)
         .send()

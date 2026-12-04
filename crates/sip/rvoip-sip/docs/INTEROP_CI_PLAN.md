@@ -1,6 +1,6 @@
 # rvoip-sip Beta Interop CI Plan
 
-For 0.5.2, the shorter patch profile runs regular correctness tests, including
+For 0.5.3, the shorter patch profile runs regular correctness tests, including
 integration, regression, example, doc, and TURN/ICE tests. It does not rerun
 the extended external matrix below. Historical results retain their original
 versions; see the [release notes](../../../../docs/release/RELEASE_NOTES_NEXT.md)

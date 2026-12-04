@@ -33,6 +33,7 @@ use rvoip_media_core::codec::audio::{OpusApplication, OpusCodec, OpusConfig};
 use rvoip_media_core::codec::factory::CodecFactory;
 use rvoip_media_core::error::CodecError;
 use rvoip_media_core::processing::format::{ConversionParams, FormatConverter, Resampler};
+use rvoip_media_core::relay::controller::TelephoneEventFormat;
 use rvoip_media_core::types::SampleRate;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -40,7 +41,8 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::bridge::{codec_to_pt, frame_pump::DEFAULT_TELEPHONE_EVENT_PT};
+use crate::bridge::codec_to_pt;
+use crate::bridge::frame_pump::{bridge_telephone_event_payload_type, is_telephone_event_frame};
 use crate::capability::CodecInfo;
 use crate::error::{Result, RvoipError};
 use crate::ids::MediaRouteId;
@@ -769,6 +771,11 @@ enum Command {
         target_pt: u8,
         ack: oneshot::Sender<Result<()>>,
     },
+    /// The RFC 4733 telephone-event format the source leg negotiated.
+    SetSourceTelephoneEvent {
+        telephone_event: Option<TelephoneEventFormat>,
+        ack: oneshot::Sender<Result<()>>,
+    },
     /// Compatibility command for the original payload-type based API.
     UpdateRoute {
         route_id: MediaRouteId,
@@ -1363,6 +1370,35 @@ impl MediaGraphHandle {
             route_id,
             codec,
             target_pt,
+            ack,
+        })
+        .await?;
+        await_update(done).await
+    }
+
+    /// Set the RFC 4733 telephone-event format the source leg negotiated,
+    /// or `None` when it negotiated none.
+    ///
+    /// The graph passes source frames on the telephone-event payload type
+    /// through to every sink untranscoded, and routes every other frame as
+    /// the source codec's media. Which payload type that is follows the rule
+    /// `rvoip-media-core` applies to an RTP session's receive path
+    /// ([`crate::bridge::frame_pump::bridge_telephone_event_payload_type`]):
+    ///
+    /// - negotiated: its payload type, and no other (101 included);
+    /// - none negotiated (the default until this is called): 101, unless 101
+    ///   is the source codec's payload type, in which case none is.
+    ///
+    /// The format is kept across [`Self::update_source_codec`], which
+    /// re-applies the rule to the new source payload type. Takes effect from
+    /// the next source frame.
+    pub async fn set_source_telephone_event(
+        &self,
+        telephone_event: Option<TelephoneEventFormat>,
+    ) -> Result<()> {
+        let (ack, done) = oneshot::channel();
+        self.send_control(Command::SetSourceTelephoneEvent {
+            telephone_event,
             ack,
         })
         .await?;
@@ -2308,7 +2344,10 @@ fn create_configured_codec(
     payload_type: u8,
 ) -> rvoip_media_core::Result<Box<dyn AudioCodec>> {
     let name = codec.name.trim();
-    let dynamic_payload = (96..=127).contains(&payload_type) && payload_type != 101;
+    // 101 is a dynamic payload type like any other: frames on it are
+    // telephone-event only when the source leg's negotiation says so (see
+    // `MediaGraphHandle::set_source_telephone_event`).
+    let dynamic_payload = (96..=127).contains(&payload_type);
     let invalid_payload_identity = || CodecError::InvalidParameters {
         details: format!(
             "codec {:?} cannot use RTP payload type {payload_type}",
@@ -2846,6 +2885,10 @@ fn start_media_graph_placed(
         let mut aggregate_metrics = AggregateMetricsGuard::new();
         let mut source_codec = source_codec;
         let mut source_pt = initial_source_pt;
+        // RFC 4733 telephone-event: what the source leg negotiated, if the
+        // owner said, and the payload type that makes a frame one.
+        let mut source_telephone_event: Option<TelephoneEventFormat> = None;
+        let mut telephone_event_pt = bridge_telephone_event_payload_type(None, source_pt);
         let mut source_state = MediaGraphSourceState::Open;
         let mut sinks: HashMap<MediaRouteId, SinkRuntime> = HashMap::new();
         let mut groups: HashMap<CodecGroupKey, CodecGroup> = HashMap::new();
@@ -3094,6 +3137,7 @@ fn start_media_graph_placed(
                                         &graph_id_for_task,
                                         frame,
                                         source_pt,
+                                        telephone_event_pt,
                                         &policy,
                                         &mut sinks,
                                         &mut groups,
@@ -3200,6 +3244,10 @@ fn start_media_graph_placed(
                         Command::UpdateSourceCodec { codec, source_pt: new_source_pt, ack } => {
                             source_codec = codec;
                             source_pt = new_source_pt;
+                            telephone_event_pt = bridge_telephone_event_payload_type(
+                                source_telephone_event,
+                                source_pt,
+                            );
                             rebuild_transcoders(
                                 &source_codec,
                                 source_pt,
@@ -3217,6 +3265,14 @@ fn start_media_graph_placed(
                                 &stats,
                             );
                             snapshot_dirty = false;
+                            let _ = ack.send(Ok(()));
+                        }
+                        Command::SetSourceTelephoneEvent { telephone_event, ack } => {
+                            source_telephone_event = telephone_event;
+                            telephone_event_pt = bridge_telephone_event_payload_type(
+                                source_telephone_event,
+                                source_pt,
+                            );
                             let _ = ack.send(Ok(()));
                         }
                         Command::UpdateSinkCodec { route_id, codec, target_pt, ack } => {
@@ -3255,6 +3311,10 @@ fn start_media_graph_placed(
                         } => {
                             source_codec = new_source_codec;
                             source_pt = new_source_pt;
+                            telephone_event_pt = bridge_telephone_event_payload_type(
+                                source_telephone_event,
+                                source_pt,
+                            );
                             rebuild_transcoders(
                                 &source_codec,
                                 source_pt,
@@ -3412,6 +3472,7 @@ fn start_media_graph_placed(
                             &graph_id_for_task,
                             frame,
                             source_pt,
+                            telephone_event_pt,
                             &policy,
                             &mut sinks,
                             &mut groups,
@@ -3631,6 +3692,7 @@ fn route_source_frame(
     graph_id: &MediaGraphId,
     frame: MediaFrame,
     source_pt: u8,
+    telephone_event_pt: Option<u8>,
     policy: &MediaGraphPolicy,
     sinks: &mut HashMap<MediaRouteId, SinkRuntime>,
     groups: &mut HashMap<CodecGroupKey, CodecGroup>,
@@ -3662,7 +3724,10 @@ fn route_source_frame(
     let now = Instant::now();
     let mut evict = Vec::new();
     let mut closed = Vec::new();
-    let is_telephone_event = frame.payload_type == Some(DEFAULT_TELEPHONE_EVENT_PT);
+    // RFC 4733 telephone-event passes through untranscoded, on the source
+    // leg's telephone-event payload type only: a frame on any other payload
+    // type, 101 included, is the source codec's media.
+    let is_telephone_event = is_telephone_event_frame(&frame, telephone_event_pt);
 
     for group in groups.values_mut() {
         // Skip before transcoding, not merely before enqueueing the output.
@@ -8652,5 +8717,150 @@ mod tests {
             drop(source_tx);
             lane.shutdown_background();
         }
+    }
+
+    fn telephone_event(payload_type: u8) -> Option<TelephoneEventFormat> {
+        Some(TelephoneEventFormat {
+            payload_type,
+            clock_rate: 8_000,
+        })
+    }
+
+    fn dtmf_frame(payload_type: u8) -> MediaFrame {
+        let mut frame = frame_at_pt(0, 8_000, payload_type);
+        frame.payload = Bytes::from_static(&[0x05, 0x0A, 0x00, 0xA0]);
+        frame
+    }
+
+    async fn recv_routed(rx: &mut mpsc::Receiver<MediaFrame>) -> MediaFrame {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("routed frame")
+            .expect("sink channel open")
+    }
+
+    /// Passed through as telephone-event: same bytes, same label.
+    fn assert_passed_through(received: &MediaFrame, sent: &MediaFrame) {
+        assert_eq!(received.payload, sent.payload);
+        assert_eq!(received.payload_type, sent.payload_type);
+    }
+
+    /// Routed as the PCMU source's media into a PCMA sink: transcoded and
+    /// labelled with the sink's payload type.
+    fn assert_transcoded_to_pcma(received: &MediaFrame, sent: &MediaFrame) {
+        assert_eq!(received.payload_type, Some(8));
+        assert_ne!(received.payload, sent.payload, "media must be transcoded");
+    }
+
+    /// Telephone-event negotiated on 101, the common carrier case: 101 passes
+    /// through untranscoded, and audio is transcoded.
+    #[tokio::test]
+    async fn negotiated_telephone_event_101_passes_through() {
+        let (source_tx, source_rx) = mpsc::channel(4);
+        let graph = start_media_graph(source_rx, codec("pcmu", 8_000), Default::default()).unwrap();
+        graph
+            .set_source_telephone_event(telephone_event(101))
+            .await
+            .unwrap();
+        let (target_tx, mut target_rx) = mpsc::channel(4);
+        graph.add_sink(codec("pcma", 8_000), target_tx).unwrap();
+        graph.snapshot().await;
+
+        let dtmf = dtmf_frame(101);
+        source_tx.send(dtmf.clone()).await.unwrap();
+        assert_passed_through(&recv_routed(&mut target_rx).await, &dtmf);
+        let audio = frame_at_pt(0x7f, 160, 0);
+        source_tx.send(audio.clone()).await.unwrap();
+        assert_transcoded_to_pcma(&recv_routed(&mut target_rx).await, &audio);
+        graph.shutdown_and_wait().await.unwrap();
+    }
+
+    /// Telephone-event negotiated on 96: 96 passes through as DTMF, and a
+    /// frame on 101 is the source codec's media.
+    #[tokio::test]
+    async fn negotiated_telephone_event_96_passes_96_and_routes_101_as_media() {
+        let (source_tx, source_rx) = mpsc::channel(4);
+        let graph = start_media_graph(source_rx, codec("pcmu", 8_000), Default::default()).unwrap();
+        graph
+            .set_source_telephone_event(telephone_event(96))
+            .await
+            .unwrap();
+        let (target_tx, mut target_rx) = mpsc::channel(4);
+        graph.add_sink(codec("pcma", 8_000), target_tx).unwrap();
+        graph.snapshot().await;
+
+        let dtmf = dtmf_frame(96);
+        source_tx.send(dtmf.clone()).await.unwrap();
+        assert_passed_through(&recv_routed(&mut target_rx).await, &dtmf);
+        let on_101 = frame_at_pt(0x7f, 320, 101);
+        source_tx.send(on_101.clone()).await.unwrap();
+        assert_transcoded_to_pcma(&recv_routed(&mut target_rx).await, &on_101);
+
+        // The negotiated format survives a source codec update.
+        graph
+            .update_source_codec(codec("pcmu", 8_000))
+            .await
+            .unwrap();
+        source_tx.send(dtmf.clone()).await.unwrap();
+        assert_passed_through(&recv_routed(&mut target_rx).await, &dtmf);
+        graph.shutdown_and_wait().await.unwrap();
+    }
+
+    /// Nothing negotiated: 101 passes through as DTMF, as it always did, and
+    /// other payload types are media.
+    #[tokio::test]
+    async fn without_negotiated_telephone_event_101_passes_through() {
+        let (source_tx, source_rx) = mpsc::channel(4);
+        let graph = start_media_graph(source_rx, codec("pcmu", 8_000), Default::default()).unwrap();
+        let (target_tx, mut target_rx) = mpsc::channel(4);
+        graph.add_sink(codec("pcma", 8_000), target_tx).unwrap();
+        graph.snapshot().await;
+
+        let dtmf = dtmf_frame(101);
+        source_tx.send(dtmf.clone()).await.unwrap();
+        assert_passed_through(&recv_routed(&mut target_rx).await, &dtmf);
+        let on_96 = frame_at_pt(0x7f, 320, 96);
+        source_tx.send(on_96.clone()).await.unwrap();
+        assert_transcoded_to_pcma(&recv_routed(&mut target_rx).await, &on_96);
+
+        // Clearing an earlier negotiation returns to the same default.
+        graph
+            .set_source_telephone_event(telephone_event(96))
+            .await
+            .unwrap();
+        graph.set_source_telephone_event(None).await.unwrap();
+        source_tx.send(dtmf.clone()).await.unwrap();
+        assert_passed_through(&recv_routed(&mut target_rx).await, &dtmf);
+        graph.shutdown_and_wait().await.unwrap();
+    }
+
+    /// A source codec negotiated on 101 is admitted, and with no
+    /// telephone-event negotiated its frames on 101 are its media rather
+    /// than DTMF. Recording telephone-event on 101 restores the
+    /// pass-through.
+    #[tokio::test]
+    async fn source_codec_on_101_is_media_unless_telephone_event_says_otherwise() {
+        let mut source_codec = codec("pcmu", 8_000);
+        source_codec.payload_type = Some(101);
+        let (source_tx, source_rx) = mpsc::channel(4);
+        let graph = start_media_graph(source_rx, source_codec, Default::default())
+            .expect("a codec negotiated on dynamic payload type 101 is admitted");
+        let (target_tx, mut target_rx) = mpsc::channel(4);
+        graph.add_sink(codec("pcma", 8_000), target_tx).unwrap();
+        graph.snapshot().await;
+
+        let audio = frame_at_pt(0x7f, 160, 101);
+        source_tx.send(audio.clone()).await.unwrap();
+        assert_transcoded_to_pcma(&recv_routed(&mut target_rx).await, &audio);
+        assert_eq!(graph.snapshot().await.transcode_operations, 1);
+
+        graph
+            .set_source_telephone_event(telephone_event(101))
+            .await
+            .unwrap();
+        let dtmf = dtmf_frame(101);
+        source_tx.send(dtmf.clone()).await.unwrap();
+        assert_passed_through(&recv_routed(&mut target_rx).await, &dtmf);
+        graph.shutdown_and_wait().await.unwrap();
     }
 }

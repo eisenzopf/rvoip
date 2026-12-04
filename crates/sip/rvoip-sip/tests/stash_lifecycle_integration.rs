@@ -32,17 +32,11 @@ use rvoip_sip_core::Method;
 
 mod support;
 
+use support::free_port::{coordinator_on_free_udp_port, on_free_udp_port};
 use support::{
     boot_unified_caller, establish_call, establish_call_with_handler, receiver_config,
     wait_for_call_answered, wait_for_inbound_method, AutoAcceptUnsupportedInfo,
 };
-
-const PAIR_STASH_REUSE: (u16, u16) = (16500, 16510);
-const PAIR_STASH_INDEPENDENT: (u16, u16) = (16520, 16530);
-const PAIR_INFO_REJECTION: (u16, u16) = (16540, 16550);
-const PAIR_INFO_DEFAULT: (u16, u16) = (16560, 16570);
-const PAIR_INFO_STREAM_DROP: (u16, u16) = (16580, 16590);
-const PAIR_INFO_NO_OWNER: (u16, u16) = (16600, 16610);
 
 const TRACE_HEADER_NAME: &str = "X-Stash-Trace";
 const TRACE_HEADER_VALUE: &str = "first-only";
@@ -153,8 +147,7 @@ async fn assert_no_duplicate_inbound_response(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stash_clears_between_successive_in_dialog_sends() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_STASH_REUSE;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     // First INFO: stage with the trace header.
     call.alice
@@ -266,8 +259,7 @@ async fn stash_clears_between_successive_in_dialog_sends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_dialog_info_4xx_response_keeps_call_active() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_INFO_REJECTION;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     call.alice
         .info(&call.call_id, "application/dtmf-relay")
@@ -327,9 +319,7 @@ async fn in_dialog_info_4xx_response_keeps_call_active() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn default_info_handler_sends_one_exact_501_and_releases_slot() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_INFO_DEFAULT;
-    let mut call =
-        establish_call_with_handler(AutoAcceptUnsupportedInfo, alice_port, bob_port).await;
+    let mut call = establish_call_with_handler(AutoAcceptUnsupportedInfo).await;
 
     call.alice
         .info(&call.call_id, "application/dtmf-relay")
@@ -385,10 +375,10 @@ async fn default_info_handler_sends_one_exact_501_and_releases_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discarded_stream_info_event_sends_exact_501() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_INFO_STREAM_DROP;
-    let mut bob = StreamPeer::with_config(receiver_config("bob-stream", bob_port))
-        .await
-        .expect("stream peer");
+    let (mut bob, bob_port) = on_free_udp_port("stream peer", |port| {
+        StreamPeer::with_config(receiver_config("bob-stream", port))
+    })
+    .await;
     let bob_coord = bob.coordinator().clone();
     let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -407,7 +397,7 @@ async fn discarded_stream_info_event_sends_exact_501() {
         bob.shutdown().await.expect("shutdown stream peer");
     });
 
-    let alice = boot_unified_caller(alice_port, "alice-stream").await;
+    let (alice, alice_port) = boot_unified_caller("alice-stream").await;
     let mut alice_events = alice.events().await.expect("alice events");
     let call_id = alice
         .invite(
@@ -454,14 +444,12 @@ async fn discarded_stream_info_event_sends_exact_501() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missing_info_control_owner_sends_exact_503_and_releases_slot() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_INFO_NO_OWNER;
-    let bob = rvoip_sip::UnifiedCoordinator::new(
-        receiver_config("bob-no-info-owner", bob_port).with_fast_auto_accept_incoming_calls(true),
-    )
-    .await
-    .expect("no-owner Bob coordinator");
+    let (bob, bob_port) = coordinator_on_free_udp_port("no-owner Bob coordinator", |port| {
+        receiver_config("bob-no-info-owner", port).with_fast_auto_accept_incoming_calls(true)
+    })
+    .await;
     let mut bob_observations = bob.events().await.expect("Bob public observations");
-    let alice = boot_unified_caller(alice_port, "alice-no-info-owner").await;
+    let (alice, alice_port) = boot_unified_caller("alice-no-info-owner").await;
     let mut alice_events = alice.events().await.expect("alice events");
     let call_id = alice
         .invite(
@@ -556,8 +544,7 @@ async fn missing_info_control_owner_sends_exact_503_and_releases_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stash_slots_are_independent_across_methods() {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_port, bob_port) = PAIR_STASH_INDEPENDENT;
-    let mut call = establish_call(alice_port, bob_port).await;
+    let mut call = establish_call().await;
 
     // Launch INFO and NOTIFY simultaneously. Different stash slots →
     // no Conflict, both must succeed.

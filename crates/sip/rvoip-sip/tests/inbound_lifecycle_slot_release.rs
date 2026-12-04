@@ -31,6 +31,9 @@ use rvoip_sip::api::incoming::IncomingCall;
 use rvoip_sip::api::unified::Config;
 use tokio::net::UdpSocket;
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
 /// Concurrent calls the UAS admits.
 const ACTIVE: usize = 4;
 /// Retained lifecycle records (live calls plus anti-reuse fences), and with
@@ -53,6 +56,7 @@ const MAX_SLOT_RELEASE_BOUND: Duration = Duration::from_secs(2);
 const ACK_TO_BYE: Duration = Duration::from_millis(20);
 const RETRY_INTERVAL: Duration = Duration::from_millis(2);
 
+#[derive(Clone, Copy)]
 struct AcceptAll;
 
 #[async_trait::async_trait]
@@ -320,16 +324,29 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Start the UAS on a free loopback UDP port; returns that port.
 async fn start_uas(
-    config: Config,
+    configure: impl Fn(u16) -> Config,
+) -> (
+    rvoip_sip::api::callback_peer::ShutdownHandle,
+    tokio::task::JoinHandle<()>,
+    u16,
+) {
+    init_tracing();
+    let (peer, port) = free_port::on_free_udp_port("UAS CallbackPeer", |port| {
+        CallbackPeer::new(AcceptAll, configure(port))
+    })
+    .await;
+    let (shutdown, task) = run_uas(peer).await;
+    (shutdown, task, port)
+}
+
+async fn run_uas(
+    peer: CallbackPeer<AcceptAll>,
 ) -> (
     rvoip_sip::api::callback_peer::ShutdownHandle,
     tokio::task::JoinHandle<()>,
 ) {
-    init_tracing();
-    let peer = CallbackPeer::new(AcceptAll, config)
-        .await
-        .expect("UAS CallbackPeer");
     let shutdown = peer.shutdown_handle();
     let task = tokio::spawn(async move {
         let _ = peer.run().await;
@@ -363,10 +380,9 @@ impl RawUac {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_hold_zero_calls_release_lifecycle_capacity_after_bye() {
-    const UAS_PORT: u16 = 18_951;
-    let (shutdown, task) =
-        start_uas(uas_config("slot-release-udp", UAS_PORT, 29_500, RETAINED)).await;
-    let mut uac = RawUac::new(UAS_PORT).await;
+    let (shutdown, task, uas_port) =
+        start_uas(|port| uas_config("slot-release-udp", port, 29_500, RETAINED)).await;
+    let mut uac = RawUac::new(uas_port).await;
 
     let mut samples = Vec::new();
     uac.burst(BURST, &mut samples).await;
@@ -381,17 +397,11 @@ async fn udp_hold_zero_calls_release_lifecycle_capacity_after_bye() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_retransmitted_bye_is_absorbed_while_the_slot_is_already_free() {
-    const UAS_PORT: u16 = 18_953;
     // Room for the extra transactions this scenario opens; the tight
     // retention bound is exercised above.
-    let (shutdown, task) = start_uas(uas_config(
-        "slot-release-bye-retransmit",
-        UAS_PORT,
-        29_710,
-        64,
-    ))
-    .await;
-    let mut uac = RawUac::new(UAS_PORT).await;
+    let (shutdown, task, uas_port) =
+        start_uas(|port| uas_config("slot-release-bye-retransmit", port, 29_710, 64)).await;
+    let mut uac = RawUac::new(uas_port).await;
 
     let (dialog, _) = uac.invite_until_admitted(Instant::now()).await;
     let (bye, first) = uac.hang_up(&dialog).await;
@@ -444,11 +454,13 @@ mod tls {
     use super::*;
     use rvoip_sip::api::events::Event;
     use rvoip_sip::api::stream_peer::EventReceiver;
-    use rvoip_sip::api::unified::{SipTlsMode, UnifiedCoordinator};
+    use rvoip_sip::api::unified::SipTlsMode;
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
-    fn self_signed_localhost() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    type CertificateDer = rustls::pki_types::CertificateDer<'static>;
+
+    fn self_signed_localhost() -> (tempfile::TempDir, PathBuf, PathBuf, CertificateDer) {
         let dir = tempfile::tempdir().expect("tempdir");
         let cert_path = dir.path().join("server.crt");
         let key_path = dir.path().join("server.key");
@@ -460,11 +472,10 @@ mod tls {
         std::fs::File::create(&key_path)
             .and_then(|mut file| file.write_all(cert.signing_key.serialize_pem().as_bytes()))
             .expect("write key");
-        (dir, cert_path, key_path)
+        (dir, cert_path, key_path, cert.cert.der().clone())
     }
 
-    fn with_tls(mut config: Config, port: u16, user: &str, cert: &Path, key: &Path) -> Config {
-        let tls_port = port + 1;
+    fn with_tls(mut config: Config, tls_port: u16, user: &str, cert: &Path, key: &Path) -> Config {
         config.sip_tls_mode = SipTlsMode::ClientAndServer;
         config.tls_bind_addr = Some(format!("127.0.0.1:{tls_port}").parse().expect("TLS bind"));
         config.tls_cert_path = Some(cert.to_path_buf());
@@ -497,32 +508,51 @@ mod tls {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn tls_hold_zero_calls_release_lifecycle_capacity_after_bye() {
-        const UAC_PORT: u16 = 37_311;
-        const UAS_PORT: u16 = 37_321;
-        let (_dir, cert, key) = self_signed_localhost();
+        let (_dir, cert, key, identity) = self_signed_localhost();
 
-        let uas_config = with_tls(
-            uas_config("slot-release-tls-uas", UAS_PORT, 29_920, RETAINED),
-            UAS_PORT,
-            "uas",
-            &cert,
-            &key,
-        );
-        let (shutdown, task) = start_uas(uas_config).await;
+        // Each peer's UDP and TLS ports are probed; a TLS listener that lost
+        // its port is detected by a handshake only this run's identity passes.
+        init_tracing();
+        let (uas, _, uas_tls_port) = free_port::start_with_owned_tls_port(
+            "TLS UAS",
+            identity.clone(),
+            |tls_port| {
+                let config = with_tls(
+                    uas_config(
+                        "slot-release-tls-uas",
+                        free_port::probe_udp_port(),
+                        29_920,
+                        RETAINED,
+                    ),
+                    tls_port,
+                    "uas",
+                    &cert,
+                    &key,
+                );
+                CallbackPeer::new(AcceptAll, config)
+            },
+            |peer: &CallbackPeer<AcceptAll>| peer.coordinator().shutdown(),
+        )
+        .await;
+        let (shutdown, task) = run_uas(uas).await;
 
-        let mut uac_config = with_tls(
-            Config::local("slot-release-tls-uac", UAC_PORT),
-            UAC_PORT,
-            "uac",
-            &cert,
-            &key,
-        );
-        uac_config.media_port_start = 30_200;
-        uac_config.media_port_end = 30_400;
-        let uac = UnifiedCoordinator::new(uac_config).await.expect("TLS UAC");
+        let (uac, _, uac_tls_port) =
+            free_port::start_with_tls_connection("TLS UAC", identity, |tls_port| {
+                let mut config = with_tls(
+                    Config::local("slot-release-tls-uac", free_port::probe_udp_port()),
+                    tls_port,
+                    "uac",
+                    &cert,
+                    &key,
+                );
+                config.media_port_start = 30_200;
+                config.media_port_end = 30_400;
+                config
+            })
+            .await;
         let mut events = uac.events().await.expect("UAC events");
-        let from = format!("sips:uac@127.0.0.1:{};transport=tls", UAC_PORT + 1);
-        let target = format!("sips:uas@127.0.0.1:{}", UAS_PORT + 1);
+        let from = format!("sips:uac@127.0.0.1:{uac_tls_port};transport=tls");
+        let target = format!("sips:uas@127.0.0.1:{uas_tls_port}");
 
         let mut samples = Vec::new();
         for burst in 0..2 {

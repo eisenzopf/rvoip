@@ -126,17 +126,25 @@ impl MockRegistrar {
     }
 }
 
-/// Boot a mock registrar on `127.0.0.1:port` and reply to each inbound
+/// Boot a mock registrar on a free loopback port (its address is
+/// [`MockRegistrar::addr`]) and reply to each inbound
 /// REGISTER using `reply_for(count)`. `count` is 0-indexed.
 ///
 /// The closure runs once per REGISTER. Tests that only care about the
 /// first response can return the same [`RegistrarReply`] every time.
-pub async fn boot_mock_registrar<F>(port: u16, reply_for: F) -> MockRegistrar
+pub async fn boot_mock_registrar<F>(reply_for: F) -> MockRegistrar
 where
     F: Fn(u32) -> RegistrarReply + Send + Sync + 'static,
 {
-    let addr = format!("127.0.0.1:{port}");
-    let sock = Arc::new(UdpSocket::bind(&addr).await.expect("mock registrar bind"));
+    let sock = Arc::new(
+        UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("mock registrar bind"),
+    );
+    let addr = sock
+        .local_addr()
+        .expect("mock registrar address")
+        .to_string();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let count = Arc::new(AtomicU32::new(0));
 

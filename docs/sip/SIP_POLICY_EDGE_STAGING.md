@@ -1,8 +1,9 @@
 # Edge staging with the public SIP policy API
 
 The external `sip-policy-examples` package builds an Edge reference
-service on rvoip 0.5.2. It uses public UDP transport, transaction, Digest
-authentication, proxy, and SIP policy interfaces. The staging test starts
+service against the rvoip workspace. It uses public UDP transport,
+transaction, Digest authentication, proxy, and SIP policy interfaces.
+The staging results below were recorded on rvoip 0.5.2. The staging test starts
 two independent nodes with their own transaction managers, scanner
 engines, Digest configurations and telemetry queues. Both nodes run in a
 single test process and use explicitly provisioned loopback addresses.

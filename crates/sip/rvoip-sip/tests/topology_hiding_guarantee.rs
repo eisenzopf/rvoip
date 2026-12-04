@@ -19,10 +19,14 @@ use rvoip_sip_core::types::headers::{HeaderValue, TypedHeader};
 use rvoip_sip_core::types::max_forwards::MaxForwards;
 use rvoip_sip_core::types::{CSeq, Method, Request, Uri};
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
 async fn boot() -> std::sync::Arc<UnifiedCoordinator> {
-    let coord = UnifiedCoordinator::new(Config::local("topology", 17080))
-        .await
-        .expect("coordinator");
+    let (coord, _) = free_port::coordinator_on_free_udp_port("coordinator", |port| {
+        Config::local("topology", port)
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     coord
 }

@@ -1,3 +1,6 @@
+#[path = "../util/signal.rs"]
+mod signal;
+
 use anyhow::Result;
 use bytes::BytesMut;
 use clap::Parser;
