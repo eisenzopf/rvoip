@@ -1921,6 +1921,26 @@ rvoip-rtc = { path = "../rvoip-rtc" }
                 qualified_head=head,
             )
 
+    def test_package_count_comes_from_the_validated_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(
+                release.expected_package_count(root), release.EXPECTED_PACKAGE_COUNT
+            )
+            (root / "scripts").mkdir()
+            (root / "scripts" / "release.py").write_text(
+                "COUNT = 7\nEXPECTED_PACKAGE_COUNT = 48\n", encoding="utf-8"
+            )
+            self.assertEqual(release.expected_package_count(root), 48)
+            (root / "scripts" / "release.py").write_text("# no count\n", encoding="utf-8")
+            self.assertEqual(
+                release.expected_package_count(root), release.EXPECTED_PACKAGE_COUNT
+            )
+        self.assertEqual(
+            release.expected_package_count(SCRIPT.parent.parent),
+            release.EXPECTED_PACKAGE_COUNT,
+        )
+
     def test_current_workspace_has_all_49_unique_publishable_packages(self) -> None:
         root = SCRIPT.parent.parent
         workspace_version = tomllib.loads(
