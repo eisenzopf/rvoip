@@ -7,6 +7,8 @@ pub use listener::WebSocketListener;
 pub(crate) use stream::SipWsStream;
 
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     next_transport_flow_id,
     runtime::{
@@ -14,8 +16,9 @@ use crate::transport::{
         OutboundDialCoordinator, TransportTaskSet,
     },
     safe_method_label, send_control_event, transport_authority_for_request,
-    validate_typed_outbound_message, HandshakeAdmissionConfig, Transport, TransportAuthority,
-    TransportEvent, TransportFlowId, TransportRoute, TransportType,
+    validate_typed_outbound_message, HandshakeAdmissionConfig, IngressFailureReason,
+    IngressFailureStats, IngressFailures, Transport, TransportAuthority, TransportEvent,
+    TransportFlowId, TransportRoute, TransportType,
 };
 use futures_util::StreamExt;
 use rvoip_sip_core::Message;
@@ -70,6 +73,9 @@ struct WebSocketTransportInner {
     outbound_established: Arc<Semaphore>,
     inbound_trust_context: u64,
     outbound_trust_context: u64,
+    ingress_failures: Arc<IngressFailures>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
     /// `TlsConnector` used by outbound `wss://` dials. `None` when
     /// `secure=false` or when no `TlsClientConfig` was supplied at
     /// bind time — `connect_to()` then errors with `NotImplemented`
@@ -274,6 +280,8 @@ impl WebSocketTransport {
                 channel_capacity,
                 HandshakeAdmissionConfig::default(),
                 Some(control_events_tx),
+                #[cfg(feature = "sip-policy")]
+                None,
             )
             .await
         }
@@ -314,6 +322,53 @@ impl WebSocketTransport {
                 channel_capacity,
                 handshake_admission,
                 None,
+                #[cfg(feature = "sip-policy")]
+                None,
+            )
+            .await
+        }
+    }
+
+    /// Bind WS or WSS with an optional parsed-request screen.
+    #[cfg(feature = "sip-policy")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_ingress_policy(
+        addr: SocketAddr,
+        secure: bool,
+        cert_path: Option<&str>,
+        key_path: Option<&str>,
+        channel_capacity: Option<usize>,
+        handshake_admission: HandshakeAdmissionConfig,
+        control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        ingress_policy: Option<IngressPolicy>,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        #[cfg(feature = "wss")]
+        {
+            Self::bind_with_tls_configs_and_ingress_policy(
+                addr,
+                secure,
+                cert_path,
+                key_path,
+                channel_capacity,
+                None,
+                TlsServerClientAuthConfig::default(),
+                handshake_admission,
+                control_events_tx,
+                ingress_policy,
+            )
+            .await
+        }
+        #[cfg(not(feature = "wss"))]
+        {
+            Self::bind_inner(
+                addr,
+                secure,
+                cert_path,
+                key_path,
+                channel_capacity,
+                handshake_admission,
+                control_events_tx,
+                ingress_policy,
             )
             .await
         }
@@ -395,6 +450,8 @@ impl WebSocketTransport {
             server_client_auth,
             handshake_admission,
             None,
+            #[cfg(feature = "sip-policy")]
+            None,
         )
         .await
     }
@@ -423,6 +480,39 @@ impl WebSocketTransport {
             server_client_auth,
             handshake_admission,
             Some(control_events_tx),
+            #[cfg(feature = "sip-policy")]
+            None,
+        )
+        .await
+    }
+
+    /// Bind with independent TLS profiles and a parsed-request screen installed
+    /// before WS or WSS sessions enter the receive loop.
+    #[cfg(all(feature = "sip-policy", feature = "wss"))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bind_with_tls_configs_and_ingress_policy(
+        addr: SocketAddr,
+        secure: bool,
+        cert_path: Option<&str>,
+        key_path: Option<&str>,
+        channel_capacity: Option<usize>,
+        client_tls: Option<TlsClientConfig>,
+        server_client_auth: TlsServerClientAuthConfig,
+        handshake_admission: HandshakeAdmissionConfig,
+        control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        ingress_policy: Option<IngressPolicy>,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        Self::bind_with_tls_configs_and_optional_control_sender(
+            addr,
+            secure,
+            cert_path,
+            key_path,
+            channel_capacity,
+            client_tls,
+            server_client_auth,
+            handshake_admission,
+            control_events_tx,
+            ingress_policy,
         )
         .await
     }
@@ -439,6 +529,7 @@ impl WebSocketTransport {
         server_client_auth: TlsServerClientAuthConfig,
         handshake_admission: HandshakeAdmissionConfig,
         control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let tls_connector = match (secure, client_tls) {
             (true, Some(cfg)) => {
@@ -457,6 +548,8 @@ impl WebSocketTransport {
             server_client_auth,
             handshake_admission,
             control_events_tx,
+            #[cfg(feature = "sip-policy")]
+            ingress_policy,
         )
         .await
     }
@@ -475,6 +568,7 @@ impl WebSocketTransport {
         server_client_auth: TlsServerClientAuthConfig,
         handshake_admission: HandshakeAdmissionConfig,
         control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let handshake_admission =
             handshake_admission.validate(if secure { "WSS" } else { "WS" })?;
@@ -533,6 +627,9 @@ impl WebSocketTransport {
                 )),
                 inbound_trust_context: next_trust_context(),
                 outbound_trust_context: next_trust_context(),
+                ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy,
                 tls_connector,
             }),
         };
@@ -554,6 +651,7 @@ impl WebSocketTransport {
         channel_capacity: Option<usize>,
         handshake_admission: HandshakeAdmissionConfig,
         control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+        #[cfg(feature = "sip-policy")] ingress_policy: Option<IngressPolicy>,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let handshake_admission =
             handshake_admission.validate(if secure { "WSS" } else { "WS" })?;
@@ -604,6 +702,9 @@ impl WebSocketTransport {
                 )),
                 inbound_trust_context: next_trust_context(),
                 outbound_trust_context: next_trust_context(),
+                ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy,
             }),
         };
 
@@ -611,6 +712,11 @@ impl WebSocketTransport {
         transport.spawn_accept_loop(Arc::new(listener)).await?;
 
         Ok((transport, events_rx))
+    }
+
+    /// Snapshot of bounded receive failures across this transport's flows.
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.inner.ingress_failures.snapshot()
     }
 
     /// Start the raw TCP accept supervisor. Handshake permits are acquired
@@ -622,6 +728,7 @@ impl WebSocketTransport {
         let weak_inner = Arc::downgrade(&self.inner);
         let weak_tasks = Arc::downgrade(&self.inner.tasks);
         let admission = self.inner.handshake_admission;
+        let ingress_failures = self.inner.ingress_failures.clone();
         let semaphore = Arc::new(Semaphore::new(admission.max_concurrent));
 
         let accepted = self
@@ -664,6 +771,7 @@ impl WebSocketTransport {
                         break;
                     };
                     let listener = listener.clone();
+                    let ingress_failures = ingress_failures.clone();
                     let weak_inner_for_handshake = weak_inner.clone();
                     let _ = tasks
                         .spawn(async move {
@@ -677,6 +785,7 @@ impl WebSocketTransport {
                             let (connection, reader) = match upgraded {
                                 Ok(Ok(upgraded)) => upgraded,
                                 Ok(Err(error)) => {
+                                    ingress_failures.record(IngressFailureReason::HandshakeFailed);
                                     warn!(
                                         source = %peer_addr,
                                         error_class = "websocket_handshake_failed",
@@ -696,6 +805,7 @@ impl WebSocketTransport {
                                     return;
                                 }
                                 Err(_) => {
+                                    ingress_failures.record(IngressFailureReason::HandshakeTimeout);
                                     warn!(
                                         source = %peer_addr,
                                         timeout_ms = admission.timeout.as_millis(),
@@ -719,6 +829,8 @@ impl WebSocketTransport {
                                 match inner.inbound_established.clone().try_acquire_owned() {
                                     Ok(permit) => permit,
                                     Err(_) => {
+                                        ingress_failures
+                                            .record(IngressFailureReason::ConnectionLimit);
                                         drop(inner);
                                         warn!(
                                             source = %peer_addr,
@@ -730,6 +842,11 @@ impl WebSocketTransport {
                                 };
 
                             debug!("Accepted WebSocket connection from {}", peer_addr);
+                            let connection =
+                                connection.with_ingress_failures(ingress_failures.clone());
+                            #[cfg(feature = "sip-policy")]
+                            let connection = connection
+                                .with_optional_ingress_policy(inner.ingress_policy.clone());
                             let connection = Arc::new(connection);
                             let generation = inner
                                 .next_connection_generation
@@ -748,6 +865,8 @@ impl WebSocketTransport {
                                 {
                                     Ok(connections) => connections,
                                     Err(_) => {
+                                        ingress_failures
+                                            .record(IngressFailureReason::HandshakeTimeout);
                                         let _ = connection.close().await;
                                         warn!(
                                             source = %peer_addr,
@@ -825,19 +944,24 @@ impl WebSocketTransport {
             }
             drop(inner);
 
+            // Tungstenite bounds and reassembles individual WebSocket messages.
+            // Its split reader exposes complete messages rather than partial
+            // progress, so idle and absolute connection deadlines bound the wait.
             let deadline = lifecycle.next_deadline(*activity.borrow(), established_at);
             let next_message = tokio::select! {
+                biased;
+                _ = writer_closed.changed() => break,
+                _ = tokio::time::sleep_until(deadline) => {
+                    connection.record_ingress_failure(IngressFailureReason::ConnectionExpired);
+                    debug!(destination = %peer_addr, "WebSocket connection lifecycle deadline reached");
+                    break;
+                }
                 message = reader.next() => Some(message),
                 changed = activity.changed() => {
                     if changed.is_err() {
                         break;
                     }
                     None
-                }
-                _ = writer_closed.changed() => break,
-                _ = tokio::time::sleep_until(deadline) => {
-                    debug!(destination = %peer_addr, "WebSocket connection lifecycle deadline reached");
-                    break;
                 }
             };
             let Some(next_message) = next_message else {
@@ -878,6 +1002,16 @@ impl WebSocketTransport {
                             peer_addr, e
                         );
                     } else {
+                        match &e {
+                            tungstenite::Error::Capacity(_) => {
+                                connection
+                                    .record_ingress_failure(IngressFailureReason::FrameTooLarge);
+                            }
+                            tungstenite::Error::Protocol(_) | tungstenite::Error::Utf8(_) => {
+                                connection.record_ingress_failure(IngressFailureReason::Framing);
+                            }
+                            _ => {}
+                        }
                         error!(
                             "Error reading from WebSocket connection {}: {}",
                             peer_addr, e
@@ -967,6 +1101,12 @@ impl WebSocketTransport {
                     continue;
                 }
                 Err(e) => {
+                    if matches!(
+                        e,
+                        Error::MessageTooLarge(_) | Error::WebSocketProtocolError(_)
+                    ) {
+                        break;
+                    }
                     warn!(
                         "Error processing WebSocket message from {}: {}",
                         peer_addr, e
@@ -1241,17 +1381,20 @@ impl WebSocketTransport {
                                 .map_err(|_| Error::ConnectionTimeout(addr))??;
 
                             let (ws_writer, ws_reader) = ws_stream.split();
-                            let connection_arc = Arc::new(
-                                WebSocketConnection::from_writer_with_runtime(
-                                    ws_writer,
-                                    addr,
-                                    inner.secure,
-                                    selected_subprotocol,
-                                    None,
-                                    inner.lifecycle.writer_queue_capacity,
-                                    inner.lifecycle.write_timeout,
-                                ),
-                            );
+                            let connection = WebSocketConnection::from_writer_with_runtime(
+                                ws_writer,
+                                addr,
+                                inner.secure,
+                                selected_subprotocol,
+                                None,
+                                inner.lifecycle.writer_queue_capacity,
+                                inner.lifecycle.write_timeout,
+                            )
+                            .with_ingress_failures(inner.ingress_failures.clone());
+                            #[cfg(feature = "sip-policy")]
+                            let connection = connection
+                                .with_optional_ingress_policy(inner.ingress_policy.clone());
+                            let connection_arc = Arc::new(connection);
                             if inner.closed.load(Ordering::Acquire) {
                                 let _ = connection_arc.close().await;
                                 return Err(Error::TransportClosed);
@@ -1348,6 +1491,10 @@ impl WebSocketTransport {
 
 #[async_trait::async_trait]
 impl Transport for WebSocketTransport {
+    fn ingress_failure_stats(&self) -> Option<IngressFailureStats> {
+        Some(WebSocketTransport::ingress_failure_stats(self))
+    }
+
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.inner.local_addr)
     }

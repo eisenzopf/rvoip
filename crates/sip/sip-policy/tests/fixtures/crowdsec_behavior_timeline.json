@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "single_target_burst",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-a"},
+        {"at_ms": 100, "transaction": 2, "target": "fixture-desk-a"},
+        {"at_ms": 200, "transaction": 3, "target": "fixture-desk-a"},
+        {"at_ms": 300, "transaction": 4, "target": "fixture-desk-a"},
+        {"at_ms": 400, "transaction": 5, "target": "fixture-desk-a"},
+        {"at_ms": 500, "transaction": 6, "target": "fixture-desk-a"}
+      ],
+      "upstream_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 500}],
+      "rvoip_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 500}]
+    },
+    {
+      "name": "distinct_target_burst",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-0"},
+        {"at_ms": 100, "transaction": 2, "target": "fixture-desk-1"},
+        {"at_ms": 200, "transaction": 3, "target": "fixture-desk-2"},
+        {"at_ms": 300, "transaction": 4, "target": "fixture-desk-3"},
+        {"at_ms": 400, "transaction": 5, "target": "fixture-desk-4"},
+        {"at_ms": 500, "transaction": 6, "target": "fixture-desk-5"}
+      ],
+      "upstream_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 500}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 500}],
+      "rvoip_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 500}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 500}]
+    },
+    {
+      "name": "refill_and_distinct_retention",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-0"},
+        {"at_ms": 0, "transaction": 2, "target": "fixture-desk-1"},
+        {"at_ms": 0, "transaction": 3, "target": "fixture-desk-2"},
+        {"at_ms": 0, "transaction": 4, "target": "fixture-desk-3"},
+        {"at_ms": 0, "transaction": 5, "target": "fixture-desk-4"},
+        {"at_ms": 10000, "transaction": 6, "target": "fixture-desk-0"},
+        {"at_ms": 10000, "transaction": 7, "target": "fixture-desk-5"},
+        {"at_ms": 10000, "transaction": 8, "target": "fixture-desk-6"}
+      ],
+      "upstream_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 10000}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 10000}],
+      "rvoip_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 10000}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 10000}]
+    },
+    {
+      "name": "suppression_expires_from_last_emitted_overflow",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-0"},
+        {"at_ms": 0, "transaction": 2, "target": "fixture-desk-1"},
+        {"at_ms": 0, "transaction": 3, "target": "fixture-desk-2"},
+        {"at_ms": 0, "transaction": 4, "target": "fixture-desk-3"},
+        {"at_ms": 0, "transaction": 5, "target": "fixture-desk-4"},
+        {"at_ms": 0, "transaction": 6, "target": "fixture-desk-5"},
+        {"at_ms": 20000, "transaction": 7, "target": "fixture-desk-0"},
+        {"at_ms": 20000, "transaction": 8, "target": "fixture-desk-1"},
+        {"at_ms": 20000, "transaction": 9, "target": "fixture-desk-2"},
+        {"at_ms": 20000, "transaction": 10, "target": "fixture-desk-3"},
+        {"at_ms": 20000, "transaction": 11, "target": "fixture-desk-4"},
+        {"at_ms": 20000, "transaction": 12, "target": "fixture-desk-5"},
+        {"at_ms": 59500, "transaction": 13, "target": "fixture-desk-0"},
+        {"at_ms": 59500, "transaction": 14, "target": "fixture-desk-1"},
+        {"at_ms": 59500, "transaction": 15, "target": "fixture-desk-2"},
+        {"at_ms": 59500, "transaction": 16, "target": "fixture-desk-3"},
+        {"at_ms": 59500, "transaction": 17, "target": "fixture-desk-4"},
+        {"at_ms": 60000, "transaction": 18, "target": "fixture-desk-5"}
+      ],
+      "upstream_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 0}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 0}, {"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 60000}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 60000}],
+      "rvoip_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 0}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 0}, {"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 60000}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 60000}]
+    },
+    {
+      "name": "initial_challenges_are_outside_failure_domain",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-0", "outcome": "initial_challenge"},
+        {"at_ms": 100, "transaction": 2, "target": "fixture-desk-1", "outcome": "initial_challenge"},
+        {"at_ms": 200, "transaction": 3, "target": "fixture-desk-2", "outcome": "initial_challenge"},
+        {"at_ms": 300, "transaction": 4, "target": "fixture-desk-3", "outcome": "initial_challenge"},
+        {"at_ms": 400, "transaction": 5, "target": "fixture-desk-4", "outcome": "initial_challenge"},
+        {"at_ms": 500, "transaction": 6, "target": "fixture-desk-5", "outcome": "initial_challenge"},
+        {"at_ms": 600, "transaction": 7, "target": "fixture-desk-6", "outcome": "initial_challenge"},
+        {"at_ms": 700, "transaction": 8, "target": "fixture-desk-7", "outcome": "initial_challenge"},
+        {"at_ms": 800, "transaction": 9, "target": "fixture-desk-0"}
+      ],
+      "upstream_alerts": [],
+      "rvoip_alerts": []
+    },
+    {
+      "name": "retransmissions_repeat_one_transaction",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-a"},
+        {"at_ms": 100, "transaction": 1, "target": "fixture-desk-a"},
+        {"at_ms": 200, "transaction": 1, "target": "fixture-desk-a"},
+        {"at_ms": 300, "transaction": 1, "target": "fixture-desk-a"},
+        {"at_ms": 400, "transaction": 1, "target": "fixture-desk-a"},
+        {"at_ms": 500, "transaction": 1, "target": "fixture-desk-a"}
+      ],
+      "upstream_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 500}],
+      "rvoip_alerts": [],
+      "difference": "CrowdSec receives one log event per row. rvoip charges the verified SIP transaction once."
+    },
+    {
+      "name": "tenants_share_address_and_keep_separate_state",
+      "events": [
+        {"at_ms": 0, "transaction": 1, "target": "fixture-desk-0", "tenant": "fixture-tenant-0"},
+        {"at_ms": 100, "transaction": 2, "target": "fixture-desk-1", "tenant": "fixture-tenant-1"},
+        {"at_ms": 200, "transaction": 3, "target": "fixture-desk-2", "tenant": "fixture-tenant-0"},
+        {"at_ms": 300, "transaction": 4, "target": "fixture-desk-3", "tenant": "fixture-tenant-1"},
+        {"at_ms": 400, "transaction": 5, "target": "fixture-desk-4", "tenant": "fixture-tenant-0"},
+        {"at_ms": 500, "transaction": 6, "target": "fixture-desk-5", "tenant": "fixture-tenant-1"}
+      ],
+      "upstream_alerts": [{"rule_id": "crowdsec-asterisk-failed-auth-volume", "at_ms": 500}, {"rule_id": "crowdsec-asterisk-distinct-targets", "at_ms": 500}],
+      "rvoip_alerts": [],
+      "difference": "The pinned Hub scenarios group the supplied address. rvoip additionally partitions by configured listener and tenant."
+    }
+  ]
+}

@@ -8061,6 +8061,7 @@ dependencies = [
  "rvoip-scim",
  "rvoip-sip-core",
  "rvoip-sip-dialog",
+ "rvoip-sip-policy",
  "rvoip-sip-proxy",
  "rvoip-sip-registrar",
  "rvoip-sip-transport",
@@ -8132,13 +8133,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvoip-sip-policy"
+version = "0.5.3"
+dependencies = [
+ "arc-swap",
+ "hmac 0.13.0",
+ "rand 0.10.4",
+ "rvoip-sip-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "rvoip-sip-proxy"
 version = "0.5.3"
 dependencies = [
  "async-trait",
  "dashmap",
+ "rvoip-core-traits",
  "rvoip-sip-core",
  "rvoip-sip-dialog",
+ "rvoip-sip-policy",
  "rvoip-sip-transport",
  "sha2 0.11.1",
  "thiserror 2.0.19",
@@ -8189,6 +8205,7 @@ dependencies = [
  "rustls-pemfile",
  "rvoip-infra-common",
  "rvoip-sip-core",
+ "rvoip-sip-policy",
  "sha2 0.11.1",
  "socket2 0.6.5",
  "tempfile",

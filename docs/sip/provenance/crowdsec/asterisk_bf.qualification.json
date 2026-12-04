@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "rule_id": "crowdsec-asterisk-failed-auth-volume",
+  "source_sha256": "43bb0cfaf64bf6f4e2c3bcdb18d5791eae23443484838f79e8cb58d0d16b12a2",
+  "features": [
+    "verified-auth-failure-events",
+    "bounded-leaky-bucket"
+  ],
+  "kind": "event-source-adaptation",
+  "result": "passed",
+  "oracle": "CrowdSec v1.8.1 TimeMachine (909b5157986a2b2c2163300fdaef5ed01289f7d2), using hash-pinned Hub scenarios and parsed synthetic authentication events",
+  "verification": "Seven shared timelines in crates/sip/sip-policy/tests/fixtures/crowdsec_behavior_timeline.json (SHA-256 4e1b70772c47b7efd9e48147d00d66905c1d4088838e77a906683d035d988b5d). Run python3 -B scripts/ci/verify_sip_policy_crowdsec.py and cargo test --locked -p rvoip-sip-policy --test crowdsec_behavior. Intentional transaction and tenant differences are recorded in the shared timeline."
+}

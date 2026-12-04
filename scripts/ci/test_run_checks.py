@@ -110,12 +110,39 @@ class RunChecksTests(unittest.TestCase):
 
     def test_example_smoke_preserves_the_hardware_free_matrix(self) -> None:
         commands = run_checks.specialty_commands("examples-smoke", Path("/workspace"))
-        self.assertEqual(len(commands), 10)
+        self.assertEqual(len(commands), 11)
         self.assertEqual(sum(command[0][0:2] == ["cargo", "build"] for command in commands), 5)
         self.assertEqual(
             sum(any("run_demo.sh" in value for value in command[0]) for command in commands),
             5,
         )
+        sip_policy = run_checks.specialty_commands(
+            "example-smoke--15-sip-policy", Path("/workspace")
+        )
+        self.assertEqual(
+            sip_policy,
+            [
+                (
+                    [
+                        "cargo",
+                        "test",
+                        "--release",
+                        "--locked",
+                        "--features",
+                        "edge-load",
+                        "--bin",
+                        "policy-edge-load",
+                        "--test",
+                        "demos",
+                        "--test",
+                        "edge_staging",
+                    ],
+                    Path("/workspace/examples/15-sip-policy"),
+                    None,
+                )
+            ],
+        )
+        self.assertIn(sip_policy[0], commands)
 
     def test_example_smoke_partition_runs_one_release_demo(self) -> None:
         commands = run_checks.specialty_commands(
@@ -299,6 +326,11 @@ class RunChecksTests(unittest.TestCase):
         self.assertIn("--locked", script)
         release = (ROOT / "scripts/release.py").read_text()
         self.assertIn('Path("examples/Cargo.toml")', release)
+
+    def test_policy_job_validates_shipped_sip_rule_provenance(self) -> None:
+        commands = [command for command, _, _ in run_checks.policy_commands()]
+        self.assertIn(["python3", "scripts/ci/check_sip_policy_provenance.py"], commands)
+        self.assertIn(["python3", "scripts/ci/verify_sip_policy_crowdsec.py"], commands)
 
     def test_sip_codec_gate_names_every_feature_except_the_perf_harness(self) -> None:
         # Derived from the manifest rather than restated, so adding a feature

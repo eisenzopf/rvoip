@@ -86,6 +86,7 @@ testing = []
 # until the corresponding rvoip-sip-transport `ws` feature is wired
 # through.
 ws = []
+sip-policy = ["rvoip-sip-transport/sip-policy"]
 
 # Development features (additional debugging)
 dev = ["recovery", "events", "testing"]

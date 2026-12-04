@@ -78,6 +78,7 @@ This table mirrors `crates/rvoip/Cargo.toml`.
 | `uctp` |  | Developer preview | UCTP protocol plus QUIC, WebTransport, and WebSocket adapters under `rvoip::uctp` |
 | `vapi` |  | Developer preview | Vapi bidirectional WebSocket agent adapter under `rvoip::vapi` |
 | `webex-byova` |  | Experimental | Webex Contact Center BYOVA virtual-agent transport under `rvoip::webex_byova` (WebSocket). gRPC is the crate's own `grpc` feature, which compiles Cisco's protobuf contract supplied at build time |
+| `sip-policy` |  | Developer preview | Opt-in evaluator under `rvoip::sip::policy` in workspace builds. Implies `sip`. |
 | `sip-stir-shaken` |  | Developer preview | STIR/SHAKEN signing/verification under `rvoip::stir_shaken`; implies `sip` |
 | `voip-3` |  | Developer preview | `sip` + `webrtc` + `uctp` + vCon + identity + AI harness |
 | `client` |  | Developer preview | Cross-transport SDK under `rvoip::client` |
@@ -105,7 +106,7 @@ rvoip = { version = "0.5.3", features = ["voip-3"] }
 # High-level cross-transport application builder.
 rvoip = { version = "0.5.3", features = ["app"] }
 
-# Every pure-Rust facade feature and codec.
+# Broad deployment bundle and codecs.
 rvoip = { version = "0.5.3", default-features = false, features = ["bundle-full-pure-rust"] }
 ```
 

@@ -296,6 +296,8 @@ pub struct SipConfig {
     source_rate_limit: Option<rvoip_sip::SipSourceRateLimit>,
     /// Receives every listener admission decision, for counting.
     ingress_observer: Option<Arc<dyn rvoip_sip::SipIngressObserver>>,
+    #[cfg(feature = "sip-policy")]
+    sip_ingress_policy: Option<rvoip_sip::IngressPolicy>,
 }
 
 impl std::fmt::Debug for SipConfig {
@@ -580,6 +582,8 @@ impl SipConfig {
             srtp: SipMediaSecurity::Disabled,
             source_rate_limit: None,
             ingress_observer: None,
+            #[cfg(feature = "sip-policy")]
+            sip_ingress_policy: None,
             tls_listener: None,
             tls_advertised_addr: None,
             tls_extra_ca_path: None,
@@ -626,6 +630,13 @@ impl SipConfig {
     /// Report every listener admission decision to `observer`.
     pub fn ingress_observer(mut self, observer: Arc<dyn rvoip_sip::SipIngressObserver>) -> Self {
         self.ingress_observer = Some(observer);
+        self
+    }
+
+    /// Screen incoming SIP on the app's native receive paths before listener authentication.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_sip_ingress_policy(mut self, policy: rvoip_sip::IngressPolicy) -> Self {
+        self.sip_ingress_policy = Some(policy);
         self
     }
 
@@ -2326,6 +2337,10 @@ fn validate_remote_endpoint_profile(config: &SipConfig) -> AppResult<()> {
 
 fn make_low_sip_config(config: &SipConfig, bind: SocketAddr) -> LowSipConfig {
     let mut low = LowSipConfig::on("rvoip-gateway", bind.ip(), bind.port());
+    #[cfg(feature = "sip-policy")]
+    if let Some(policy) = &config.sip_ingress_policy {
+        low = low.with_sip_ingress_policy(policy.clone());
+    }
     if let Some((start, end)) = config.media_port_range {
         low = low.with_media_ports(start, end);
     }

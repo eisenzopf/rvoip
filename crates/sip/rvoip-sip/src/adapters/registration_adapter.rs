@@ -19,6 +19,7 @@ use rvoip_infra_common::events::{
     types::EventPriority,
 };
 use rvoip_infra_common::planes::PlaneType;
+use rvoip_sip_registrar::api::RegisterAuthentication;
 use rvoip_sip_registrar::{
     AddressOfRecord, ContactInfo, ContactReachability, RegistrarService, Transport,
 };
@@ -31,6 +32,8 @@ pub struct RegistrationAdapter {
     global_coordinator: Arc<GlobalEventCoordinator>,
     dialog_adapter: OnceLock<Arc<crate::adapters::DialogAdapter>>,
     require_outbound_tls: bool,
+    #[cfg(feature = "sip-policy")]
+    route_policy: Option<crate::SipRegistrationPolicy>,
 }
 
 struct IncomingRegisterParts<'a> {
@@ -147,6 +150,8 @@ impl RegistrationAdapter {
             global_coordinator,
             dialog_adapter: OnceLock::new(),
             require_outbound_tls: false,
+            #[cfg(feature = "sip-policy")]
+            route_policy: None,
         }
     }
 
@@ -163,7 +168,18 @@ impl RegistrationAdapter {
             global_coordinator,
             dialog_adapter: response_owner,
             require_outbound_tls,
+            #[cfg(feature = "sip-policy")]
+            route_policy: None,
         }
+    }
+
+    #[cfg(feature = "sip-policy")]
+    pub(crate) fn with_route_policy(
+        mut self,
+        policy: Option<crate::SipRegistrationPolicy>,
+    ) -> Self {
+        self.route_policy = policy;
+        self
     }
 
     pub(crate) fn install_registration_response_owner(
@@ -272,10 +288,14 @@ impl RegistrationAdapter {
             "Extracted registration identity metadata"
         );
 
-        // Call registrar-core to authenticate
-        let (should_register, www_auth_challenge) = self
+        #[cfg(feature = "sip-policy")]
+        let policy_request = self
+            .route_policy
+            .as_ref()
+            .map(|policy| (policy, policy.begin_request()));
+        let evaluation = match self
             .registrar
-            .authenticate_register_request(
+            .verify_register_request_detailed(
                 &username,
                 authorization.as_deref(),
                 "REGISTER",
@@ -283,10 +303,69 @@ impl RegistrationAdapter {
                 aor.as_str(),
             )
             .await
-            .map_err(Self::registrar_authentication_failure)?;
+        {
+            Ok(evaluation) => evaluation,
+            Err(error) => {
+                #[cfg(feature = "sip-policy")]
+                if let (Some((policy, _)), Some(_)) = (&policy_request, request) {
+                    policy.record_authentication(
+                        transport_context,
+                        rvoip_sip_policy::telemetry::TelemetryAuthOutcome::Unavailable,
+                    );
+                }
+                return Err(Self::registrar_authentication_failure(error));
+            }
+        };
+        #[cfg(feature = "sip-policy")]
+        if let (Some((policy, _)), Some(failed_target), Some(_)) =
+            (&policy_request, evaluation.failed_target(), request)
+        {
+            policy.observe_failed_proof(transport_context, failed_target);
+        }
+        #[cfg(feature = "sip-policy")]
+        let (failed_proof, stale_challenge) = (
+            evaluation.failed_target().is_some(),
+            evaluation.is_stale_challenge(),
+        );
+        let authentication = evaluation.into_outcome();
+        #[cfg(feature = "sip-policy")]
+        if let (Some((policy, _)), Some(_)) = (&policy_request, request) {
+            policy.observe_authentication(
+                transport_context,
+                &authentication,
+                authorization.is_some(),
+                failed_proof,
+                stale_challenge,
+            );
+        }
 
-        if should_register {
-            // Valid credentials - register user
+        if matches!(
+            authentication,
+            RegisterAuthentication::Verified(_) | RegisterAuthentication::Anonymous
+        ) {
+            #[cfg(feature = "sip-policy")]
+            if let Some((policy, snapshot)) = policy_request {
+                let decision =
+                    policy.authorize(&snapshot, &aor, &authentication, transport_context);
+                if decision.action == rvoip_sip_policy::Action::Deny {
+                    let response =
+                        crate::api::respond::register_response::RegisterResponseEventFields {
+                            transaction_id,
+                            status_code: 403,
+                            reason: "Forbidden".to_owned(),
+                            www_authenticate: None,
+                            contact: None,
+                            expires: None,
+                            min_expires: None,
+                            service_route: Vec::new(),
+                            path_echo: false,
+                            associated_uri: Vec::new(),
+                            extra_headers: Vec::new(),
+                        };
+                    return self.send_register_response(&response).await;
+                }
+            }
+            // The registrar accepted this account.
             info!(
                 username_present = !username.is_empty(),
                 username_len = username.len(),
@@ -426,7 +505,10 @@ impl RegistrationAdapter {
                 transaction_id,
                 status_code: 401,
                 reason: "Unauthorized".to_string(),
-                www_authenticate: www_auth_challenge,
+                www_authenticate: match authentication {
+                    RegisterAuthentication::Challenge(challenge) => Some(challenge),
+                    _ => None,
+                },
                 contact: None,
                 expires: None,
                 min_expires: None,

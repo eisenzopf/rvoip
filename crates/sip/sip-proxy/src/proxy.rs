@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use dashmap::{mapref::entry::Entry, DashMap};
+#[cfg(feature = "sip-policy")]
+use rvoip_core_traits::identity::AuthenticationMethod;
 use rvoip_sip_core::types::max_forwards::MaxForwards;
 use rvoip_sip_core::types::status::StatusCode;
 use rvoip_sip_core::types::uri::{Host, Scheme, Uri};
@@ -42,6 +44,11 @@ use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 use crate::error::{ProxyBuildError, ProxyError};
+#[cfg(feature = "sip-policy")]
+use crate::route_policy::{
+    ProxyRequestPolicy, ProxyRouteAuthorization, ProxyRouteOperation, ProxyRoutePolicy,
+    ProxyRouteTarget,
+};
 use crate::routing::{
     self, DefaultProxyResolver, PreloadedRouteFn, PreloadedRoutePolicy, ProxyRoutingPolicy,
     ProxyTarget, RequestRejection,
@@ -330,6 +337,8 @@ pub struct ProxyRuntimeOptions {
     stateless_response_route_capacity: usize,
     preloaded_route_policy: PreloadedRoutePolicy,
     preloaded_route_hook: Option<PreloadedRouteFn>,
+    #[cfg(feature = "sip-policy")]
+    route_policy: Option<ProxyRoutePolicy>,
 }
 
 impl std::fmt::Debug for ProxyRuntimeOptions {
@@ -379,6 +388,8 @@ impl Default for ProxyRuntimeOptions {
             stateless_response_route_capacity: DEFAULT_STATELESS_RESPONSE_ROUTE_CAPACITY,
             preloaded_route_policy: PreloadedRoutePolicy::default(),
             preloaded_route_hook: None,
+            #[cfg(feature = "sip-policy")]
+            route_policy: None,
         }
     }
 }
@@ -387,6 +398,14 @@ impl ProxyRuntimeOptions {
     /// Install a validated request-routing policy.
     pub fn with_routing_policy(mut self, routing: ProxyRoutingPolicy) -> Self {
         self.routing = routing;
+        self
+    }
+
+    /// Install route authorization before the proxy starts consuming requests.
+    /// Every new request pins the current policy snapshot and resolver.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_route_policy(mut self, policy: ProxyRoutePolicy) -> Self {
+        self.route_policy = Some(policy);
         self
     }
 
@@ -481,7 +500,8 @@ impl ProxyRuntimeOptions {
         self
     }
 
-    fn validate(&self, config: &ProxyConfig) -> Result<(), ProxyBuildError> {
+    /// Validate these runtime options together with the proxy configuration.
+    pub fn validate(&self, config: &ProxyConfig) -> Result<(), ProxyBuildError> {
         if config.timer_c <= Duration::from_secs(180) && !self.allow_short_timer_c_for_tests {
             return Err(ProxyBuildError::InvalidConfiguration(
                 "Timer C must be strictly greater than 180 seconds".into(),
@@ -519,6 +539,10 @@ impl ProxyRuntimeOptions {
 /// just an N=1 fork.
 struct ForkContext {
     upstream_server_tx: TransactionKey,
+    #[cfg(feature = "sip-policy")]
+    request_policy: Option<ProxyRequestPolicy>,
+    #[cfg(feature = "sip-policy")]
+    policy_denied: AtomicBool,
     is_invite: bool,
     mode: ForkMode,
     /// Original inbound request — used to (a) re-forward to the next
@@ -586,6 +610,8 @@ struct LegPlan {
 #[derive(Clone)]
 struct CandidateContinuation {
     request: Request,
+    #[cfg(feature = "sip-policy")]
+    operation: ProxyRouteOperation,
     candidates: Vec<TransportRoute>,
     completed_attempts: usize,
     total_attempts: usize,
@@ -1017,6 +1043,8 @@ pub struct StatefulProxy {
     /// between forwarding (default) and re-forking to a new target
     /// set. See [`RedirectInterceptor`].
     redirect_interceptor: std::sync::RwLock<Option<Arc<dyn RedirectInterceptor>>>,
+    #[cfg(feature = "sip-policy")]
+    route_policy: std::sync::RwLock<Option<ProxyRoutePolicy>>,
 
     /// Preloaded-Route policy and optional per-request hook. Seeded from
     /// [`ProxyRuntimeOptions`] and replaceable at runtime.
@@ -1207,6 +1235,12 @@ impl StatefulProxy {
         options: ProxyRuntimeOptions,
     ) -> Result<Arc<Self>, ProxyBuildError> {
         options.validate(&config)?;
+        #[cfg(feature = "sip-policy")]
+        let (options, route_policy) = {
+            let mut options = options;
+            let route_policy = options.route_policy.take();
+            (options, route_policy)
+        };
         let preloaded_route = PreloadedRouteSettings {
             policy: options.preloaded_route_policy,
             hook: options.preloaded_route_hook.clone(),
@@ -1237,6 +1271,8 @@ impl StatefulProxy {
             ),
             event_tx: broadcast::channel(64).0,
             redirect_interceptor: std::sync::RwLock::new(None),
+            #[cfg(feature = "sip-policy")]
+            route_policy: std::sync::RwLock::new(route_policy),
             preloaded_route: std::sync::RwLock::new(preloaded_route),
         }))
     }
@@ -1312,6 +1348,39 @@ impl StatefulProxy {
             }
             PreloadedRoutePolicy::Follow => Ok(true),
         }
+    }
+
+    /// Install or clear route authorization for subsequent inbound requests.
+    /// Active forks retain the original verifier result, resolver and revision.
+    #[cfg(feature = "sip-policy")]
+    pub fn set_route_policy(&self, policy: Option<ProxyRoutePolicy>) {
+        *self
+            .route_policy
+            .write()
+            .expect("route policy RwLock poisoned") = policy;
+    }
+
+    #[cfg(feature = "sip-policy")]
+    fn pin_route_policy(&self, upstream: Option<&TransactionKey>) -> Option<ProxyRequestPolicy> {
+        let policy = self
+            .route_policy
+            .read()
+            .expect("route policy RwLock poisoned")
+            .clone()?;
+        let principal = upstream
+            .and_then(|key| self.tm.peek_inbound_principal(key))
+            .filter(|principal| {
+                principal.method != AuthenticationMethod::Anonymous && !principal.is_expired()
+            })
+            .and_then(|principal| {
+                rvoip_sip_policy::ProvisionedTrunk::new(
+                    principal.issuer?,
+                    principal.tenant?,
+                    principal.subject,
+                )
+                .ok()
+            });
+        Some(policy.pin(principal))
     }
 
     fn redirect_interceptor(&self) -> Option<Arc<dyn RedirectInterceptor>> {
@@ -1448,8 +1517,15 @@ impl StatefulProxy {
                 response_route,
                 ..
             } => {
+                #[cfg(feature = "sip-policy")]
+                let request_policy = self.pin_route_policy(None);
                 if let Err(error) = self
-                    .forward_stateless_request(request, Some(response_route))
+                    .forward_stateless_request(
+                        request,
+                        Some(response_route),
+                        #[cfg(feature = "sip-policy")]
+                        request_policy.as_ref(),
+                    )
                     .await
                 {
                     warn!(
@@ -1498,8 +1574,15 @@ impl StatefulProxy {
                         .tm
                         .server_transaction_response_route(&transaction_id)
                         .unwrap_or_else(|| TransportRoute::new(source));
+                    #[cfg(feature = "sip-policy")]
+                    let request_policy = self.pin_route_policy(Some(&transaction_id));
                     if let Err(e) = self
-                        .forward_stateless_request(request, Some(upstream_route))
+                        .forward_stateless_request(
+                            request,
+                            Some(upstream_route),
+                            #[cfg(feature = "sip-policy")]
+                            request_policy.as_ref(),
+                        )
                         .await
                     {
                         warn!("proxy: stateless unmatched CANCEL forwarding failed: {}", e);
@@ -1577,9 +1660,41 @@ impl StatefulProxy {
                 // duplicate ACK.
                 trace!("proxy: consumed transaction-owned non-2xx ACK observation");
             }
-            TransactionEvent::AckRequest { request, .. }
-            | TransactionEvent::StrayAckRequest { request, .. } => {
-                if let Err(e) = self.forward_stateless_request(request, None).await {
+            TransactionEvent::AckRequest {
+                transaction_id: _transaction_id,
+                request,
+                ..
+            } => {
+                #[cfg(feature = "sip-policy")]
+                let request_policy = self
+                    .forks_by_upstream
+                    .get(&_transaction_id)
+                    .map(|fork| fork.request_policy.clone())
+                    .unwrap_or_else(|| self.pin_route_policy(Some(&_transaction_id)));
+                if let Err(e) = self
+                    .forward_stateless_request(
+                        request,
+                        None,
+                        #[cfg(feature = "sip-policy")]
+                        request_policy.as_ref(),
+                    )
+                    .await
+                {
+                    warn!("proxy: end-to-end ACK forwarding failed: {}", e);
+                }
+            }
+            TransactionEvent::StrayAckRequest { request, .. } => {
+                #[cfg(feature = "sip-policy")]
+                let request_policy = self.pin_route_policy(None);
+                if let Err(e) = self
+                    .forward_stateless_request(
+                        request,
+                        None,
+                        #[cfg(feature = "sip-policy")]
+                        request_policy.as_ref(),
+                    )
+                    .await
+                {
                     warn!("proxy: end-to-end ACK forwarding failed: {}", e);
                 }
             }
@@ -1774,12 +1889,26 @@ impl StatefulProxy {
         &self,
         request: &Request,
         decision: &SelectedRouteDecision,
+        #[cfg(feature = "sip-policy")] request_policy: Option<&ProxyRequestPolicy>,
+        #[cfg(feature = "sip-policy")] operation: ProxyRouteOperation,
     ) -> Vec<LegPlan> {
         let mut plans = Vec::new();
 
         if let SelectedRouteDecision::Uri(decision) = decision {
             for target in &decision.targets {
-                plans.push(self.prepare_uri_leg(request, target).await);
+                if let Some(plan) = self
+                    .prepare_uri_leg(
+                        request,
+                        target,
+                        #[cfg(feature = "sip-policy")]
+                        request_policy,
+                        #[cfg(feature = "sip-policy")]
+                        operation,
+                    )
+                    .await
+                {
+                    plans.push(plan);
+                }
             }
             return plans;
         }
@@ -1857,21 +1986,40 @@ impl StatefulProxy {
         plans
     }
 
-    async fn prepare_uri_leg(&self, request: &Request, target: &ProxyTarget) -> LegPlan {
+    async fn prepare_uri_leg(
+        &self,
+        request: &Request,
+        target: &ProxyTarget,
+        #[cfg(feature = "sip-policy")] request_policy: Option<&ProxyRequestPolicy>,
+        #[cfg(feature = "sip-policy")] operation: ProxyRouteOperation,
+    ) -> Option<LegPlan> {
         let label = target.uri.to_string();
         let prepared = match routing::prepare_target(request, target, &self.options.routing) {
             Ok(prepared) => prepared,
             Err(error) => {
-                return LegPlan {
+                return Some(LegPlan {
                     request: request.clone(),
                     candidates: Vec::new(),
                     label,
                     preparation_failure: Some(format!("URI target preparation failed: {error:?}")),
-                };
+                });
             }
         };
 
-        match self.options.resolver.resolve(&prepared.next_hop_uri).await {
+        #[cfg(feature = "sip-policy")]
+        if request_policy.is_some_and(|policy| {
+            !policy.allows(
+                &prepared.request,
+                operation,
+                Some(ProxyRouteTarget::Uri {
+                    next_hop: &prepared.next_hop_uri,
+                }),
+            )
+        }) {
+            return None;
+        }
+
+        let plan = match self.options.resolver.resolve(&prepared.next_hop_uri).await {
             Ok(candidates) => {
                 let secure = matches!(prepared.next_hop_uri.scheme(), Scheme::Sips)
                     || matches!(prepared.request.uri().scheme(), Scheme::Sips);
@@ -1910,7 +2058,8 @@ impl StatefulProxy {
                 label,
                 preparation_failure: Some(format!("RFC 3263 resolution failed: {error}")),
             },
-        }
+        };
+        Some(plan)
     }
 
     /// Whether the local transport selected for a DNS-derived `candidate` is
@@ -1944,7 +2093,9 @@ impl StatefulProxy {
         request: &mut Request,
         mut route: TransportRoute,
         branch: &str,
-    ) -> Result<TransportRoute, ProxyError> {
+        #[cfg(feature = "sip-policy")] request_policy: Option<&ProxyRequestPolicy>,
+        #[cfg(feature = "sip-policy")] operation: ProxyRouteOperation,
+    ) -> Result<Option<TransportRoute>, ProxyError> {
         let mut transport = route.transport_type.ok_or_else(|| {
             ProxyError::Transport("resolver candidate omitted transport type".into())
         })?;
@@ -1977,6 +2128,16 @@ impl StatefulProxy {
             push_proxy_via(request, sent_by, transport, branch)?;
         }
 
+        #[cfg(feature = "sip-policy")]
+        let approved = match request_policy.map(|policy| {
+            policy.authorize(request, operation, Some(ProxyRouteTarget::Socket(&route)))
+        }) {
+            Some(ProxyRouteAuthorization::Denied) => return Ok(None),
+            Some(ProxyRouteAuthorization::Bound) => {
+                Some((route.destination, route.authority.clone()))
+            }
+            _ => None,
+        };
         let message = rvoip_sip_core::Message::Request(request.clone());
         let prepared = self
             .tm
@@ -1989,7 +2150,15 @@ impl StatefulProxy {
                 "transport preparation changed the selected transport".into(),
             ));
         }
-        Ok(prepared)
+        #[cfg(feature = "sip-policy")]
+        if approved.is_some_and(|(destination, authority)| {
+            (prepared.destination, prepared.authority.as_ref()) != (destination, authority.as_ref())
+        }) {
+            return Err(ProxyError::Transport(
+                "transport preparation changed an authorized route".into(),
+            ));
+        }
+        Ok(Some(prepared))
     }
 
     async fn handle_inbound_request(
@@ -2073,6 +2242,25 @@ impl StatefulProxy {
             return Ok(());
         }
 
+        #[cfg(feature = "sip-policy")]
+        let request_policy = self.pin_route_policy(Some(&upstream_tx_id));
+        #[cfg(feature = "sip-policy")]
+        let operation = ProxyRouteOperation::for_request(&request);
+        #[cfg(feature = "sip-policy")]
+        if operation == ProxyRouteOperation::Transfer
+            && request_policy.as_ref().is_some_and(|policy| {
+                !policy.allows(
+                    &request,
+                    operation,
+                    refer_to_target(&request).map(ProxyRouteTarget::ReferTo),
+                )
+            })
+        {
+            self.respond_locally(&upstream_tx_id, &original_request, StatusCode::Forbidden)
+                .await?;
+            return Ok(());
+        }
+
         // Routing decision from the application.
         let decision = match self.select_route(&request) {
             None => {
@@ -2100,7 +2288,22 @@ impl StatefulProxy {
             .await?;
             return Ok(());
         }
-        let leg_plans = self.prepare_leg_plans(&request, &decision).await;
+        let leg_plans = self
+            .prepare_leg_plans(
+                &request,
+                &decision,
+                #[cfg(feature = "sip-policy")]
+                request_policy.as_ref(),
+                #[cfg(feature = "sip-policy")]
+                operation,
+            )
+            .await;
+        #[cfg(feature = "sip-policy")]
+        if leg_plans.is_empty() && request_policy.is_some() {
+            self.respond_locally(&upstream_tx_id, &original_request, StatusCode::Forbidden)
+                .await?;
+            return Ok(());
+        }
         if leg_plans.len() > self.options.branches_per_response_context {
             self.reject_overload(
                 &upstream_tx_id,
@@ -2129,6 +2332,10 @@ impl StatefulProxy {
         // tx_id can look back to it via `forks_by_downstream`.
         let fork = Arc::new(ForkContext {
             upstream_server_tx: upstream_tx_id.clone(),
+            #[cfg(feature = "sip-policy")]
+            request_policy,
+            #[cfg(feature = "sip-policy")]
+            policy_denied: AtomicBool::new(false),
             is_invite,
             mode: decision.mode(),
             original_request: original_request.clone(),
@@ -2168,8 +2375,17 @@ impl StatefulProxy {
                 for idx in 0..leg_count {
                     fork.legs_started.store(idx + 1, Ordering::Release);
                     let plan = &fork.leg_plans[idx];
-                    match self.start_leg(&fork, plan).await {
-                        Ok(()) => started += 1,
+                    match self
+                        .start_leg(
+                            &fork,
+                            plan,
+                            #[cfg(feature = "sip-policy")]
+                            operation,
+                        )
+                        .await
+                    {
+                        Ok(true) => started += 1,
+                        Ok(false) => {}
                         Err(error) => {
                             self.record_startup_failure(&fork, idx, plan, &error);
                         }
@@ -2222,8 +2438,17 @@ impl StatefulProxy {
             }
             let plan = &fork.leg_plans[idx];
             fork.legs_started.store(idx + 1, Ordering::Release);
-            match self.start_leg(fork, plan).await {
-                Ok(()) => return true,
+            match self
+                .start_leg(
+                    fork,
+                    plan,
+                    #[cfg(feature = "sip-policy")]
+                    ProxyRouteOperation::for_request(&fork.original_request),
+                )
+                .await
+            {
+                Ok(true) => return true,
+                Ok(false) => {}
                 Err(error) => self.record_startup_failure(fork, idx, plan, &error),
             }
         }
@@ -2239,7 +2464,10 @@ impl StatefulProxy {
         &self,
         mut request: Request,
         upstream_route: Option<TransportRoute>,
+        #[cfg(feature = "sip-policy")] request_policy: Option<&ProxyRequestPolicy>,
     ) -> Result<(), ProxyError> {
+        #[cfg(feature = "sip-policy")]
+        let operation = ProxyRouteOperation::for_request(&request);
         routing::validate_request(&request, &self.options.routing)
             .map_err(request_rejection_error)?;
         routing::preprocess_inbound_route(&mut request, &self.options.routing)
@@ -2258,8 +2486,21 @@ impl StatefulProxy {
         let decision = self
             .select_route(&request)
             .ok_or_else(|| ProxyError::Transport("no stateless route decision".into()))?;
-        let plans = self.prepare_leg_plans(&request, &decision).await;
+        let plans = self
+            .prepare_leg_plans(
+                &request,
+                &decision,
+                #[cfg(feature = "sip-policy")]
+                request_policy,
+                #[cfg(feature = "sip-policy")]
+                operation,
+            )
+            .await;
         let Some(plan) = plans.first() else {
+            #[cfg(feature = "sip-policy")]
+            if request_policy.is_some() {
+                return Ok(());
+            }
             return Err(ProxyError::Transport(
                 "stateless route decision contained no targets".into(),
             ));
@@ -2281,10 +2522,19 @@ impl StatefulProxy {
             let sent_by = self.via_sent_by(transport)?;
             let branch = stateless_proxy_branch(&forwarded, sent_by);
             let downstream_route = match self
-                .prepare_exact_outbound_route(&mut forwarded, candidate.clone(), &branch)
+                .prepare_exact_outbound_route(
+                    &mut forwarded,
+                    candidate.clone(),
+                    &branch,
+                    #[cfg(feature = "sip-policy")]
+                    request_policy,
+                    #[cfg(feature = "sip-policy")]
+                    operation,
+                )
                 .await
             {
-                Ok(route) => route,
+                Ok(Some(route)) => route,
+                Ok(None) => continue,
                 Err(error) => {
                     last_error = Some(error);
                     continue;
@@ -2343,9 +2593,8 @@ impl StatefulProxy {
             return Ok(());
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            ProxyError::Transport("all stateless RFC 3263 candidates failed".into())
-        }))
+        // Policy-denied stateless requests do not generate a reply or route.
+        last_error.map_or(Ok(()), Err)
     }
 
     async fn forward_stateless_response(
@@ -2585,8 +2834,14 @@ impl StatefulProxy {
     /// on transport-level send failures (RFC 3263 §4.3 multi-candidate
     /// failover at the leg level). Each retry stamps a fresh proxy
     /// branch so the Via stack stays §16.6-valid across attempts.
-    /// Returns the first successful send; otherwise the last error.
-    async fn start_leg(&self, fork: &Arc<ForkContext>, plan: &LegPlan) -> Result<(), ProxyError> {
+    /// Returns whether a candidate reached its first write. A leg that
+    /// policy skips has no transport error.
+    async fn start_leg(
+        &self,
+        fork: &Arc<ForkContext>,
+        plan: &LegPlan,
+        #[cfg(feature = "sip-policy")] operation: ProxyRouteOperation,
+    ) -> Result<bool, ProxyError> {
         self.start_leg_candidates(
             fork,
             &plan.request,
@@ -2595,6 +2850,8 @@ impl StatefulProxy {
             plan.candidates.len(),
             &plan.label,
             plan.preparation_failure.as_deref(),
+            #[cfg(feature = "sip-policy")]
+            operation,
         )
         .await
     }
@@ -2608,9 +2865,10 @@ impl StatefulProxy {
         total_attempts: usize,
         label: &str,
         preparation_failure: Option<&str>,
-    ) -> Result<(), ProxyError> {
+        #[cfg(feature = "sip-policy")] operation: ProxyRouteOperation,
+    ) -> Result<bool, ProxyError> {
         if fork.stop_new_branches.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(false);
         }
         if candidates.is_empty() {
             return Err(ProxyError::Transport(
@@ -2623,6 +2881,9 @@ impl StatefulProxy {
         let mut last_err: Option<ProxyError> = None;
 
         for (idx, candidate) in candidates.iter().enumerate() {
+            if fork.stop_new_branches.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             let attempt = completed_attempts + idx + 1;
             // Each attempt gets a fresh request clone + fresh proxy
             // Via with a unique branch so RFC 3261 §16.6 branch
@@ -2630,10 +2891,23 @@ impl StatefulProxy {
             let mut leg_request = request.clone();
             let proxy_branch = format!("z9hG4bK-proxy-{}", uuid::Uuid::new_v4().simple());
             let exact_route = match self
-                .prepare_exact_outbound_route(&mut leg_request, candidate.clone(), &proxy_branch)
+                .prepare_exact_outbound_route(
+                    &mut leg_request,
+                    candidate.clone(),
+                    &proxy_branch,
+                    #[cfg(feature = "sip-policy")]
+                    fork.request_policy.as_ref(),
+                    #[cfg(feature = "sip-policy")]
+                    operation,
+                )
                 .await
             {
-                Ok(route) => route,
+                Ok(Some(route)) => route,
+                Ok(None) => {
+                    #[cfg(feature = "sip-policy")]
+                    fork.policy_denied.store(true, Ordering::Release);
+                    continue;
+                }
                 Err(error) => {
                     last_err = Some(error);
                     continue;
@@ -2672,6 +2946,8 @@ impl StatefulProxy {
                     candidate_continuation: (idx + 1 < candidates.len()).then(|| {
                         CandidateContinuation {
                             request: request.clone(),
+                            #[cfg(feature = "sip-policy")]
+                            operation,
                             candidates: candidates[idx + 1..].to_vec(),
                             completed_attempts: attempt,
                             total_attempts,
@@ -2706,7 +2982,7 @@ impl StatefulProxy {
                     if fork.is_invite {
                         self.schedule_timer_c(downstream_tx_id);
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 Err(e) => {
                     // Treat any send_request failure as a recoverable
@@ -2737,14 +3013,7 @@ impl StatefulProxy {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| {
-            ProxyError::Transport(format!(
-                "RFC 3263 §4.3 leg failover exhausted after candidate {}/{} ({})",
-                completed_attempts + candidates.len(),
-                total_attempts,
-                label
-            ))
-        }))
+        last_err.map_or(Ok(false), Err)
     }
 
     async fn candidate_attempt_is_inactive(
@@ -2829,11 +3098,13 @@ impl StatefulProxy {
                 continuation.total_attempts,
                 &continuation.label,
                 None,
+                #[cfg(feature = "sip-policy")]
+                continuation.operation,
             )
             .await;
 
         match started {
-            Ok(()) => {
+            Ok(true) => {
                 let mut legs = fork.legs.lock().await;
                 let Some(previous) = legs
                     .iter_mut()
@@ -2855,7 +3126,7 @@ impl StatefulProxy {
                 );
                 true
             }
-            Err(error) => {
+            outcome => {
                 let mut legs = fork.legs.lock().await;
                 if let Some(previous) = legs
                     .iter_mut()
@@ -2872,7 +3143,7 @@ impl StatefulProxy {
                     downstream_transaction = %downstream_tx,
                     completed_attempts = continuation.completed_attempts,
                     total_attempts = continuation.total_attempts,
-                    %error,
+                    error = ?outcome.err(),
                     "proxy: remaining RFC 3263 candidates exhausted; aggregating branch-local failure"
                 );
                 false
@@ -3142,16 +3413,33 @@ impl StatefulProxy {
                             for target in targets {
                                 let decision =
                                     SelectedRouteDecision::Socket(RouteDecision::to(target));
-                                let plans =
-                                    self.prepare_leg_plans(&redirect_request, &decision).await;
+                                let plans = self
+                                    .prepare_leg_plans(
+                                        &redirect_request,
+                                        &decision,
+                                        #[cfg(feature = "sip-policy")]
+                                        fork.request_policy.as_ref(),
+                                        #[cfg(feature = "sip-policy")]
+                                        ProxyRouteOperation::Redirect,
+                                    )
+                                    .await;
                                 let result = match plans.first() {
-                                    Some(plan) => self.start_leg(fork, plan).await,
+                                    Some(plan) => {
+                                        self.start_leg(
+                                            fork,
+                                            plan,
+                                            #[cfg(feature = "sip-policy")]
+                                            ProxyRouteOperation::Redirect,
+                                        )
+                                        .await
+                                    }
                                     None => Err(ProxyError::Transport(
                                         "redirect target produced no leg plan".into(),
                                     )),
                                 };
                                 match result {
-                                    Ok(()) => started += 1,
+                                    Ok(true) => started += 1,
+                                    Ok(false) => {}
                                     Err(e) => {
                                         fork.startup_failures.fetch_add(1, Ordering::AcqRel);
                                         warn!(
@@ -3162,6 +3450,24 @@ impl StatefulProxy {
                                 }
                             }
                             if started == 0 {
+                                #[cfg(feature = "sip-policy")]
+                                if fork.policy_denied.load(Ordering::Acquire) {
+                                    // Keep active siblings and existing serial choices alive
+                                    // when the requested re-fork contributed no allowed leg.
+                                    if fork.mode == ForkMode::Sequential
+                                        && self
+                                            .start_next_sequential_leg(
+                                                fork,
+                                                fork.legs_started.load(Ordering::Acquire),
+                                            )
+                                            .await
+                                    {
+                                        return Ok(());
+                                    }
+                                    if !fork.legs.lock().await.iter().all(Leg::is_finished) {
+                                        return Ok(());
+                                    }
+                                }
                                 self.forward_best_failure(fork).await?;
                             }
                             // Don't fall through to the failure path —
@@ -3299,6 +3605,32 @@ impl StatefulProxy {
 
         if let Some(response) = best {
             self.forward_selected_failure(fork, response).await?;
+        } else {
+            #[cfg(feature = "sip-policy")]
+            if fork.policy_denied.load(Ordering::Acquire) {
+                let no_downstream_leg = fork.legs.lock().await.is_empty();
+                if no_downstream_leg {
+                    // Only the existing upstream transaction needs to retain
+                    // the 403. A denied request retains no downstream budget.
+                    fork.stop_new_branches.store(true, Ordering::Release);
+                    self.forks_by_upstream
+                        .remove_if(&fork.upstream_server_tx, |_, current| {
+                            Arc::ptr_eq(current, fork)
+                        });
+                    self.release_downstream_slots(
+                        fork.reserved_downstream_slots.swap(0, Ordering::AcqRel),
+                    );
+                    self.respond_locally(
+                        &fork.upstream_server_tx,
+                        &fork.original_request,
+                        StatusCode::Forbidden,
+                    )
+                    .await?;
+                } else {
+                    self.forward_generated_failure(fork, StatusCode::Forbidden)
+                        .await?;
+                }
+            }
         }
         Ok(())
     }
@@ -4326,6 +4658,18 @@ fn aggregate_authenticate_headers<'a>(
                 })
                 .cloned(),
         );
+    }
+}
+
+#[cfg(feature = "sip-policy")]
+fn refer_to_target(request: &Request) -> Option<&Uri> {
+    let mut headers = request
+        .headers
+        .iter()
+        .filter(|header| header.name() == rvoip_sip_core::HeaderName::ReferTo);
+    match (headers.next(), headers.next()) {
+        (Some(TypedHeader::ReferTo(header)), None) => Some(header.uri()),
+        _ => None,
     }
 }
 

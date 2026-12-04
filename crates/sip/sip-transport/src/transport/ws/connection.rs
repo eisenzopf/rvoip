@@ -17,7 +17,13 @@ use tracing::{debug, trace, warn};
 use super::SipWsStream;
 
 use crate::error::{Error, Result};
+#[cfg(all(feature = "sip-policy", feature = "ws"))]
+use crate::transport::IngressPolicy;
 use crate::transport::{validate_typed_outbound_message, TransportConnectionMetadata};
+#[cfg(feature = "ws")]
+use crate::transport::{IngressFailureReason, IngressFailureStats, IngressFailures};
+#[cfg(feature = "ws")]
+use rvoip_sip_core::framing::{inspect_sip_frame_with_policy, SipFrameStatus, SipFramingPolicy};
 use rvoip_sip_core::{parse_message_with_mode, Message, ParseMode};
 
 // SIP WebSocket subprotocol name as registered by RFC 7118. WS and WSS both
@@ -61,6 +67,10 @@ pub struct WebSocketConnection {
     activity: watch::Sender<tokio::time::Instant>,
     #[cfg(feature = "ws")]
     write_timeout: Duration,
+    #[cfg(feature = "ws")]
+    ingress_failures: Arc<IngressFailures>,
+    #[cfg(all(feature = "sip-policy", feature = "ws"))]
+    ingress_policy: Option<IngressPolicy>,
     /// The peer's address
     peer_addr: SocketAddr,
     /// Whether the connection is closed
@@ -138,11 +148,38 @@ impl WebSocketConnection {
             writer_closed,
             activity,
             write_timeout,
+            ingress_failures: Arc::default(),
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
             peer_addr,
             secure,
             subprotocol,
             connection_metadata,
         }
+    }
+
+    #[cfg(feature = "ws")]
+    pub(super) fn with_ingress_failures(mut self, failures: Arc<IngressFailures>) -> Self {
+        self.ingress_failures = failures;
+        self
+    }
+
+    #[cfg(all(feature = "sip-policy", feature = "ws"))]
+    pub(super) fn with_optional_ingress_policy(mut self, policy: Option<IngressPolicy>) -> Self {
+        self.ingress_policy = policy;
+        self
+    }
+
+    /// Snapshot of receive failure counts. Standalone connections record SIP
+    /// decode failures. Managed connections share their transport's counters.
+    #[cfg(feature = "ws")]
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.ingress_failures.snapshot()
+    }
+
+    #[cfg(feature = "ws")]
+    pub(super) fn record_ingress_failure(&self, reason: IngressFailureReason) {
+        self.ingress_failures.record(reason);
     }
 
     /// Returns the peer address of the connection
@@ -245,7 +282,8 @@ impl WebSocketConnection {
     /// Returns the parsed [`Message`] paired with a frozen [`bytes::Bytes`]
     /// snapshot of the wire bytes (text or binary frame body) the parser
     /// consumed. The snapshot is preserved end-to-end for byte-exact
-    /// consumers (STIR/SHAKEN, signature-preserving SBC).
+    /// consumers (STIR/SHAKEN, signature-preserving SBC). Configured policy
+    /// discards return `Ok(None)`, as do WebSocket control messages.
     #[cfg(feature = "ws")]
     pub fn process_ws_message(
         &self,
@@ -260,22 +298,7 @@ impl WebSocketConnection {
                     self.peer_addr
                 );
 
-                if text.len() > MAX_MESSAGE_SIZE {
-                    return Err(Error::WebSocketProtocolError(
-                        "SIP WebSocket message exceeds the configured size limit".to_string(),
-                    ));
-                }
-
-                // Snapshot the wire bytes before parsing so the upstream
-                // form rides through the bus unchanged.
-                let raw_bytes = bytes::Bytes::copy_from_slice(text.as_bytes());
-                match parse_message_with_mode(&raw_bytes, ParseMode::Strict) {
-                    Ok(message) => Ok(Some((message, raw_bytes))),
-                    Err(e) => {
-                        warn!("Failed to parse SIP message from WebSocket: {}", e);
-                        Err(Error::ParseError(e.to_string()))
-                    }
-                }
+                self.parse_sip_message(text.into())
             }
             WsMessage::Binary(data) => {
                 // Some implementations might send binary data instead of text
@@ -284,22 +307,7 @@ impl WebSocketConnection {
                     self.peer_addr
                 );
 
-                if data.len() > MAX_MESSAGE_SIZE {
-                    return Err(Error::WebSocketProtocolError(
-                        "SIP WebSocket message exceeds the configured size limit".to_string(),
-                    ));
-                }
-
-                // Tungstenite already owns Binary payloads as Bytes; retain
-                // that allocation instead of copying the whole SIP message.
-                let raw_bytes = data;
-                match parse_message_with_mode(&raw_bytes, ParseMode::Strict) {
-                    Ok(message) => Ok(Some((message, raw_bytes))),
-                    Err(e) => {
-                        warn!("Failed to parse SIP message from WebSocket binary: {}", e);
-                        Err(Error::ParseError(e.to_string()))
-                    }
-                }
+                self.parse_sip_message(data)
             }
             WsMessage::Ping(_) => {
                 // Ping messages should be automatically handled by the WebSocket library
@@ -324,10 +332,62 @@ impl WebSocketConnection {
             }
             WsMessage::Frame(_) => {
                 // Raw frames should not be received with tungstenite
+                self.record_ingress_failure(IngressFailureReason::Framing);
                 warn!("Received unexpected raw frame from {}", self.peer_addr);
                 Ok(None)
             }
         }
+    }
+
+    #[cfg(feature = "ws")]
+    fn parse_sip_message(
+        &self,
+        raw_bytes: bytes::Bytes,
+    ) -> Result<Option<(Message, bytes::Bytes)>> {
+        if raw_bytes.len() > MAX_MESSAGE_SIZE {
+            self.record_ingress_failure(IngressFailureReason::FrameTooLarge);
+            return Err(Error::WebSocketProtocolError(
+                "SIP WebSocket message exceeds the configured size limit".to_string(),
+            ));
+        }
+
+        let error = match parse_message_with_mode(&raw_bytes, ParseMode::Strict) {
+            Ok(message) => {
+                #[cfg(feature = "sip-policy")]
+                if self.ingress_policy.as_ref().is_some_and(|policy| {
+                    policy.discards(
+                        &message,
+                        self.peer_addr,
+                        if self.secure {
+                            super::super::TransportType::Wss
+                        } else {
+                            super::super::TransportType::Ws
+                        },
+                    )
+                }) {
+                    return Ok(None);
+                }
+                return Ok(Some((message, raw_bytes)));
+            }
+            Err(error) => error,
+        };
+        // Inspect only rejected inputs to retain the framing failure class
+        // without scanning successful messages a second time.
+        let reason =
+            match inspect_sip_frame_with_policy(&raw_bytes, SipFramingPolicy::CompleteMessage) {
+                Ok(SipFrameStatus::Complete(frame)) if frame.total_bytes != raw_bytes.len() => {
+                    IngressFailureReason::Framing
+                }
+                Ok(SipFrameStatus::Complete(_)) => IngressFailureReason::Parse,
+                Ok(SipFrameStatus::Incomplete { .. }) => IngressFailureReason::IncompleteFrame,
+                Err(error) => IngressFailureReason::from_framing(error),
+            };
+        self.record_ingress_failure(reason);
+        warn!(?reason, "Failed to decode SIP message from WebSocket");
+        if reason == IngressFailureReason::FrameTooLarge {
+            return Err(Error::MessageTooLarge(raw_bytes.len()));
+        }
+        Err(Error::ParseError(error.to_string()))
     }
 
     /// Closes the WebSocket connection

@@ -10001,10 +10001,9 @@ mod tests {
         Ok(())
     }
 
-    /// A TLS INVITE that already passed the gate on its connection reader is
-    /// not decided a second time by the transaction layer.
+    /// Creating a TLS hook does not exempt messages that never used it.
     #[tokio::test]
-    async fn tls_invite_admitted_at_ingress_is_not_decided_again() -> Result<()> {
+    async fn unmarked_tls_invite_still_uses_dispatch_gate() -> Result<()> {
         use crate::transaction::{AdmissionLevel, AdmissionMode};
 
         let transport = Arc::new(MockTransport::new("127.0.0.1:5061"));
@@ -10031,12 +10030,15 @@ mod tests {
                 connection_metadata: None,
             })
             .await?;
-        assert!(matches!(
-            drain_for_request_event(&mut event_rx, Duration::from_millis(250)).await,
-            Some(TransactionEvent::InviteRequest { .. })
-        ));
-        assert_eq!(gate.stats().decisions, 0);
-        assert!(sent_503s(&transport.get_sent_messages().await).is_empty());
+        assert!(
+            drain_for_request_event(&mut event_rx, Duration::from_millis(250))
+                .await
+                .is_none()
+        );
+        assert_eq!(gate.stats().invite_packets, 1);
+        assert_eq!(gate.stats().decisions, 1);
+        assert_eq!(gate.stats().tls_ingress_rejected, 0);
+        assert_eq!(sent_503s(&transport.get_sent_messages().await).len(), 1);
         manager.shutdown().await;
         Ok(())
     }

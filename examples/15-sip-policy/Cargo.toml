@@ -1,0 +1,59 @@
+[package]
+name = "sip-policy-examples"
+version = "0.5.3"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+autobins = false
+
+[dependencies]
+rvoip-sip-core = { version = "0.5.3", path = "../../crates/sip/sip-core" }
+rvoip-sip-policy = { version = "0.5.3", path = "../../crates/sip/sip-policy" }
+rvoip-sip = { version = "0.5.3", path = "../../crates/sip/rvoip-sip", features = ["sip-policy"], optional = true }
+rvoip-sip-dialog = { version = "0.5.3", path = "../../crates/sip/sip-dialog", features = ["sip-policy"], optional = true }
+rvoip-sip-proxy = { version = "0.5.3", path = "../../crates/sip/sip-proxy", features = ["sip-policy"], optional = true }
+rvoip-sip-registrar = { version = "0.5.3", path = "../../crates/sip/sip-registrar", optional = true }
+rvoip-sip-transport = { version = "0.5.3", path = "../../crates/sip/sip-transport", features = ["sip-policy"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"], optional = true }
+libc = { version = "0.2", optional = true }
+serde_json = { version = "1", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[features]
+default = ["endpoint", "registrar", "edge"]
+endpoint = ["dep:rvoip-sip", "dep:tokio"]
+registrar = ["dep:rvoip-sip", "dep:rvoip-sip-registrar", "dep:tokio", "dep:uuid"]
+proxy = ["dep:rvoip-sip-dialog", "dep:rvoip-sip-proxy", "dep:rvoip-sip-transport", "dep:tokio"]
+
+edge = ["proxy", "dep:rvoip-sip", "dep:uuid", "tokio/signal"]
+edge-load = ["edge", "dep:libc", "dep:serde_json"]
+edge-system-allocator = ["edge-load", "rvoip-sip/perf-system-allocator"]
+
+[[bin]]
+name = "policy-standalone"
+path = "src/bin/policy-standalone.rs"
+
+[[bin]]
+name = "policy-endpoint"
+path = "src/bin/policy-endpoint.rs"
+required-features = ["endpoint"]
+
+[[bin]]
+name = "policy-registrar"
+path = "src/bin/policy-registrar.rs"
+required-features = ["registrar"]
+
+[[bin]]
+name = "policy-proxy"
+path = "src/bin/policy-proxy.rs"
+required-features = ["proxy"]
+
+[[bin]]
+name = "policy-edge"
+path = "src/bin/policy-edge.rs"
+required-features = ["edge"]
+
+[[bin]]
+name = "policy-edge-load"
+path = "src/bin/policy-edge-load.rs"
+required-features = ["edge-load"]

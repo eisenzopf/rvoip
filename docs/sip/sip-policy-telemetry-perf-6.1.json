@@ -1,0 +1,270 @@
+{
+  "schema": "rvoip-sip-policy-telemetry-perf-6.1-v1",
+  "previous_commit": "0aff766616e90a45b24eabc24b71dbd71587a5f3",
+  "host": "Mac15,9, Apple M3 Max, 16 logical CPUs, Darwin 27.0.1",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "workload": "900 UDP loopback calls, cap-one queue with no receiver drain and detail selection 1/1",
+  "preliminary_run_failure": "The compiled-feature reporter omitted sip-policy. Corrected the compile-time reporter and rebuilt both profiles before the final timed runs.",
+  "telemetry_source_sha256": "fb37a8fb30b15340a490cc829c431b6c0fc9a8794756e1cebba0e60650e50621",
+  "profiles": [
+    {
+      "name": "udp-saturated-final",
+      "summary": "/private/tmp/rvoip-policy-6.1/udp-saturated-final/summary.json",
+      "sha256": "a32db0953fb8a82b1cc01ccdbb98e21d09df7607dd4f6be7260f6bc9b29f4031",
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy --test perf_call_setup_cps --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2016255,
+        "setup_p99_ns": 4089855,
+        "avg_cpu_pct": 35.534314354260765,
+        "sampled_peak_rss_mb": 303.78125,
+        "process_peak_rss_bytes": 319832064,
+        "transaction_dispatch_queue_samples": 4500,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": null,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "report_sha256": "472272aa32d97c9535c9e0c844449dd84ddaae3d8db2fc20ab1076a545ed8079",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "report_sha256": "0043542fc1aa00e40636fa861e15a7ea23039ca64bf33c078e3b6c9e8dd3d354",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "report_sha256": "35dcbdfdd837e30182be8c0fa6ca77aac11571069932114466cacb8a98dfeb7c",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2700,
+            "enqueued": 1,
+            "offered": 2701,
+            "sampled": 2701
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "report_sha256": "b9a0c8055a88b0ca330a49ca0d0ebf38dbdac3babb5c0652ba7ed94081584179",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "report_sha256": "e21e1c8ec8c89e7bb03208186a3d12a31fa11b66f2e5eca122441279cb2e014e",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "report_sha256": "6179ec9e39cac0c0dc97c3ac4b224e085560228835aa169f8c7d6496e756799a",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        }
+      ]
+    },
+    {
+      "name": "udp-saturated-allocation-final",
+      "summary": "/private/tmp/rvoip-policy-6.1/udp-saturated-allocation-final/summary.json",
+      "sha256": "6aef4533060b1128da896446d786cfc041fefc9f676033c41dafe4d4414c42db",
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator --test perf_call_setup_cps --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2063359,
+        "setup_p99_ns": 3897343,
+        "avg_cpu_pct": 36.303469493985176,
+        "sampled_peak_rss_mb": 290.578125,
+        "process_peak_rss_bytes": 306167808,
+        "transaction_dispatch_queue_samples": 4500,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": 5376760,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "report_sha256": "71624bf3e58a0a8748f8e9aa07daf7b8fe2f2afcfc8e3b3954abb9e7e63f05ee",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "report_sha256": "dff5aa11f01503d8a295f83c49099216b679ad8a86c861d1c2613021efb256e7",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "report_sha256": "fa8c7b807dea697a955dcb8e4360347bf36c2edfe8656e3b2aad460b782b0b99",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "report_sha256": "fdd6126155b3d0c08763de65bbbe253f6e46c0da47823291125ce0cc646d66d5",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "report_sha256": "0fc86eec356ee5b3204dd5b37066d296aa67b1cffd8447038ec17f7b9b5a5e9f",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2700,
+            "enqueued": 1,
+            "offered": 2701,
+            "sampled": 2701
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "report_sha256": "895e649b431ba7fb5a69e989ec0209a7f187d7c7d872ae7556a7c942edd08408",
+          "completed_calls": 900,
+          "semantic_errors": 0,
+          "telemetry": {
+            "dropped_disconnected": 0,
+            "dropped_full": 2699,
+            "enqueued": 1,
+            "offered": 2700,
+            "sampled": 2700
+          },
+          "transaction_dispatch_backpressure_samples": 0
+        }
+      ]
+    }
+  ],
+  "comparison": {
+    "completed_calls_per_active_second": {
+      "actual": 89.99,
+      "minimum": 85.5,
+      "passed": true
+    },
+    "p50_setup_ms": {
+      "actual": 2.016255,
+      "maximum": 2.178,
+      "passed": true
+    },
+    "p99_setup_ms": {
+      "actual": 4.089855,
+      "maximum": 4.822,
+      "passed": true
+    },
+    "average_cpu_percent": {
+      "actual": 35.534314354260765,
+      "maximum": 41.68,
+      "passed": true
+    },
+    "process_peak_rss_mib": {
+      "actual": 305.015625,
+      "maximum": 334.81,
+      "passed": true
+    },
+    "dispatch_queue_high_water": {
+      "actual": 1,
+      "maximum": 3,
+      "passed": true
+    },
+    "allocation_calls_per_completed_cycle": {
+      "actual": 5974.177777777778,
+      "maximum": 6274.26,
+      "passed": true
+    }
+  }
+}

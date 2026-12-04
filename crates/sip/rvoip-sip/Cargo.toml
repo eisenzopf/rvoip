@@ -362,6 +362,7 @@ rvoip-core.workspace = true
 rvoip-infra-common.workspace = true
 rvoip-sip-dialog.workspace = true
 rvoip-sip-proxy.workspace = true
+rvoip-sip-policy = { workspace = true, optional = true }
 rvoip-sip-transport.workspace = true
 rvoip-media-core.workspace = true
 rvoip-audio-send-queue.workspace = true
@@ -458,6 +459,7 @@ harness = false
 
 [features]
 default = []
+sip-policy = ["dep:rvoip-sip-policy", "rvoip-sip-dialog/sip-policy", "rvoip-sip-proxy/sip-policy"]
 test-hooks = []
 event-history = []
 persistence = []

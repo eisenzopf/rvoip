@@ -1565,6 +1565,30 @@ rvoip-rtc = { path = "../rvoip-rtc" }
         self.assertFalse(gate["always_fresh"])
         self.assertIn("package.archives", catalog["profiles"]["remote-release"])
 
+    def test_release_packaging_rejects_invalid_sip_provenance_before_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / "release-packages"
+            log = mock.Mock()
+            log.command.side_effect = [
+                None,
+                release.ReleaseError("invalid SIP policy provenance"),
+            ]
+            with (
+                mock.patch.object(release, "ensure_release_state", return_value="a" * 40),
+                mock.patch.object(
+                    release, "validate_workspace", return_value=({}, [release.SIP_POLICY_PACKAGE])
+                ),
+                mock.patch.object(release, "read_verification_receipt", return_value={}),
+                mock.patch.object(release, "ReleaseLog", return_value=log),
+                self.assertRaisesRegex(release.ReleaseError, "invalid SIP policy provenance"),
+            ):
+                release.package_release(root, "0.5.2", qualified_head=None, output=output)
+
+            archive = root / "target/package/rvoip-sip-policy-0.5.2.crate"
+            log.command.assert_called_with(release.sip_policy_archive_check(archive), root)
+            self.assertFalse(output.exists())
+
     def test_execute_publishes_only_packaged_archives(self) -> None:
         with (
             mock.patch.object(release, "ensure_release_state", return_value="a" * 40),
@@ -1897,7 +1921,7 @@ rvoip-rtc = { path = "../rvoip-rtc" }
                 qualified_head=head,
             )
 
-    def test_current_workspace_has_all_48_unique_publishable_packages(self) -> None:
+    def test_current_workspace_has_all_49_unique_publishable_packages(self) -> None:
         root = SCRIPT.parent.parent
         workspace_version = tomllib.loads(
             (root / "Cargo.toml").read_text()
@@ -1906,7 +1930,11 @@ rvoip-rtc = { path = "../rvoip-rtc" }
             root, workspace_version, locked=True
         )
         self.assertEqual(len(packages), release.EXPECTED_PACKAGE_COUNT)
-        self.assertEqual(len(ordered), 48)
+        self.assertEqual(len(ordered), 49)
+        self.assertLess(ordered.index("rvoip-sip-core"), ordered.index("rvoip-sip-policy"))
+        self.assertLess(ordered.index("rvoip-sip-policy"), ordered.index("rvoip-sip-transport"))
+        self.assertLess(ordered.index("rvoip-sip-policy"), ordered.index("rvoip-sip"))
+        self.assertLess(ordered.index("rvoip-sip"), ordered.index("rvoip"))
         self.assertIn("rvoip-audio-send-queue", packages)
         self.assertIn("rvoip-sip-dialog", packages)
         self.assertIn("rvoip-sip-transport", packages)

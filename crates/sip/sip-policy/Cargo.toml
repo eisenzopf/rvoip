@@ -1,0 +1,28 @@
+[package]
+name = "rvoip-sip-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+categories.workspace = true
+keywords.workspace = true
+
+description = "Transport-independent SIP policy evaluation for rvoip"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap = "1.7"
+hmac.workspace = true
+rvoip-sip-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

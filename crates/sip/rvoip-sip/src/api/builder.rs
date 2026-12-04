@@ -25,6 +25,13 @@ impl SessionBuilder {
         }
     }
 
+    /// Screen incoming SIP through the coordinator's receive paths.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_sip_ingress_policy(mut self, policy: crate::IngressPolicy) -> Self {
+        self.config = self.config.with_sip_ingress_policy(policy);
+        self
+    }
+
     /// Set the SIP port
     pub fn with_sip_port(mut self, port: u16) -> Self {
         self.config.sip_port = port;

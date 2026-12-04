@@ -523,6 +523,10 @@ pub mod types;
 
 // Peer types
 pub use adapter::{SipAdapter, SipInboundContextPolicy, SipInboundContextPolicyError};
+
+/// Provisioned account bindings and counters for verified listener Digest.
+#[cfg(feature = "sip-policy")]
+pub use auth::{SipDigestPolicyBindings, SipDigestPolicyStats};
 pub use originate::{
     SipInitialHeaders, SipInitialHeadersError, SipOriginateContext, SipOriginateContextError,
     SipProfileRevision, SipProfileRevisionError, MAX_SIP_INITIAL_HEADERS,
@@ -537,6 +541,17 @@ pub use profiled_adapter::{
     ProfiledSipAdapter, SipEgressProfilePolicy, SipEgressProfileRegistration, SipProfileSrtpPolicy,
     SipProfiledAdapterError, MAX_INSTALLED_SIP_EGRESS_PROFILES,
 };
+/// Standalone SIP policy evaluator, enabled by the `sip-policy` feature.
+#[cfg(feature = "sip-policy")]
+pub use rvoip_sip_policy as policy;
+/// Transport adapter for early SIP screening, enabled by the `sip-policy` feature.
+#[cfg(feature = "sip-policy")]
+pub use rvoip_sip_transport::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
+/// TLS/WSS principal binding using transport-verified inbound client certificates.
+#[cfg(feature = "sip-policy")]
+pub use rvoip_sip_transport::{TlsPolicyBindingError, TlsPolicyBindings};
+#[cfg(feature = "sip-policy")]
+pub use server::registration_policy::{SipRegistrationPolicy, SipRegistrationRouteResolver};
 
 pub use api::callback_peer::{
     CallHandler, CallHandlerDecision, CallbackPeer, CallbackPeerBuilder, CallbackPeerControl,

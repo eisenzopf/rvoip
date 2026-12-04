@@ -1952,6 +1952,8 @@ pub struct EndpointBuilder {
     registrar: Option<String>,
     expires: u32,
     sip_trace: Option<crate::api::events::SipTraceConfig>,
+    #[cfg(feature = "sip-policy")]
+    sip_ingress_policy: Option<crate::IngressPolicy>,
     from_uri: Option<String>,
     contact_uri: Option<String>,
     configurators: Vec<EndpointConfigurator>,
@@ -2005,6 +2007,8 @@ impl EndpointBuilder {
             registrar: None,
             expires: 3600,
             sip_trace: None,
+            #[cfg(feature = "sip-policy")]
+            sip_ingress_policy: None,
             from_uri: None,
             contact_uri: None,
             configurators: Vec::new(),
@@ -2238,6 +2242,10 @@ impl EndpointBuilder {
             configured.sip_trace = self.sip_trace;
         }
         configured.nat = self.nat;
+        #[cfg(feature = "sip-policy")]
+        {
+            configured.sip_ingress_policy = self.sip_ingress_policy;
+        }
         Ok(configured)
     }
 
@@ -2492,6 +2500,17 @@ impl EndpointBuilder {
         self
     }
 
+    /// Screen inbound SIP on the endpoint's UDP, TCP and TLS receive paths.
+    ///
+    /// The handle survives [`Self::config`]. Any callbacks retained from
+    /// [`Self::configure`] run after the handle is applied and can override
+    /// it regardless of the order of the builder methods.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_sip_ingress_policy(mut self, policy: crate::IngressPolicy) -> Self {
+        self.sip_ingress_policy = Some(policy);
+        self
+    }
+
     /// Enable SIP transport-boundary tracing with default redaction.
     pub fn enable_sip_trace(mut self) -> Self {
         self.sip_trace = Some(crate::api::events::SipTraceConfig::enabled());
@@ -2591,6 +2610,10 @@ impl EndpointBuilder {
         }
         if let Some(sip_trace) = self.sip_trace {
             config.sip_trace = sip_trace;
+        }
+        #[cfg(feature = "sip-policy")]
+        if let Some(policy) = self.sip_ingress_policy {
+            config = config.with_sip_ingress_policy(policy);
         }
         if let Some(workers) = self.sip_udp_parse_workers {
             config.sip_udp_parse_workers = Some(workers);

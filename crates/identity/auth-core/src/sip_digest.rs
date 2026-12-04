@@ -222,6 +222,23 @@ pub struct DigestResponse {
     pub opaque: Option<String>,
 }
 
+impl DigestResponse {
+    /// Whether the proof has the hexadecimal width required by its algorithm.
+    ///
+    /// This describes encoding only. Credential, nonce and response
+    /// verification still use the native verifier.
+    pub fn has_valid_response_encoding(&self) -> bool {
+        let width = match self.algorithm {
+            DigestAlgorithm::MD5 | DigestAlgorithm::MD5Sess => 32,
+            DigestAlgorithm::SHA256
+            | DigestAlgorithm::SHA256Sess
+            | DigestAlgorithm::SHA512256
+            | DigestAlgorithm::SHA512256Sess => 64,
+        };
+        self.response.len() == width && self.response.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+}
+
 impl fmt::Debug for DigestResponse {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

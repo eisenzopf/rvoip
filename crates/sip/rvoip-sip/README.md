@@ -538,6 +538,76 @@ Operational references:
   [0.4 migration guide](../../../docs/MIGRATING_0.4.md) for what changed in
   this release and how to upgrade.
 
+## Early SIP screening
+
+Enable the `sip-policy` feature on `rvoip-sip` or the `rvoip` facade. Use
+`Config::with_sip_ingress_policy` to install the screen on the coordinator's
+UDP, TCP and TLS receive paths before the listeners start.
+
+```rust
+use std::sync::Arc;
+use rvoip_sip::{Config, IngressPolicy, policy::{PackError, PolicyEngine, PolicyPack}};
+
+fn with_ingress_screen(config: Config, pack: PolicyPack) -> Result<Config, PackError> {
+    let engine = Arc::new(PolicyEngine::compile(pack)?);
+    Ok(config.with_sip_ingress_policy(IngressPolicy::new(engine, "public-sip")))
+}
+```
+
+The configured paths share the adapter's listener ID and counters. Retain an
+adapter clone to read the counts, or use individual transport options for
+separate listener labels. The coordinator-wide policy takes precedence over
+screens in the TCP and TLS flow configs. Enforced ingress discards happen before SIP traces,
+transactions and incoming-call events. [Transport setup and screening order](../sip-transport/README.md#early-sip-screening)
+
+### New-call overload admission
+
+Use `Config::with_sip_new_call_admission` to enable the existing gate for
+new dialog-forming INVITEs. The early SIP screen runs first. The transaction
+matcher still handles requests belonging to existing transactions. A matched
+CANCEL, ACK or BYE can complete while the new-call gate sheds fresh INVITEs.
+
+Read `UnifiedCoordinator::new_call_admission().stats()` to distinguish
+`invite_packets`, `invite_transactions` and `decisions`. The packet count
+includes each eligible INVITE that reached admission, including retransmissions.
+The transaction count records successful new dialog-forming INVITE transaction
+allocations. `decisions` counts gate verdicts while admission is enabled.
+A stateless rejection creates no server transaction. The ingress policy
+adapter counts screened-out SIP packets.
+
+With automatic TLS admission, the reader attaches the deciding gate's
+identity to each request it admits. Dispatch accepts that receipt for the
+same gate instance. A TLS request passed by an application hook without
+that receipt still goes through dispatch admission. The TLS reader keeps up
+to 4,096 recent decisions for 32 seconds so exact retransmissions can retain
+the first decision and rejected peers can ACK the stateless 503. If the
+replay cache is full, a request without a stored decision continues to
+transaction dispatch for matching and admission.
+
+## Bind verified Digest credentials to trunks
+
+With `sip-policy`, add `SipDigestPolicyBindings` to the tenant's `SipListenerAuthPolicy` before starting the coordinator or adapter. Set the credential realm and account from provisioning. After native Digest verification, the new listener binding supplies the trunk's canonical issuer, tenant and subject to the application.
+
+```rust,ignore
+use rvoip_sip::{policy::ProvisionedTrunk, SipDigestPolicyBindings, SipListenerAuthPolicy};
+
+let trunk = ProvisionedTrunk::new("edge", "tenant-a", "trunk-west")?;
+let bindings = SipDigestPolicyBindings::new()
+    .with_account("edge.internal", "sip-account-west", trunk)?;
+let listener = SipListenerAuthPolicy::authenticated_for_tenant("tenant-a", auth_service)?
+    .with_digest_policy_bindings(bindings.clone())?;
+```
+
+An accepted Digest credential without a binding receives 403. The listener rejects provisioning for a different tenant. A binding follows the verified account across source address changes. Route authorization uses the canonical identity and still requires the destination's applicable grant.
+
+Use `bindings.stats()` for counts of initial challenges, stale nonce challenges, invalid proofs, bound credentials and verified credentials without an applicable binding. Clones of the original bindings share counters. Legacy wire challenges and authentication audit events remain available. [Verified TLS and WSS trunk bindings](../sip-transport/README.md#bind-verified-certificates-to-trunks)
+
+## Authorize bundled REGISTER writes
+
+With `sip-policy`, pass a `SipRegistrationPolicy` to `UnifiedCoordinator::start_registration_server_with_policy` or its remote-endpoint equivalent. Provision the realm and account, then resolve the canonical address of record and supply a grant for `RouteOperation::Register`. Install a pack with `RequireRoutePermission` in Enforce mode. The bundled registrar issues and verifies its own Digest challenge. A policy denial returns 403 before preparing any contact, flow or storage mutation.
+
+The bundled registrar and stateful proxy supply these route hooks. Endpoint, stream and callback builders can use early screening. Their automatic 3xx handling and REFER or transfer-leg helpers are outside the proxy route hook. Applications that own registration storage or originate a new call from an application-handled target can call `PolicySnapshot::authorize_operations` before their side effect. [Stateful proxy authorization](../sip-proxy/README.md#route-authorization)
+
 ## Feature flags
 
 | Flag | Status |

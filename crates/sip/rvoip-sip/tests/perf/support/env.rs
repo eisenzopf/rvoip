@@ -254,6 +254,7 @@ fn active_cargo_features() -> Vec<&'static str> {
         ("dhat", cfg!(feature = "dhat")),
         ("tokio-console", cfg!(feature = "tokio-console")),
         ("perf-tests", cfg!(feature = "perf-tests")),
+        ("sip-policy", cfg!(feature = "sip-policy")),
         (
             "perf-infra-memory-diagnostics",
             cfg!(feature = "perf-infra-memory-diagnostics"),

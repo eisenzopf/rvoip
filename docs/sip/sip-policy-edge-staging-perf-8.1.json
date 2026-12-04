@@ -1,0 +1,778 @@
+{
+  "schema": "rvoip-sip-policy-edge-staging-perf-v1",
+  "host": {
+    "platform": "macOS-27.0.1-arm64-arm-64bit",
+    "machine": "arm64"
+  },
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "source_base_commit": "c6c20d4bd15b784e76284380832c4e89888e4889",
+  "baseline_sha256": "58c70cd6e80d879577ba55d7f1ec59693dbe6151dfd2c189e5bc6fe2d80182c0",
+  "source_sha256": {
+    "examples/15-sip-policy/src/bin/policy-edge-load.rs": "4c45e0f6dead4f0e094a8332e28280cfb01dbd81dd7c9fbc268eb21b61b81e6f",
+    "examples/15-sip-policy/src/edge.rs": "6649ec26f1a4d8067e939eaea16a2caf7a1944a660b1e12daf9758d4d708240b",
+    "examples/15-sip-policy/Cargo.toml": "a2b87d1b2f736d3d9420a210b538aa3d0738267722bdd91704d0683d6d225418",
+    "examples/Cargo.lock": "d562d7e83773f2e61be1582565d767a0cde66f1f488efc0b185bfb1bf9931c48",
+    "crates/sip/sip-policy/src/pack.rs": "94c501020acf2e325bf385aec2396788d4e358751de976a8a2807e7cace7b50a",
+    "scripts/bench/sip_policy_edge_staging.py": "3b8b15f12afa347f00a9b02980b801feb93401e5d3c5bfd30f5b85b66e1af359"
+  },
+  "topology": "two Edge nodes, public UDP caller, synthetic SIP backend in one process",
+  "schedule": {
+    "calls": 900,
+    "peak_cps": 100,
+    "ramp_seconds": 2,
+    "steady_seconds": 8,
+    "cooldown_seconds": 2
+  },
+  "profiles": [
+    {
+      "allocator": "mimalloc",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-policy-8.1/policy-edge-load-mimalloc"
+      ],
+      "build_command": "cargo build --locked --offline --manifest-path examples/Cargo.toml --release --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p sip-policy-examples --bin policy-edge-load --target-dir /private/tmp/rvoip-sip-policy-bench-target --features edge-load",
+      "binary_sha256": "230d6d58de6c39b2b470c8a4b4d939683d178492a41c7a870f75d13049daf208",
+      "medians": {
+        "achieved_cps": 89.99125247229642,
+        "setup_p50_ns": 1143666,
+        "setup_p99_ns": 2343792,
+        "average_process_cpu_pct": 24.95516665478158,
+        "process_peak_rss_bytes": 114966528,
+        "transaction_dispatch_depth_max": 0
+      },
+      "checks": {
+        "achieved_cps": {
+          "value": 89.99125247229642,
+          "limit": 85.5,
+          "passed": true
+        },
+        "setup_p50_ns": {
+          "value": 1143666,
+          "limit": 2178456.5,
+          "passed": true
+        },
+        "setup_p99_ns": {
+          "value": 2343792,
+          "limit": 4821810.0,
+          "passed": true
+        },
+        "average_process_cpu_pct": {
+          "value": 24.95516665478158,
+          "limit": 41.67940020561218,
+          "passed": true
+        },
+        "process_peak_rss_bytes": {
+          "value": 114966528,
+          "limit": 351076352.0,
+          "passed": true
+        },
+        "transaction_dispatch_depth_max": {
+          "value": 0,
+          "limit": 3,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "report": "mimalloc/00.json",
+          "report_sha256": "6cd6d6f11146cd8901b8211d11b9b761bed51610a7e27f0f17843ed695dd3c48",
+          "log_sha256": "38eb8389f8d958d2141337f327148a6c938fe5ca78a750bce0c7bb2ac71e8ffb",
+          "metrics": {
+            "achieved_cps": 89.99048050100498,
+            "active_dispatch_seconds": 10.001057834,
+            "allocation_total_blocks": null,
+            "allocator": "mimalloc",
+            "average_process_cpu_pct": 25.330883867068582,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1148750,
+            "setup_p99_ns": 1969041,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 115671040,
+            "allocations_per_cycle": null
+          }
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "report": "mimalloc/01.json",
+          "report_sha256": "a9f6839e3a8ce5e54ee9be2fcd12a57e1a937a738b53d3980140c86b3a1a915f",
+          "log_sha256": "e01620b385630f5f9181dc5f227e9ddeeef467a5f38d2e2394f9c6b5998e4a8d",
+          "metrics": {
+            "achieved_cps": 89.99125247229642,
+            "active_dispatch_seconds": 10.000972042,
+            "allocation_total_blocks": null,
+            "allocator": "mimalloc",
+            "average_process_cpu_pct": 24.95516665478158,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1167708,
+            "setup_p99_ns": 2343792,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 114491392,
+            "allocations_per_cycle": null
+          }
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "report": "mimalloc/02.json",
+          "report_sha256": "ca363d8bd4993b4d8348871762b6f9fdd4fbcbc886bdd3c89c8e8c3c566f1f42",
+          "log_sha256": "f87e9b0429c28f35d1c0b55b949672371e71f97a83c563296f404d4886f8607b",
+          "metrics": {
+            "achieved_cps": 89.9855738097592,
+            "active_dispatch_seconds": 10.001603167,
+            "allocation_total_blocks": null,
+            "allocator": "mimalloc",
+            "average_process_cpu_pct": 23.75633188646985,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1087667,
+            "setup_p99_ns": 1743625,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 114966528,
+            "allocations_per_cycle": null
+          }
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "report": "mimalloc/03.json",
+          "report_sha256": "b3e74e87f1d9dca3fb611aaa3c9bbc994a896b7448dbc87c129c1f8a79199517",
+          "log_sha256": "4c4c126df48d7565273eaede139d06587471016cbb6b50d15489d1cd2bfb3d13",
+          "metrics": {
+            "achieved_cps": 89.98578412681086,
+            "active_dispatch_seconds": 10.001579791,
+            "allocation_total_blocks": null,
+            "allocator": "mimalloc",
+            "average_process_cpu_pct": 26.327870015811463,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1173708,
+            "setup_p99_ns": 2395625,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 114704384,
+            "allocations_per_cycle": null
+          }
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "report": "mimalloc/04.json",
+          "report_sha256": "9c7e2674ae44429aee6a7a63a0e384787aac1a28bfc7569d1414549a0f5dacc0",
+          "log_sha256": "254ba24469391cdbe31fbe5b1c8ad82efc1599d12de5542b3a26dd5ad5118b8f",
+          "metrics": {
+            "achieved_cps": 89.99131433531169,
+            "active_dispatch_seconds": 10.000965167,
+            "allocation_total_blocks": null,
+            "allocator": "mimalloc",
+            "average_process_cpu_pct": 23.644715870578697,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1122083,
+            "setup_p99_ns": 2518208,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 115933184,
+            "allocations_per_cycle": null
+          }
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "report": "mimalloc/05.json",
+          "report_sha256": "801dafec20d0888f68d3ff359b820d37f935d34a5239dcd8eb1276660f8fd367",
+          "log_sha256": "5c2a4cf0878a09342b80da8e17780be213cb3f6d61e70212f1a95293d0762dbd",
+          "metrics": {
+            "achieved_cps": 89.99262060511039,
+            "active_dispatch_seconds": 10.00082,
+            "allocation_total_blocks": null,
+            "allocator": "mimalloc",
+            "average_process_cpu_pct": 24.967159417807537,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1143666,
+            "setup_p99_ns": 2336667,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 115441664,
+            "allocations_per_cycle": null
+          }
+        }
+      ]
+    },
+    {
+      "allocator": "system",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-policy-8.1/policy-edge-load-system"
+      ],
+      "build_command": "cargo build --locked --offline --manifest-path examples/Cargo.toml --release --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p sip-policy-examples --bin policy-edge-load --target-dir /private/tmp/rvoip-sip-policy-bench-target --features edge-system-allocator",
+      "binary_sha256": "8a9964124f8cae97689d00f3c43341504689ef15d78cc4967314567bd3f0b832",
+      "medians": {
+        "achieved_cps": 89.99198809429276,
+        "setup_p50_ns": 1179416,
+        "setup_p99_ns": 2323500,
+        "average_process_cpu_pct": 25.325015299588983,
+        "process_peak_rss_bytes": 110821376,
+        "transaction_dispatch_depth_max": 0,
+        "allocations_per_cycle": 4223.886666666666
+      },
+      "checks": {
+        "transaction_dispatch_depth_max": {
+          "value": 0,
+          "limit": 3,
+          "passed": true
+        },
+        "allocations_per_cycle": {
+          "value": 4223.886666666666,
+          "limit": 6274.258666666667,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "report": "system/00.json",
+          "report_sha256": "e56b299bab2b08da989f421f5e0072bbb2ffba4a605dc7615a2c440f253d33c0",
+          "log_sha256": "5b69197f3e30f2b9e08d4a075755e5f81577b9e4c04375d20d05ab248470028c",
+          "metrics": {
+            "achieved_cps": 89.99192247802463,
+            "active_dispatch_seconds": 10.000897583,
+            "allocation_total_blocks": 3801578,
+            "allocator": "system",
+            "average_process_cpu_pct": 24.971004447765328,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1175750,
+            "setup_p99_ns": 2574875,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 111017984,
+            "allocations_per_cycle": 4223.975555555556
+          }
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "report": "system/01.json",
+          "report_sha256": "478fa427afbf5b7072994299415b8cd882e3ad644897ce45b84bd12b4e625c57",
+          "log_sha256": "f431b5e0952ab72e346fb6faba31a027f368a7c8ced84e8efb8b7a9a0d1fdcc7",
+          "metrics": {
+            "achieved_cps": 89.98851409103271,
+            "active_dispatch_seconds": 10.001276375,
+            "allocation_total_blocks": 3801498,
+            "allocator": "system",
+            "average_process_cpu_pct": 25.325015299588983,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1179416,
+            "setup_p99_ns": 2323500,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 110903296,
+            "allocations_per_cycle": 4223.886666666666
+          }
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "report": "system/02.json",
+          "report_sha256": "15c5a6fa4bbee94e4a0fd0708e04e279bc9a1d96bc1571f9b7ea117f8200e539",
+          "log_sha256": "1f1a5426d106024ef7121245e12f1ac9df19ba3f0b85479d942e5b76c11b48f7",
+          "metrics": {
+            "achieved_cps": 89.99198809429276,
+            "active_dispatch_seconds": 10.000890291,
+            "allocation_total_blocks": 3801561,
+            "allocator": "system",
+            "average_process_cpu_pct": 23.440210557303175,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1112792,
+            "setup_p99_ns": 2043042,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 110821376,
+            "allocations_per_cycle": 4223.956666666667
+          }
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "report": "system/03.json",
+          "report_sha256": "f940474f4442db3d3cd8c32a9dbe07ae35b00dcc11652c944c060cef2a3479c7",
+          "log_sha256": "596959a142582d511d7f27dc0f0a2f35a76d90637cf64b2df6eee90b4a0f02d7",
+          "metrics": {
+            "achieved_cps": 89.99247550414192,
+            "active_dispatch_seconds": 10.000836125,
+            "allocation_total_blocks": 3801539,
+            "allocator": "system",
+            "average_process_cpu_pct": 25.43442808262582,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1215125,
+            "setup_p99_ns": 3479708,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 110624768,
+            "allocations_per_cycle": 4223.932222222223
+          }
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "report": "system/04.json",
+          "report_sha256": "648cf24941afd071da8ec02d3bd2d6171c698cc91c726602a371944d7eea0b4c",
+          "log_sha256": "8b6a097083133971f78b1b699a4587637cb5a4f1b5731c9b4a8d569c6054e8d2",
+          "metrics": {
+            "achieved_cps": 89.99638852592521,
+            "active_dispatch_seconds": 10.000401291,
+            "allocation_total_blocks": 3801475,
+            "allocator": "system",
+            "average_process_cpu_pct": 24.729173506207054,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1160625,
+            "setup_p99_ns": 2448792,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 110903296,
+            "allocations_per_cycle": 4223.861111111111
+          }
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "report": "system/05.json",
+          "report_sha256": "83f289d7435f69774dd1a7589bb475a73e8d559d84f69a34972ced33ac473d27",
+          "log_sha256": "4655ec53de5ca1ac52bf4df2808f2b9228d062d912b89f2d309149e44e69fc65",
+          "metrics": {
+            "achieved_cps": 89.98899621753371,
+            "active_dispatch_seconds": 10.001222792,
+            "allocation_total_blocks": 3801488,
+            "allocator": "system",
+            "average_process_cpu_pct": 26.720038037484475,
+            "calls_completed": 900,
+            "calls_offered": 900,
+            "nodes": [
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "enforce",
+                "scanner_revision": 2
+              },
+              {
+                "backend_acks": 450,
+                "backend_byes": 450,
+                "backend_invites": 450,
+                "detail_dropped_full": 2699,
+                "ingress_discarded": 0,
+                "ingress_evaluated": 1350,
+                "ingress_would_discard": 0,
+                "route_mode": "enforce",
+                "route_revision": 1,
+                "scanner_mode": "observe",
+                "scanner_revision": 1
+              }
+            ],
+            "protected_backend_arrivals": 0,
+            "schema": "rvoip-sip-policy-edge-load-v1",
+            "setup_p50_ns": 1230208,
+            "setup_p99_ns": 2203375,
+            "transaction_dispatch_backpressure": 0,
+            "transaction_dispatch_depth_max": 0,
+            "transaction_dispatch_samples": 4500,
+            "udp_worker_queue_full": 0,
+            "valid": true,
+            "process_peak_rss_bytes": 110460928,
+            "allocations_per_cycle": 4223.875555555555
+          }
+        }
+      ]
+    }
+  ],
+  "raw_summary_sha256": "24ad7619bcd8a5fe314044ea7a352f9353cb9025fecc60c340504eeee60261a6",
+  "release_wire_log_sha256": "bcb59fefb5db3d75775a0e11229e4525b225076f5dcc9f157afddca393a3e852",
+  "wire_fixture_sha256": "aec8767a60d9b3f0bb33e2d51ea54dfc07dda476d5d21a210728ae103c6ad2c9",
+  "preflight": "Excluded shakedowns identified an invalid Via token and a missing global diagnostics switch. The caller was also changed to await downstream ACK observation before sending BYE. Both recorded binaries use valid SIP and native queue diagnostics."
+}

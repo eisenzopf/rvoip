@@ -9,6 +9,7 @@
 mod real_transport;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use rvoip_sip_core::{parse_message, Message, Method, Request};
 use rvoip_sip_dialog::transaction::TransactionManager;
 use rvoip_sip_proxy::{ProxyConfig, RouteDecision, RouteFn, StatefulProxy};
 use rvoip_sip_transport::transport::tls::{TlsClientConfig, TlsTransport};
-use rvoip_sip_transport::transport::{TcpTransport, UdpTransport};
+use rvoip_sip_transport::transport::{TcpTransport, TransportType, UdpTransport};
 use rvoip_sip_transport::{Transport, TransportEvent, TransportRoute};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
@@ -32,6 +33,7 @@ struct RunningProxy {
     transport: Arc<dyn Transport>,
     task: JoinHandle<()>,
     local_addr: SocketAddr,
+    route_lookups: Arc<AtomicUsize>,
 }
 
 impl RunningProxy {
@@ -85,7 +87,12 @@ impl RunningProxy {
                 .await
                 .expect("construct transaction manager");
         let transaction_manager = Arc::new(transaction_manager);
-        let route: RouteFn = Arc::new(move |_request| Some(RouteDecision::to(target)));
+        let route_lookups = Arc::new(AtomicUsize::new(0));
+        let observed = route_lookups.clone();
+        let route: RouteFn = Arc::new(move |_request| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Some(RouteDecision::to(target))
+        });
         let proxy =
             StatefulProxy::with_config(transaction_manager.clone(), route, ProxyConfig::default());
         let task = proxy.clone().run(transaction_events);
@@ -95,6 +102,7 @@ impl RunningProxy {
             transport,
             task,
             local_addr,
+            route_lookups,
         }
     }
 
@@ -271,6 +279,125 @@ fn assert_generated_cancel_matches_invite(invite_wire: &[u8], cancel_wire: &[u8]
         "generated CANCEL Route set changed"
     );
     assert_body_and_length(cancel_wire, b"");
+}
+
+#[tokio::test]
+async fn udp_live_protocol_checks_gate_forwarding_and_accept_compact_routing_fields() {
+    let uac = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uas = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy = RunningProxy::udp(uas.local_addr().unwrap()).await;
+    let sent_by = uac.local_addr().unwrap();
+    let quiet = Duration::from_millis(75);
+    let fixture = |method: &str, identity: &str, hops| {
+        String::from_utf8(request_wire(
+            method,
+            "sip:bob@example.test",
+            "UDP",
+            sent_by,
+            &format!("z9hG4bK-{identity}"),
+            identity,
+            1,
+            hops,
+            b"",
+        ))
+        .unwrap()
+    };
+
+    // These fields are the response/transaction routing information. Each
+    // absence must stop the request at ingress without creating a transaction.
+    for field in ["Via:", "From:", "To:", "Call-ID:", "CSeq:"] {
+        let identity = format!("fixture-missing-{}", field.trim_end_matches(':'));
+        let wire: String = fixture("OPTIONS", &identity, 70)
+            .split_inclusive("\r\n")
+            .filter(|line| !line.starts_with(field))
+            .collect();
+        udp_send(&uac, wire.as_bytes(), proxy.local_addr).await;
+        tokio::join!(udp_expect_quiet(&uac, quiet), udp_expect_quiet(&uas, quiet));
+        let transactions = proxy.transaction_manager.retention_counts();
+        assert_eq!(transactions.active_transactions_total, 0, "missing {field}");
+        assert_eq!(
+            transactions.compact_non_invite_tombstones, 0,
+            "missing {field}"
+        );
+        assert_eq!(
+            proxy.route_lookups.load(Ordering::Relaxed),
+            0,
+            "missing {field}"
+        );
+    }
+
+    let mismatch = fixture("OPTIONS", "fixture-cseq-method-mismatch", 70)
+        .replace("CSeq: 1 OPTIONS", "CSeq: 1 REGISTER");
+    udp_send(&uac, mismatch.as_bytes(), proxy.local_addr).await;
+    let (bad_request, source) =
+        udp_recv_matching(&uac, |wire| is_response(wire, 400, Method::Register)).await;
+    assert_eq!(source, proxy.local_addr);
+    assert_eq!(
+        header_values(&bad_request, "Call-ID"),
+        ["fixture-cseq-method-mismatch"]
+    );
+    udp_expect_quiet(&uas, quiet).await;
+    assert_eq!(proxy.route_lookups.load(Ordering::Relaxed), 0);
+
+    let exhausted = fixture("INVITE", "fixture-exhausted-forwarding", 0);
+    udp_send(&uac, exhausted.as_bytes(), proxy.local_addr).await;
+    let (hop_limit, source) =
+        udp_recv_matching(&uac, |wire| is_response(wire, 483, Method::Invite)).await;
+    assert_eq!(source, proxy.local_addr);
+    assert_eq!(
+        header_values(&hop_limit, "Call-ID"),
+        ["fixture-exhausted-forwarding"]
+    );
+    udp_expect_quiet(&uas, quiet).await;
+    assert_eq!(proxy.route_lookups.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        proxy
+            .transaction_manager
+            .retention_counts()
+            .client_transactions,
+        0
+    );
+    assert_eq!(
+        proxy
+            .proxy
+            .retention_snapshot()
+            .downstream_slot_reservations,
+        0
+    );
+
+    let mut compact = fixture("OPTIONS", "fixture-compact-forwarding", 1);
+    for (long, short) in [
+        ("Via", "v"),
+        ("From", "f"),
+        ("To", "t"),
+        ("Call-ID", "i"),
+        ("Contact", "m"),
+        ("Content-Length", "l"),
+    ] {
+        compact = compact.replace(&format!("\r\n{long}:"), &format!("\r\n{short}:"));
+    }
+    udp_send(&uac, compact.as_bytes(), proxy.local_addr).await;
+    let (forwarded, source) = udp_recv(&uas).await;
+    assert_eq!(source, proxy.local_addr);
+    let request = parsed_request(&forwarded);
+    assert_eq!(request.method(), Method::Options);
+    assert_eq!(
+        request.call_id().unwrap().as_str(),
+        "fixture-compact-forwarding"
+    );
+    assert_eq!(request.via_headers().len(), 2);
+    assert_eq!(header_values(&forwarded, "Max-Forwards"), ["0"]);
+    assert_eq!(proxy.route_lookups.load(Ordering::Relaxed), 1);
+    let ok = response_wire(&forwarded, 200, "OK", "fixture-compact-uas", b"");
+    udp_send(&uas, &ok, proxy.local_addr).await;
+    let (replied, _) =
+        udp_recv_matching(&uac, |wire| is_response(wire, 200, Method::Options)).await;
+    assert_eq!(
+        header_values(&replied, "Call-ID"),
+        ["fixture-compact-forwarding"]
+    );
+    udp_expect_quiet(&uas, quiet).await;
+    proxy.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -934,4 +1061,301 @@ async fn sips_live_generated_cancel_copies_invite_and_reuses_the_exact_tls_flow(
     uac.close().await.expect("close TLS UAC");
     uas.close().await.expect("close TLS UAS");
     proxy.shutdown().await;
+}
+
+async fn bind_dialog_peer(
+    kind: TransportType,
+    certs: &TestCertificateFiles,
+) -> (Arc<dyn Transport>, mpsc::Receiver<TransportEvent>) {
+    let address = "127.0.0.1:0".parse().unwrap();
+    match kind {
+        TransportType::Udp => {
+            let (peer, events) = UdpTransport::bind(address, None).await.unwrap();
+            (Arc::new(peer), events)
+        }
+        TransportType::Tcp => {
+            let (peer, events) = TcpTransport::bind(address, Some(16), None).await.unwrap();
+            (Arc::new(peer), events)
+        }
+        TransportType::Tls => {
+            let (peer, events) = TlsTransport::bind_with_client_config(
+                address,
+                certs.certificate(),
+                certs.private_key(),
+                None,
+                TlsClientConfig {
+                    extra_ca_path: Some(certs.ca_certificate().to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            (Arc::new(peer), events)
+        }
+        TransportType::Ws | TransportType::Wss => unreachable!("native proxy fixtures only"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_proxy_options_and_dialog_receive_paths() {
+    const OFFER: &[u8] = b"v=0\r\no=alice 1 1 IN IP4 127.0.0.1\r\ns=loopback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
+    const ANSWER: &[u8] = b"v=0\r\no=bob 2 2 IN IP4 127.0.0.1\r\ns=loopback\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4002 RTP/AVP 0\r\n";
+
+    let certs = TestCertificateFiles::create();
+    for kind in [TransportType::Udp, TransportType::Tcp, TransportType::Tls] {
+        let (uac, mut uac_events) = bind_dialog_peer(kind, &certs).await;
+        let (uas, mut uas_events) = bind_dialog_peer(kind, &certs).await;
+        let uas_addr = uas.local_addr().unwrap();
+        let proxy = match kind {
+            TransportType::Udp => RunningProxy::udp(uas_addr).await,
+            TransportType::Tcp => RunningProxy::tcp(uas_addr).await,
+            TransportType::Tls => {
+                RunningProxy::tls(
+                    uas_addr,
+                    certs.ca_certificate(),
+                    certs.certificate(),
+                    certs.private_key(),
+                )
+                .await
+            }
+            TransportType::Ws | TransportType::Wss => unreachable!(),
+        };
+        let target = match kind {
+            TransportType::Udp => format!("sip:bob@{uas_addr}"),
+            TransportType::Tcp => format!("sip:bob@{uas_addr};transport=tcp"),
+            TransportType::Tls => format!("sips:bob@localhost:{}", uas_addr.port()),
+            TransportType::Ws | TransportType::Wss => unreachable!(),
+        };
+        let uac_addr = uac.local_addr().unwrap();
+        let contact = if kind == TransportType::Tls {
+            format!("sips:alice@localhost:{}", uac_addr.port())
+        } else {
+            format!("sip:alice@{uac_addr}")
+        };
+        let mut forwarded_requests = Vec::new();
+        let mut relayed_finals = Vec::new();
+        for (method, branch, call_id, sequence, in_dialog) in [
+            (Method::Options, "options", "options@example.test", 1, false),
+            (Method::Invite, "invite", "call@example.test", 1, false),
+            (Method::Ack, "ack", "call@example.test", 1, true),
+            (Method::Bye, "bye", "call@example.test", 2, true),
+        ] {
+            let (offer, answer) = if method == Method::Invite {
+                (OFFER, ANSWER)
+            } else {
+                (&b""[..], &b""[..])
+            };
+            let request = request_wire(
+                &method.to_string(),
+                &target,
+                &kind.to_string(),
+                uac_addr,
+                &format!("z9hG4bK-policy-path-{branch}"),
+                call_id,
+                sequence,
+                70,
+                offer,
+            );
+            let mut wire = String::from_utf8(request).unwrap().replace(
+                &format!("Contact: <sip:alice@{uac_addr}>"),
+                &format!("Contact: <{contact}>"),
+            );
+            if in_dialog {
+                wire = wire.replace(
+                    "To: \"Bob\" <sip:bob@example.test>\r\n",
+                    "To: \"Bob\" <sip:bob@example.test>;tag=proxy-path-uas\r\n",
+                );
+            }
+            uac.send_message(parse_message(wire.as_bytes()).unwrap(), proxy.local_addr)
+                .await
+                .unwrap_or_else(|error| panic!("{kind} send {method}: {error}"));
+
+            let received = recv_transport_matching(&mut uas_events, |_| true).await;
+            assert_eq!(received.response_route.transport_type, Some(kind));
+            let request = parsed_request(&received.wire);
+            assert_eq!(request.method(), method);
+            assert_eq!(request.call_id().unwrap().to_string(), call_id);
+            assert_eq!(request.cseq().unwrap().sequence(), sequence);
+            assert_eq!(request.via_headers().len(), 2);
+            assert_body_and_length(&received.wire, offer);
+            forwarded_requests.push(method.clone());
+
+            if method == Method::Ack {
+                continue;
+            }
+
+            let response = response_wire(&received.wire, 200, "OK", "proxy-path-uas", answer);
+            let wire = String::from_utf8(response)
+                .unwrap()
+                .replace(
+                    "Content-Type: application/problem+sip",
+                    "Content-Type: application/sdp",
+                )
+                .replace(
+                    "Content-Length:",
+                    &format!("Contact: <{target}>\r\nContent-Length:"),
+                );
+            uas.send_message_via(
+                parse_message(wire.as_bytes()).unwrap(),
+                received.response_route,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{kind} respond to {method}: {error}"));
+
+            let received = recv_transport_matching(&mut uac_events, |wire| {
+                !is_response(wire, 100, Method::Invite)
+            })
+            .await;
+            assert_eq!(received.response_route.transport_type, Some(kind));
+            assert!(is_response(&received.wire, 200, method.clone()));
+            let Message::Response(response) = received.message else {
+                panic!("{kind} expected {method} response");
+            };
+            assert_eq!(response.call_id().unwrap().to_string(), call_id);
+            assert_eq!(response.cseq().unwrap().sequence(), sequence);
+            assert_eq!(response.via_headers().len(), 1);
+            assert_body_and_length(&received.wire, answer);
+            relayed_finals.push(method);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), uas_events.recv())
+                .await
+                .is_err(),
+            "{kind} generated an unexpected downstream delivery"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), uac_events.recv())
+                .await
+                .is_err(),
+            "{kind} generated an unexpected upstream delivery"
+        );
+        assert_eq!(
+            forwarded_requests,
+            [Method::Options, Method::Invite, Method::Ack, Method::Bye]
+        );
+        assert_eq!(
+            relayed_finals,
+            [Method::Options, Method::Invite, Method::Bye]
+        );
+        eprintln!("{kind}: forwarded {forwarded_requests:?}; relayed 200 {relayed_finals:?}");
+        uac.close().await.unwrap();
+        uas.close().await.unwrap();
+        proxy.shutdown().await;
+    }
+}
+
+#[cfg(feature = "sip-policy")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_tcp_and_verified_tls_routes_deny_before_backend_connect() {
+    use rvoip_sip_policy::{baseline, ResolvedRoute, RouteAccess, RouteFacts, RouteOperation};
+    use rvoip_sip_proxy::{
+        ProxyRouteLookup, ProxyRouteOperation, ProxyRoutePolicy, ProxyRouteResolver,
+        ProxyRouteTarget,
+    };
+
+    struct ProtectedBackend {
+        address: SocketAddr,
+        transport: TransportType,
+        checks: AtomicUsize,
+    }
+
+    impl ProxyRouteResolver for ProtectedBackend {
+        fn resolve<'a>(&'a self, query: ProxyRouteLookup<'a>) -> RouteFacts<'a> {
+            assert_eq!(query.operation, ProxyRouteOperation::Forward);
+            assert_eq!(query.request.method(), Method::Invite);
+            assert!(query.principal.is_none());
+            let ProxyRouteTarget::Socket(route) = query.target else {
+                panic!("expected the concrete downstream stream route");
+            };
+            assert_eq!(route.destination, self.address);
+            assert_eq!(route.transport_type, Some(self.transport));
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            RouteFacts::new(
+                Some(ResolvedRoute::new(
+                    "fictional-tenant",
+                    "protected-loopback-destination",
+                    RouteOperation::Relay,
+                    RouteAccess::Protected,
+                )),
+                None,
+            )
+        }
+    }
+
+    let certs = TestCertificateFiles::create();
+    for kind in [TransportType::Tcp, TransportType::Tls] {
+        // This socket observes even a TCP dial before a possible TLS handshake.
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let (uac, mut events) = bind_dialog_peer(kind, &certs).await;
+        let proxy = match kind {
+            TransportType::Tcp => RunningProxy::tcp(backend_addr).await,
+            TransportType::Tls => {
+                RunningProxy::tls(
+                    backend_addr,
+                    certs.ca_certificate(),
+                    certs.certificate(),
+                    certs.private_key(),
+                )
+                .await
+            }
+            _ => unreachable!("stream policy test uses TCP and TLS"),
+        };
+        let resolver = Arc::new(ProtectedBackend {
+            address: backend_addr,
+            transport: kind,
+            checks: AtomicUsize::new(0),
+        });
+        proxy.proxy.set_route_policy(Some(ProxyRoutePolicy::new(
+            Arc::new(baseline::route_permissions(1).unwrap()),
+            resolver.clone(),
+        )));
+        let target = if kind == TransportType::Tls {
+            format!("sips:protected@localhost:{}", backend_addr.port())
+        } else {
+            format!("sip:protected@{backend_addr};transport=tcp")
+        };
+        let call_id = "protected-stream@example.test";
+        let invite = request_wire(
+            "INVITE",
+            &target,
+            &kind.to_string(),
+            uac.local_addr().unwrap(),
+            "z9hG4bK-protected-stream",
+            call_id,
+            1,
+            70,
+            b"",
+        );
+        uac.send_message(parse_message(&invite).unwrap(), proxy.local_addr)
+            .await
+            .unwrap();
+        let reply = recv_transport_matching(&mut events, |wire| {
+            matches!(parse_message(wire), Ok(Message::Response(reply)) if reply.status_code() >= 200)
+        })
+        .await;
+        assert_eq!(reply.response_route.transport_type, Some(kind));
+        assert!(is_response(&reply.wire, 403, Method::Invite));
+        let Message::Response(response) = reply.message else {
+            unreachable!("matched a SIP response");
+        };
+        assert_eq!(response.call_id().unwrap().value(), call_id);
+        assert_eq!(response.cseq().unwrap().sequence(), 1);
+        assert_eq!(resolver.checks.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), backend.accept())
+                .await
+                .is_err(),
+            "{kind} policy denial opened a backend connection"
+        );
+        assert_eq!(
+            proxy
+                .transaction_manager
+                .retention_counts()
+                .client_transactions,
+            0
+        );
+        uac.close().await.unwrap();
+        proxy.shutdown().await;
+    }
 }

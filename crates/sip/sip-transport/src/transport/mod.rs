@@ -1,5 +1,7 @@
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::time::Instant;
@@ -12,15 +14,26 @@ use rvoip_sip_core::{
     HeaderName, Message, Method, Request, TypedHeader,
 };
 
+mod ingress;
+#[cfg(feature = "sip-policy")]
+mod policy;
 mod runtime;
 pub mod tcp;
 pub mod tls;
+#[cfg(feature = "sip-policy")]
+mod tls_policy;
 pub mod udp;
 pub mod ws;
 
+pub(crate) use ingress::{stream_read_size, IngressFailures, PendingFrameRead};
+pub use ingress::{IngressFailureReason, IngressFailureStats, DEFAULT_PENDING_READ_TIMEOUT};
+#[cfg(feature = "sip-policy")]
+pub use policy::{IngressPolicy, IngressPolicyStats, ScreenedRequest};
 pub use runtime::HandshakeAdmissionConfig;
 pub use tcp::{TcpFlowConfig, TcpTransport};
 pub use tls::TlsTransport;
+#[cfg(feature = "sip-policy")]
+pub use tls_policy::{TlsPolicyBindingError, TlsPolicyBindings};
 pub use udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
 pub use ws::WebSocketTransport;
 
@@ -142,14 +155,49 @@ pub enum TransportType {
 /// multiple authenticated authorities or directions at the same address. The
 /// value is deliberately opaque: callers retain and return it to the transport
 /// when replying, but must not derive tenant or authorization policy from it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TransportFlowId(u64);
+#[derive(Clone, Copy)]
+pub struct TransportFlowId {
+    value: NonZeroU64,
+    ingress_admission: Option<IngressAdmissionId>,
+}
+
+/// Process-local identity of an ingress admission owner.
+///
+/// A transport can attach this identity privately to the flow ID in the
+/// event for one admitted message. The identity does not grant any SIP or
+/// connection privileges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IngressAdmissionId(NonZeroU64);
+
+impl IngressAdmissionId {
+    /// Allocate an identity for one ingress admission owner.
+    pub fn allocate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed))
+                .expect("ingress admission IDs exhausted"),
+        )
+    }
+}
 
 impl TransportFlowId {
     /// Stable numeric value for low-level diagnostics and packet-capture
     /// correlation. It is process-local and must not be persisted as a route.
     pub const fn as_u64(self) -> u64 {
-        self.0
+        self.value.get()
+    }
+
+    /// Admission owner recorded by the receiving transport for this message.
+    ///
+    /// Check this only on an inbound event to avoid repeating that owner's
+    /// admission decision. It is independent of the flow's routing identity.
+    pub const fn ingress_admission_id(self) -> Option<IngressAdmissionId> {
+        self.ingress_admission
+    }
+
+    pub(crate) const fn with_ingress_admission(mut self, id: IngressAdmissionId) -> Self {
+        self.ingress_admission = Some(id);
+        self
     }
 
     /// Reconstitute a flow identity received from another layer in the same
@@ -159,16 +207,35 @@ impl TransportFlowId {
     /// match a currently-live connection before sending. Applications must
     /// not persist it across process restarts or use it for authorization.
     pub const fn from_process_local_value(value: u64) -> Option<Self> {
-        if value == 0 {
-            None
-        } else {
-            Some(Self(value))
+        match NonZeroU64::new(value) {
+            Some(value) => Some(Self {
+                value,
+                ingress_admission: None,
+            }),
+            None => None,
         }
     }
 
     #[cfg(test)]
     pub(crate) const fn for_test(value: u64) -> Self {
-        Self(value)
+        match Self::from_process_local_value(value) {
+            Some(flow_id) => flow_id,
+            None => panic!("zero is not a flow ID"),
+        }
+    }
+}
+
+impl PartialEq for TransportFlowId {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Eq for TransportFlowId {}
+
+impl Hash for TransportFlowId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value.hash(state);
     }
 }
 
@@ -176,7 +243,7 @@ impl fmt::Debug for TransportFlowId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("TransportFlowId")
-            .field(&self.0)
+            .field(&self.value)
             .finish()
     }
 }
@@ -184,7 +251,11 @@ impl fmt::Debug for TransportFlowId {
 static NEXT_TRANSPORT_FLOW_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_transport_flow_id() -> TransportFlowId {
-    TransportFlowId(NEXT_TRANSPORT_FLOW_ID.fetch_add(1, Ordering::Relaxed))
+    TransportFlowId {
+        value: NonZeroU64::new(NEXT_TRANSPORT_FLOW_ID.fetch_add(1, Ordering::Relaxed))
+            .expect("transport flow IDs exhausted"),
+        ingress_admission: None,
+    }
 }
 
 /// Host identity authenticated for an outbound connection.
@@ -642,6 +713,11 @@ pub trait Transport: Send + Sync + fmt::Debug {
     /// Returns the local address this transport is bound to
     fn local_addr(&self) -> Result<SocketAddr>;
 
+    /// Returns a fixed-class receive failure snapshot where supported.
+    fn ingress_failure_stats(&self) -> Option<IngressFailureStats> {
+        None
+    }
+
     /// Sends a SIP message to the specified destination
     async fn send_message(&self, message: Message, destination: SocketAddr) -> Result<()>;
 
@@ -970,6 +1046,28 @@ mod tests {
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn ingress_admission_receipt_preserves_flow_routing_identity() {
+        let flow = TransportFlowId::for_test(1);
+        let receipt = IngressAdmissionId::allocate();
+        let marked = flow.with_ingress_admission(receipt);
+        assert_eq!(marked.as_u64(), flow.as_u64());
+        assert_eq!(marked, flow);
+        assert_eq!(format!("{marked:?}"), format!("{flow:?}"));
+        assert!(std::collections::HashSet::from([flow]).contains(&marked));
+        assert_eq!(marked.ingress_admission_id(), Some(receipt));
+        assert_eq!(
+            TransportFlowId::from_process_local_value(marked.as_u64())
+                .unwrap()
+                .ingress_admission_id(),
+            None
+        );
+        assert_eq!(
+            std::mem::size_of::<Option<TransportFlowId>>(),
+            std::mem::size_of::<TransportFlowId>()
+        );
+    }
 
     // Mock transport for testing the trait
     #[derive(Debug)]

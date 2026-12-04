@@ -1383,7 +1383,7 @@ impl ServerIngressPeerBinding {
 /// prevents a repeated wire branch from cross-dispatching between legitimate
 /// peers or co-addressed stream flows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct ServerTransactionMatchKey {
+pub(super) struct ServerTransactionMatchKey {
     branch: String,
     method: Method,
     sent_by: NormalizedViaSentBy,
@@ -1391,7 +1391,10 @@ struct ServerTransactionMatchKey {
 }
 
 impl ServerTransactionMatchKey {
-    fn from_request(request: &Request, context: &SipRequestIngressContext) -> Option<Self> {
+    pub(super) fn from_request(
+        request: &Request,
+        context: &SipRequestIngressContext,
+    ) -> Option<Self> {
         let transaction = TransactionKey::from_request(request)?;
         Some(Self {
             branch: transaction.branch,
@@ -1408,6 +1411,16 @@ impl ServerTransactionMatchKey {
             sent_by: self.sent_by.clone(),
             peer: self.peer.clone(),
         }
+    }
+
+    pub(super) fn for_invite_ack(mut self, request: &Request) -> Self {
+        self.method = Method::Invite;
+        if let Some(branch) =
+            crate::transaction::key::rfc2543_ack_invite_branch_without_to_tag(request)
+        {
+            self.branch = branch;
+        }
+        self
     }
 
     fn wire_identity(&self) -> ServerTransactionWireIdentity {
@@ -1492,7 +1505,7 @@ impl ServerTransactionMatchRegistration {
     }
 }
 
-struct ServerTransactionMatchRegistry {
+pub(super) struct ServerTransactionMatchRegistry {
     by_match: DashMap<ServerTransactionMatchKey, Arc<ServerTransactionMatchRegistration>>,
     by_wire_identity: DashMap<ServerTransactionWireIdentity, Vec<ServerTransactionMatchKey>>,
     by_transaction: DashMap<TransactionKey, ServerTransactionMatchKey>,
@@ -1556,6 +1569,10 @@ impl ServerTransactionMatchRegistry {
             next_collision: AtomicU64::new(1),
             claim_lock: std::sync::Mutex::new(()),
         })
+    }
+
+    pub(super) fn contains_exact(&self, key: &ServerTransactionMatchKey) -> bool {
+        self.by_match.contains_key(key)
     }
 
     fn registration(
@@ -4794,6 +4811,7 @@ impl TransactionManager {
 
         let (transaction_admissions, server_transaction_matches) =
             new_server_transaction_registries();
+        new_call_admission.bind_tls_match_registry(Arc::downgrade(&server_transaction_matches));
         let manager = Self {
             transport: default_transport,
             client_transactions,
