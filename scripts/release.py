@@ -25,6 +25,7 @@ import urllib.request
 
 
 EXPECTED_PACKAGE_COUNT = 49
+EXPECTED_PACKAGE_COUNT_LINE = re.compile(r"^EXPECTED_PACKAGE_COUNT = ([0-9]+)$", re.M)
 RELEASE_LOCK_MANIFESTS = (Path("Cargo.toml"), Path("examples/Cargo.toml"))
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -1002,6 +1003,23 @@ def write_atomic(path: Path, payload: bytes) -> None:
     os.replace(temp_path, path)
 
 
+def expected_package_count(root: Path) -> int:
+    """Return the publishable package count the tree at `root` declares.
+
+    The publisher runs this tool from current main against an older qualified
+    candidate. A crate added to main after qualification must not change what
+    the candidate is expected to contain, so the count comes from the
+    candidate's own copy of this file, falling back to this tool's count.
+    """
+
+    source = root / "scripts" / "release.py"
+    try:
+        match = EXPECTED_PACKAGE_COUNT_LINE.search(source.read_text(encoding="utf-8"))
+    except OSError:
+        match = None
+    return int(match.group(1)) if match else EXPECTED_PACKAGE_COUNT
+
+
 def validate_workspace(
     root: Path,
     version: str,
@@ -1010,9 +1028,10 @@ def validate_workspace(
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     metadata = cargo_metadata(root, locked=locked)
     packages = publishable_packages(metadata)
-    if len(packages) != EXPECTED_PACKAGE_COUNT:
+    expected = expected_package_count(root)
+    if len(packages) != expected:
         raise ReleaseError(
-            f"expected {EXPECTED_PACKAGE_COUNT} publishable workspace packages, "
+            f"expected {expected} publishable workspace packages, "
             f"found {len(packages)}"
         )
     wrong = sorted(
@@ -1119,9 +1138,10 @@ def prepare(root: Path, version: str) -> None:
     ensure_clean(root)
     metadata = cargo_metadata(root, locked=True)
     packages = publishable_packages(metadata)
-    if len(packages) != EXPECTED_PACKAGE_COUNT:
+    expected = expected_package_count(root)
+    if len(packages) != expected:
         raise ReleaseError(
-            f"expected {EXPECTED_PACKAGE_COUNT} publishable packages, found {len(packages)}"
+            f"expected {expected} publishable packages, found {len(packages)}"
         )
     local_max = max(version_tuple(package["version"]) for package in packages.values())
     if version_tuple(version) < local_max:
