@@ -1,6 +1,6 @@
-# rvoip 0.5.2 Release Notes
+# rvoip 0.5.3 Release Notes
 
-0.5.2 is a security and hardening release. Upgrade promptly. It fixes
+0.5.3 is a security and hardening release. Upgrade promptly. It fixes
 malformed-input crashes in the SIP, SDP and DTLS parsers, hardens RTP/SRTP
 source handling, STUN message integrity, SUBSCRIBE admission and STIR/SHAKEN
 certificate trust, and corrects DTMF statistics and audio-send back-pressure.
@@ -50,10 +50,10 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.5.2.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.5.3.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The 0.5.0 benchmark reports remain historical evidence for their recorded
-commits and environments; they are not a new performance measurement of 0.5.2.
+commits and environments; they are not a new performance measurement of 0.5.3.
 General-user 10,000 CPS full-media capability remains outside this release's
 claims.
 
@@ -436,5 +436,5 @@ migrations in the historical 0.5.0 changelog.
 
 Candidate `9e6b320a14cc9facb37936bb74c4f0a632486bef` passed `74` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/46823872157): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
 
-The `0.5.2` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
+The `0.5.3` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
 <!-- generated:qualification:end -->

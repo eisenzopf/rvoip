@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.3 — 2026-12-03
+
 ### Changed
 
 - `rvoip-stir-shaken`: `ShakenVerifier` now requires the PASSporT `x5u` header
