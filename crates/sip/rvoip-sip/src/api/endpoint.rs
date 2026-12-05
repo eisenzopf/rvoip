@@ -1952,6 +1952,7 @@ pub struct EndpointBuilder {
     registrar: Option<String>,
     expires: u32,
     sip_trace: Option<crate::api::events::SipTraceConfig>,
+    trace_passthrough: bool,
     #[cfg(feature = "sip-policy")]
     sip_ingress_policy: Option<crate::IngressPolicy>,
     from_uri: Option<String>,
@@ -2007,6 +2008,7 @@ impl EndpointBuilder {
             registrar: None,
             expires: 3600,
             sip_trace: None,
+            trace_passthrough: false,
             #[cfg(feature = "sip-policy")]
             sip_ingress_policy: None,
             from_uri: None,
@@ -2241,6 +2243,7 @@ impl EndpointBuilder {
         if self.sip_trace.is_some() {
             configured.sip_trace = self.sip_trace;
         }
+        configured.trace_passthrough = self.trace_passthrough;
         configured.nat = self.nat;
         #[cfg(feature = "sip-policy")]
         {
@@ -2523,6 +2526,47 @@ impl EndpointBuilder {
         self
     }
 
+    /// Emit verbatim, unredacted SIP traces. **Lab and test use only.**
+    ///
+    /// One call does what a SIP test tool needs to see exactly what went over
+    /// the wire:
+    ///
+    /// - enables SIP tracing ([`EndpointEvent::SipTrace`]) if it is not
+    ///   already enabled, keeping any capacity set with [`Self::sip_trace`];
+    /// - sets the trace policy to
+    ///   [`SipTraceConfig::verbatim_for_development`](crate::api::events::SipTraceConfig::verbatim_for_development);
+    /// - sets [`Config::trace_redaction`] to the passthrough redactor, as
+    ///   [`Config::trace_passthrough_for_development`] does, so the transport
+    ///   does not redact the trace either.
+    ///
+    /// Setting only the trace policy is not enough: the transport still
+    /// applies the default trace redactor. This method sets both.
+    ///
+    /// Verbatim traces can expose credentials, telephone numbers, application
+    /// headers and SDP key material. Do not use it in production. It changes
+    /// only the trace stream, never the messages sent on the wire. Callbacks
+    /// passed to [`Self::configure`] run afterwards and can override it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn example() -> rvoip_sip::Result<()> {
+    /// use rvoip_sip::Endpoint;
+    ///
+    /// let endpoint = Endpoint::builder()
+    ///     .name("lab-probe")
+    ///     .trace_passthrough_for_development()
+    ///     .build()
+    ///     .await?;
+    /// # let _ = endpoint;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn trace_passthrough_for_development(mut self) -> Self {
+        self.trace_passthrough = true;
+        self
+    }
+
     /// Override the From/AoR URI used for registration and outgoing calls.
     pub fn from_uri(mut self, uri: impl Into<String>) -> Self {
         self.from_uri = Some(uri.into());
@@ -2682,6 +2726,11 @@ impl EndpointBuilder {
 
         if let Some(contact_uri) = &self.contact_uri {
             config.contact_uri = Some(contact_uri.clone());
+        }
+
+        if self.trace_passthrough {
+            config.sip_trace.enabled = true;
+            config = config.trace_passthrough_for_development();
         }
 
         for configure in self.configurators {
@@ -3310,6 +3359,54 @@ mod tests {
         );
         assert_eq!(bare.header("X-Trunk-Id"), None);
         coordinator.shutdown();
+    }
+
+    #[test]
+    fn endpoint_builder_trace_passthrough_sets_policy_and_redactor() {
+        use crate::api::trace_redactor::TraceRedactor;
+
+        let default_parts = Endpoint::builder().name("alice").build_parts().unwrap();
+        assert!(!default_parts
+            .config
+            .trace_redaction
+            .as_ref()
+            .expect("default redactor")
+            .allows_verbatim_trace());
+
+        let parts = Endpoint::builder()
+            .name("alice")
+            .sip_trace(crate::api::events::SipTraceConfig {
+                capacity: 17,
+                ..Default::default()
+            })
+            .trace_passthrough_for_development()
+            .build_parts()
+            .unwrap();
+        let trace = &parts.config.sip_trace;
+        assert!(trace.enabled);
+        assert_eq!(trace.capacity, 17);
+        assert!(!trace.redact_sensitive_headers);
+        assert!(trace.include_body);
+        assert!(parts
+            .config
+            .trace_redaction
+            .as_ref()
+            .expect("passthrough redactor")
+            .allows_verbatim_trace());
+
+        // `config(..)` rebuilds the builder; the opt-in survives it.
+        let parts = Endpoint::builder()
+            .trace_passthrough_for_development()
+            .config(EndpointConfig::default())
+            .unwrap()
+            .build_parts()
+            .unwrap();
+        assert!(parts
+            .config
+            .trace_redaction
+            .as_ref()
+            .expect("passthrough redactor")
+            .allows_verbatim_trace());
     }
 
     #[test]

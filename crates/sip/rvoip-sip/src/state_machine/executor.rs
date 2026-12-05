@@ -1647,18 +1647,112 @@ fn is_missing_credentials_for_auth_error(
     )
 }
 
+/// Stable, non-sensitive diagnostic class for an [`Action`].
+///
+/// The class is derived from the variant name only and never from payload
+/// data (status text, transfer targets, file paths and custom action names
+/// stay out of logs). The match is exhaustive on purpose: a new `Action`
+/// variant does not compile until it is given its own class here.
 fn action_diagnostic_class(action: &Action) -> &'static str {
     match action {
-        Action::SendINVITEWithAuth => "invite-auth",
-        Action::SendRequestWithAuth => "request-auth",
-        Action::SendREGISTERWithAuth => "register-auth",
-        Action::StoreAuthChallenge => "store-auth-challenge",
-        Action::CleanupDialog => "cleanup-dialog",
-        Action::CleanupMedia => "cleanup-media",
+        Action::CreateDialog => "create-dialog",
         Action::CreateMediaSession => "create-media-session",
         Action::GenerateLocalSDP => "generate-local-sdp",
+        Action::SendSIPResponse(..) => "send-sip-response",
+        Action::SendRejectResponse => "send-reject-response",
+        Action::SendRedirectResponse => "send-redirect-response",
+        Action::SendINVITE => "send-invite",
+        Action::SendACK => "send-ack",
+        Action::SendBYE => "send-bye",
+        Action::SendReINVITE => "send-re-invite",
         Action::RetryWithContact => "retry-with-contact",
-        _ => "state-machine-action",
+        Action::ScheduleReinviteRetry => "schedule-reinvite-retry",
+        Action::ClearPendingReinvite => "clear-pending-reinvite",
+        Action::HoldCall => "hold-call",
+        Action::ResumeCall => "resume-call",
+        Action::TransferCall(..) => "transfer-call",
+        Action::StartRecording => "start-recording",
+        Action::StopRecording => "stop-recording",
+        Action::StartMediaSession => "start-media-session",
+        Action::SwitchToPassThroughOnActive => "switch-to-pass-through-on-active",
+        Action::NegotiateSDPAsUAC => "negotiate-sdp-as-uac",
+        Action::NegotiateSDPAsUAS => "negotiate-sdp-as-uas",
+        Action::PrepareEarlyMediaSDP => "prepare-early-media-sdp",
+        Action::SendINVITEWithAuth => "invite-auth",
+        Action::SendRequestWithAuth => "request-auth",
+        Action::SendINVITEWithBumpedSessionExpires => "send-invite-with-bumped-session-expires",
+        Action::PlayAudioFile(..) => "play-audio-file",
+        Action::StartRecordingMedia => "start-recording-media",
+        Action::StopRecordingMedia => "stop-recording-media",
+        Action::CreateAudioMixer => "create-audio-mixer",
+        Action::RedirectToMixer => "redirect-to-mixer",
+        Action::ConnectToMixer => "connect-to-mixer",
+        Action::DisconnectFromMixer => "disconnect-from-mixer",
+        Action::MuteToMixer => "mute-to-mixer",
+        Action::UnmuteToMixer => "unmute-to-mixer",
+        Action::DestroyMixer => "destroy-mixer",
+        Action::BridgeToMixer => "bridge-to-mixer",
+        Action::RestoreDirectMedia => "restore-direct-media",
+        Action::StartRecordingMixer => "start-recording-mixer",
+        Action::StopRecordingMixer => "stop-recording-mixer",
+        Action::UpdateMediaDirection { .. } => "update-media-direction",
+        Action::HoldCurrentCall => "hold-current-call",
+        Action::SetCondition(..) => "set-condition",
+        Action::StoreLocalSDP => "store-local-sdp",
+        Action::StoreRemoteSDP => "store-remote-sdp",
+        Action::StoreNegotiatedConfig => "store-negotiated-config",
+        Action::CreateBridge(..) => "create-bridge",
+        Action::DestroyBridge => "destroy-bridge",
+        Action::RestoreMediaFlow => "restore-media-flow",
+        Action::ReleaseAllResources => "release-all-resources",
+        Action::StartEmergencyCleanup => "start-emergency-cleanup",
+        Action::AttemptMediaRecovery => "attempt-media-recovery",
+        Action::CleanupResources => "cleanup-resources",
+        Action::TriggerCallEstablished => "trigger-call-established",
+        Action::TriggerCallTerminated => "trigger-call-terminated",
+        Action::StartDialogCleanup => "start-dialog-cleanup",
+        Action::StartMediaCleanup => "start-media-cleanup",
+        Action::SendREGISTER => "send-register",
+        Action::SendREGISTERWithAuth => "register-auth",
+        Action::SendUnREGISTER => "send-un-register",
+        Action::StoreAuthChallenge => "store-auth-challenge",
+        Action::ProcessRegistrationResponse => "process-registration-response",
+        Action::SendSUBSCRIBE => "send-subscribe",
+        Action::ProcessNOTIFY => "process-notify",
+        Action::SendMESSAGE => "send-message",
+        Action::ProcessMESSAGE => "process-message",
+        Action::SendINVITEWithOptions => "send-invite-with-options",
+        Action::SendReINVITEWithOptions => "send-re-invite-with-options",
+        Action::SendREGISTERWithOptions => "send-register-with-options",
+        Action::SendSUBSCRIBEWithOptions => "send-subscribe-with-options",
+        Action::SendMESSAGEWithOptions => "send-message-with-options",
+        Action::SendNOTIFYWithOptions => "send-notify-with-options",
+        Action::SendBYEWithOptions => "send-bye-with-options",
+        Action::SendCANCELWithOptions => "send-cancel-with-options",
+        Action::SendREFERWithOptions => "send-refer-with-options",
+        Action::SendINFOWithOptions => "send-info-with-options",
+        Action::SendUPDATEWithOptions => "send-update-with-options",
+        Action::SendOPTIONSWithOptions => "send-options-with-options",
+        Action::ClearPendingINVITEOptions => "clear-pending-invite-options",
+        Action::ClearPendingReINVITEOptions => "clear-pending-re-invite-options",
+        Action::ClearPendingREGISTEROptions => "clear-pending-register-options",
+        Action::ClearPendingSUBSCRIBEOptions => "clear-pending-subscribe-options",
+        Action::ClearPendingMESSAGEOptions => "clear-pending-message-options",
+        Action::ClearPendingNOTIFYOptions => "clear-pending-notify-options",
+        Action::ClearPendingBYEOptions => "clear-pending-bye-options",
+        Action::ClearPendingCANCELOptions => "clear-pending-cancel-options",
+        Action::ClearPendingREFEROptions => "clear-pending-refer-options",
+        Action::ClearPendingINFOOptions => "clear-pending-info-options",
+        Action::ClearPendingUPDATEOptions => "clear-pending-update-options",
+        Action::ClearPendingOPTIONSOptions => "clear-pending-options-options",
+        Action::CleanupDialog => "cleanup-dialog",
+        Action::CleanupMedia => "cleanup-media",
+        Action::SendReferAccepted => "send-refer-accepted",
+        Action::SendRefer100Trying => "send-refer-100-trying",
+        Action::SendTransferNotifyRinging => "send-transfer-notify-ringing",
+        Action::SendTransferNotifySuccess => "send-transfer-notify-success",
+        Action::SendTransferNotifyFailure => "send-transfer-notify-failure",
+        Action::Custom(..) => "custom",
     }
 }
 
@@ -4114,6 +4208,148 @@ mod tests {
     use crate::session_store::{HistoryConfig, SessionHistory};
     use crate::state_table::{Condition, ConditionUpdates, Guard, MasterStateTable, Role};
     use std::time::Instant;
+
+    fn every_action_variant() -> Vec<Action> {
+        vec![
+            Action::CreateDialog,
+            Action::CreateMediaSession,
+            Action::GenerateLocalSDP,
+            Action::SendRejectResponse,
+            Action::SendRedirectResponse,
+            Action::SendINVITE,
+            Action::SendACK,
+            Action::SendBYE,
+            Action::SendReINVITE,
+            Action::RetryWithContact,
+            Action::ScheduleReinviteRetry,
+            Action::ClearPendingReinvite,
+            Action::HoldCall,
+            Action::ResumeCall,
+            Action::StartRecording,
+            Action::StopRecording,
+            Action::StartMediaSession,
+            Action::SwitchToPassThroughOnActive,
+            Action::NegotiateSDPAsUAC,
+            Action::NegotiateSDPAsUAS,
+            Action::PrepareEarlyMediaSDP,
+            Action::SendINVITEWithAuth,
+            Action::SendRequestWithAuth,
+            Action::SendINVITEWithBumpedSessionExpires,
+            Action::StartRecordingMedia,
+            Action::StopRecordingMedia,
+            Action::CreateAudioMixer,
+            Action::RedirectToMixer,
+            Action::ConnectToMixer,
+            Action::DisconnectFromMixer,
+            Action::MuteToMixer,
+            Action::UnmuteToMixer,
+            Action::DestroyMixer,
+            Action::BridgeToMixer,
+            Action::RestoreDirectMedia,
+            Action::StartRecordingMixer,
+            Action::StopRecordingMixer,
+            Action::HoldCurrentCall,
+            Action::StoreLocalSDP,
+            Action::StoreRemoteSDP,
+            Action::StoreNegotiatedConfig,
+            Action::DestroyBridge,
+            Action::RestoreMediaFlow,
+            Action::ReleaseAllResources,
+            Action::StartEmergencyCleanup,
+            Action::AttemptMediaRecovery,
+            Action::CleanupResources,
+            Action::TriggerCallEstablished,
+            Action::TriggerCallTerminated,
+            Action::StartDialogCleanup,
+            Action::StartMediaCleanup,
+            Action::SendREGISTER,
+            Action::SendREGISTERWithAuth,
+            Action::SendUnREGISTER,
+            Action::StoreAuthChallenge,
+            Action::ProcessRegistrationResponse,
+            Action::SendSUBSCRIBE,
+            Action::ProcessNOTIFY,
+            Action::SendMESSAGE,
+            Action::ProcessMESSAGE,
+            Action::SendINVITEWithOptions,
+            Action::SendReINVITEWithOptions,
+            Action::SendREGISTERWithOptions,
+            Action::SendSUBSCRIBEWithOptions,
+            Action::SendMESSAGEWithOptions,
+            Action::SendNOTIFYWithOptions,
+            Action::SendBYEWithOptions,
+            Action::SendCANCELWithOptions,
+            Action::SendREFERWithOptions,
+            Action::SendINFOWithOptions,
+            Action::SendUPDATEWithOptions,
+            Action::SendOPTIONSWithOptions,
+            Action::ClearPendingINVITEOptions,
+            Action::ClearPendingReINVITEOptions,
+            Action::ClearPendingREGISTEROptions,
+            Action::ClearPendingSUBSCRIBEOptions,
+            Action::ClearPendingMESSAGEOptions,
+            Action::ClearPendingNOTIFYOptions,
+            Action::ClearPendingBYEOptions,
+            Action::ClearPendingCANCELOptions,
+            Action::ClearPendingREFEROptions,
+            Action::ClearPendingINFOOptions,
+            Action::ClearPendingUPDATEOptions,
+            Action::ClearPendingOPTIONSOptions,
+            Action::CleanupDialog,
+            Action::CleanupMedia,
+            Action::SendReferAccepted,
+            Action::SendRefer100Trying,
+            Action::SendTransferNotifyRinging,
+            Action::SendTransferNotifySuccess,
+            Action::SendTransferNotifyFailure,
+            Action::SendSIPResponse(486, "SENSITIVE reason text".to_string()),
+            Action::TransferCall("sip:SENSITIVE@example.invalid".to_string()),
+            Action::PlayAudioFile("/SENSITIVE/prompt.wav".to_string()),
+            Action::UpdateMediaDirection {
+                direction: crate::state_table::types::MediaDirection::SendOnly,
+            },
+            Action::SetCondition(Condition::DialogEstablished, true),
+            Action::CreateBridge(SessionId("SENSITIVE-session".to_string())),
+            Action::Custom("SENSITIVE custom action".to_string()),
+        ]
+    }
+
+    #[test]
+    fn action_diagnostic_class_names_every_variant_without_payload_data() {
+        use std::collections::HashSet;
+        use strum::VariantNames;
+
+        let actions = every_action_variant();
+        let variant_names: HashSet<&'static str> =
+            actions.iter().map(|action| action.into()).collect();
+        let declared: HashSet<&'static str> = Action::VARIANTS.iter().copied().collect();
+        assert_eq!(
+            variant_names, declared,
+            "test fixture must cover every Action variant"
+        );
+
+        let mut classes = HashSet::new();
+        for action in &actions {
+            let class = action_diagnostic_class(action);
+            assert_ne!(class, "state-machine-action", "{action:?} has no own class");
+            assert!(
+                !class.is_empty()
+                    && !class.starts_with('-')
+                    && !class.ends_with('-')
+                    && !class.contains("--")
+                    && class
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{action:?} class {class:?} is not kebab-case"
+            );
+            assert!(
+                !class.to_ascii_lowercase().contains("sensitive"),
+                "{action:?} class {class:?} leaks payload data"
+            );
+            assert!(classes.insert(class), "duplicate class {class:?}");
+        }
+        assert_eq!(classes.len(), Action::VARIANTS.len());
+    }
 
     #[test]
     fn session_refresh_input_rejects_stale_generations_and_wrong_phases() {
