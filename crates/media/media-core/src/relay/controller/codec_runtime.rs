@@ -179,12 +179,12 @@ fn validate_codec_shape(codec: &NegotiatedAudioCodec) -> Result<()> {
     } else if is_wideband_g711(codec) {
         // G.711 sampled at 16 kHz on a dynamic payload type (e.g.
         // `121 PCMU/16000`). Like AMR-WB, it must not reach the 8 kHz
-        // catch-all below.
-        if codec.payload_type == 101 || codec.channels != 1 {
+        // catch-all below. Any dynamic payload type will do, 101 included.
+        if codec.channels != 1 {
             return Err(CodecError::InvalidParameters {
                 details: format!(
-                    "wideband {} requires a dynamic RTP payload type and mono, got {}/{}ch",
-                    codec.name, codec.payload_type, codec.channels
+                    "wideband {} requires mono, got {}ch",
+                    codec.name, codec.channels
                 ),
             }
             .into());
@@ -890,7 +890,8 @@ mod tests {
         assert!(resolve_codec(&g711_config("PCMU", 0, 16_000)).is_err());
         assert!(resolve_codec(&g711_config("PCMA", 8, 16_000)).is_err());
         assert!(resolve_codec(&g711_config("PCMU", 121, 8_000)).is_err());
-        assert!(resolve_codec(&g711_config("PCMU", 101, 16_000)).is_err());
+        // 101 is a dynamic payload type like any other.
+        assert!(resolve_codec(&g711_config("PCMU", 101, 16_000)).is_ok());
     }
 
     /// 20 ms of wideband G.711 is 320 samples and 320 bytes, and the decoded

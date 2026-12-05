@@ -6629,6 +6629,43 @@ fn compute_answer_formats_with_policy(
 ) -> Result<Vec<String>> {
     let mut supported: Vec<String> = offered_codecs.iter().map(|pt| pt.to_string()).collect();
 
+    // Wideband G.711, keyed on the 16 kHz rtpmap. Peers commonly offer it as
+    // `120 PCMA/16000` / `121 PCMU/16000`, our numbers too, but the encoding
+    // and rate decide, not the number.
+    //
+    // This runs before the AMR and Opus loops because it also drops our
+    // number when the offer maps it to another codec. Those loops then add it
+    // back if that codec is one we answer (`120 AMR-WB/16000`).
+    let wideband_wanted = |name: &str| {
+        (name.eq_ignore_ascii_case("PCMU") && offered_codecs.contains(&PCMU_WB_PT))
+            || (name.eq_ignore_ascii_case("PCMA") && offered_codecs.contains(&PCMA_WB_PT))
+    };
+    if offered_codecs.iter().any(|pt| is_wideband_g711_pt(*pt)) {
+        if let Some(audio) = offer
+            .media_descriptions
+            .iter()
+            .find(|media| media.media.eq_ignore_ascii_case("audio"))
+        {
+            for format in &audio.formats {
+                let Ok(payload_type) = format.parse::<u8>() else {
+                    continue;
+                };
+                if !(96..=127).contains(&payload_type) || payload_type == 101 {
+                    continue;
+                }
+                let wanted = audio_rtpmap(offer, payload_type).is_some_and(|mapping| {
+                    mapping.clock_rate == 16_000 && wideband_wanted(&mapping.encoding_name)
+                });
+                if wanted && !supported.contains(format) {
+                    supported.push(format.clone());
+                } else if !wanted && is_wideband_g711_pt(payload_type) {
+                    // Our number, but the offer uses it for something else.
+                    supported.retain(|existing| existing != format);
+                }
+            }
+        }
+    }
+
     // Dynamic payload numbers belong to the offer, not to a codec. Our
     // capability list uses fixed numbers to *represent* support; when the peer
     // maps the same codec to a different dynamic PT, match and answer using
@@ -6666,39 +6703,6 @@ fn compute_answer_formats_with_policy(
                         && amr_nb_offered);
                 if wanted && !supported.contains(format) {
                     supported.push(format.clone());
-                }
-            }
-        }
-    }
-
-    // Wideband G.711: the same, keyed on the 16 kHz rtpmap. Peers commonly
-    // offer it as `120 PCMA/16000` / `121 PCMU/16000`, our numbers too, but
-    // the encoding and rate decide, not the number.
-    let wideband_wanted = |name: &str| {
-        (name.eq_ignore_ascii_case("PCMU") && offered_codecs.contains(&PCMU_WB_PT))
-            || (name.eq_ignore_ascii_case("PCMA") && offered_codecs.contains(&PCMA_WB_PT))
-    };
-    if offered_codecs.iter().any(|pt| is_wideband_g711_pt(*pt)) {
-        if let Some(audio) = offer
-            .media_descriptions
-            .iter()
-            .find(|media| media.media.eq_ignore_ascii_case("audio"))
-        {
-            for format in &audio.formats {
-                let Ok(payload_type) = format.parse::<u8>() else {
-                    continue;
-                };
-                if !(96..=127).contains(&payload_type) || payload_type == 101 {
-                    continue;
-                }
-                let wanted = audio_rtpmap(offer, payload_type).is_some_and(|mapping| {
-                    mapping.clock_rate == 16_000 && wideband_wanted(&mapping.encoding_name)
-                });
-                if wanted && !supported.contains(format) {
-                    supported.push(format.clone());
-                } else if !wanted && is_wideband_g711_pt(payload_type) {
-                    // Our number, but the offer uses it for something else.
-                    supported.retain(|existing| existing != format);
                 }
             }
         }
@@ -6790,9 +6794,12 @@ fn compute_answer_formats_with_policy(
                     rank
                 }
                 // Without a policy the offer's order decides, except that
-                // configured wideband G.711 beats narrowband: offers often
-                // list it last (`9 8 0 120 121`), and enabling it is
-                // the only reason to list it in `offered_codecs`.
+                // configured wideband G.711 comes first: offers often list
+                // it last (`9 8 0 120 121`), and enabling it is the only
+                // reason to list it in `offered_codecs`. That puts it ahead
+                // of every other codec in the offer, Opus and AMR-WB
+                // included; an inbound trunk policy is how to rank those
+                // above it.
                 None => {
                     let wideband_g711 = audio_rtpmap(offer, payload_type).is_some_and(|mapping| {
                         mapping.clock_rate == 16_000
@@ -6962,6 +6969,50 @@ mod sdp_format_tests {
             apply_inbound_offer_policy(vec![0, 8, 101], None).unwrap(),
             vec![0, 8, 101]
         );
+    }
+
+    /// A peer may map AMR-WB to 120 or 121, the numbers we use for wideband
+    /// G.711. Configuring wideband G.711 must not cost us that AMR-WB answer.
+    #[cfg(feature = "amr-wb")]
+    #[test]
+    fn amr_wb_on_a_wideband_g711_payload_number_is_still_answered() {
+        for pt in ["120", "121"] {
+            let offer = SdpBuilder::new("Session")
+                .origin("-", "1", "0", "IN", "IP4", "127.0.0.1")
+                .connection("IN", "IP4", "127.0.0.1")
+                .time("0", "0")
+                .media_audio(16000, "RTP/AVP")
+                .formats(&[pt, "101"])
+                .rtpmap(pt, "AMR-WB/16000")
+                .fmtp(pt, "octet-align=1")
+                .rtpmap("101", "telephone-event/8000")
+                .done()
+                .build()
+                .unwrap();
+            for strict in [true, false] {
+                assert_eq!(
+                    compute_answer_formats(
+                        &offer,
+                        &[AMR_WB_OA_PT, PCMA_WB_PT, PCMU_WB_PT, 101],
+                        strict,
+                        false,
+                        false
+                    )
+                    .unwrap(),
+                    vec![pt, "101"],
+                    "AMR-WB on {pt}, strict={strict}"
+                );
+            }
+            // Without AMR-WB configured the number is not ours to answer.
+            assert!(compute_answer_formats(
+                &offer,
+                &[PCMA_WB_PT, PCMU_WB_PT, 101],
+                true,
+                false,
+                false
+            )
+            .is_err());
+        }
     }
 
     #[cfg(feature = "amr-wb")]
