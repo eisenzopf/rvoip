@@ -3363,8 +3363,6 @@ mod tests {
 
     #[test]
     fn endpoint_builder_trace_passthrough_sets_policy_and_redactor() {
-        use crate::api::trace_redactor::TraceRedactor;
-
         let default_parts = Endpoint::builder().name("alice").build_parts().unwrap();
         assert!(!default_parts
             .config
