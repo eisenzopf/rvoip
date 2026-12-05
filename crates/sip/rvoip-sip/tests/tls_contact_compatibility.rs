@@ -76,13 +76,18 @@ async fn tls_contact_compatibility_preserves_transport_and_bidirectional_rtp() {
     // library once read must not veto the opted-in case below.
     std::env::set_var("RVOIP_SIP_TLS_CONTACT_COMPATIBILITY", "false");
     // Permit only the explicit TLS Contact, over actual TLS, with opt-in.
-    for (tls, compatibility, contact_transport, accepted, local_hangup) in [
-        (true, false, ";transport=tls", false, false),
-        (true, true, "", false, false),
-        (true, true, ";transport=udp", false, false),
-        (false, true, ";transport=tls", false, false),
-        (true, true, ";transport=tls", true, false),
-        (true, true, ";transport=tls", true, true),
+    for (tls, compatibility, contact_scheme, contact_transport, accepted, local_hangup) in [
+        (true, false, "sip", ";transport=tls", false, false),
+        (true, true, "sip", "", false, false),
+        (true, true, "sip", ";transport=udp", false, false),
+        (false, true, "sip", ";transport=tls", false, false),
+        (true, true, "sip", ";transport=tls", true, false),
+        (true, true, "sip", ";transport=tls", true, true),
+        // A direct SIPS Contact needs no compatibility for admission, but
+        // explicit opt-in retains the accepted flow for gateway hangup.
+        (true, false, "sips", ";transport=tls", true, false),
+        (true, true, "sips", ";transport=tls", true, false),
+        (true, true, "sips", ";transport=tls", true, true),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -136,7 +141,7 @@ async fn tls_contact_compatibility_preserves_transport_and_bidirectional_rtp() {
         );
         // Even the UDP negative case claims TLS in Via: this must not enable compatibility.
         let invite = format!(
-            "INVITE sips:appliance@127.0.0.1:{tls_port} SIP/2.0\r\nVia: SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bK-handoff-{base};rport\r\nMax-Forwards: 70\r\nFrom: <sip:undefined@127.0.0.1>;tag=handoff\r\nTo: <sips:appliance@127.0.0.1:{tls_port}>\r\nCall-ID: handoff-{base}\r\nCSeq: 1 INVITE\r\nContact: <sip:undefined@127.0.0.1:5061{contact_transport}>\r\nX-Vapi-Correlation-Id: 550e8400-e29b-41d4-a716-446655440000\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            "INVITE sips:appliance@127.0.0.1:{tls_port} SIP/2.0\r\nVia: SIP/2.0/TLS 127.0.0.1:5061;branch=z9hG4bK-handoff-{base};rport\r\nMax-Forwards: 70\r\nFrom: <sip:undefined@127.0.0.1>;tag=handoff\r\nTo: <sips:appliance@127.0.0.1:{tls_port}>\r\nCall-ID: handoff-{base}\r\nCSeq: 1 INVITE\r\nContact: <{contact_scheme}:undefined@127.0.0.1:5061{contact_transport}>\r\nX-Vapi-Correlation-Id: 550e8400-e29b-41d4-a716-446655440000\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
             sdp.len()
         );
         wire.send(invite.as_bytes()).await;
@@ -229,7 +234,7 @@ async fn tls_contact_compatibility_preserves_transport_and_bidirectional_rtp() {
             let (ended, ()) = tokio::time::timeout(DEADLINE, async {
                 tokio::join!(receiver.hangup(&call_id), async {
                     let request = wire.until("BYE ").await;
-                    assert!(request.starts_with("BYE sip:undefined@127.0.0.1:5061;transport=tls SIP/2.0"), "BYE targets the peer's exact Contact");
+                    assert!(request.starts_with(&format!("BYE {contact_scheme}:undefined@127.0.0.1:5061;transport=tls SIP/2.0")), "BYE targets the peer's exact Contact");
                     assert!(header(&request, "Via").starts_with("SIP/2.0/TLS "));
                     let reply = format!(
                         "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
