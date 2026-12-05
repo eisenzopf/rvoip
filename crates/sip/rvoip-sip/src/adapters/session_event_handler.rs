@@ -2218,7 +2218,10 @@ impl SessionCrossCrateEventHandler {
         else {
             return;
         };
-        let reasons = self.dialog_adapter.dialog_api.take_remote_reasons(&dialog_id);
+        let reasons = self
+            .dialog_adapter
+            .dialog_api
+            .take_remote_reasons(&dialog_id);
         if reasons.is_empty() {
             return;
         }

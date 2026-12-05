@@ -291,9 +291,7 @@ fn parse_single_reason(s: &str) -> Result<Reason> {
         if name.eq_ignore_ascii_case("cause") {
             match value.parse::<u16>() {
                 Ok(c) => cause = Some(c),
-                Err(_) => {
-                    return Err(Error::ParseError(format!("Invalid cause value: {}", value)))
-                }
+                Err(_) => return Err(Error::ParseError(format!("Invalid cause value: {}", value))),
             }
         } else if name.eq_ignore_ascii_case("text") {
             text = Some(unquote(value));
@@ -457,10 +455,18 @@ mod tests {
             TypedHeader::Reason(Reason::new("SIP", 486, Some("Busy Here"))),
             TypedHeader::Other(
                 HeaderName::Reason,
-                HeaderValue::text(r#"SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16"#),
+                HeaderValue::text(
+                    r#"SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16"#,
+                ),
             ),
-            TypedHeader::Other(HeaderName::Reason, HeaderValue::text("garbage, Q.850;cause=17")),
-            TypedHeader::Other(HeaderName::Other("X-Reason".into()), HeaderValue::text("Q.850;cause=1")),
+            TypedHeader::Other(
+                HeaderName::Reason,
+                HeaderValue::text("garbage, Q.850;cause=17"),
+            ),
+            TypedHeader::Other(
+                HeaderName::Other("X-Reason".into()),
+                HeaderValue::text("Q.850;cause=1"),
+            ),
         ];
         let all = Reason::all_from_headers(&headers);
         let causes: Vec<(&str, u16)> = all.iter().map(|r| (r.protocol(), r.cause())).collect();
