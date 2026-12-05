@@ -6250,7 +6250,7 @@ impl SessionCrossCrateEventHandler {
             };
 
         info!("🎯 [handle_call_cancelled] session={}", session_id);
-        if initial_role == Role::UAS {
+        if matches!(initial_role, Role::UAS) {
             self.publish_remote_reasons(handle, crate::api::events::RemoteReasonSource::Cancel);
         }
 
