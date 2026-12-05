@@ -3255,6 +3255,18 @@ impl UnifiedDialogApi {
         self.manager.get_dialog_info(dialog_id).await
     }
 
+    /// Take the RFC 3326 Reason values (protocol, cause, text) the remote
+    /// party sent on the BYE or CANCEL that ended a dialog.
+    ///
+    /// Values are available from the moment the request is accepted until
+    /// they are taken or the dialog is removed; the list is empty otherwise.
+    pub fn take_remote_reasons(
+        &self,
+        dialog_id: &DialogId,
+    ) -> Vec<rvoip_sip_core::types::reason::Reason> {
+        self.manager.core().take_remote_reasons(dialog_id)
+    }
+
     /// Get the current state of a dialog
     pub async fn get_dialog_state(&self, dialog_id: &DialogId) -> ApiResult<DialogState> {
         self.manager.get_dialog_state(dialog_id).await

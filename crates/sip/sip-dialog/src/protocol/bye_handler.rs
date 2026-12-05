@@ -879,6 +879,7 @@ impl DialogManager {
             ByeSequenceDisposition::TerminatedMismatch => StatusCode::CallOrTransactionDoesNotExist,
         };
         let prepared_cleanup = if fresh {
+            self.record_remote_reasons(&dialog_id, &request);
             self.session_refresh_tasks.begin_close_dialog(&dialog_id);
             self.reliable_provisional_tasks
                 .begin_close_dialog(&dialog_id);

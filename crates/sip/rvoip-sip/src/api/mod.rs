@@ -339,7 +339,8 @@ pub use dialog_subscription::DialogSubscriptionHandle;
 pub use events::{
     CallAuthRetryDetails, CallId, DiagnosticEvent, Event, MediaQualityStats, MediaSecurityFailure,
     MediaSecurityKeying, MediaSecurityProfile, MediaSecurityState, RenegotiationFailure,
-    SdesNegotiationFailure, SipTrace, SipTraceConfig, SipTraceDirection, SubscriptionState,
+    RemoteReasonDetails, RemoteReasonSource, SdesNegotiationFailure, SipTrace, SipTraceConfig,
+    SipTraceDirection, SubscriptionState,
     TransferKind, TransferTargetEvidence,
 };
 
