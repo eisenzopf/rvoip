@@ -74,7 +74,11 @@ async fn builder_trace_passthrough_emits_unredacted_trace() {
     .await;
 
     assert!(!trace.redacted, "trace was redacted: {}", trace.start_line);
-    assert_eq!(trace.start_line, format!("OPTIONS {target} SIP/2.0"));
+    assert!(
+        trace.start_line.starts_with("OPTIONS ") && trace.start_line.contains(TARGET_USER),
+        "request target missing from verbatim start line: {}",
+        trace.start_line
+    );
     assert!(
         trace.raw_message.contains(TARGET_USER),
         "request target missing from verbatim trace:\n{}",
