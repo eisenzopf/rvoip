@@ -2620,7 +2620,7 @@ mod tests {
             _ => panic!("expected a response"),
         };
         let incoming = IncomingResponse::with_response(
-            CallId("reason-test".to_string()),
+            crate::state_table::types::SessionId("reason-test".to_string()),
             486,
             "Busy Here".to_string(),
             None,
