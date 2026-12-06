@@ -3881,13 +3881,10 @@ impl MediaSessionController {
                                 // negotiated telephone-event clock: 16 kHz
                                 // for `telephone-event/16000` on a wideband
                                 // call, else 8 kHz.
-                                let clock_rate = sessions
-                                    .get(&dialog_id)
-                                    .map_or(8_000, |entry| {
-                                        telephone_event_clock_rate(&entry.value().config)
-                                    });
-                                let duration_ms =
-                                    telephone_event_duration_ms(duration, clock_rate);
+                                let clock_rate = sessions.get(&dialog_id).map_or(8_000, |entry| {
+                                    telephone_event_clock_rate(&entry.value().config)
+                                });
+                                let duration_ms = telephone_event_duration_ms(duration, clock_rate);
                                 let notification = DtmfNotification {
                                     digit,
                                     duration_ms,

@@ -2359,11 +2359,19 @@ impl MediaAdapter {
         }
         if offered.contains(&101)
             && !offered.contains(&TELEPHONE_EVENT_WB_PT)
-            && offered.iter().any(|payload_type| is_16_khz_audio_pt(*payload_type))
+            && offered
+                .iter()
+                .any(|payload_type| is_16_khz_audio_pt(*payload_type))
         {
-            let after_dtmf = offered.iter().position(|pt| *pt == 101).map_or(0, |at| at + 1);
+            let after_dtmf = offered
+                .iter()
+                .position(|pt| *pt == 101)
+                .map_or(0, |at| at + 1);
             offered.insert(after_dtmf, TELEPHONE_EVENT_WB_PT);
-        } else if !offered.iter().any(|payload_type| is_16_khz_audio_pt(*payload_type)) {
+        } else if !offered
+            .iter()
+            .any(|payload_type| is_16_khz_audio_pt(*payload_type))
+        {
             // Telephone-event on a 16 kHz clock means nothing without a
             // 16 kHz codec to share it with.
             offered.retain(|payload_type| *payload_type != TELEPHONE_EVENT_WB_PT);
@@ -6678,9 +6686,11 @@ fn apply_inbound_offer_policy(formats: Vec<u8>, policy: Option<&[String]>) -> Re
         return Err(bounded_sdp_failure("local-offer", "no-policy-overlap"));
     }
     let wideband = selected.iter().any(|pt| is_16_khz_audio_pt(*pt));
-    selected.extend(formats.into_iter().filter(|pt| {
-        matches!(pt, 13 | 101) || (*pt == TELEPHONE_EVENT_WB_PT && wideband)
-    }));
+    selected.extend(
+        formats
+            .into_iter()
+            .filter(|pt| matches!(pt, 13 | 101) || (*pt == TELEPHONE_EVENT_WB_PT && wideband)),
+    );
     Ok(selected)
 }
 
@@ -7475,9 +7485,18 @@ mod sdp_format_tests {
         );
         let te = TELEPHONE_EVENT_WB_PT;
         // The default list and any narrowband list are unchanged.
-        for list in [vec![0, 8, 101], vec![8, 101], vec![0, 8, 101, te], vec![0, 8]] {
+        for list in [
+            vec![0, 8, 101],
+            vec![8, 101],
+            vec![0, 8, 101, te],
+            vec![0, 8],
+        ] {
             let expected: Vec<u8> = list.iter().copied().filter(|pt| *pt != te).collect();
-            assert_eq!(adapter.effective_offered_formats_for(&list), expected, "{list:?}");
+            assert_eq!(
+                adapter.effective_offered_formats_for(&list),
+                expected,
+                "{list:?}"
+            );
         }
         assert_eq!(
             adapter.effective_offered_formats_for(&[PCMU_WB_PT, 101]),
@@ -7503,7 +7522,10 @@ mod sdp_format_tests {
             adapter.effective_offered_formats_for(&[PCMU_WB_PT, 101]),
             vec![PCMU_WB_PT, 13, 101, te]
         );
-        assert_eq!(adapter.effective_offered_formats_for(&[0, 8, 101]), vec![0, 8, 13, 101]);
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[0, 8, 101]),
+            vec![0, 8, 13, 101]
+        );
     }
 
     #[tokio::test]
@@ -10118,7 +10140,10 @@ a=fmtp:101 0-15\r\n";
             answer_rtpmap_for_pt(&offer, 100).as_deref(),
             Some("telephone-event/16000")
         );
-        assert_eq!(answer_fmtp_for_pt(&offer, 100, false).as_deref(), Some("0-15"));
+        assert_eq!(
+            answer_fmtp_for_pt(&offer, 100, false).as_deref(),
+            Some("0-15")
+        );
         assert_eq!(rtpmap_for_pt(TELEPHONE_EVENT_WB_PT), Some(TE16));
         assert_eq!(fmtp_for_pt(TELEPHONE_EVENT_WB_PT), Some("0-15"));
     }
@@ -10155,10 +10180,8 @@ a=fmtp:101 0-15\r\n";
         );
         assert!(validate_uac_audio_answer(&offer, &both, true, false).is_ok());
         assert_eq!(negotiated_telephone_event(&both, &offer), te(122, 16_000));
-        let narrow = telephone_event_sdp(
-            16_002,
-            &[("0", "PCMU/8000"), ("101", TE8), ("122", TE16)],
-        );
+        let narrow =
+            telephone_event_sdp(16_002, &[("0", "PCMU/8000"), ("101", TE8), ("122", TE16)]);
         assert_eq!(
             validate_uac_audio_answer(&offer, &narrow, true, false).unwrap(),
             (0, "PCMU".to_string(), 8_000, 1)
