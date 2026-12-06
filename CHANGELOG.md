@@ -6,6 +6,15 @@
 
 ### Added
 
+- New crate `rvoip-sip-policy`: transport-independent SIP policy evaluation.
+  Build a rule pack in Rust or load a versioned JSON pack, compile it with
+  `PolicyEngine`, and reload it atomically at runtime. Ingress rules screen
+  requests by User-Agent product per listener (initial requests only by
+  default), authorization rules require verified route permissions, and
+  observe mode records decisions without rejecting. It is an optional
+  dependency of `rvoip-sip` and `rvoip-sip-transport` behind the `sip-policy`
+  feature; attach a policy to a listener with `with_ingress_policy`. (#516)
+
 - Wideband G.711: PCMU and PCMA sampled at 16 kHz on a dynamic payload type
   (`121 PCMU/16000`, `120 PCMA/16000`). It is opt-in: list `120` and/or `121`
   in `Config::offered_codecs`. An answer matches it by rtpmap and, without an
@@ -83,6 +92,11 @@
   listener on a concrete address of the same family, port and transport, unless
   an exact policy exists for that listener. A policy that matches no listener is
   reported with a warning instead of being ignored silently. (#526)
+
+- `rvoip-webex-byova` WebSocket responses that advertise `INPUT_VOICE_DTMF`
+  now include `input_handling_config.dtmf_config`, with the same collection
+  settings as the gRPC transport: a 3 s inter-digit timeout, `#` to finish and
+  up to 32 digits. (#525)
 
 ### Documentation
 
