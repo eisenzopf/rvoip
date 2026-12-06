@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.4 — 2026-12-06
+
 ### Added
 
 - Wideband G.711: PCMU and PCMA sampled at 16 kHz on a dynamic payload type
