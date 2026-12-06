@@ -2,6 +2,94 @@
 
 ## Unreleased
 
+### Added
+
+- Wideband G.711: PCMU and PCMA sampled at 16 kHz on a dynamic payload type
+  (`121 PCMU/16000`, `120 PCMA/16000`). It is opt-in: list `120` and/or `121`
+  in `Config::offered_codecs`. An answer matches it by rtpmap and, without an
+  inbound trunk policy, prefers it over every other codec in the offer: 8 kHz
+  G.711, and also Opus and AMR-WB. Set an inbound trunk policy to rank those
+  above it. `EndpointCall::negotiated_media()` reports the negotiated
+  sample rate, so frames can be sent at 16 kHz. This is not G.711.1
+  (`PCMU-WB`/`PCMA-WB`). (#491)
+
+- `EndpointBuilder::trace_passthrough_for_development()` turns on an unredacted
+  SIP trace in one call. It enables the trace and sets both the verbatim trace
+  policy and the passthrough trace redactor. Setting only
+  `SipTraceConfig::verbatim_for_development()` still left the transport's
+  default redactor in place. Use it for lab and test work only: verbatim traces
+  can contain credentials, phone numbers and SDP keys. Failed state-machine
+  actions are now logged with a class for each action (for example
+  `action=send-bye-with-options`) instead of the generic
+  `action=state-machine-action`. (#523)
+
+- SIP `Reason` header support for carrier interop (RFC 3326, RFC 6432).
+  `SipReason::q850(cause, text)` builds a Q.850 value. Named Q.850 cause values
+  are in `rvoip_sip_core::types::q850` (for example `NORMAL_CLEARING`,
+  `USER_BUSY`, `NO_ANSWER`). Reason parsing now handles headers with several
+  comma-separated values, such as
+  `Reason: SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16`, and
+  quoted text that contains `;`, `,` or `\"`. Use `Reason::parse_all` or
+  `Reason::all_from_headers` to read every value; `Reason::from_str` still
+  returns one value, the first. Applications can read the Reason values the
+  remote party sent: `IncomingResponse::reasons()` on a final failure response
+  (`Event::CallFailedDetailed`), and the new `DiagnosticEvent::RemoteReason` for
+  an inbound BYE or CANCEL. (#524)
+
+### Changed
+
+- Default-path changes that arrive with `rvoip-sip-policy`:
+
+  - TCP and TLS close a connection whose partially received SIP message is not
+    completed within 10 s of socket wait time. Change it with
+    `TcpFlowConfig::with_pending_read_timeout` or
+    `TlsFlowConfig::with_pending_read_timeout`.
+  - WebSocket connections close on an oversize message or a WebSocket protocol
+    error.
+  - The sip-core User-Agent parser accepts a comment between products, as in
+    `Product (comment) Product`.
+  - The proxy sends no further forked INVITE once the request is cancelled or a
+    branch returns a 2xx.
+  - Overload admission keeps a TLS decision cache (4,096 entries, 32 s) and
+    replays a cached 503 to a repeated request. Early marking stops above about
+    128 new TLS INVITEs per second.
+  - `ProxyCoordinator::new` returns an error instead of panicking when it cannot
+    start. (#526)
+
+### Fixed
+
+- An answered outbound SIP call that the far end hangs up with a BYE now reaches
+  the Orchestrator as `Event::ConnectionEnded` with a normal end, whether or not
+  the call went through early media first. The BYE stops the call's media before
+  the session layer reports the end, and the adapter reported that media stop as
+  `ConnectionFailed` ("SIP media driver failed") instead, so an application
+  waiting for `ConnectionEnded` (for example to end a bridged peer leg) never saw
+  it. Inbound calls already reported a peer BYE this way. (#520)
+
+- TCP and TLS no longer count time spent waiting on the application against the
+  partial-frame deadline. A TLS receive backpressure pause longer than the
+  deadline (10 s by default) with part of the next message already buffered
+  used to close the connection; the pause now leaves the deadline untouched, and
+  the same holds for a slow caller of `TcpConnection::receive_frame`.
+
+  A `user_agent_product` rule in a JSON policy pack now screens only initial
+  INVITE, REGISTER and OPTIONS requests by default, so in-dialog BYE, ACK,
+  re-INVITE and CANCEL from a matching product still complete. Set the new
+  optional rule field `"initial_request_only": false` to screen every request.
+
+  An ingress policy configured for `0.0.0.0` or `[::]` now also applies to a
+  listener on a concrete address of the same family, port and transport, unless
+  an exact policy exists for that listener. A policy that matches no listener is
+  reported with a warning instead of being ignored silently. (#526)
+
+### Documentation
+
+- `PolicyEngine::reload`, `ReloadError::RevisionCapacity` and the
+  `rvoip-sip-policy` README explain when the live-revision bound is reached
+  (callers that keep a request snapshot, such as the proxy for up to 64 s, keep
+  its revision alive), that the error leaves the active pack serving, and how to
+  retry. (#526)
+
 ## 0.5.3 — 2026-12-03
 
 ### Changed
