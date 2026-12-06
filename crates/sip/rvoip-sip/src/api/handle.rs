@@ -2084,6 +2084,19 @@ mod tests {
     use crate::api::unified::Config;
     use rvoip_sip_core::types::sdp::CryptoSuite;
 
+    #[test]
+    fn sip_reason_text_with_crlf_renders_as_one_header_line() {
+        // The same conversion `BYE`/`CANCEL` builders use for
+        // `with_sip_reason`.
+        let reason = SipReason::q850(16, Some("a\r\nb"));
+        let header = rvoip_sip_core::types::TypedHeader::Reason(
+            rvoip_sip_core::types::reason::Reason::new(reason.protocol, reason.cause, reason.text),
+        );
+        let wire = header.to_string();
+        assert!(!wire.contains(['\r', '\n']), "{wire:?}");
+        assert!(wire.ends_with(r#"Q.850 ;cause=16 ;text="a b""#), "{wire:?}");
+    }
+
     fn test_config(port: u16) -> Config {
         let mut config = Config::local("handle-api-test", port);
         config.media_port_start = port + 1000;
