@@ -3355,6 +3355,14 @@ pub struct Config {
     /// octet-aligned) when `amr-wb` is enabled, and wideband G.711 sampled at
     /// 16 kHz (`120` PCMA/16000, `121` PCMU/16000). When the peer offers
     /// wideband G.711 next to the 8 kHz formats, the answer prefers it.
+    ///
+    /// With telephone-event (`101`) and a 16 kHz codec (`104`, `105`, `120`,
+    /// `121`) in the list, offers also carry `122 telephone-event/16000`, and
+    /// an answer keeps the telephone-event format on the chosen codec's clock
+    /// (RFC 4733 §7.1.1), on whatever payload type the offer used. DTMF is
+    /// then sent and received on that format. Lists without a 16 kHz codec,
+    /// the default included, are offered and answered exactly as before.
+    ///
     /// G.722 (`9`) retains wire metadata support but is rejected because no
     /// working encoder/decoder is implemented. AMR-NB payload types `106`
     /// and `107` remain available to the coordinator-only media path when

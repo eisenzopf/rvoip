@@ -327,6 +327,82 @@ mod tests {
         controller.stop_media(&dialog).await.unwrap();
     }
 
+    /// Received RFC 4733 durations are read at the negotiated
+    /// telephone-event clock: 16 kHz for `telephone-event/16000`, else the
+    /// conventional 8 kHz.
+    #[test]
+    fn telephone_event_duration_follows_the_negotiated_clock() {
+        let te = |clock_rate| {
+            Some(TelephoneEventFormat {
+                payload_type: 122,
+                clock_rate,
+            })
+        };
+        assert_eq!(telephone_event_clock_rate(&loopback_config()), 8_000);
+        let wideband = loopback_config().with_telephone_event(te(16_000));
+        assert_eq!(telephone_event_clock_rate(&wideband), 16_000);
+        let narrowband = loopback_config().with_telephone_event(te(8_000));
+        assert_eq!(telephone_event_clock_rate(&narrowband), 8_000);
+        assert_eq!(telephone_event_duration_ms(800, 8_000), 100);
+        assert_eq!(telephone_event_duration_ms(1_600, 16_000), 100);
+        // The 8 kHz result is the former `duration / 8`, rounding included.
+        for duration in [0u16, 7, 8, 159, 160, 801, u16::MAX] {
+            assert_eq!(
+                telephone_event_duration_ms(duration, 8_000),
+                u32::from(duration) / 8
+            );
+        }
+    }
+
+    /// A wideband session that negotiated `122 telephone-event/16000`
+    /// decodes events on 122 and reports their duration at 16 kHz.
+    #[tokio::test]
+    async fn wideband_telephone_event_reports_milliseconds_at_16_khz() {
+        let controller = MediaSessionController::new();
+        let dialog = DialogId::new("dtmf-wideband-clock");
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = loopback_config().with_telephone_event(Some(TelephoneEventFormat {
+            payload_type: 122,
+            clock_rate: 16_000,
+        }));
+        config.remote_addr = Some(peer.local_addr().unwrap());
+        controller
+            .start_media(dialog.clone(), config)
+            .await
+            .unwrap();
+        let (dtmf_tx, mut dtmf_rx) = tokio::sync::mpsc::channel(8);
+        controller
+            .set_dtmf_callback(dialog.clone(), dtmf_tx)
+            .await
+            .unwrap();
+        let port = controller
+            .get_session_info(&dialog)
+            .await
+            .unwrap()
+            .rtp_port
+            .unwrap();
+        // Digit 4, E=1, duration 1600 ticks: 100 ms at 16 kHz.
+        let packet = RtpPacket::new_with_payload(
+            122,
+            1,
+            16_000,
+            0x1357_9bdf,
+            Bytes::from(vec![4, 0x8a, 0x06, 0x40]),
+        )
+        .serialize()
+        .unwrap();
+        peer.send_to(&packet, format!("127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let notification = tokio::time::timeout(std::time::Duration::from_secs(2), dtmf_rx.recv())
+            .await
+            .expect("DTMF notification")
+            .expect("callback open");
+        assert_eq!(notification.digit, '4');
+        assert_eq!(notification.duration_ms, 100);
+        controller.stop_media(&dialog).await.unwrap();
+    }
+
     /// The payload type decoded as telephone-event, for each combination of
     /// negotiated telephone-event and negotiated audio payload type.
     #[test]

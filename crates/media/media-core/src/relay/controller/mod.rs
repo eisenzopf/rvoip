@@ -1724,6 +1724,21 @@ fn receive_telephone_event_payload_type(
     }
 }
 
+/// The clock RFC 4733 event durations are counted in on a session: the
+/// negotiated telephone-event format's, else the conventional 8 kHz.
+fn telephone_event_clock_rate(config: &MediaConfig) -> u32 {
+    config
+        .telephone_event()
+        .map(|format| format.clock_rate)
+        .filter(|rate| *rate >= 1_000)
+        .unwrap_or(8_000)
+}
+
+/// An RFC 4733 duration field, in ticks of `clock_rate`, as milliseconds.
+fn telephone_event_duration_ms(duration: u16, clock_rate: u32) -> u32 {
+    u32::from(duration) * 1_000 / clock_rate.max(1)
+}
+
 /// RFC 4733 DTMF event delivered from media-core to session-core.
 #[derive(Debug, Clone, Copy)]
 pub struct DtmfNotification {
@@ -1732,8 +1747,8 @@ pub struct DtmfNotification {
     /// mapped to `'?'` so the callback consumer can choose to ignore.
     pub digit: char,
     /// Duration of the event at the time we observed `E=1`, converted
-    /// from RTP timestamp units to milliseconds assuming the standard
-    /// 8 kHz telephone-event clock.
+    /// from RTP timestamp units to milliseconds at the session's negotiated
+    /// telephone-event clock (8 kHz when none was negotiated).
     pub duration_ms: u32,
     /// Sending SSRC — for b2bua disambiguation when multiple streams
     /// share a socket.
@@ -3563,6 +3578,7 @@ impl MediaSessionController {
         let dtmf_callbacks = self.dtmf_callbacks.clone();
         let codec_runtimes = self.codec_runtimes.clone();
         let media_directions = self.media_directions.clone();
+        let sessions = Arc::clone(&self.sessions);
 
         // RFC 4733 §2.5.1.3 retransmit dedup formerly lived here as a
         // `(ssrc, rtp_timestamp)` seen-set. Sprint 2.5 P4 moved it
@@ -3861,10 +3877,17 @@ impl MediaSessionController {
                                     12..=15 => (b'A' + (event - 12)) as char,
                                     _ => '?',
                                 };
-                                // RFC 4733 telephone-event clock is
-                                // 8 kHz by default; one timestamp tick
-                                // is 1/8 ms, hence / 8.
-                                let duration_ms = (duration as u32) / 8;
+                                // The duration counts ticks of the
+                                // negotiated telephone-event clock: 16 kHz
+                                // for `telephone-event/16000` on a wideband
+                                // call, else 8 kHz.
+                                let clock_rate = sessions
+                                    .get(&dialog_id)
+                                    .map_or(8_000, |entry| {
+                                        telephone_event_clock_rate(&entry.value().config)
+                                    });
+                                let duration_ms =
+                                    telephone_event_duration_ms(duration, clock_rate);
                                 let notification = DtmfNotification {
                                     digit,
                                     duration_ms,
