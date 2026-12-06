@@ -213,6 +213,47 @@ Useful smoke flags:
 Use `--test-audio cpal` to exercise real microphone/speaker devices instead of
 deterministic tone checks.
 
+## Wideband Audio
+
+`--codecs` sets the RTP payload types to offer, in preference order. Wideband
+G.711 is `120` (PCMA/16000) and `121` (PCMU/16000):
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --preset alice-loopback \
+  --codecs 121,120,0,8,101 \
+  --dial sip:bob@127.0.0.1:5081
+```
+
+Microphone, speaker, and smoke audio run at the rate the call negotiated, 16
+kHz for wideband codecs. The audio line in the TUI and the `negotiated ...`
+line in smoke mode show the codec.
+
+On a 16 kHz call the smoke tones move to 5 kHz (caller) and 6 kHz (callee).
+Both are above 4 kHz, the Nyquist limit at 8 kHz, so they only arrive if the
+whole path runs at 16 kHz. `--test-expect-clock-rate 16000` also fails the
+test when the call falls back to narrowband:
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --test callee --preset bob-loopback --codecs 121,120,0,8,101
+```
+
+```sh
+cargo run -p rvoip-sip --example sip_client -- \
+  --test caller --preset alice-loopback --codecs 121,120,0,8,101 \
+  --test-expect-clock-rate 16000 \
+  --dial sip:bob@127.0.0.1:5081
+```
+
+A FRITZ!Box offers wideband G.711 to IP phones: set up two IP phones on the
+box, register one client per account with `--test pbx-callee` or
+`--test pbx-caller` (`--profile lan-pbx`, `--registrar sip:192.168.178.1:5060`
+and that account's `--username` and `--password`), and dial the internal
+number, such as `**620`. The audio check passes, but the callee then reports
+`did not receive expected DTMF`, because the box relays DTMF to IP phones as
+SIP INFO, which rvoip does not handle yet.
+
 ## Network Notes
 
 - Open the SIP TCP/UDP bind port, commonly `5060` or the selected preset port.

@@ -13,10 +13,10 @@ use std::time::Duration;
 use crossterm::event::{self, Event as TerminalEvent, KeyEventKind};
 use tokio::sync::mpsc;
 
-use rvoip_sip::{Endpoint, EndpointCall, EndpointEvent, EndpointIncomingCall, EndpointSipTrace};
+use rvoip_sip::{EndpointCall, EndpointEvent, EndpointIncomingCall, EndpointSipTrace};
 
 use crate::audio::{start_cpal_audio, AudioBridge, RunningAudio};
-use crate::config::{format_registration, local_label, RuntimeOptions};
+use crate::config::{build_endpoint, format_registration, local_label, RuntimeOptions};
 use crate::ui::{draw_ui, handle_key, AppState, TerminalSession, TuiApp, UiEvent};
 
 pub(crate) enum RuntimeCommand {
@@ -105,7 +105,7 @@ async fn run_runtime_inner(
         }
         None => None,
     };
-    let mut endpoint = Endpoint::from_config(options.endpoint.clone()).await?;
+    let mut endpoint = build_endpoint(&options).await?;
     if options.register_on_start {
         let _ = event_tx.send(UiEvent::State(AppState::Registering));
         match endpoint.register_and_wait(Some(options.test_timeout)).await {
