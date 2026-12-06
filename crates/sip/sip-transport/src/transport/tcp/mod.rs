@@ -51,8 +51,9 @@ pub struct TcpFlowConfig {
     /// (1 MiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
     /// the earlier framing-only ceiling.
     pub max_message_bytes: usize,
-    /// Time allowed to finish a SIP frame after its first bytes arrive.
-    /// Idle connections with no buffered bytes use the connection pool idle timeout.
+    /// Time allowed to finish a SIP frame after its first bytes arrive while
+    /// the transport is waiting on socket input. Time a consumer spends before
+    /// asking for the next frame does not count against it. Idle connections with no buffered bytes use the connection pool idle timeout.
     pub pending_read_timeout: Duration,
     #[cfg(feature = "sip-policy")]
     ingress_policy: Option<IngressPolicy>,

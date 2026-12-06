@@ -85,10 +85,17 @@ pub(crate) fn stream_read_size(
 }
 
 /// Track when the first bytes of each buffered SIP frame were received.
+///
+/// The deadline only counts time spent waiting on socket input. Once a
+/// complete frame is handed to its consumer, the clock is suspended until
+/// the reader is about to wait on the socket again, so a consumer that
+/// applies backpressure (a full receive queue, a slow caller of a pull API)
+/// never expires the partial frame buffered behind it.
 #[derive(Default)]
 pub(crate) struct PendingFrameRead {
     started: Option<Instant>,
     last_read: Option<Instant>,
+    handed_off: Option<Instant>,
 }
 
 impl PendingFrameRead {
@@ -107,6 +114,20 @@ impl PendingFrameRead {
         } else {
             self.last_read
         };
+        // Time from the first hand-off until the next socket wait belongs to
+        // the consumer, not to the peer.
+        self.handed_off.get_or_insert_with(Instant::now);
+    }
+
+    /// Exclude consumer time since the first [`advance`](Self::advance)
+    /// from the pending deadline. Call before each socket wait.
+    pub(crate) fn resume(&mut self) {
+        let Some(handed_off) = self.handed_off.take() else {
+            return;
+        };
+        let consumer_time = handed_off.elapsed();
+        self.started = self.started.map(|started| started + consumer_time);
+        self.last_read = self.last_read.map(|last_read| last_read + consumer_time);
     }
 
     pub(crate) async fn expire(&self, timeout: Duration) {

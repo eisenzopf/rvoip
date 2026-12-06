@@ -334,6 +334,8 @@ impl TcpConnection {
 
             let read_size =
                 stream_read_size(bytes.len(), self.max_message_bytes, temp_buffer.len());
+            // Time the caller spent between frames is not socket wait time.
+            pending.resume();
             let read = tokio::select! {
                 biased;
                 _ = close_rx.changed() => return Err(Error::TransportClosed),
@@ -1043,6 +1045,76 @@ mod tests {
             }
             other => panic!("Expected SIP request after pong, got {:?}", other),
         }
+    }
+
+    /// The partial-frame deadline counts socket wait time only. A caller that
+    /// takes longer than the deadline to come back for the next frame must not
+    /// expire the partial frame that arrived together with the previous one.
+    #[tokio::test]
+    async fn caller_time_between_frames_does_not_expire_a_buffered_partial_frame() {
+        let (connection, mut client) = buffered_test_connection().await;
+        let connection = connection.with_pending_read_timeout(Duration::from_millis(200));
+        let first = minimal_request(b"Content-Length: 0", b"");
+        let second = minimal_request(b"Content-Length: 4", b"abcd");
+        let cut = second.len() - 2;
+        client
+            .write_all(&[first.as_slice(), &second[..cut]].concat())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        let frame = connection.receive_frame().await.unwrap();
+        assert!(matches!(frame, Some(ReceivedFrame::Message(..))));
+        // A slow consumer: well past the pending deadline.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let rest = second[cut..].to_vec();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.write_all(&rest).await.unwrap();
+            client.flush().await.unwrap();
+            client
+        });
+        let frame = connection.receive_frame().await.unwrap();
+        assert!(matches!(frame, Some(ReceivedFrame::Message(..))));
+        assert!(!connection.is_closed());
+        assert_eq!(
+            connection
+                .ingress_failure_stats()
+                .count(IngressFailureReason::PendingReadTimeout),
+            0
+        );
+        drop(writer.await.unwrap());
+    }
+
+    /// The deadline still closes a partial frame the peer never finishes.
+    #[tokio::test]
+    async fn a_partial_frame_left_unfinished_still_expires_after_a_slow_caller() {
+        let (connection, mut client) = buffered_test_connection().await;
+        let connection = connection.with_pending_read_timeout(Duration::from_millis(200));
+        let first = minimal_request(b"Content-Length: 0", b"");
+        let second = minimal_request(b"Content-Length: 4", b"ab");
+        client
+            .write_all(&[first.as_slice(), second.as_slice()].concat())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        assert!(matches!(
+            connection.receive_frame().await.unwrap(),
+            Some(ReceivedFrame::Message(..))
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let started = tokio::time::Instant::now();
+        let result = connection.receive_frame().await;
+        assert!(matches!(result, Err(Error::ConnectionTimeout(_))));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(
+            connection
+                .ingress_failure_stats()
+                .count(IngressFailureReason::PendingReadTimeout),
+            1
+        );
     }
 
     /// `send_raw_bytes` writes bytes verbatim with no framing.

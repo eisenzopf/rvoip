@@ -42,6 +42,23 @@ fn sip_message(method: &str, response: bool, user_agents: &[&str]) -> Message {
     parse_message(wire.as_bytes()).expect("parse synthetic SIP fixture")
 }
 
+/// An out-of-dialog request: the same fixture without a To tag.
+fn initial_request(method: &str, user_agents: &[&str]) -> Message {
+    let mut wire = format!("{method} sip:service@example.invalid SIP/2.0\r\n");
+    wire.push_str(concat!(
+        "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-policy-pack-test\r\n",
+        "From: <sip:example@example.invalid>;tag=fixture-alice\r\n",
+        "To: <sip:service@example.invalid>\r\n",
+        "Call-ID: policy-pack-test@example.invalid\r\n",
+    ));
+    wire.push_str(&format!("CSeq: 1 {method}\r\nMax-Forwards: 70\r\n"));
+    for value in user_agents {
+        wire.push_str(&format!("User-Agent: {value}\r\n"));
+    }
+    wire.push_str("Content-Length: 0\r\n\r\n");
+    parse_message(wire.as_bytes()).expect("parse synthetic SIP fixture")
+}
+
 fn listener(id: &str) -> IngressContext<'_> {
     IngressContext::new(id, "127.0.0.1:5060".parse().unwrap())
 }
@@ -507,13 +524,12 @@ fn rejects_unknown_json_fields_and_bounds_the_entire_input() {
     exact_limit.resize(MAX_JSON_BYTES, b' ');
     let pack = PolicyPack::from_json(&exact_limit).expect("valid JSON at byte limit");
     let engine = PolicyEngine::compile(pack).expect("valid pack");
-    let version = sip_message("OPTIONS", false, &["fixture-agent/2.0"]);
+    let version = initial_request("OPTIONS", &["fixture-agent/2.0"]);
     assert_match(engine.screen_message(&version, &listener(LISTENER)));
     assert_no_match(engine.screen_message(&version, &listener(OTHER_LISTENER)));
-    assert_no_match(engine.screen_message(
-        &sip_message("OPTIONS", false, &[PRODUCT]),
-        &listener(LISTENER),
-    ));
+    assert_no_match(
+        engine.screen_message(&initial_request("OPTIONS", &[PRODUCT]), &listener(LISTENER)),
+    );
     exact_limit.push(b' ');
     assert!(
         matches!(PolicyPack::from_json(&exact_limit), Err(PackError::InputTooLarge { length }) if length == MAX_JSON_BYTES + 1)
@@ -566,10 +582,10 @@ fn omitted_json_selectors_default_and_explicit_null_is_invalid() {
     let engine = PolicyEngine::compile(pack).unwrap();
     for name in [LISTENER, OTHER_LISTENER] {
         assert_match(
-            engine.screen_message(&sip_message("OPTIONS", false, &[PRODUCT]), &listener(name)),
+            engine.screen_message(&initial_request("OPTIONS", &[PRODUCT]), &listener(name)),
         );
     }
-    for field in ["scope", "action", "priority"] {
+    for field in ["scope", "action", "priority", "initial_request_only"] {
         let changed =
             WITHOUT_SELECTORS.replacen("\"id\"", &format!("\"{field}\": null, \"id\""), 1);
         assert!(
@@ -611,4 +627,69 @@ fn empty_json_variants_reject_superfluous_fields() {
         assert!(matches!(error, PackError::InvalidJson(_)), "{error}");
         assert!(error.to_string().contains(field), "{error}");
     }
+}
+
+#[test]
+fn json_user_agent_rules_default_to_initial_requests() {
+    const PACK: &str = r#"{
+        "schema_version": 1,
+        "revision": 26,
+        "rules": [{
+            "id": "screen.fixture",
+            "stage": "ingress",
+            "condition": {"type":"user_agent_product","product":"fixture-agent"}
+        }]
+    }"#;
+    let engine = PolicyEngine::compile(PolicyPack::from_json(PACK.as_bytes()).unwrap()).unwrap();
+    for method in ["INVITE", "REGISTER", "OPTIONS"] {
+        assert_match(
+            engine.screen_message(&initial_request(method, &[PRODUCT]), &listener(LISTENER)),
+        );
+    }
+    // Dialog controls and in-dialog requests from the product still pass.
+    for method in ["INVITE", "BYE", "ACK", "CANCEL", "UPDATE", "INFO"] {
+        assert_no_match(
+            engine.screen_message(&sip_message(method, false, &[PRODUCT]), &listener(LISTENER)),
+        );
+    }
+    for method in ["BYE", "CANCEL", "MESSAGE"] {
+        assert_no_match(
+            engine.screen_message(&initial_request(method, &[PRODUCT]), &listener(LISTENER)),
+        );
+    }
+
+    let explicit_true = PACK.replacen("\"id\"", "\"initial_request_only\": true, \"id\"", 1);
+    let engine =
+        PolicyEngine::compile(PolicyPack::from_json(explicit_true.as_bytes()).unwrap()).unwrap();
+    assert_match(
+        engine.screen_message(&initial_request("INVITE", &[PRODUCT]), &listener(LISTENER)),
+    );
+    assert_no_match(
+        engine.screen_message(&sip_message("BYE", false, &[PRODUCT]), &listener(LISTENER)),
+    );
+
+    // Opting out screens every request from the product.
+    let every_request = PACK.replacen("\"id\"", "\"initial_request_only\": false, \"id\"", 1);
+    let engine =
+        PolicyEngine::compile(PolicyPack::from_json(every_request.as_bytes()).unwrap()).unwrap();
+    for method in ["INVITE", "BYE", "ACK", "CANCEL"] {
+        assert_match(
+            engine.screen_message(&sip_message(method, false, &[PRODUCT]), &listener(LISTENER)),
+        );
+    }
+}
+
+#[test]
+fn json_initial_request_scope_is_rejected_outside_ingress() {
+    const PACK: &str = r#"{"schema_version":1,"revision":26,"rules":[{
+        "id":"route.fixture","stage":"authorization","initial_request_only":true,
+        "condition":{"type":"require_route_permission"}
+    }]}"#;
+    let pack = PolicyPack::from_json(PACK.as_bytes()).unwrap();
+    assert!(matches!(
+        PolicyEngine::compile(pack),
+        Err(PackError::InvalidScope { .. })
+    ));
+    let pack = PolicyPack::from_json(PACK.replacen("true", "false", 1).as_bytes()).unwrap();
+    assert!(PolicyEngine::compile(pack).is_ok());
 }

@@ -375,6 +375,75 @@ async fn verified_tls_frames_and_handshakes_release_their_bounded_work() {
     .expect("stream bounds fixture completed within deadline");
 }
 
+/// A receive backpressure pause longer than the partial-frame deadline must
+/// not close a flow whose next frame is buffered but incomplete: the pause is
+/// consumer time, not time the peer spent sending.
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn tls_receive_pause_longer_than_pending_deadline_keeps_partial_frame_open() {
+    timeout(Duration::from_secs(15), async {
+        use rvoip_sip_transport::transport::tls::{TlsFlowConfig, TlsRole, TlsTransport};
+        use rvoip_sip_transport::HandshakeAdmissionConfig;
+
+        let credentials = TestTls::new();
+        // A one-slot SIP lane makes the second message wait in the pause.
+        let (lane, mut events) = mpsc::channel(1);
+        let (control, _control_events) = mpsc::channel(16);
+        let (server, _unused) = TlsTransport::bind_with_role_and_flow_config(
+            LOOPBACK,
+            &credentials.cert,
+            &credentials.key,
+            Some(lane),
+            Some(control),
+            Default::default(),
+            Default::default(),
+            TlsRole::ServerOnly,
+            HandshakeAdmissionConfig::new(IO_TIMEOUT, 4),
+            TlsFlowConfig::default()
+                .with_max_message_bytes(SIP_STREAM_LIMIT)
+                .with_pending_read_timeout(PARTIAL_READ),
+        )
+        .await
+        .unwrap();
+        let address = server.local_addr().unwrap();
+        let count = |reason| server.ingress_failure_stats().count(reason);
+        let (mut client, peer) = credentials.connect(address).await;
+
+        // 460 bytes keeps a three-digit body under the 512-byte frame limit.
+        let first = options_with_total_bytes(TransportType::Tls, "paused-1", 460);
+        let second = options_with_total_bytes(TransportType::Tls, "paused-2", 460);
+        let third = options_with_total_bytes(TransportType::Tls, "paused-3", 460);
+        let cut = third.len() - 3;
+        client
+            .write_all(&[first.as_slice(), &second, &third[..cut]].concat())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        // Hold the consumer for over three times the partial-frame deadline.
+        tokio::time::sleep(PARTIAL_READ * 3 + Duration::from_millis(100)).await;
+        receive_options(&mut events, TransportType::Tls, peer, &first).await;
+        receive_options(&mut events, TransportType::Tls, peer, &second).await;
+
+        client.write_all(&third[cut..]).await.unwrap();
+        client.flush().await.unwrap();
+        receive_options(&mut events, TransportType::Tls, peer, &third).await;
+        assert_eq!(count(IngressFailureReason::PendingReadTimeout), 0);
+        let stats = server.flow_stats();
+        assert_eq!(stats.receive_pauses, 1);
+
+        // The deadline still applies to a frame the peer never finishes.
+        client.write_all(&first[..cut]).await.unwrap();
+        client.flush().await.unwrap();
+        expect_count(|| count(IngressFailureReason::PendingReadTimeout)).await;
+        expect_read_end(&mut client).await;
+        expect_no_event(&mut events).await;
+        server.close().await.unwrap();
+    })
+    .await
+    .expect("paused partial-frame fixture completed within deadline");
+}
+
 #[cfg(feature = "ws")]
 async fn ws_upgrade<S>(
     stream: S,

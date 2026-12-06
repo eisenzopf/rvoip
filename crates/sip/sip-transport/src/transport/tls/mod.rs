@@ -473,8 +473,10 @@ pub struct TlsFlowConfig {
     /// the earlier framing-only ceiling.
     pub max_message_bytes: usize,
     /// Time allowed to finish a SIP frame after its first bytes arrive while
-    /// the transport is waiting on socket input. A partial frame held across
-    /// a receive backpressure pause keeps its original start time. Idle
+    /// the transport is waiting on socket input. Time spent in a receive
+    /// backpressure pause does not count against it: a partial frame buffered
+    /// behind a paused message gets its unused allowance back when the
+    /// consumer resumes. Idle
     /// connections with no buffered bytes use TLS connection lifecycle timeouts.
     pub pending_read_timeout: Duration,
     ingress_failures: Arc<IngressFailures>,
@@ -1573,6 +1575,7 @@ impl TlsTransport {
         'connection: loop {
             let deadline = lifecycle.next_deadline(*activity_rx.borrow(), established_at);
             let read_size = stream_read_size(buffer.len(), flow.max_message_bytes, tmp.len());
+            pending.resume();
             let read = tokio::select! {
                 biased;
                 _ = writer_done_rx.changed() => break 'connection,
