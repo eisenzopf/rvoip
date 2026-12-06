@@ -409,9 +409,9 @@ async fn tls_receive_pause_longer_than_pending_deadline_keeps_partial_frame_open
         let count = |reason| server.ingress_failure_stats().count(reason);
         let (mut client, peer) = credentials.connect(address).await;
 
-        let first = options_with_total_bytes(TransportType::Tls, "paused-1", 300);
-        let second = options_with_total_bytes(TransportType::Tls, "paused-2", 300);
-        let third = options_with_total_bytes(TransportType::Tls, "paused-3", 300);
+        let first = options_with_total_bytes(TransportType::Tls, "paused-1", 400);
+        let second = options_with_total_bytes(TransportType::Tls, "paused-2", 400);
+        let third = options_with_total_bytes(TransportType::Tls, "paused-3", 400);
         let cut = third.len() - 3;
         client
             .write_all(&[first.as_slice(), &second, &third[..cut]].concat())
