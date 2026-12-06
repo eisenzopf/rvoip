@@ -87,6 +87,30 @@ fn decoded(messages: &[Value]) -> Vec<u8> {
 }
 
 #[test]
+fn voice_and_dtmf_responses_include_collection_settings() {
+    let mut session = started();
+    let reply = session.begin_reply().unwrap();
+    let mut messages = session.audio(reply, &[0x7f; 960]).unwrap();
+    assert_eq!(messages[0]["payload"]["response_type"], "CHUNK");
+    messages.push(session.event("START_OF_INPUT", None).unwrap());
+    messages.extend(session.finish(reply).unwrap());
+    assert_eq!(messages[2]["payload"]["response_type"], "FINAL");
+
+    for message in messages {
+        let payload = &message["payload"];
+        assert_eq!(payload["input_mode"], "INPUT_VOICE_DTMF");
+        assert_eq!(
+            payload["input_handling_config"]["dtmf_config"],
+            json!({
+                "inter_digit_timeout_msec": 3000,
+                "termchar": "DTMF_DIGIT_POUND",
+                "dtmf_input_length": 32
+            })
+        );
+    }
+}
+
+#[test]
 fn arbitrary_audio_partitions_preserve_bytes_and_final_order() {
     let audio: Vec<u8> = (0..75003).map(|n| (n % 251) as u8).collect();
     for split in [1, 17, 159, 160, 319, 320, 321, 640, 8192, 32000, 75003] {
