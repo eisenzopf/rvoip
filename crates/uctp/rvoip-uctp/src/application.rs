@@ -50,6 +50,12 @@ pub trait ApplicationHandler: Send + Sync {
     /// `UctpCoordinatorCaps::application_handler_timeout`. On expiry the
     /// future is dropped and the peer receives a `504` error, so long-running
     /// work belongs on a spawned task that reports through `context.outbound`.
+    ///
+    /// When `UctpCoordinatorCaps::application_handler_concurrency` is above 1
+    /// the call runs on its own task instead: the driver keeps reading, a later
+    /// command of the same connection (e.g. a cancellation) is dispatched while
+    /// this one is pending, and this call's single reply is sent when it
+    /// completes. In-flight calls are bounded by that value.
     async fn handle(
         &self,
         context: ApplicationContext,
