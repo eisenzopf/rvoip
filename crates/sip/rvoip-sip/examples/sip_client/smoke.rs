@@ -20,8 +20,8 @@ use rvoip_sip::{
 };
 
 use crate::audio::{
-    call_sample_rate, codec_label, float_to_i16, frame_samples, resample_linear, AudioBridge,
-    RunningAudio, FRAME_MS,
+    codec_label, current_format, float_to_i16, frame_samples, frame_to_mono, resample_linear,
+    wait_for_media, AudioBridge, CallFormat, RunningAudio, FRAME_MS,
 };
 use crate::config::{build_endpoint, format_registration, RuntimeOptions, TestAudio, TestRole};
 use crate::runtime::TraceFile;
@@ -88,12 +88,15 @@ async fn smoke_caller(
     println!("calling {target} ({})", call.id());
     let call = wait_for_answered(&mut events, call.id(), options.test_timeout, trace_file).await?;
     println!("answered {}", call.id());
-    let sample_rate = check_negotiated_media(&call, options).await?;
+    let format = match check_negotiated_media(&call, options).await {
+        Ok(format) => format,
+        Err(err) => return Err(end_after_failure(&call, &control, options, err).await),
+    };
 
     let audio = start_test_audio(
         call.clone(),
         options,
-        TestTonePlan::for_role(TestRole::Caller, sample_rate),
+        TestTonePlan::for_role(TestRole::Caller, format),
     )
     .await?;
     call.send_dtmf(options.test_dtmf).await?;
@@ -133,11 +136,14 @@ async fn smoke_callee(
     let incoming = wait_for_incoming(&mut events, options.test_timeout, trace_file).await?;
     println!("answering incoming call from {}", incoming.from());
     let call = incoming.answer().await?;
-    let sample_rate = check_negotiated_media(&call, options).await?;
+    let format = match check_negotiated_media(&call, options).await {
+        Ok(format) => format,
+        Err(err) => return Err(end_after_failure(&call, &control, options, err).await),
+    };
     let audio = start_test_audio(
         call.clone(),
         options,
-        TestTonePlan::for_role(TestRole::Callee, sample_rate),
+        TestTonePlan::for_role(TestRole::Callee, format),
     )
     .await?;
     let deadline = Instant::now() + options.test_timeout + options.test_duration;
@@ -183,25 +189,39 @@ async fn smoke_callee(
     Ok(())
 }
 
-/// Print the negotiated codec and enforce `--test-expect-clock-rate`. Returns
-/// the PCM rate the call's frames use.
+/// Wait for the negotiated codec, print it and enforce
+/// `--test-expect-clock-rate`. Returns the format the call's frames use.
 async fn check_negotiated_media(
     call: &EndpointCall,
     options: &RuntimeOptions,
-) -> anyhow::Result<u32> {
-    let sample_rate = call_sample_rate(call).await;
-    println!("negotiated {}", codec_label(call).await);
+) -> anyhow::Result<CallFormat> {
+    // One read, so the printed codec, the check and the audio format agree.
+    let media = wait_for_media(call, options.test_timeout).await?;
+    println!("negotiated {}", codec_label(&media));
     if let Some(expected) = options.test_expect_clock_rate {
-        let actual = call
-            .negotiated_media()
-            .await?
-            .map(|media| media.clock_rate)
-            .unwrap_or(0);
-        if actual != expected {
-            anyhow::bail!("negotiated clock rate {actual} Hz, expected {expected} Hz");
+        if media.clock_rate != expected {
+            anyhow::bail!(
+                "negotiated clock rate {} Hz, expected {expected} Hz",
+                media.clock_rate
+            );
         }
     }
-    Ok(sample_rate)
+    Ok(CallFormat::of(&media))
+}
+
+/// Hang up an answered call that failed a check, so the far end (possibly a
+/// real phone) is not left off-hook, then return the original error.
+async fn end_after_failure(
+    call: &EndpointCall,
+    control: &EndpointControl,
+    options: &RuntimeOptions,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if let Err(hangup_err) = call.hangup_and_wait(Some(options.test_timeout)).await {
+        eprintln!("hang-up after failure also failed: {hangup_err}");
+    }
+    let _ = control.shutdown().await;
+    err
 }
 
 async fn wait_for_answered(
@@ -333,15 +353,15 @@ async fn start_test_audio(
 
 #[derive(Debug, Clone, Copy)]
 struct TestTonePlan {
-    sample_rate: u32,
+    format: CallFormat,
     send_hz: f32,
     expect_hz: f32,
     reject_hz: f32,
 }
 
 impl TestTonePlan {
-    fn for_role(role: TestRole, sample_rate: u32) -> Self {
-        let (caller_hz, callee_hz) = if sample_rate >= 16_000 {
+    fn for_role(role: TestRole, format: CallFormat) -> Self {
+        let (caller_hz, callee_hz) = if format.sample_rate >= 16_000 {
             (CALLER_WIDEBAND_TEST_TONE_HZ, CALLEE_WIDEBAND_TEST_TONE_HZ)
         } else {
             (CALLER_TEST_TONE_HZ, CALLEE_TEST_TONE_HZ)
@@ -351,7 +371,7 @@ impl TestTonePlan {
             TestRole::Callee | TestRole::PbxCallee => (callee_hz, caller_hz),
         };
         Self {
-            sample_rate,
+            format,
             send_hz,
             expect_hz,
             reject_hz: send_hz,
@@ -365,17 +385,32 @@ async fn start_synthetic_audio(
 ) -> anyhow::Result<TestAudioRun> {
     let audio = call.audio().await?;
     let (sender, mut receiver) = audio.split();
-    let capture = Arc::new(ToneCapture::new(tone.sample_rate));
+    let capture = Arc::new(ToneCapture::new(tone.format.sample_rate));
     let capture_for_task = capture.clone();
     let send_task = tokio::spawn(async move {
         let mut timestamp = 0u32;
         let mut phase = 0.0f32;
+        let mut format = tone.format;
         loop {
-            let pcm = tone_frame(tone.send_hz, tone.sample_rate, &mut phase);
+            // Follow a re-INVITE that changes the codec: a frame at the old
+            // rate would end the send stream.
+            let current = current_format(&call, format).await;
+            if current != format {
+                println!(
+                    "codec changed mid-call: {} Hz/{}ch -> {} Hz/{}ch",
+                    format.sample_rate, format.channels, current.sample_rate, current.channels
+                );
+                format = current;
+            }
+            let pcm = tone_frame(tone.send_hz, format.sample_rate, &mut phase);
             let samples = pcm.len() as u32;
-            let frame = EndpointAudioFrame::new(pcm, tone.sample_rate, 1, timestamp);
+            let frame = format.frame(pcm, timestamp);
             timestamp = timestamp.wrapping_add(samples);
-            if sender.send(frame).await.is_err() {
+            if let Err(err) = sender.send(frame).await {
+                // A media failure is worth saying; the end of the call is not.
+                if matches!(err, SessionError::MediaError(_)) {
+                    eprintln!("synthetic audio send stopped: {err}");
+                }
                 break;
             }
             tokio::time::sleep(Duration::from_millis(FRAME_MS as u64)).await;
@@ -444,11 +479,7 @@ impl ToneCapture {
         }
         self.received.fetch_add(1, Ordering::SeqCst);
 
-        let mut samples = frame
-            .samples
-            .iter()
-            .map(|sample| *sample as f32 / i16::MAX as f32)
-            .collect::<Vec<_>>();
+        let mut samples = frame_to_mono(frame);
         if frame.sample_rate != self.sample_rate {
             samples = resample_linear(&samples, frame.sample_rate, self.sample_rate);
         }
