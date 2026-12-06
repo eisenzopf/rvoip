@@ -24,7 +24,8 @@ import urllib.error
 import urllib.request
 
 
-EXPECTED_PACKAGE_COUNT = 48
+EXPECTED_PACKAGE_COUNT = 49
+EXPECTED_PACKAGE_COUNT_LINE = re.compile(r"^EXPECTED_PACKAGE_COUNT = ([0-9]+)$", re.M)
 RELEASE_LOCK_MANIFESTS = (Path("Cargo.toml"), Path("examples/Cargo.toml"))
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -38,6 +39,7 @@ PUBLISH_RETRY_ATTEMPTS = 6
 RATE_LIMIT_MARKERS = ("429", "too many requests", "rate limit", "published too many")
 PACKAGE_MANIFEST_SCHEMA = "rvoip-release-packages-v1"
 PACKAGE_MANIFEST_NAME = "release-packages.json"
+SIP_POLICY_PACKAGE = "rvoip-sip-policy"
 # Files whose rvoip version references preparation rewrites. A file that
 # mentions an unrelated version string that could equal a release (the vCon
 # wire format's `vcon: "0.4.0"`, for example) must not be listed: preparation
@@ -86,6 +88,7 @@ ACTIVE_RELEASE_METADATA_FILES = (
     Path("examples/12-customer-escalation-sip-webrtc/Cargo.toml"),
     Path("examples/13-sip-to-amazon-connect/Cargo.toml"),
     Path("examples/14-vapi-agent/Cargo.toml"),
+    Path("examples/15-sip-policy/Cargo.toml"),
     Path("crates/sip/rvoip-sip/scripts/full_beta_release.sh"),
     Path("crates/sip/sip-dialog/README.md"),
     Path("crates/sip/sip-registrar/README.md"),
@@ -1000,6 +1003,23 @@ def write_atomic(path: Path, payload: bytes) -> None:
     os.replace(temp_path, path)
 
 
+def expected_package_count(root: Path) -> int:
+    """Return the publishable package count the tree at `root` declares.
+
+    The publisher runs this tool from current main against an older qualified
+    candidate. A crate added to main after qualification must not change what
+    the candidate is expected to contain, so the count comes from the
+    candidate's own copy of this file, falling back to this tool's count.
+    """
+
+    source = root / "scripts" / "release.py"
+    try:
+        match = EXPECTED_PACKAGE_COUNT_LINE.search(source.read_text(encoding="utf-8"))
+    except OSError:
+        match = None
+    return int(match.group(1)) if match else EXPECTED_PACKAGE_COUNT
+
+
 def validate_workspace(
     root: Path,
     version: str,
@@ -1008,9 +1028,10 @@ def validate_workspace(
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     metadata = cargo_metadata(root, locked=locked)
     packages = publishable_packages(metadata)
-    if len(packages) != EXPECTED_PACKAGE_COUNT:
+    expected = expected_package_count(root)
+    if len(packages) != expected:
         raise ReleaseError(
-            f"expected {EXPECTED_PACKAGE_COUNT} publishable workspace packages, "
+            f"expected {expected} publishable workspace packages, "
             f"found {len(packages)}"
         )
     wrong = sorted(
@@ -1117,9 +1138,10 @@ def prepare(root: Path, version: str) -> None:
     ensure_clean(root)
     metadata = cargo_metadata(root, locked=True)
     packages = publishable_packages(metadata)
-    if len(packages) != EXPECTED_PACKAGE_COUNT:
+    expected = expected_package_count(root)
+    if len(packages) != expected:
         raise ReleaseError(
-            f"expected {EXPECTED_PACKAGE_COUNT} publishable packages, found {len(packages)}"
+            f"expected {expected} publishable packages, found {len(packages)}"
         )
     local_max = max(version_tuple(package["version"]) for package in packages.values())
     if version_tuple(version) < local_max:
@@ -1710,6 +1732,15 @@ def verify_beta_reporting(
     }
 
 
+def sip_policy_archive_check(archive: Path) -> list[str]:
+    return [
+        sys.executable,
+        "scripts/ci/check_sip_policy_provenance.py",
+        "--archive",
+        str(archive),
+    ]
+
+
 def package_artifact(
     root: Path, name: str, version: str, log: ReleaseLog
 ) -> tuple[Path, str]:
@@ -1721,6 +1752,8 @@ def package_artifact(
     )
     if not artifact.is_file():
         raise ReleaseError(f"cargo package did not create {artifact}")
+    if name == SIP_POLICY_PACKAGE:
+        log.command(sip_policy_archive_check(artifact), root)
     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
     log.event(
         "package",
@@ -2341,6 +2374,10 @@ def package_release(
         ],
         root,
     )
+    if SIP_POLICY_PACKAGE in ordered:
+        archive = root / "target/package" / f"{SIP_POLICY_PACKAGE}-{version}.crate"
+        log.command(sip_policy_archive_check(archive), root)
+
     output.mkdir(parents=True, exist_ok=True)
     hashes: dict[str, str] = {}
     pre_verified = receipt.get("package_sha256") or {}
@@ -2400,6 +2437,10 @@ def package_check(root: Path) -> None:
         cwd=root,
         capture=False,
     )
+    if SIP_POLICY_PACKAGE in packages:
+        version = packages[SIP_POLICY_PACKAGE]["version"]
+        archive = root / "target/package" / f"{SIP_POLICY_PACKAGE}-{version}.crate"
+        run(sip_policy_archive_check(archive), cwd=root, capture=False)
     print(f"packaged and build-verified {len(ordered)} crates from their archives")
 
 

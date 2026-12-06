@@ -11,15 +11,15 @@ use nom::{
     character::complete::digit1,
     combinator::{map, map_res},
     error::{Error as NomError, ErrorKind},
-    multi::many0,
+    multi::{many0, separated_list1},
     sequence::{pair, preceded},
 };
 use std::str;
 
 // Import from base parser modules
 use crate::parser::common_params::generic_param;
-use crate::parser::quoted::quoted_string;
-use crate::parser::separators::{equal, semi};
+use crate::parser::quoted::{quoted_string, unescape_quoted_string};
+use crate::parser::separators::{comma, equal, semi};
 use crate::parser::ParseResult;
 
 // Import the Reason type from types
@@ -58,13 +58,13 @@ fn cause_param(input: &[u8]) -> ParseResult<'_, u16> {
     .parse(input)
 }
 
-// Define parser for the text parameter
+// Define parser for the text parameter. The quoted-string is unescaped, so
+// `\"` yields `"` (RFC 3261 quoted-pair).
 fn text_param(input: &[u8]) -> ParseResult<'_, String> {
     preceded(
         pair(tag_no_case(&b"text"[..]), equal),
         map_res(quoted_string, |b: &[u8]| {
-            str::from_utf8(b)
-                .map(|s| s.to_string())
+            String::from_utf8(unescape_quoted_string(b))
                 .map_err(|_| nom::Err::<_>::Error(NomError::new(b, ErrorKind::AlphaNumeric)))
         }),
     )
@@ -124,6 +124,27 @@ pub fn parse_reason(input: &[u8]) -> ParseResult<'_, Reason> {
         },
     )
     .parse(input)
+}
+
+/// Parses a Reason header value that may hold several comma-separated
+/// values (RFC 3326 §2), for example
+/// `SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16`.
+///
+/// [`parse_reason`] parses a single value and stops at the first comma.
+///
+/// # Example
+///
+/// ```
+/// use rvoip_sip_core::parser::headers::parse_reason_list;
+///
+/// let input = b"SIP;cause=200;text=\"Call completed elsewhere\", Q.850;cause=16";
+/// let (rest, reasons) = parse_reason_list(input).unwrap();
+/// assert!(rest.is_empty());
+/// assert_eq!(reasons.len(), 2);
+/// assert_eq!(reasons[1].protocol(), "Q.850");
+/// ```
+pub fn parse_reason_list(input: &[u8]) -> ParseResult<'_, Vec<Reason>> {
+    separated_list1(comma, parse_reason).parse(input)
 }
 
 #[cfg(test)]
@@ -232,5 +253,36 @@ mod tests {
         assert_eq!(reason.protocol(), "Q.850");
         assert_eq!(reason.cause(), 16);
         assert_eq!(reason.text(), Some("Terminated"));
+    }
+
+    #[test]
+    fn test_parse_reason_list() {
+        let input = br#"SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16"#;
+        let (rem, reasons) = parse_reason_list(input).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(reasons.len(), 2);
+        assert_eq!(reasons[0].protocol(), "SIP");
+        assert_eq!(reasons[0].cause(), 200);
+        assert_eq!(reasons[0].text(), Some("Call completed elsewhere"));
+        assert_eq!(reasons[1].protocol(), "Q.850");
+        assert_eq!(reasons[1].cause(), 16);
+
+        // A single value still parses, and parse_reason stops at the comma.
+        let (rem, reasons) = parse_reason_list(b"Q.850;cause=16").unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(reasons.len(), 1);
+        let (rem, reason) = parse_reason(input).unwrap();
+        assert_eq!(reason.cause(), 200);
+        assert_eq!(rem, &b", Q.850;cause=16"[..]);
+    }
+
+    #[test]
+    fn test_parse_reason_quoted_text_with_separators_and_escapes() {
+        let input = br#"Q.850;cause=16;text="a; b, \"c\" \\ d" , SIP ;cause=487"#;
+        let (rem, reasons) = parse_reason_list(input).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(reasons.len(), 2);
+        assert_eq!(reasons[0].text(), Some(r#"a; b, "c" \ d"#));
+        assert_eq!(reasons[1].cause(), 487);
     }
 }

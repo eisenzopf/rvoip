@@ -13,7 +13,7 @@ and Via handling consumed by the
 ## Status
 
 **Bounded RFC 3261 transaction-stateful proxy profile, updated by RFC 4320 and
-RFC 6026.** The coordinated `0.5.3` release includes
+RFC 6026.** The coordinated `0.5.4` release includes
 transaction-stateful forwarding, parallel/sequential forking, Via and
 Max-Forwards processing, response aggregation, CANCEL propagation, and
 Timer C. The claim is limited to the behaviors and real-peer matrix named in
@@ -37,8 +37,14 @@ primitives:
 
 ```toml
 [dependencies]
-rvoip-sip-proxy = "0.5.3"
+rvoip-sip-proxy = "0.5.4"
 ```
+
+## Route authorization
+
+Enable `sip-policy` and install a `ProxyRoutePolicy` on `StatefulProxy` before serving requests. Load a pack with `RequireRoutePermission` in Enforce mode to apply denials. The application resolver classifies each destination and supplies a grant for the transaction's verified principal. Published inbound routes can receive anonymous traffic. Protected inbound, relay, forwarded REGISTER, followed redirects and REFER targets require grants for the applicable operation.
+
+The proxy checks a resolved SIP next hop before DNS and checks the concrete destination, transport and authority before preparing the downstream leg. Each followed redirect and alternate candidate goes through its own lookup. An active fork uses its pinned route-policy revision and original verified principal. Replies and transaction-owned acknowledgements use their existing routes. A matched end-to-end ACK is checked with its fork identity when available. The resolver receives anonymous context for a stateless request with no matching fork.
 
 ## License
 

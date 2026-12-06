@@ -304,6 +304,13 @@ impl CallbackPeerBuilder {
         }
     }
 
+    /// Screen incoming SIP before dispatching the peer's callbacks.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_sip_ingress_policy(mut self, policy: crate::IngressPolicy) -> Self {
+        self.config = self.config.with_sip_ingress_policy(policy);
+        self
+    }
+
     /// Set peer-level UAC SIP auth used for outbound 401/407 retry.
     ///
     /// Use [`SipClientAuth::any`] when the peer may offer multiple schemes and

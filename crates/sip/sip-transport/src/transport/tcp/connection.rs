@@ -1,14 +1,17 @@
 use crate::error::{Error, Result};
 use crate::transport::{
-    enforce_stream_message_limit, next_transport_flow_id, validate_typed_outbound_message,
-    TransportFlowId,
+    enforce_stream_message_limit, next_transport_flow_id, stream_read_size,
+    validate_typed_outbound_message, IngressFailureReason, IngressFailureStats, IngressFailures,
+    PendingFrameRead, TransportFlowId,
 };
 use bytes::{Buf, BufMut, BytesMut};
 use rvoip_sip_core::framing::{inspect_sip_frame_with_policy, SipFrameStatus, SipFramingPolicy};
 use rvoip_sip_core::{parse_message, Message};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -17,6 +20,11 @@ use tracing::{debug, trace, warn};
 
 // Buffer sizes
 const INITIAL_BUFFER_SIZE: usize = 8192;
+
+struct ReceiveBuffer {
+    bytes: BytesMut,
+    pending: PendingFrameRead,
+}
 
 /// A frame pulled off a stream-oriented SIP connection. RFC 5626 §3.5.1
 /// introduces two non-SIP frames the wire may carry — a single CRLF
@@ -88,9 +96,11 @@ pub struct TcpConnection {
     /// this exact socket.
     close_signal: watch::Sender<bool>,
     /// Buffer for receiving data
-    recv_buffer: Mutex<BytesMut>,
+    recv_buffer: Mutex<ReceiveBuffer>,
     /// Largest inbound SIP message this connection buffers.
     max_message_bytes: usize,
+    pending_read_timeout: Duration,
+    ingress_failures: Arc<IngressFailures>,
 }
 
 impl TcpConnection {
@@ -114,8 +124,13 @@ impl TcpConnection {
             peer_addr,
             closed: AtomicBool::new(false),
             close_signal: watch::channel(false).0,
-            recv_buffer: Mutex::new(BytesMut::with_capacity(INITIAL_BUFFER_SIZE)),
+            recv_buffer: Mutex::new(ReceiveBuffer {
+                bytes: BytesMut::with_capacity(INITIAL_BUFFER_SIZE),
+                pending: PendingFrameRead::default(),
+            }),
             max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+            pending_read_timeout: crate::DEFAULT_PENDING_READ_TIMEOUT,
+            ingress_failures: Arc::default(),
         })
     }
 
@@ -127,6 +142,22 @@ impl TcpConnection {
     pub fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
         self.max_message_bytes = max_message_bytes;
         self
+    }
+
+    /// Set the time allowed to finish an inbound SIP frame after its first bytes arrive.
+    pub fn with_pending_read_timeout(mut self, timeout: Duration) -> Self {
+        self.pending_read_timeout = timeout;
+        self
+    }
+
+    pub(super) fn with_ingress_failures(mut self, failures: Arc<IngressFailures>) -> Self {
+        self.ingress_failures = failures;
+        self
+    }
+
+    /// Snapshot of bounded receive failure counts.
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.ingress_failures.snapshot()
     }
 
     /// The largest inbound SIP message this connection buffers.
@@ -251,6 +282,27 @@ impl TcpConnection {
             return Err(Error::TransportClosed);
         }
 
+        let result = self
+            .read_frame(&mut recv_buffer, &mut reader, &mut close_rx)
+            .await;
+        if self.is_closed() {
+            recv_buffer.bytes = BytesMut::new();
+            // Release the wire even if a standalone caller holds this connection
+            // or a concurrent writer currently owns the write half's mutex.
+            let _ = socket2::SockRef::from(reader.as_ref()).shutdown(Shutdown::Both);
+            self.close_signal.send_replace(true);
+        }
+        result
+    }
+
+    async fn read_frame(
+        &self,
+        buffer: &mut ReceiveBuffer,
+        reader: &mut OwnedReadHalf,
+        close_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Option<ReceivedFrame>> {
+        let ReceiveBuffer { bytes, pending } = buffer;
+        let mut temp_buffer = [0; INITIAL_BUFFER_SIZE];
         loop {
             // RFC 5626 §3.5.1: keep-alive frames only legal at buffer
             // offset 0 (a SIP message must start with a request- or
@@ -263,49 +315,62 @@ impl TcpConnection {
             // peer actually sent a ping the next 2 bytes arrive, get
             // classified as a second pong, and no caller cares because
             // we don't act on server-initiated pings anyway.
-            if recv_buffer.len() >= 4 && &recv_buffer[0..4] == b"\r\n\r\n" {
-                recv_buffer.advance(4);
+            if bytes.starts_with(b"\r\n\r\n") {
+                bytes.advance(4);
+                pending.advance(bytes.len());
                 return Ok(Some(ReceivedFrame::KeepAlivePing));
             }
-            if recv_buffer.len() >= 2 && &recv_buffer[0..2] == b"\r\n" {
-                recv_buffer.advance(2);
+            if bytes.starts_with(b"\r\n") {
+                bytes.advance(2);
+                pending.advance(bytes.len());
                 return Ok(Some(ReceivedFrame::KeepAlivePong));
             }
-            if let Some(frame) = self.try_parse_frame(&mut recv_buffer)? {
-                return Ok(Some(frame));
+            if bytes.as_ref() != b"\r" {
+                if let Some(frame) = self.try_parse_frame(bytes)? {
+                    pending.advance(bytes.len());
+                    return Ok(Some(frame));
+                }
             }
 
-            // No complete frame, read more data
-            let mut temp_buffer = vec![0; 8192];
-
+            let read_size =
+                stream_read_size(bytes.len(), self.max_message_bytes, temp_buffer.len());
+            // Time the caller spent between frames is not socket wait time.
+            pending.resume();
             let read = tokio::select! {
-                changed = close_rx.changed() => {
-                    let _ = changed;
-                    return Err(Error::TransportClosed);
+                biased;
+                _ = close_rx.changed() => return Err(Error::TransportClosed),
+                _ = pending.expire(self.pending_read_timeout) => {
+                    self.ingress_failures.record(IngressFailureReason::PendingReadTimeout);
+                    self.closed.store(true, Ordering::Release);
+                    return Err(Error::ConnectionTimeout(self.peer_addr));
                 }
-                read = reader.read(&mut temp_buffer) => read,
+                read = reader.read(&mut temp_buffer[..read_size]) => read,
             };
             match read {
                 Ok(0) => {
-                    // End of stream
-                    if recv_buffer.is_empty() {
-                        self.closed.store(true, Ordering::Relaxed);
+                    self.closed.store(true, Ordering::Release);
+                    if bytes.is_empty() {
                         return Ok(None);
-                    } else {
-                        self.closed.store(true, Ordering::Relaxed);
-                        return Err(Error::StreamClosed);
                     }
+                    self.ingress_failures
+                        .record(IngressFailureReason::IncompleteFrame);
+                    return Err(Error::StreamClosed);
                 }
                 Ok(n) => {
                     trace!("Read {} bytes from {}", n, self.peer_addr);
 
-                    recv_buffer.put_slice(&temp_buffer[0..n]);
+                    pending.mark_read();
+                    bytes.put_slice(&temp_buffer[..n]);
                 }
                 Err(e) => {
                     if e.kind() == io::ErrorKind::WouldBlock {
                         continue;
                     } else {
-                        self.closed.store(true, Ordering::Relaxed);
+                        self.closed.store(true, Ordering::Release);
+                        if !bytes.is_empty() {
+                            self.ingress_failures
+                                .record(IngressFailureReason::IncompleteFrame);
+                        }
 
                         if e.kind() == io::ErrorKind::BrokenPipe
                             || e.kind() == io::ErrorKind::ConnectionReset
@@ -333,6 +398,8 @@ impl TcpConnection {
         let status = match inspect_sip_frame_with_policy(buffer, SipFramingPolicy::Stream) {
             Ok(status) => status,
             Err(error) => {
+                self.ingress_failures
+                    .record(IngressFailureReason::from_framing(error));
                 self.closed.store(true, Ordering::Relaxed);
                 warn!(
                     error_class = error.class(),
@@ -344,6 +411,8 @@ impl TcpConnection {
         if let Err(error) =
             enforce_stream_message_limit(status, buffer.len(), self.max_message_bytes)
         {
+            self.ingress_failures
+                .record(IngressFailureReason::FrameTooLarge);
             self.closed.store(true, Ordering::Relaxed);
             *buffer = BytesMut::new();
             warn!(
@@ -361,6 +430,7 @@ impl TcpConnection {
         let message = match parse_message(message_slice) {
             Ok(message) => message,
             Err(error) => {
+                self.ingress_failures.record(IngressFailureReason::Parse);
                 // The frame boundary is known, so a request that can still be
                 // answered gets a 400 and the stream continues.
                 if let Some(request) =
@@ -457,6 +527,38 @@ mod tests {
         message.extend_from_slice(b"\r\n\r\n");
         message.extend_from_slice(body);
         message
+    }
+
+    #[tokio::test]
+    async fn pending_frame_expiry_shuts_down_retained_socket() {
+        let (connection, mut peer) = buffered_test_connection().await;
+        let connection = connection.with_pending_read_timeout(Duration::from_millis(20));
+        let partial = minimal_request(b"Content-Length: 4", b"ab");
+        peer.write_all(&partial).await.unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), connection.receive_frame())
+            .await
+            .expect("partial frame reaches its read deadline");
+        assert!(matches!(result, Err(Error::ConnectionTimeout(_))));
+        assert!(connection.is_closed());
+        assert_eq!(
+            connection
+                .ingress_failure_stats()
+                .count(IngressFailureReason::PendingReadTimeout),
+            1
+        );
+        let mut result_byte = [0];
+        let result = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut result_byte))
+            .await
+            .expect("peer sees shutdown even with the connection still held");
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert!(matches!(
+            connection.receive_frame().await,
+            Err(Error::TransportClosed)
+        ));
     }
 
     #[test]
@@ -943,6 +1045,76 @@ mod tests {
             }
             other => panic!("Expected SIP request after pong, got {:?}", other),
         }
+    }
+
+    /// The partial-frame deadline counts socket wait time only. A caller that
+    /// takes longer than the deadline to come back for the next frame must not
+    /// expire the partial frame that arrived together with the previous one.
+    #[tokio::test]
+    async fn caller_time_between_frames_does_not_expire_a_buffered_partial_frame() {
+        let (connection, mut client) = buffered_test_connection().await;
+        let connection = connection.with_pending_read_timeout(Duration::from_millis(200));
+        let first = minimal_request(b"Content-Length: 0", b"");
+        let second = minimal_request(b"Content-Length: 4", b"abcd");
+        let cut = second.len() - 2;
+        client
+            .write_all(&[first.as_slice(), &second[..cut]].concat())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        let frame = connection.receive_frame().await.unwrap();
+        assert!(matches!(frame, Some(ReceivedFrame::Message(..))));
+        // A slow consumer: well past the pending deadline.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let rest = second[cut..].to_vec();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.write_all(&rest).await.unwrap();
+            client.flush().await.unwrap();
+            client
+        });
+        let frame = connection.receive_frame().await.unwrap();
+        assert!(matches!(frame, Some(ReceivedFrame::Message(..))));
+        assert!(!connection.is_closed());
+        assert_eq!(
+            connection
+                .ingress_failure_stats()
+                .count(IngressFailureReason::PendingReadTimeout),
+            0
+        );
+        drop(writer.await.unwrap());
+    }
+
+    /// The deadline still closes a partial frame the peer never finishes.
+    #[tokio::test]
+    async fn a_partial_frame_left_unfinished_still_expires_after_a_slow_caller() {
+        let (connection, mut client) = buffered_test_connection().await;
+        let connection = connection.with_pending_read_timeout(Duration::from_millis(200));
+        let first = minimal_request(b"Content-Length: 0", b"");
+        let second = minimal_request(b"Content-Length: 4", b"ab");
+        client
+            .write_all(&[first.as_slice(), second.as_slice()].concat())
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+
+        assert!(matches!(
+            connection.receive_frame().await.unwrap(),
+            Some(ReceivedFrame::Message(..))
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let started = tokio::time::Instant::now();
+        let result = connection.receive_frame().await;
+        assert!(matches!(result, Err(Error::ConnectionTimeout(_))));
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(
+            connection
+                .ingress_failure_stats()
+                .count(IngressFailureReason::PendingReadTimeout),
+            1
+        );
     }
 
     /// `send_raw_bytes` writes bytes verbatim with no framing.

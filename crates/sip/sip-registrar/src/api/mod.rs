@@ -83,6 +83,89 @@ fn parse_nonce_count(value: &str) -> Option<u32> {
     (count != 0).then_some(count)
 }
 
+/// Outcome of authenticating a REGISTER against this registrar.
+#[non_exhaustive]
+pub enum RegisterAuthentication {
+    /// The registrar has no credential verifier configured.
+    Anonymous,
+    /// Present the supplied Digest challenge to the client.
+    Challenge(String),
+    /// The Digest verifier accepted the proof and its nonce count.
+    Verified(VerifiedRegisterDigest),
+}
+
+/// Native registrar outcome with independent evidence of a completed failed proof.
+pub struct RegisterAuthenticationEvaluation {
+    outcome: RegisterAuthentication,
+    failed_target: Option<FailedRegisterDigestTarget>,
+    stale_challenge: bool,
+}
+
+impl RegisterAuthenticationEvaluation {
+    /// Target named by a completed failed attempt against an active challenge.
+    ///
+    /// This is a lookup selector for configured targets, not a verified identity.
+    pub fn failed_target(&self) -> Option<&FailedRegisterDigestTarget> {
+        self.failed_target.as_ref()
+    }
+
+    /// Whether this evaluation issued a stale Digest nonce challenge.
+    pub fn is_stale_challenge(&self) -> bool {
+        self.stale_challenge
+    }
+
+    /// Recover the compatible authorization decision and SIP challenge.
+    pub fn into_outcome(self) -> RegisterAuthentication {
+        self.outcome
+    }
+}
+
+impl From<RegisterAuthentication> for RegisterAuthenticationEvaluation {
+    fn from(outcome: RegisterAuthentication) -> Self {
+        Self {
+            outcome,
+            failed_target: None,
+            stale_challenge: false,
+        }
+    }
+}
+
+/// Parsed credential selector on a failed proof. It confers no permission.
+pub struct FailedRegisterDigestTarget {
+    realm: String,
+    username: String,
+}
+
+impl FailedRegisterDigestTarget {
+    /// Realm verified against the active challenge.
+    pub fn realm(&self) -> &str {
+        &self.realm
+    }
+
+    /// Claimed username used by the registrar's credential lookup.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+}
+
+/// The credential identity accepted by the registrar's Digest verifier.
+pub struct VerifiedRegisterDigest {
+    realm: String,
+    username: String,
+}
+
+impl VerifiedRegisterDigest {
+    /// Realm of the credential the registrar verified.
+    pub fn realm(&self) -> &str {
+        &self.realm
+    }
+
+    /// Account the registrar verified.
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+}
+
 /// High-level registrar service for session-core integration
 pub struct RegistrarService {
     /// User registration management
@@ -599,34 +682,81 @@ impl RegistrarService {
         request_uri: &str,
         credential_aor_uri: &str,
     ) -> Result<(bool, Option<String>)> {
-        // If no auth configured, allow all
-        if self.auth.is_none() {
-            return Ok((true, None));
-        }
+        let outcome = self
+            .verify_register_request(
+                username,
+                authorization,
+                method,
+                request_uri,
+                credential_aor_uri,
+            )
+            .await?;
+        Ok(match outcome {
+            RegisterAuthentication::Anonymous | RegisterAuthentication::Verified(_) => (true, None),
+            RegisterAuthentication::Challenge(challenge) => (false, Some(challenge)),
+        })
+    }
 
-        let auth = self.auth.as_ref().unwrap();
+    /// Verify a REGISTER against the actual Request-URI and the AOR's credentials.
+    ///
+    /// The verified identity is emitted only after a valid proof and accepted
+    /// nonce count. A registrar with authentication disabled yields Anonymous.
+    pub async fn verify_register_request(
+        &self,
+        username: &str,
+        authorization: Option<&str>,
+        method: &str,
+        request_uri: &str,
+        credential_aor_uri: &str,
+    ) -> Result<RegisterAuthentication> {
+        self.verify_register_request_detailed(
+            username,
+            authorization,
+            method,
+            request_uri,
+            credential_aor_uri,
+        )
+        .await
+        .map(RegisterAuthenticationEvaluation::into_outcome)
+    }
+
+    /// Verify REGISTER and retain authoritative failed-proof evidence.
+    ///
+    /// Initial and stale challenges, malformed proofs, unknown nonces, and
+    /// replay refusals keep their established SIP response and no failed-proof evidence.
+    pub async fn verify_register_request_detailed(
+        &self,
+        username: &str,
+        authorization: Option<&str>,
+        method: &str,
+        request_uri: &str,
+        credential_aor_uri: &str,
+    ) -> Result<RegisterAuthenticationEvaluation> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(RegisterAuthentication::Anonymous.into());
+        };
         let Some(auth_header) = authorization else {
-            return Ok((false, Some(self.issue_register_digest_challenge(false))));
+            return Ok(self.register_challenge_evaluation(false));
         };
         if auth_header.len() > MAX_REGISTER_AUTHORIZATION_BYTES {
-            return Ok((false, Some(self.issue_register_digest_challenge(false))));
+            return Ok(self.register_challenge_evaluation(false));
         }
 
         let digest_response =
             match rvoip_auth_core::DigestAuthenticator::parse_authorization(auth_header) {
                 Ok(response) => response,
                 Err(_) => {
-                    return Ok((false, Some(self.issue_register_digest_challenge(false))));
+                    return Ok(self.register_challenge_evaluation(false));
                 }
             };
 
         let issued = match self.issued_register_nonce_status(&digest_response.nonce) {
             IssuedNonceStatus::Current(issued) => issued,
             IssuedNonceStatus::Expired => {
-                return Ok((false, Some(self.issue_register_digest_challenge(true))));
+                return Ok(self.register_challenge_evaluation(true));
             }
             IssuedNonceStatus::Unknown => {
-                return Ok((false, Some(self.issue_register_digest_challenge(false))));
+                return Ok(self.register_challenge_evaluation(false));
             }
         };
 
@@ -647,7 +777,7 @@ impl RegistrarService {
             || !cnonce_is_valid
             || nonce_count.is_none()
         {
-            return Ok((false, Some(self.issue_register_digest_challenge(false))));
+            return Ok(self.register_challenge_evaluation(false));
         }
 
         let external_secret = if let Some(provider) = &self.credential_provider {
@@ -691,8 +821,8 @@ impl RegistrarService {
                 username_bytes = username.len(),
                 "Registration credential was not found"
             );
-            // Still send challenge (don't reveal user doesn't exist)
-            return Ok((false, Some(self.issue_register_digest_challenge(false))));
+            // Keep the same challenge for a missing account and a wrong proof.
+            return Ok(self.register_failed_proof_evaluation(digest_response));
         };
 
         info!(
@@ -710,10 +840,8 @@ impl RegistrarService {
             "Validating SIP digest response"
         );
 
-        let is_valid = auth
-            .validate_response_with_secret(&digest_response, method, &secret)
-            .unwrap_or(false);
-        let accepted = is_valid
+        let verification = auth.validate_response_with_secret(&digest_response, method, &secret);
+        let accepted = matches!(&verification, Ok(true))
             && self.accept_register_nonce_count(
                 &digest_response.username,
                 &digest_response.nonce,
@@ -733,7 +861,11 @@ impl RegistrarService {
                 username_bytes = username.len(),
                 "SIP registration authenticated"
             );
-            Ok((true, None))
+            Ok(RegisterAuthentication::Verified(VerifiedRegisterDigest {
+                realm: digest_response.realm,
+                username: digest_response.username,
+            })
+            .into())
         } else {
             warn!(
                 stage = "digest-validation",
@@ -741,7 +873,37 @@ impl RegistrarService {
                 username_bytes = username.len(),
                 "SIP registration authentication failed"
             );
-            Ok((false, Some(self.issue_register_digest_challenge(false))))
+            if matches!(verification, Ok(false)) {
+                Ok(self.register_failed_proof_evaluation(digest_response))
+            } else {
+                Ok(self.register_challenge_evaluation(false))
+            }
+        }
+    }
+
+    fn register_challenge_evaluation(&self, stale: bool) -> RegisterAuthenticationEvaluation {
+        RegisterAuthenticationEvaluation {
+            outcome: RegisterAuthentication::Challenge(self.issue_register_digest_challenge(stale)),
+            failed_target: None,
+            stale_challenge: stale,
+        }
+    }
+
+    fn register_failed_proof_evaluation(
+        &self,
+        digest: rvoip_auth_core::DigestResponse,
+    ) -> RegisterAuthenticationEvaluation {
+        let failed_target =
+            digest
+                .has_valid_response_encoding()
+                .then_some(FailedRegisterDigestTarget {
+                    realm: digest.realm,
+                    username: digest.username,
+                });
+        RegisterAuthenticationEvaluation {
+            outcome: RegisterAuthentication::Challenge(self.issue_register_digest_challenge(false)),
+            failed_target,
+            stale_challenge: false,
         }
     }
 

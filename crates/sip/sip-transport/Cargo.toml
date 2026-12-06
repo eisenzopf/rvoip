@@ -23,6 +23,7 @@ workspace = true
 [dependencies]
 # 🎯 INTERNAL CRATES
 rvoip-sip-core.workspace = true
+rvoip-sip-policy = { workspace = true, optional = true }
 rvoip-infra-common.workspace = true
 
 # External dependencies from workspace
@@ -65,6 +66,7 @@ winapi = { version = "0.3", features = ["winsock2", "ws2def"] }
 
 [features]
 default = ["udp", "tcp", "tls", "ws", "wss"]
+sip-policy = ["dep:rvoip-sip-policy"]
 udp = []
 tls = ["dep:tokio-rustls", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-native-certs", "dep:webpki-roots"]
 tcp = []

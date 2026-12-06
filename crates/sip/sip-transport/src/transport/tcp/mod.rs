@@ -7,11 +7,14 @@ pub use listener::TcpListener;
 pub use pool::{ConnectionPool, PoolConfig};
 
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     connect_stream_from,
     runtime::{DialAdmission, OutboundDialCoordinator, TransportTaskSet},
-    safe_method_label, send_control_event, validate_typed_outbound_message, Transport,
-    TransportEvent, TransportFlowId, TransportRoute, TransportType,
+    safe_method_label, send_control_event, validate_typed_outbound_message, IngressFailureReason,
+    IngressFailureStats, IngressFailures, Transport, TransportEvent, TransportFlowId,
+    TransportRoute, TransportType,
 };
 use bytes::Bytes;
 use rvoip_sip_core::Message;
@@ -19,6 +22,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
@@ -47,6 +51,12 @@ pub struct TcpFlowConfig {
     /// (1 MiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
     /// the earlier framing-only ceiling.
     pub max_message_bytes: usize,
+    /// Time allowed to finish a SIP frame after its first bytes arrive while
+    /// the transport is waiting on socket input. Time a consumer spends before
+    /// asking for the next frame does not count against it. Idle connections with no buffered bytes use the connection pool idle timeout.
+    pub pending_read_timeout: Duration,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
 }
 
 impl Default for TcpFlowConfig {
@@ -54,6 +64,9 @@ impl Default for TcpFlowConfig {
         Self {
             bind_outbound_to_local_ip: false,
             max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+            pending_read_timeout: crate::DEFAULT_PENDING_READ_TIMEOUT,
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
         }
     }
 }
@@ -71,6 +84,30 @@ impl TcpFlowConfig {
     pub fn with_max_message_bytes(mut self, max_message_bytes: usize) -> Self {
         self.max_message_bytes = max_message_bytes;
         self
+    }
+
+    /// Set the time allowed to finish an inbound SIP frame after its first bytes arrive.
+    pub fn with_pending_read_timeout(mut self, timeout: Duration) -> Self {
+        self.pending_read_timeout = timeout;
+        self
+    }
+
+    /// Screen decoded requests before delivery to the transport event queue.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(mut self, policy: IngressPolicy) -> Self {
+        self.ingress_policy = Some(policy);
+        self
+    }
+
+    fn configure(
+        &self,
+        connection: TcpConnection,
+        failures: Arc<IngressFailures>,
+    ) -> TcpConnection {
+        connection
+            .with_max_message_bytes(self.max_message_bytes)
+            .with_pending_read_timeout(self.pending_read_timeout)
+            .with_ingress_failures(failures)
     }
 }
 
@@ -90,6 +127,7 @@ struct TcpTransportInner {
     outbound_dials: Arc<OutboundDialCoordinator<SocketAddr>>,
     tasks: Arc<TransportTaskSet>,
     flow: TcpFlowConfig,
+    ingress_failures: Arc<IngressFailures>,
 }
 
 impl TcpTransport {
@@ -160,6 +198,7 @@ impl TcpTransport {
                 ),
                 tasks: tasks.clone(),
                 flow,
+                ingress_failures: Arc::default(),
             }),
         };
 
@@ -172,6 +211,11 @@ impl TcpTransport {
         Ok((transport, events_rx))
     }
 
+    /// Snapshot of bounded receive failures across this transport's flows.
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.inner.ingress_failures.snapshot()
+    }
+
     /// Spawns a task to accept incoming connections
     async fn spawn_accept_loop(&self) {
         let weak_inner = Arc::downgrade(&self.inner);
@@ -182,7 +226,8 @@ impl TcpTransport {
             .await
             .clone()
             .expect("listener is present before accept supervision starts");
-        let max_message_bytes = self.inner.flow.max_message_bytes;
+        let flow = self.inner.flow.clone();
+        let ingress_failures = self.inner.ingress_failures.clone();
 
         let _ = self
             .inner
@@ -204,7 +249,7 @@ impl TcpTransport {
 
                             // Create a connection object
                             let connection = match TcpConnection::from_stream(stream, peer_addr) {
-                                Ok(conn) => conn.with_max_message_bytes(max_message_bytes),
+                                Ok(conn) => flow.configure(conn, ingress_failures.clone()),
                                 Err(e) => {
                                     error!("Failed to create connection from stream: {}", e);
                                     if let Some(inner) = weak_inner.upgrade() {
@@ -236,6 +281,9 @@ impl TcpTransport {
                             let tasks = inner.tasks.clone();
                             drop(inner);
                             if let Err(error) = pool.add_connection(peer_addr, arc.clone()).await {
+                                if matches!(error, Error::ConnectionLimitReached) {
+                                    ingress_failures.record(IngressFailureReason::ConnectionLimit);
+                                }
                                 warn!(
                                     source = %peer_addr,
                                     error_class = "connection-limit",
@@ -301,6 +349,10 @@ impl TcpTransport {
     ) {
         let peer_addr = connection.peer_addr();
         let flow_id = connection.flow_id();
+        #[cfg(feature = "sip-policy")]
+        let ingress_policy = weak_inner
+            .upgrade()
+            .and_then(|inner| inner.flow.ingress_policy.clone());
 
         let _ = tasks
             .spawn(async move {
@@ -315,6 +367,14 @@ impl TcpTransport {
 
                     match connection.receive_frame().await {
                         Ok(Some(ReceivedFrame::Message(message, raw_bytes))) => {
+                            #[cfg(feature = "sip-policy")]
+                            if ingress_policy
+                                .as_ref()
+                                .is_some_and(|policy| policy.discards(&message, peer_addr, TransportType::Tcp))
+                            {
+                                continue;
+                            }
+
                             debug!("Received SIP message from {}", peer_addr);
 
                             let local_addr = match connection.local_addr() {
@@ -492,7 +552,8 @@ impl TcpTransport {
                                 .flow
                                 .bind_outbound_to_local_ip
                                 .then(|| inner.local_addr.ip());
-                            let max_message_bytes = inner.flow.max_message_bytes;
+                            let flow = inner.flow.clone();
+                            let ingress_failures = inner.ingress_failures.clone();
                             drop(inner);
                             if let Some(connection) = pool.get_connection(&addr).await {
                                 return Ok(connection);
@@ -506,8 +567,10 @@ impl TcpTransport {
                             .await
                             .map_err(|_| Error::ConnectionTimeout(addr))?
                             .map_err(|e| Error::ConnectFailed(addr, e))?;
-                            let connection = TcpConnection::from_stream(stream, addr)?
-                                .with_max_message_bytes(max_message_bytes);
+                            let connection = flow.configure(
+                                TcpConnection::from_stream(stream, addr)?,
+                                ingress_failures,
+                            );
                             let Some(inner) = weak_inner.upgrade() else {
                                 let _ = connection.close().await;
                                 return Err(Error::TransportClosed);
@@ -545,6 +608,10 @@ impl TcpTransport {
 impl Transport for TcpTransport {
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.inner.local_addr)
+    }
+
+    fn ingress_failure_stats(&self) -> Option<IngressFailureStats> {
+        Some(TcpTransport::ingress_failure_stats(self))
     }
 
     async fn send_message(&self, message: Message, destination: SocketAddr) -> Result<()> {

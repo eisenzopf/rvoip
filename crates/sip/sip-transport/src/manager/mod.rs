@@ -1,6 +1,8 @@
 use crate::error::{Error, Result};
 use crate::factory::{TransportFactory, TransportFactoryConfig, TransportType};
 use crate::transport::{validate_typed_outbound_message, Transport, TransportEvent};
+#[cfg(feature = "sip-policy")]
+use crate::IngressPolicy;
 use rvoip_sip_core::Message;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -69,6 +71,21 @@ impl TransportManager {
         };
 
         Ok((manager, event_rx))
+    }
+
+    /// Configure early screening on a future transport created by this
+    /// manager. An already-bound or registered transport owns its reader.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(
+        mut self,
+        transport: TransportType,
+        bind_addr: SocketAddr,
+        policy: IngressPolicy,
+    ) -> Self {
+        self.factory = self
+            .factory
+            .with_ingress_policy(transport, bind_addr, policy);
+        self
     }
 
     /// Creates a new transport manager with default configuration

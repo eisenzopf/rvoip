@@ -17,10 +17,9 @@
 //! - `RVOIP_PERF_STEADY_SECS`      (default 30 — same as scenario 1)
 //! - `RVOIP_PERF_CALL_TIMEOUT_SECS` (default 15)
 //!
-//! Caveats: `dev-insecure-tls` is in use — the client side does
-//! `tls_insecure_skip_verify=true`, so the handshake cost includes
-//! everything *except* cert-chain validation. A real deployment with a
-//! CA trust store will be marginally slower than these numbers show.
+//! The default retains the historical unverified-localhost profile.
+//! Set `RVOIP_PERF_SIP_POLICY_BASELINE=1` to trust a generated test CA
+//! and require peer certificate and hostname verification.
 
 #![allow(clippy::needless_return)]
 
@@ -38,6 +37,8 @@ use rvoip_sip::api::unified::{Config, SipTlsMode, UnifiedCoordinator};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
+#[path = "support/sip_policy_baseline.rs"]
+mod sip_policy_baseline;
 #[path = "support/mod.rs"]
 mod support;
 use support::{
@@ -46,20 +47,40 @@ use support::{
 
 /// Generate a self-signed cert valid for `localhost` + `127.0.0.1`.
 /// Returned `TempDir` must outlive any peers using these paths.
-fn write_self_signed_cert() -> (tempfile::TempDir, PathBuf, PathBuf) {
+fn write_tls_identity() -> (tempfile::TempDir, PathBuf, PathBuf, Option<PathBuf>) {
     let dir = tempfile::tempdir().expect("tempdir");
     let cert_path = dir.path().join("server.crt");
     let key_path = dir.path().join("server.key");
-    let cert =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-            .expect("rcgen self-signed");
+    let names = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
+    let key = rcgen::KeyPair::generate().expect("leaf key");
+    let params = rcgen::CertificateParams::new(names).expect("loopback certificate params");
+    let (cert, ca_path) = if sip_policy_baseline::selected() {
+        let ca_key = rcgen::KeyPair::generate().expect("test CA key");
+        let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("test CA parameters");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).expect("test CA certificate");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca.pem()).expect("write test CA");
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let cert = params
+            .signed_by(&key, &issuer)
+            .expect("signed loopback certificate");
+        (cert, Some(ca_path))
+    } else {
+        (
+            params
+                .self_signed(&key)
+                .expect("self-signed loopback certificate"),
+            None,
+        )
+    };
     std::fs::File::create(&cert_path)
-        .and_then(|mut f| f.write_all(cert.cert.pem().as_bytes()))
+        .and_then(|mut f| f.write_all(cert.pem().as_bytes()))
         .expect("write cert");
     std::fs::File::create(&key_path)
-        .and_then(|mut f| f.write_all(cert.signing_key.serialize_pem().as_bytes()))
+        .and_then(|mut f| f.write_all(key.serialize_pem().as_bytes()))
         .expect("write key");
-    (dir, cert_path, key_path)
+    (dir, cert_path, key_path, ca_path)
 }
 
 struct AutoAccept;
@@ -93,6 +114,7 @@ fn make_tls_config(
     tls_port: u16,
     cert_path: &Path,
     key_path: &Path,
+    ca_path: Option<&Path>,
 ) -> Config {
     let mut cfg = Config::local(name, sip_port);
     cfg.sip_tls_mode = SipTlsMode::ClientAndServer;
@@ -100,14 +122,12 @@ fn make_tls_config(
     cfg.tls_cert_path = Some(cert_path.to_path_buf());
     cfg.tls_key_path = Some(key_path.to_path_buf());
     cfg.contact_uri = Some(format!("sips:{name}@127.0.0.1:{tls_port};transport=tls"));
-    // dev-insecure-tls: skip server-cert validation. Cost reported here
-    // therefore excludes cert-chain processing.
-    cfg.tls_insecure_skip_verify = true;
-    cfg
+    cfg.tls_extra_ca_path = ca_path.map(Path::to_path_buf);
+    cfg.tls_insecure_skip_verify = ca_path.is_none();
+    sip_policy_baseline::configure(cfg)
 }
 
-async fn boot_bob(sip_port: u16, tls_port: u16, cert_path: &Path, key_path: &Path) -> BobReceiver {
-    let cfg = make_tls_config("perf-bob", sip_port, tls_port, cert_path, key_path);
+async fn boot_bob(cfg: Config) -> BobReceiver {
     let bob = CallbackPeer::new(AutoAccept, cfg)
         .await
         .expect("perf bob: CallbackPeer::new (TLS)");
@@ -119,13 +139,7 @@ async fn boot_bob(sip_port: u16, tls_port: u16, cert_path: &Path, key_path: &Pat
     BobReceiver { task, shutdown }
 }
 
-async fn boot_alice(
-    sip_port: u16,
-    tls_port: u16,
-    cert_path: &Path,
-    key_path: &Path,
-) -> Arc<UnifiedCoordinator> {
-    let cfg = make_tls_config("perf-alice", sip_port, tls_port, cert_path, key_path);
+async fn boot_alice(cfg: Config) -> Arc<UnifiedCoordinator> {
     let coord = UnifiedCoordinator::new(cfg)
         .await
         .expect("perf alice: UnifiedCoordinator::new (TLS)");
@@ -190,6 +204,7 @@ async fn run_one_point(
     load: LoadProfile,
     per_call_timeout: Duration,
 ) -> ScenarioReport {
+    let policy_point = sip_policy_baseline::Point::begin();
     let setup_hist = Arc::new(LatencyHistogram::new("setup_latency"));
     let full_hist = Arc::new(LatencyHistogram::new("full_cycle"));
     let counters = Arc::new(Counters::default());
@@ -242,6 +257,7 @@ async fn run_one_point(
     })
     .await;
 
+    let policy_diagnostics = policy_point.map(sip_policy_baseline::Point::finish);
     let resources = sampler.stop().await;
     let offered = counters.offered.load(Ordering::Relaxed);
     let succeeded = counters.succeeded.load(Ordering::Relaxed);
@@ -289,6 +305,12 @@ async fn run_one_point(
         .latency(&setup_hist)
         .latency(&full_hist)
         .with_resources(resources);
+    if let Some(diagnostics) = policy_diagnostics {
+        report.diagnostic_block("sip_policy_baseline", diagnostics);
+    }
+    if sip_policy_baseline::selected() {
+        report.result("tls_verified_test_ca", true);
+    }
     report
 }
 
@@ -374,15 +396,17 @@ async fn perf_tls_overhead() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);
 
-    let (cert_dir, cert_path, key_path) = write_self_signed_cert();
+    let (cert_dir, cert_path, key_path, ca_path) = write_tls_identity();
 
     let bob_sip = support::ports::next_sip_port();
     let bob_tls = support::ports::next_sip_port();
     let alice_sip = support::ports::next_sip_port();
     let alice_tls = support::ports::next_sip_port();
 
-    let bob = boot_bob(bob_sip, bob_tls, &cert_path, &key_path).await;
-    let alice = boot_alice(alice_sip, alice_tls, &cert_path, &key_path).await;
+    let config =
+        |name, sip, tls| make_tls_config(name, sip, tls, &cert_path, &key_path, ca_path.as_deref());
+    let bob = boot_bob(config("perf-bob", bob_sip, bob_tls)).await;
+    let alice = boot_alice(config("perf-alice", alice_sip, alice_tls)).await;
     let from = format!("sips:alice@127.0.0.1:{alice_tls};transport=tls");
     let target = format!("sips:bob@127.0.0.1:{bob_tls};transport=tls");
 

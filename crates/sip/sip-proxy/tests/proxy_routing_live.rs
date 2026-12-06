@@ -1,6 +1,5 @@
 //! Live transaction-boundary evidence for RFC 3261 §16 routing.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,14 +20,18 @@ use rvoip_sip_core::types::TypedHeader;
 use rvoip_sip_core::{parse_message, Message, Method, Request, Uri};
 use rvoip_sip_dialog::transaction::TransactionManager;
 use rvoip_sip_proxy::{
-    ForkMode, PreloadedRouteFn, PreloadedRoutePolicy, ProxyConfig, ProxyRoutingPolicy,
-    ProxyRuntimeOptions, ProxyTarget, RecordRoutePolicy, RedirectDecision, RedirectInfo,
-    RedirectInterceptor, RouteDecision, RouteFn, StatefulProxy, UriRouteDecision, UriRouteFn,
+    PreloadedRouteFn, PreloadedRoutePolicy, ProxyConfig, ProxyRoutingPolicy, ProxyRuntimeOptions,
+    ProxyTarget, RecordRoutePolicy, RouteDecision, RouteFn, StatefulProxy, UriRouteDecision,
+    UriRouteFn,
 };
-use rvoip_sip_transport::resolver::{ResolvedTarget, Resolver, ResolverError};
+use rvoip_sip_transport::resolver::ResolvedTarget;
 use rvoip_sip_transport::transport::{TransportRoute, TransportType};
 use rvoip_sip_transport::{Transport, TransportEvent};
 use tokio::sync::{mpsc, Mutex};
+
+#[path = "support/routing.rs"]
+mod routing;
+use routing::{CannedResolver, FixedRedirectTargets};
 
 const PROXY_ADDR: &str = "127.0.0.1:5060";
 const UAC_ADDR: &str = "10.0.0.5:5060";
@@ -102,36 +105,6 @@ impl Transport for RoutedMockTransport {
 
     fn is_closed(&self) -> bool {
         false
-    }
-}
-
-#[derive(Default)]
-struct CannedResolver {
-    responses: Mutex<HashMap<String, Vec<ResolvedTarget>>>,
-    calls: Mutex<Vec<String>>,
-}
-
-impl CannedResolver {
-    async fn set(&self, uri: &str, targets: Vec<ResolvedTarget>) {
-        self.responses.lock().await.insert(uri.into(), targets);
-    }
-
-    async fn calls(&self) -> Vec<String> {
-        self.calls.lock().await.clone()
-    }
-}
-
-#[async_trait]
-impl Resolver for CannedResolver {
-    async fn resolve(&self, uri: &Uri) -> Result<Vec<ResolvedTarget>, ResolverError> {
-        let key = uri.to_string();
-        self.calls.lock().await.push(key.clone());
-        self.responses
-            .lock()
-            .await
-            .get(&key)
-            .cloned()
-            .ok_or(ResolverError::NoCandidates)
     }
 }
 
@@ -238,20 +211,6 @@ impl Harness {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
-}
-
-struct FixedRedirectTargets {
-    targets: Vec<SocketAddr>,
-}
-
-#[async_trait]
-impl RedirectInterceptor for FixedRedirectTargets {
-    async fn on_redirect(&self, _info: RedirectInfo) -> Option<RedirectDecision> {
-        Some(RedirectDecision::ReFork {
-            mode: ForkMode::Sequential,
-            targets: self.targets.clone(),
-        })
     }
 }
 

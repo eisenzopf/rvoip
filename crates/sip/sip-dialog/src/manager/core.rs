@@ -657,6 +657,11 @@ pub struct DialogManager {
     /// dialog record has been removed from the hot lookup maps.
     pub(crate) terminated_bye_lookup: Arc<DashMap<TerminatedByeDialogKey, TerminatedByeTombstone>>,
 
+    /// RFC 3326 Reason values received on the BYE or CANCEL that ended a
+    /// dialog, held until the session layer takes them
+    /// ([`Self::take_remote_reasons`]) or the dialog is removed.
+    pub(crate) remote_reasons: Arc<DashMap<DialogId, Vec<rvoip_sip_core::types::reason::Reason>>>,
+
     /// Exact, due-driven expiry for compact terminated-BYE records.
     terminated_bye_deadlines: Arc<std::sync::Mutex<TerminatedByeDeadlineQueue>>,
 
@@ -1122,6 +1127,7 @@ impl DialogManager {
             dialog_lookup,
             early_dialog_lookup: Arc::new(DashMap::with_capacity(index_capacity)),
             terminated_bye_lookup: Arc::new(DashMap::with_capacity(index_capacity.min(4_096))),
+            remote_reasons: Arc::new(DashMap::new()),
             terminated_bye_deadlines: Arc::new(std::sync::Mutex::new(
                 TerminatedByeDeadlineQueue::default(),
             )),
@@ -1887,6 +1893,7 @@ impl DialogManager {
             dialog_lookup,
             early_dialog_lookup: Arc::new(DashMap::with_capacity(index_capacity)),
             terminated_bye_lookup: Arc::new(DashMap::with_capacity(index_capacity.min(4_096))),
+            remote_reasons: Arc::new(DashMap::new()),
             terminated_bye_deadlines: Arc::new(std::sync::Mutex::new(
                 TerminatedByeDeadlineQueue::default(),
             )),
@@ -2895,6 +2902,8 @@ impl DialogManager {
                 message: "Failed to send 487 Request Terminated".to_string(),
             })?;
 
+        self.record_cancel_remote_reasons(invite_tx_id, &request)
+            .await;
         self.terminate_dialog_for_tx_and_emit_cancelled_authoritative(
             invite_tx_id,
             "CANCEL received",
@@ -3073,6 +3082,38 @@ impl DialogManager {
                 started.elapsed(),
             );
         }
+    }
+
+    /// Most Reason values kept per dialog; further values are dropped.
+    const MAX_REMOTE_REASONS: usize = 8;
+
+    /// Remember the RFC 3326 Reason values of a BYE or CANCEL that ends
+    /// `dialog_id`, for [`Self::take_remote_reasons`]. Nothing is kept when
+    /// the request has no Reason or the dialog is unknown.
+    pub(crate) fn record_remote_reasons(&self, dialog_id: &DialogId, request: &Request) {
+        let mut reasons = rvoip_sip_core::types::reason::Reason::all_from_headers(&request.headers);
+        if reasons.is_empty() || !self.dialogs.contains_key(dialog_id) {
+            return;
+        }
+        reasons.truncate(Self::MAX_REMOTE_REASONS);
+        self.remote_reasons.insert(dialog_id.clone(), reasons);
+    }
+
+    /// Take the RFC 3326 Reason values (protocol, cause, text) the remote
+    /// party sent on the BYE or CANCEL that ended `dialog_id`.
+    ///
+    /// Returns an empty list when the request carried no Reason header, when
+    /// the values were already taken, or once the dialog has been removed.
+    /// Values are read from every `Reason` header, including headers with
+    /// several comma-separated values.
+    pub fn take_remote_reasons(
+        &self,
+        dialog_id: &DialogId,
+    ) -> Vec<rvoip_sip_core::types::reason::Reason> {
+        self.remote_reasons
+            .remove(dialog_id)
+            .map(|(_, reasons)| reasons)
+            .unwrap_or_default()
     }
 
     /// Deliver the internal BYE cleanup command through an acknowledged
@@ -3489,6 +3530,7 @@ impl DialogManager {
         self.dialog_lookup.clear();
         self.early_dialog_lookup.clear();
         self.terminated_bye_lookup.clear();
+        self.remote_reasons.clear();
         self.terminated_bye_deadlines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3960,6 +4002,7 @@ impl DialogManager {
             }
         }
 
+        self.remote_reasons.remove(dialog_id);
         let Some((_, dialog)) = self.dialogs.remove(dialog_id) else {
             self.reliable_provisional_tasks.release_dialog(dialog_id);
             self.session_refresh_tasks.release_dialog(dialog_id);

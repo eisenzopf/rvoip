@@ -139,6 +139,9 @@ pub use state::*;
 pub const DEFAULT_TRANSACTION_COMMAND_CHANNEL_CAPACITY: usize = 32;
 
 // Re-export manager
+#[cfg(feature = "sip-policy")]
+#[doc(hidden)]
+pub use authorization::SipRequestRejectionCommit;
 pub use authorization::{
     SipRequestAuthorization, SipRequestIngressAuthorizer, SipRequestIngressContext,
     SipRequestRejection,

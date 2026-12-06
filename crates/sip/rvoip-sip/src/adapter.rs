@@ -68,6 +68,8 @@ const MAX_SIP_OUTBOUND_TARGET_BYTES: usize = 4_096;
 pub(crate) const SIP_RETAINED_TASK_TIMEOUT: Duration = Duration::from_secs(2);
 const SIP_OUTBOUND_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(30);
 const SIP_CONFIRMED_HANGUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Cleanup source of an outbound call whose media driver failed.
+const SIP_OUTBOUND_MEDIA_FAILED_SOURCE: &str = "media-failed";
 const SIP_ADAPTER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on the forced local reclaim after an inbound end failed. It covers
 /// two exact release attempts, each up to the session teardown quiesce plus
@@ -716,6 +718,23 @@ impl SipOutboundRoute {
         self.cancel.send_replace(true);
         self.stream.request_close();
         start
+    }
+
+    /// The media failure that started this cleanup followed the end of
+    /// signaling (see `hangup_after_outbound_media_failure`), so the route
+    /// reports that end instead. A remote terminal staged since cleanup began
+    /// already carries it, including any media security failure the event
+    /// translator consumed; otherwise `signaling_end` builds it.
+    fn settle_media_failure_as_signaling_end(&self, signaling_end: impl FnOnce() -> AdapterEvent) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.cleanup_event = if state.terminal.is_some() {
+            None
+        } else {
+            Some(signaling_end())
+        };
     }
 
     fn cleanup_snapshot(&self) -> (SipOutboundWireState, bool) {
@@ -5232,7 +5251,7 @@ async fn monitor_outbound_media(
                         connection_id: route.connection_id.clone(),
                         detail: "SIP media driver failed".to_string(),
                     }),
-                    "media-failed",
+                    SIP_OUTBOUND_MEDIA_FAILED_SOURCE,
                 );
                 return;
             }
@@ -5314,6 +5333,102 @@ fn begin_outbound_cleanup(
     }
 }
 
+/// Run an outbound cleanup's one hangup after the call's media failed, and
+/// report the end signaling had already reached, if any.
+///
+/// A peer BYE stops the media pump from its CleanupMedia action while it
+/// holds the session lane, before it commits Terminated, so the media
+/// failure is usually seen before the session layer's `CallEnded`. As in
+/// `SipAdapter::terminate_failed_media` for inbound calls, a `HangupCall`
+/// that meets no transition under the lane, or no lane outcome at all while
+/// this cleanup sent no BYE of its own, means signaling ended first, and the
+/// exact lifecycle snapshot decides how. The hangup keeps the same bound as
+/// the plain cleanup hangup.
+async fn hangup_after_outbound_media_failure(
+    coordinator: &UnifiedCoordinator,
+    handle: &SessionRegistryHandle,
+) -> (
+    Result<crate::errors::Result<()>, tokio::time::error::Elapsed>,
+    Option<EndReason>,
+) {
+    let deadline = tokio::time::Instant::now() + SIP_CONFIRMED_HANGUP_TIMEOUT;
+    let bye_generation_before = coordinator
+        .dialog_adapter()
+        .outgoing_bye_generation_exact(handle)
+        .unwrap_or(0);
+    let (dispatched_tx, mut dispatched_rx) = tokio::sync::oneshot::channel();
+    let hangup = coordinator.hangup_exact_reporting_dispatch(handle, dispatched_tx);
+    tokio::pin!(hangup);
+    let mut joined = None;
+    // The coordinator reports (or drops) the lane outcome before the hangup
+    // can complete, so polling it first is ordered, not a race.
+    let transitioned = tokio::select! {
+        biased;
+        outcome = &mut dispatched_rx => outcome.ok(),
+        result = &mut hangup => {
+            joined = Some(result);
+            None
+        }
+        _ = tokio::time::sleep_until(deadline) => None,
+    };
+    // `Some(lane_noop)`: signaling may have ended first and the snapshot
+    // decides. `None`: this cleanup authored a hangup, so media failed first.
+    let signaling_evidence = match transitioned {
+        Some(true) => None,
+        Some(false) => Some(true),
+        None if coordinator
+            .dialog_adapter()
+            .has_outgoing_bye_after_exact(handle, bye_generation_before) =>
+        {
+            None
+        }
+        None => Some(false),
+    };
+    let signaling_end = match signaling_evidence {
+        Some(lane_noop) => coordinator
+            .lifecycle_snapshot_exact(handle)
+            .await
+            .ok()
+            .and_then(|snapshot| signaling_end_before_media_failure(&snapshot, lane_noop)),
+        None => None,
+    };
+    let hangup = match joined {
+        Some(result) => Ok(result),
+        None => tokio::time::timeout_at(deadline, &mut hangup).await,
+    };
+    (hangup, signaling_end)
+}
+
+/// Report the signaling end, not a media failure, for an outbound route
+/// whose media stopped because signaling had already ended. A media security
+/// failure recorded for the call still turns the end into a failure, exactly
+/// as in `translate_api_event`.
+fn settle_outbound_media_failure(
+    weak_adapter: &Weak<SipAdapter>,
+    route: &SipOutboundRoute,
+    reason: EndReason,
+) {
+    debug!(
+        ?reason,
+        "SipAdapter outbound media stopped after signaling ended; reporting the signaling terminal"
+    );
+    route.settle_media_failure_as_signaling_end(|| {
+        let security_failure = weak_adapter.upgrade().and_then(|adapter| {
+            adapter
+                .media_security_failures
+                .remove(&route.session_id)
+                .map(|(_, failure)| media_security_failure_detail(failure))
+        });
+        AdapterEvent::Ended {
+            connection_id: route.connection_id.clone(),
+            reason: match security_failure {
+                Some(detail) => EndReason::Failed { detail },
+                None => reason,
+            },
+        }
+    });
+}
+
 async fn run_outbound_cleanup(
     weak_adapter: Weak<SipAdapter>,
     coordinator: Arc<UnifiedCoordinator>,
@@ -5328,6 +5443,9 @@ async fn run_outbound_cleanup(
     let mut wire_teardown_success = wire == SipOutboundWireState::NotStarted || remote_terminal;
     let mut confirmed_hangup_timed_out = false;
     let mut local_release_success = true;
+    // A media failure may only be the effect of signaling that had already
+    // ended (a peer BYE); the cleanup's hangup below tells the two apart.
+    let media_failed = source == SIP_OUTBOUND_MEDIA_FAILED_SOURCE && !remote_terminal;
     if wire != SipOutboundWireState::NotStarted {
         let exact_already_released = lifecycle_handle.as_ref().is_some_and(|handle| {
             coordinator
@@ -5340,17 +5458,38 @@ async fn run_outbound_cleanup(
         if exact_already_released {
             wire_teardown_success = true;
             local_release_success = true;
+            if let Some(handle) = lifecycle_handle.as_ref().filter(|_| media_failed) {
+                // Signaling released the session before this cleanup sent
+                // anything, so its recorded terminal fact decides.
+                let signaling_end = coordinator
+                    .lifecycle_snapshot_exact(handle)
+                    .await
+                    .ok()
+                    .and_then(|snapshot| signaling_end_before_media_failure(&snapshot, false));
+                if let Some(reason) = signaling_end {
+                    settle_outbound_media_failure(&weak_adapter, &route, reason);
+                }
+            }
         } else if let Some(handle) = lifecycle_handle.as_ref() {
             if !remote_terminal {
                 // `hangup` is the sole network compensation authority. Depending
                 // on dialog phase it emits the one legal CANCEL or BYE; this
                 // helper never retries it and therefore cannot duplicate the
                 // teardown request.
-                let hangup = tokio::time::timeout(
-                    SIP_CONFIRMED_HANGUP_TIMEOUT,
-                    coordinator.hangup_exact(handle),
-                )
-                .await;
+                let hangup = if media_failed {
+                    let (hangup, signaling_end) =
+                        hangup_after_outbound_media_failure(&coordinator, handle).await;
+                    if let Some(reason) = signaling_end {
+                        settle_outbound_media_failure(&weak_adapter, &route, reason);
+                    }
+                    hangup
+                } else {
+                    tokio::time::timeout(
+                        SIP_CONFIRMED_HANGUP_TIMEOUT,
+                        coordinator.hangup_exact(handle),
+                    )
+                    .await
+                };
                 confirmed_hangup_timed_out = hangup.is_err();
                 wire_teardown_success = matches!(hangup, Ok(Ok(())));
             }

@@ -166,31 +166,39 @@ fn register(call_id: &str) -> Message {
     )
 }
 
-async fn receive_message(
+async fn receive_event(
     events: &mut mpsc::Receiver<TransportEvent>,
     expected_call_id: &str,
-) -> Option<TransportConnectionMetadata> {
+) -> TransportEvent {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            match events.recv().await.expect("transport event channel closed") {
-                TransportEvent::MessageReceived {
-                    message,
-                    connection_metadata,
-                    ..
-                } => {
-                    let Message::Request(request) = message else {
-                        panic!("expected SIP request");
-                    };
-                    assert_eq!(request.method(), Method::Register);
-                    assert_eq!(request.call_id().unwrap().to_string(), expected_call_id);
-                    return connection_metadata;
-                }
-                _ => continue,
+            let event = events.recv().await.expect("transport event channel closed");
+            if let TransportEvent::MessageReceived { message, .. } = &event {
+                let Message::Request(request) = message else {
+                    panic!("expected SIP request");
+                };
+                assert_eq!(request.method(), Method::Register);
+                assert_eq!(request.call_id().unwrap().to_string(), expected_call_id);
+                return event;
             }
         }
     })
     .await
     .expect("timed out waiting for SIP message")
+}
+
+async fn receive_message(
+    events: &mut mpsc::Receiver<TransportEvent>,
+    expected_call_id: &str,
+) -> Option<TransportConnectionMetadata> {
+    let TransportEvent::MessageReceived {
+        connection_metadata,
+        ..
+    } = receive_event(events, expected_call_id).await
+    else {
+        unreachable!("receive_event returns a SIP message")
+    };
+    connection_metadata
 }
 
 async fn assert_no_message(events: &mut mpsc::Receiver<TransportEvent>) {
@@ -589,4 +597,190 @@ async fn wss_optional_rejects_an_untrusted_presented_certificate() {
         "optional WSS mTLS accepted an untrusted presented certificate"
     );
     assert_no_message(&mut events).await;
+}
+
+#[cfg(feature = "sip-policy")]
+mod verified_policy_identity {
+    use super::*;
+    use rvoip_sip_policy::{
+        Action, AuthorizationContext, DecisionReason, PolicyEngine, PolicyPack, ProvisionedTrunk,
+        ResolvedRoute, RouteAccess, RouteFacts, RouteOperation, RoutePermission, Rule,
+        RuleCondition, Stage,
+    };
+    use rvoip_sip_transport::{TlsPolicyBindingError, TlsPolicyBindings};
+
+    const TENANT: &str = "fixture-certificate-tenant";
+    const OTHER_TENANT: &str = "fixture-certificate-neighbor";
+
+    fn trunk(tenant: &str) -> ProvisionedTrunk {
+        ProvisionedTrunk::new("fixture-certificate-registry", tenant, "fixture-trunk").unwrap()
+    }
+
+    fn policy() -> PolicyEngine {
+        PolicyEngine::compile(PolicyPack::single(
+            1,
+            Rule::new(
+                "fixture.route",
+                Stage::Authorization,
+                RuleCondition::RequireRoutePermission,
+            ),
+        ))
+        .unwrap()
+    }
+
+    fn protected_route(tenant: &str) -> ResolvedRoute<'_> {
+        ResolvedRoute::new(
+            tenant,
+            "fixture-registration",
+            RouteOperation::Register,
+            RouteAccess::Protected,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tls_policy_binding_requires_a_verified_and_provisioned_client_certificate() {
+        let pki = TestPki::new();
+        let (server, mut events) = TlsTransport::bind_server_only_with_client_auth(
+            loopback(),
+            &pki.server_cert,
+            &pki.server_key,
+            None,
+            pki.optional_client_auth(),
+        )
+        .await
+        .unwrap();
+        let destination = server.local_addr().unwrap();
+        let (trusted, _) = TlsTransport::client_only(loopback(), None, pki.client_config(true))
+            .await
+            .unwrap();
+        trusted
+            .send_message(register("policy-tls-verified"), destination)
+            .await
+            .unwrap();
+        let verified_event = receive_event(&mut events, "policy-tls-verified").await;
+
+        let mut bindings = TlsPolicyBindings::default();
+        assert_eq!(bindings.verified_principal(&verified_event), None);
+        assert!(matches!(
+            bindings.insert("invalid", trunk(TENANT)),
+            Err(TlsPolicyBindingError::InvalidFingerprint)
+        ));
+        let provisioned = trunk(TENANT);
+        bindings
+            .insert(&pki.client_fingerprint, provisioned.clone())
+            .unwrap();
+        assert!(matches!(
+            bindings.insert(
+                &pki.client_fingerprint.to_ascii_uppercase(),
+                trunk(OTHER_TENANT)
+            ),
+            Err(TlsPolicyBindingError::DuplicateFingerprint)
+        ));
+        let verified = bindings
+            .verified_principal(&verified_event)
+            .expect("known certificate verified by mTLS");
+        assert_eq!(verified, provisioned.verified_principal());
+        let authorization = AuthorizationContext::new(Some(verified));
+        let policy = policy();
+        let local = protected_route(TENANT);
+        let grant = RoutePermission::new(verified, local);
+        let allowed = policy.authorize(&authorization, &RouteFacts::new(Some(local), Some(grant)));
+        assert_eq!(
+            (allowed.action, allowed.reason),
+            (Action::Continue, DecisionReason::PermissionGranted)
+        );
+        let other = protected_route(OTHER_TENANT);
+        for mismatched_grant in [grant, RoutePermission::new(verified, other)] {
+            let mismatch = policy.authorize(
+                &authorization,
+                &RouteFacts::new(Some(other), Some(mismatched_grant)),
+            );
+            assert_eq!(
+                (mismatch.action, mismatch.reason),
+                (Action::Deny, DecisionReason::PermissionMismatch)
+            );
+        }
+
+        let (anonymous, _) = TlsTransport::client_only(loopback(), None, pki.client_config(false))
+            .await
+            .unwrap();
+        anonymous
+            .send_message(register("policy-tls-anonymous"), destination)
+            .await
+            .unwrap();
+        let anonymous_event = receive_event(&mut events, "policy-tls-anonymous").await;
+        let unverified = bindings.verified_principal(&anonymous_event);
+        assert!(unverified.is_none());
+        let denied = policy.authorize(
+            &AuthorizationContext::new(unverified),
+            &RouteFacts::new(Some(local), None),
+        );
+        assert_eq!(
+            (denied.action, denied.reason),
+            (Action::Deny, DecisionReason::MissingVerifiedPrincipal)
+        );
+
+        let (untrusted, _) =
+            TlsTransport::client_only(loopback(), None, pki.untrusted_client_config())
+                .await
+                .unwrap();
+        let _ = untrusted
+            .send_message(register("policy-tls-untrusted"), destination)
+            .await;
+        assert_no_message(&mut events).await;
+        assert_tls_connection_closed(&untrusted, destination).await;
+        untrusted.close().await.unwrap();
+        anonymous.close().await.unwrap();
+        trusted.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verified_wss_uses_the_same_trunk_binding_without_relying_on_sip_fields() {
+        let pki = TestPki::new();
+        let provisioned = trunk(TENANT);
+        let mut bindings = TlsPolicyBindings::default();
+        bindings
+            .insert(
+                &pki.client_fingerprint.to_ascii_uppercase(),
+                provisioned.clone(),
+            )
+            .unwrap();
+        let (server, mut events) = WebSocketTransport::bind_with_tls_configs(
+            loopback(),
+            true,
+            pki.server_cert.to_str(),
+            pki.server_key.to_str(),
+            None,
+            None,
+            pki.required_client_auth(),
+        )
+        .await
+        .unwrap();
+        let (trusted, _) = WebSocketTransport::bind_with_tls_configs(
+            loopback(),
+            true,
+            pki.server_cert.to_str(),
+            pki.server_key.to_str(),
+            None,
+            Some(pki.client_config(true)),
+            TlsServerClientAuthConfig::default(),
+        )
+        .await
+        .unwrap();
+        trusted
+            .send_message(
+                register("policy-wss-verified"),
+                server.local_addr().unwrap(),
+            )
+            .await
+            .unwrap();
+        let event = receive_event(&mut events, "policy-wss-verified").await;
+        assert_eq!(
+            bindings.verified_principal(&event),
+            Some(provisioned.verified_principal())
+        );
+        trusted.close().await.unwrap();
+        server.close().await.unwrap();
+    }
 }

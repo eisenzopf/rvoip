@@ -107,7 +107,8 @@ FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
     "feature-targets-sip-stack": (
         FeatureRun("rvoip-sip-core", "generated-validation,lenient_parsing"),
         FeatureRun("rvoip-sip-dialog", "generated-validation"),
-        FeatureRun("rvoip-sip-transport", "dns"),
+        FeatureRun("rvoip-sip-transport", "dns,sip-policy"),
+        FeatureRun("rvoip-sip-proxy", "sip-policy", tests=("proxy_route_policy",)),
     ),
     "feature-targets-users-core": (
         FeatureRun("rvoip-users-core", "auth-core,client,postgres"),
@@ -157,7 +158,7 @@ def feature_target_commands(
 # feature is added without a decision about this gate.
 NON_PERF_SIP_FEATURES = (
     "all-codecs,amr,amr-nb,amr-wb,dev-insecure-tls,dhat,dtls-srtp,event-history,g729,"
-    "generated-validation,opus,opus-sim,persistence,test-hooks,tokio-console"
+    "generated-validation,opus,opus-sim,persistence,sip-policy,test-hooks,tokio-console"
 )
 
 
@@ -287,6 +288,8 @@ def policy_commands() -> list[tuple[list[str], Path | None, dict[str, str] | Non
     return [
         (["cargo", "fmt", "--all", "--", "--check"], None, None),
         (list(EXAMPLES_LOCK_COMMAND), None, None),
+        (["python3", "scripts/ci/check_sip_policy_provenance.py"], None, None),
+        (["python3", "scripts/ci/verify_sip_policy_crowdsec.py"], None, None),
         (
             [
                 "python3",
@@ -530,27 +533,44 @@ def specialty_commands(
         "06-attended-transfer",
         "07-secure-call-srtp",
         "10-call-center-b2bua",
+        "15-sip-policy",
     )
     if gate.startswith("example-smoke--"):
         example = gate.removeprefix("example-smoke--")
         if example not in smoke_examples:
             raise CheckError(f"unknown example smoke project: {example}")
         directory = root / "examples" / example
+        if example == "15-sip-policy":
+            return [
+                (
+                    [
+                        "cargo",
+                        "test",
+                        "--release",
+                        "--locked",
+                        "--features",
+                        "edge-load",
+                        "--bin",
+                        "policy-edge-load",
+                        "--test",
+                        "demos",
+                        "--test",
+                        "edge_staging",
+                    ],
+                    directory,
+                    None,
+                )
+            ]
         return [
             (["cargo", "build", "--release", "--locked"], directory, None),
             (["timeout", "120", "./run_demo.sh"], directory, None),
         ]
     if gate == "examples-smoke":
-        commands: list[tuple[list[str], Path | None, dict[str, str] | None]] = []
-        for example in smoke_examples:
-            directory = root / "examples" / example
-            commands.extend(
-                [
-                    (["cargo", "build", "--release", "--locked"], directory, None),
-                    (["timeout", "120", "./run_demo.sh"], directory, None),
-                ]
-            )
-        return commands
+        return [
+            command
+            for example in smoke_examples
+            for command in specialty_commands(f"example-smoke--{example}", root)
+        ]
     if gate == "release-tooling":
         return [
             (

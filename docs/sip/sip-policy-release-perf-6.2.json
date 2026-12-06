@@ -1,0 +1,2590 @@
+{
+  "schema": "rvoip-sip-policy-release-perf-6.2-v1",
+  "host": "Mac15,9, Apple M3 Max, 16 logical CPUs, macOS 27.0.1, aarch64",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "functional_receipt_sha256": "d03bbde03a7027eaca55ff5c1eacd5ca90f514b2b8e2d97c11d4f278374b7710",
+  "frozen_baseline_sha256": "58c70cd6e80d879577ba55d7f1ec59693dbe6151dfd2c189e5bc6fe2d80182c0",
+  "warmups_per_profile": 1,
+  "measured_runs_per_profile": 5,
+  "calls_per_run": 900,
+  "peak_cps": 100,
+  "policy_workloads": {
+    "installed": "Shared Observe ingress with the bundled scanner observation pack, no detail sink or background changes",
+    "stress": "Initial bundled scanner observation pack, saturated one-slot detail queue and concurrent Observe pack reloads and bounded local source churn"
+  },
+  "profiles": [
+    {
+      "mode": "installed",
+      "transport": "udp",
+      "allocator": "mimalloc",
+      "summary": "/private/tmp/rvoip-policy-6.2/udp-release-installed/summary.json",
+      "summary_sha256": "c986e6f13094a62be73e4da9cdf9eb63780d9c34654bdfe71b61fec99e57900b",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_call_setup_cps-7d58416bffa8edf2",
+        "--exact",
+        "perf_call_setup_cps",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "9352fd6507992113f9b8634bbcea58597cd9f1e35ab23678efd3d85a74abfd3c",
+      "source_diff_sha256": "69afb2436229368b3126abc4236cad5f168e6ba5f5d12e017a4682fc34c9c2a6",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "09ba4c121d46cc0cced04ef28ba53fb286820eb405b2061d7a8d02c6ec2dff96",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "2e51a4c6fe863bee17d7b3c875253000445f5680a099bd9020b03387131f1879"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_PROFILE": "pbx-media-server",
+        "RVOIP_PERF_CLIENT_PROFILE": "endpoint",
+        "RVOIP_PERF_ALICE_SHARDS": "4",
+        "RVOIP_PERF_WORKER_THREADS": "8",
+        "RVOIP_PERF_MAX_IN_FLIGHT": "128",
+        "RVOIP_PERF_MIN_ASR": "1",
+        "RVOIP_PERF_REQUIRE_ZERO_ERRORS": "1",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_INSTALLED": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 90.0,
+        "setup_p50_ns": 1994751,
+        "setup_p99_ns": 3944447,
+        "avg_cpu_pct": 34.51041912784179,
+        "sampled_peak_rss_mb": 303.859375,
+        "process_peak_rss_bytes": 320176128,
+        "transaction_dispatch_queue_samples": 4500,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": null,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "achieved_cps_min": {
+          "value": 90.0,
+          "limit": 85.5,
+          "passed": true
+        },
+        "setup_p50_ms_max": {
+          "value": 1.994751,
+          "limit": 2.1784565000000002,
+          "passed": true
+        },
+        "setup_p99_ms_max": {
+          "value": 3.944447,
+          "limit": 4.82181,
+          "passed": true
+        },
+        "avg_cpu_pct_max": {
+          "value": 34.51041912784179,
+          "limit": 41.67940020561218,
+          "passed": true
+        },
+        "process_peak_rss_mib_max": {
+          "value": 305.34375,
+          "limit": 334.8125,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "60fd517f9ba4b992b681bff510c3ee304d8050c4671a642f0056dd2dec9ac9a9",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 1952767,
+            "setup_p99_ns": 4143103,
+            "avg_cpu_pct": 32.47653370350599,
+            "sampled_peak_rss_mb": 301.90625,
+            "process_peak_rss_bytes": 318144512,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "dcc2fd6a5a62e42de0074ae4379f4aa10fac143a0dd2dec90a8355e10e34f4ff",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2014207,
+            "setup_p99_ns": 4530175,
+            "avg_cpu_pct": 34.51041912784179,
+            "sampled_peak_rss_mb": 303.265625,
+            "process_peak_rss_bytes": 319537152,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 2,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "57172dfbb033682b9cb1c357c0e5488f27f52c53550de4ed6db77bc84f2ea18b",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 1994751,
+            "setup_p99_ns": 3751935,
+            "avg_cpu_pct": 34.72495003044605,
+            "sampled_peak_rss_mb": 304.140625,
+            "process_peak_rss_bytes": 320749568,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "a185ebc954682d64ff35676ba314bfa4206120ecca41a253e7382462a18179a3",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2105343,
+            "setup_p99_ns": 3944447,
+            "avg_cpu_pct": 36.05293218046427,
+            "sampled_peak_rss_mb": 303.1875,
+            "process_peak_rss_bytes": 319930368,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "4021a132254ddd2f09c9c1321499e789320dbd19fb0aaafda153b8bd4b886f42",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 1954815,
+            "setup_p99_ns": 3796991,
+            "avg_cpu_pct": 33.392099303503834,
+            "sampled_peak_rss_mb": 305.1875,
+            "process_peak_rss_bytes": 322191360,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "c179d95f369592d86f5318342f625245d5349480c04cf0f1cd4b434732da1a70",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 1965055,
+            "setup_p99_ns": 4020223,
+            "avg_cpu_pct": 32.47279136876265,
+            "sampled_peak_rss_mb": 303.859375,
+            "process_peak_rss_bytes": 320176128,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "installed",
+      "transport": "udp",
+      "allocator": "system",
+      "summary": "/private/tmp/rvoip-policy-6.2/udp-system-installed/summary.json",
+      "summary_sha256": "4a143ffc63f65ae1cc2077d7de531f494e99c0d4b91723bee013ed71a70a3b32",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_call_setup_cps-8f3872a82b24a750",
+        "--exact",
+        "perf_call_setup_cps",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "53d402d06e26199640c556560ce267a9b6dd94be05725cb7c3a17358727d3a56",
+      "source_diff_sha256": "69afb2436229368b3126abc4236cad5f168e6ba5f5d12e017a4682fc34c9c2a6",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "09ba4c121d46cc0cced04ef28ba53fb286820eb405b2061d7a8d02c6ec2dff96",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "2e51a4c6fe863bee17d7b3c875253000445f5680a099bd9020b03387131f1879"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_PROFILE": "pbx-media-server",
+        "RVOIP_PERF_CLIENT_PROFILE": "endpoint",
+        "RVOIP_PERF_ALICE_SHARDS": "4",
+        "RVOIP_PERF_WORKER_THREADS": "8",
+        "RVOIP_PERF_MAX_IN_FLIGHT": "128",
+        "RVOIP_PERF_MIN_ASR": "1",
+        "RVOIP_PERF_REQUIRE_ZERO_ERRORS": "1",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_COUNT_ALLOCATIONS": "1",
+        "RVOIP_PERF_SIP_POLICY_INSTALLED": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2067455,
+        "setup_p99_ns": 3973119,
+        "avg_cpu_pct": 36.31794413924217,
+        "sampled_peak_rss_mb": 290.75,
+        "process_peak_rss_bytes": 306200576,
+        "transaction_dispatch_queue_samples": 4500,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": 5378971,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "rust_allocations_per_cycle_max": {
+          "value": 5976.634444444445,
+          "limit": 6274.258666666667,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "a4a4faf0e1e6c4d1028f6e92c0d535d950a9b69b90d67c38b81a4544b1c81e7c",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2065407,
+            "setup_p99_ns": 3567615,
+            "avg_cpu_pct": 35.074890829622746,
+            "sampled_peak_rss_mb": 291.078125,
+            "process_peak_rss_bytes": 306528256,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5374281,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "1679acb79c653196bf2bd6ed502da40d129a260035c7cff1a339821dad4d142c",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2041855,
+            "setup_p99_ns": 3385343,
+            "avg_cpu_pct": 34.88332819690307,
+            "sampled_peak_rss_mb": 290.234375,
+            "process_peak_rss_bytes": 305807360,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5380579,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "719431e6833b495871723f11b650e117f00965b185763d7f7b6286122c902023",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2170879,
+            "setup_p99_ns": 4313087,
+            "avg_cpu_pct": 39.9564435655872,
+            "sampled_peak_rss_mb": 290.34375,
+            "process_peak_rss_bytes": 305856512,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 0,
+            "allocation_total_blocks": 5380123,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "a374694ec45207d1dbd58bd81c9a213946733a85bca1a10348c072e7e46add8e",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2134015,
+            "setup_p99_ns": 4460543,
+            "avg_cpu_pct": 36.31794413924217,
+            "sampled_peak_rss_mb": 292.53125,
+            "process_peak_rss_bytes": 308133888,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5373248,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "c63e1b927735dcfa71fc43770858ca557b9329302cb29b789ab670cfe6892309",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2059263,
+            "setup_p99_ns": 3317759,
+            "avg_cpu_pct": 36.99588044732809,
+            "sampled_peak_rss_mb": 290.75,
+            "process_peak_rss_bytes": 306200576,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5378971,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "11a4a3e120be36ea5c1e9303a3d4366c808b3c96fa0bc8c32effc11806251758",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2067455,
+            "setup_p99_ns": 3973119,
+            "avg_cpu_pct": 35.76902502775192,
+            "sampled_peak_rss_mb": 292.203125,
+            "process_peak_rss_bytes": 307855360,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5377689,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "installed",
+      "transport": "tls",
+      "allocator": "mimalloc",
+      "summary": "/private/tmp/rvoip-policy-6.2/tls-release-installed/summary.json",
+      "summary_sha256": "100901caa61237ed3f2b2669e04e9067baa23ba65cd765a67481f329fa9399de",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_tls_overhead-43863a19f2b68899",
+        "--exact",
+        "perf_tls_overhead",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "170b36ccc2f2cce1f06bfb719bcaaa609b51252a5bdff0d72912e3156a4d4bd2",
+      "source_diff_sha256": "69afb2436229368b3126abc4236cad5f168e6ba5f5d12e017a4682fc34c9c2a6",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "09ba4c121d46cc0cced04ef28ba53fb286820eb405b2061d7a8d02c6ec2dff96",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "2e51a4c6fe863bee17d7b3c875253000445f5680a099bd9020b03387131f1879"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_INSTALLED": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2075647,
+        "setup_p99_ns": 3928063,
+        "avg_cpu_pct": 44.98659868240357,
+        "sampled_peak_rss_mb": 199.25,
+        "process_peak_rss_bytes": 210075648,
+        "transaction_dispatch_queue_samples": 5397,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": null,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "achieved_cps_min": {
+          "value": 89.99,
+          "limit": 85.4905,
+          "passed": true
+        },
+        "setup_p50_ms_max": {
+          "value": 2.075647,
+          "limit": 2.2708212999999997,
+          "passed": true
+        },
+        "setup_p99_ms_max": {
+          "value": 3.928063,
+          "limit": 4.8881651999999995,
+          "passed": true
+        },
+        "avg_cpu_pct_max": {
+          "value": 44.98659868240357,
+          "limit": 55.26290885925293,
+          "passed": true
+        },
+        "process_peak_rss_mib_max": {
+          "value": 200.34375,
+          "limit": 220.275,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_tls_overhead.json",
+          "report_sha256": "4788a7a7724ffb68ea6d99fed44c453c50b5552020fab0aeffba440c24c2dfec",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2061311,
+            "setup_p99_ns": 4093951,
+            "avg_cpu_pct": 43.65531063079834,
+            "sampled_peak_rss_mb": 198.6875,
+            "process_peak_rss_bytes": 209321984,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_tls_overhead.json",
+          "report_sha256": "a47d0dcf50e7550aab25dbfb3bb0fe55cf12f1166736d6ff5b509b1e28d35ca5",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2063359,
+            "setup_p99_ns": 3842047,
+            "avg_cpu_pct": 45.25821828842163,
+            "sampled_peak_rss_mb": 197.640625,
+            "process_peak_rss_bytes": 208224256,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 2,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2699,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_tls_overhead.json",
+          "report_sha256": "d3e477aca107f508711678ef06bceaac5337c2704809b9bc3b372b6fff85484e",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2067455,
+            "setup_p99_ns": 3579903,
+            "avg_cpu_pct": 43.40913438796997,
+            "sampled_peak_rss_mb": 199.25,
+            "process_peak_rss_bytes": 210075648,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_tls_overhead.json",
+          "report_sha256": "4deee6114c5518b33f4a8f182d019ae8da2f1a8f4e072495070edfcd7237863c",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2075647,
+            "setup_p99_ns": 3928063,
+            "avg_cpu_pct": 44.98659868240357,
+            "sampled_peak_rss_mb": 200.453125,
+            "process_peak_rss_bytes": 211369984,
+            "transaction_dispatch_queue_samples": 5401,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2700,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_tls_overhead.json",
+          "report_sha256": "117671f5318baaeac5c6c7bd545091006214783617669bec1e86470726950993",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2091007,
+            "setup_p99_ns": 4083711,
+            "avg_cpu_pct": 44.539334535598755,
+            "sampled_peak_rss_mb": 199.625,
+            "process_peak_rss_bytes": 210305024,
+            "transaction_dispatch_queue_samples": 5399,
+            "transaction_dispatch_queue_depth_max": 2,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2699,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_tls_overhead.json",
+          "report_sha256": "fe62c3da5400f40acb7f99cc1432cd2f181694fd655d603b9ce7cef051afa162",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2084863,
+            "setup_p99_ns": 4239359,
+            "avg_cpu_pct": 46.52240543365478,
+            "sampled_peak_rss_mb": 198.59375,
+            "process_peak_rss_bytes": 209485824,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "installed",
+      "transport": "tls",
+      "allocator": "system",
+      "summary": "/private/tmp/rvoip-policy-6.2/tls-system-installed/summary.json",
+      "summary_sha256": "2569a0a7b8ce1e1a63c184332b149cfb6be7bf9cd7b5eea8059150414e4d853e",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_tls_overhead-502f13bafd32a18f",
+        "--exact",
+        "perf_tls_overhead",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "a0da1b1c059467d4560c72c34d82b4c56615e2ad0b8fcc5f60eac09f839ccb32",
+      "source_diff_sha256": "69afb2436229368b3126abc4236cad5f168e6ba5f5d12e017a4682fc34c9c2a6",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "09ba4c121d46cc0cced04ef28ba53fb286820eb405b2061d7a8d02c6ec2dff96",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "2e51a4c6fe863bee17d7b3c875253000445f5680a099bd9020b03387131f1879"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_COUNT_ALLOCATIONS": "1",
+        "RVOIP_PERF_SIP_POLICY_INSTALLED": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2168831,
+        "setup_p99_ns": 4329471,
+        "avg_cpu_pct": 47.08594303131103,
+        "sampled_peak_rss_mb": 182.359375,
+        "process_peak_rss_bytes": 192266240,
+        "transaction_dispatch_queue_samples": 5397,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": 6646867,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "rust_allocations_per_cycle_max": {
+          "value": 7385.4077777777775,
+          "limit": 7757.464166666667,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_tls_overhead.json",
+          "report_sha256": "b8e784964001cb803781a42eb78ae7441e4023e71f6897a3980242eea1fa3c3f",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2160639,
+            "setup_p99_ns": 3756031,
+            "avg_cpu_pct": 46.930753517150876,
+            "sampled_peak_rss_mb": 182.59375,
+            "process_peak_rss_bytes": 192397312,
+            "transaction_dispatch_queue_samples": 5395,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6648754,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_tls_overhead.json",
+          "report_sha256": "d1fe50a1f56d70219fdd499d5edd729a08525f5765f9d7dbe70fc5b71770e602",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2248703,
+            "setup_p99_ns": 3784703,
+            "avg_cpu_pct": 49.36642708778381,
+            "sampled_peak_rss_mb": 182.328125,
+            "process_peak_rss_bytes": 191741952,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6649197,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_tls_overhead.json",
+          "report_sha256": "100690900f91c312c2ca0ae6b7f5a154909d23cde77953019b12c34e27e4ab1c",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2168831,
+            "setup_p99_ns": 4870143,
+            "avg_cpu_pct": 46.404867601394656,
+            "sampled_peak_rss_mb": 183.078125,
+            "process_peak_rss_bytes": 192626688,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6644682,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_tls_overhead.json",
+          "report_sha256": "f1dedf283f804f8ec2eee9451b7599f583b8b8d88872d3d4a56c0613f31e7fe8",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2158591,
+            "setup_p99_ns": 4169727,
+            "avg_cpu_pct": 47.95398597717285,
+            "sampled_peak_rss_mb": 182.234375,
+            "process_peak_rss_bytes": 192036864,
+            "transaction_dispatch_queue_samples": 5396,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6646867,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_tls_overhead.json",
+          "report_sha256": "723d73d0678d3e933fc7b99787e4e40960518feaa368b50a907fc893964ddf31",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2207743,
+            "setup_p99_ns": 4542463,
+            "avg_cpu_pct": 47.08594303131103,
+            "sampled_peak_rss_mb": 182.734375,
+            "process_peak_rss_bytes": 192495616,
+            "transaction_dispatch_queue_samples": 5396,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6646180,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2698,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_tls_overhead.json",
+          "report_sha256": "f393fc5306a80bd047688a0e3ef50c6b766b10260bf7e093d31778a86bce9a71",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2160639,
+            "setup_p99_ns": 4329471,
+            "avg_cpu_pct": 44.83790040016174,
+            "sampled_peak_rss_mb": 182.359375,
+            "process_peak_rss_bytes": 192266240,
+            "transaction_dispatch_queue_samples": 5399,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6647008,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "installed_policy": {
+              "discarded": 0,
+              "evaluated": 2699,
+              "would_discard": 0
+            },
+            "saturated_telemetry": null,
+            "qualification_stress": null
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "stress",
+      "transport": "udp",
+      "allocator": "mimalloc",
+      "summary": "/private/tmp/rvoip-policy-6.2/udp-release-qualified/summary.json",
+      "summary_sha256": "af16069a87983f9a3df3dff5dec634bf444eeeaa5458aa7119c84c841da13968",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_call_setup_cps-7d58416bffa8edf2",
+        "--exact",
+        "perf_call_setup_cps",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "588b7c009220289aa5cb37cc559204e7fe479bad7845517c11999be6a90458f2",
+      "source_diff_sha256": "99a185a00ce369393fddd2a43a8267ce28bfd93fc48153ceacd2f7ff482a0138",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "f2f71e18fd580e417a76add9198a6ac777c5ed3878509dba2f1540af9e9c26a0",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "255ba767c2f15721ff331ded0df83d5e939cd6256029c71acd9298c5b01c9718"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_PROFILE": "pbx-media-server",
+        "RVOIP_PERF_CLIENT_PROFILE": "endpoint",
+        "RVOIP_PERF_ALICE_SHARDS": "4",
+        "RVOIP_PERF_WORKER_THREADS": "8",
+        "RVOIP_PERF_MAX_IN_FLIGHT": "128",
+        "RVOIP_PERF_MIN_ASR": "1",
+        "RVOIP_PERF_REQUIRE_ZERO_ERRORS": "1",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED": "1",
+        "RVOIP_PERF_SIP_POLICY_QUALIFICATION_STRESS": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2001919,
+        "setup_p99_ns": 3866623,
+        "avg_cpu_pct": 34.53761058052381,
+        "sampled_peak_rss_mb": 303.515625,
+        "process_peak_rss_bytes": 320405504,
+        "transaction_dispatch_queue_samples": 4500,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": null,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "achieved_cps_min": {
+          "value": 89.99,
+          "limit": 85.5,
+          "passed": true
+        },
+        "setup_p50_ms_max": {
+          "value": 2.001919,
+          "limit": 2.1784565000000002,
+          "passed": true
+        },
+        "setup_p99_ms_max": {
+          "value": 3.866623,
+          "limit": 4.82181,
+          "passed": true
+        },
+        "avg_cpu_pct_max": {
+          "value": 34.53761058052381,
+          "limit": 41.67940020561218,
+          "passed": true
+        },
+        "process_peak_rss_mib_max": {
+          "value": 305.5625,
+          "limit": 334.8125,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "f47fc9839e87289fdebb375006043876e4a7e1b17952e37e8dfed51d953ee3ba",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2062335,
+            "setup_p99_ns": 4177919,
+            "avg_cpu_pct": 34.50769668072462,
+            "sampled_peak_rss_mb": 303.75,
+            "process_peak_rss_bytes": 319995904,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "a79b16bc37eef50e2482fcba92739bf75eb8ab12e564144101ba64ca5fb1051f",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 1987583,
+            "setup_p99_ns": 3751935,
+            "avg_cpu_pct": 35.77048791448275,
+            "sampled_peak_rss_mb": 301.84375,
+            "process_peak_rss_bytes": 318013440,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "05d50eac9a944f41f5b06a88f78a19e132b43db1628deb9fa56f0d72cfe4b496",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2031615,
+            "setup_p99_ns": 4481023,
+            "avg_cpu_pct": 33.5276797786355,
+            "sampled_peak_rss_mb": 304.3125,
+            "process_peak_rss_bytes": 321175552,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1408,
+              "source_saturation_count": 1024,
+              "successful_reloads": 176
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "2f09ffd4e46d55d14e0424ebd7e9a0bb17cf7588343b1d52c9491fcc6094636b",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 1977343,
+            "setup_p99_ns": 3416063,
+            "avg_cpu_pct": 35.61365730315447,
+            "sampled_peak_rss_mb": 302.828125,
+            "process_peak_rss_bytes": 319062016,
+            "transaction_dispatch_queue_samples": 4502,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2700,
+              "enqueued": 1,
+              "offered": 2701,
+              "sampled": 2701
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "86840a457a3a86b04e413870c7c6216c136943cad5e3ef2598f1dcb215b7f266",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2014207,
+            "setup_p99_ns": 4435967,
+            "avg_cpu_pct": 34.53761058052381,
+            "sampled_peak_rss_mb": 303.78125,
+            "process_peak_rss_bytes": 320503808,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "9ba85a965cecf279b18f6145e3e1a5013ec14380a6d117c1ea4b88e2ca8c58da",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2001919,
+            "setup_p99_ns": 3866623,
+            "avg_cpu_pct": 33.29287720719973,
+            "sampled_peak_rss_mb": 303.515625,
+            "process_peak_rss_bytes": 320405504,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "stress",
+      "transport": "udp",
+      "allocator": "system",
+      "summary": "/private/tmp/rvoip-policy-6.2/udp-system-qualified/summary.json",
+      "summary_sha256": "cb66c6840b47249710453351f39a56164df635a2b586e520b2f0e1966579584c",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_call_setup_cps-8f3872a82b24a750",
+        "--exact",
+        "perf_call_setup_cps",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "79d7fb36eb6f6a7fa9bb21c96754b1f8614f1553cc505b59baae4ff6af2a6921",
+      "source_diff_sha256": "99a185a00ce369393fddd2a43a8267ce28bfd93fc48153ceacd2f7ff482a0138",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "f2f71e18fd580e417a76add9198a6ac777c5ed3878509dba2f1540af9e9c26a0",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "255ba767c2f15721ff331ded0df83d5e939cd6256029c71acd9298c5b01c9718"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_PROFILE": "pbx-media-server",
+        "RVOIP_PERF_CLIENT_PROFILE": "endpoint",
+        "RVOIP_PERF_ALICE_SHARDS": "4",
+        "RVOIP_PERF_WORKER_THREADS": "8",
+        "RVOIP_PERF_MAX_IN_FLIGHT": "128",
+        "RVOIP_PERF_MIN_ASR": "1",
+        "RVOIP_PERF_REQUIRE_ZERO_ERRORS": "1",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_COUNT_ALLOCATIONS": "1",
+        "RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED": "1",
+        "RVOIP_PERF_SIP_POLICY_QUALIFICATION_STRESS": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 90.0,
+        "setup_p50_ns": 2084863,
+        "setup_p99_ns": 3880959,
+        "avg_cpu_pct": 36.1791857779026,
+        "sampled_peak_rss_mb": 291.3125,
+        "process_peak_rss_bytes": 306921472,
+        "transaction_dispatch_queue_samples": 4500,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": 5381009,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "rust_allocations_per_cycle_max": {
+          "value": 5978.898888888889,
+          "limit": 6274.258666666667,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "b6aa900cc06f965dea0c197fbb5ea745292b658e45c170f7f868612119ab7c06",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2113535,
+            "setup_p99_ns": 4028415,
+            "avg_cpu_pct": 38.14858312904835,
+            "sampled_peak_rss_mb": 292.03125,
+            "process_peak_rss_bytes": 307200000,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5381052,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "edb28cf260f64ae10a962c807d87412146c1c09575024c2cef06cff6fea8db59",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2168831,
+            "setup_p99_ns": 4845567,
+            "avg_cpu_pct": 37.04141887525717,
+            "sampled_peak_rss_mb": 291.640625,
+            "process_peak_rss_bytes": 307314688,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5377693,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "41c214095b75a5ee7f05a973b87ca400c1b30be9ef77031bcc4bfb20500ee240",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2084863,
+            "setup_p99_ns": 3880959,
+            "avg_cpu_pct": 36.1791857779026,
+            "sampled_peak_rss_mb": 291.3125,
+            "process_peak_rss_bytes": 306348032,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 2,
+            "allocation_total_blocks": 5381009,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "30c0958604b18e139a2cf94fedf3ed7ebf46b4be8b3af526b41542abb78409c9",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2094079,
+            "setup_p99_ns": 3796991,
+            "avg_cpu_pct": 36.389097253481545,
+            "sampled_peak_rss_mb": 291.3125,
+            "process_peak_rss_bytes": 306921472,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5382209,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "e7c541554f0b58abe29fd137b97f4ea33aeb5b7dc550b678346a2d4f2b941935",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2067455,
+            "setup_p99_ns": 3524607,
+            "avg_cpu_pct": 33.23860585689545,
+            "sampled_peak_rss_mb": 292.171875,
+            "process_peak_rss_bytes": 307855360,
+            "transaction_dispatch_queue_samples": 4504,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5379586,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2701,
+              "enqueued": 1,
+              "offered": 2702,
+              "sampled": 2702
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_call_setup_cps.json",
+          "report_sha256": "b0f6cfbc9435e4c7e9cd77648567e8ae6332faaf8b9b811c9d0876cde9c7eab8",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2072575,
+            "setup_p99_ns": 3966975,
+            "avg_cpu_pct": 35.6174128378431,
+            "sampled_peak_rss_mb": 290.34375,
+            "process_peak_rss_bytes": 306135040,
+            "transaction_dispatch_queue_samples": 4500,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 5381301,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": null,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1408,
+              "source_saturation_count": 1024,
+              "successful_reloads": 176
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "stress",
+      "transport": "tls",
+      "allocator": "mimalloc",
+      "summary": "/private/tmp/rvoip-policy-6.2/tls-release-qualified/summary.json",
+      "summary_sha256": "9f2fb6cac170aa934205aeac6db0401312190ca481c28d3a14b83d14f84e7071",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_tls_overhead-43863a19f2b68899",
+        "--exact",
+        "perf_tls_overhead",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "c12bc7f3ecf6bd1b61f39a7ae64d79c2f0dc4b516dd725983ad097276ea296c0",
+      "source_diff_sha256": "99a185a00ce369393fddd2a43a8267ce28bfd93fc48153ceacd2f7ff482a0138",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "f2f71e18fd580e417a76add9198a6ac777c5ed3878509dba2f1540af9e9c26a0",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "255ba767c2f15721ff331ded0df83d5e939cd6256029c71acd9298c5b01c9718"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED": "1",
+        "RVOIP_PERF_SIP_POLICY_QUALIFICATION_STRESS": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2092031,
+        "setup_p99_ns": 3938303,
+        "avg_cpu_pct": 46.56023859977722,
+        "sampled_peak_rss_mb": 199.46875,
+        "process_peak_rss_bytes": 210272256,
+        "transaction_dispatch_queue_samples": 5399,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": null,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "achieved_cps_min": {
+          "value": 89.99,
+          "limit": 85.4905,
+          "passed": true
+        },
+        "setup_p50_ms_max": {
+          "value": 2.092031,
+          "limit": 2.2708212999999997,
+          "passed": true
+        },
+        "setup_p99_ms_max": {
+          "value": 3.938303,
+          "limit": 4.8881651999999995,
+          "passed": true
+        },
+        "avg_cpu_pct_max": {
+          "value": 46.56023859977722,
+          "limit": 55.26290885925293,
+          "passed": true
+        },
+        "process_peak_rss_mib_max": {
+          "value": 200.53125,
+          "limit": 220.275,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_tls_overhead.json",
+          "report_sha256": "77c18ce683baa8c0ed14ec64d466ab209842759dff91b5f3df89e213aefa040d",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2043903,
+            "setup_p99_ns": 3956735,
+            "avg_cpu_pct": 44.48695917129517,
+            "sampled_peak_rss_mb": 200.125,
+            "process_peak_rss_bytes": 210944000,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2697,
+              "enqueued": 1,
+              "offered": 2698,
+              "sampled": 2698
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_tls_overhead.json",
+          "report_sha256": "105dc78f5836622bbeb69fe15ac3e1d72d92e0ea0b8f9c46cbaa05850e87f877",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2060287,
+            "setup_p99_ns": 3938303,
+            "avg_cpu_pct": 46.90833668708801,
+            "sampled_peak_rss_mb": 199.46875,
+            "process_peak_rss_bytes": 210436096,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2697,
+              "enqueued": 1,
+              "offered": 2698,
+              "sampled": 2698
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_tls_overhead.json",
+          "report_sha256": "01519826bc1f41b190b3c8ecc94933a02fc590507b991a4ce63c962ffd60728c",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2193407,
+            "setup_p99_ns": 4411391,
+            "avg_cpu_pct": 47.13876209259033,
+            "sampled_peak_rss_mb": 199.5,
+            "process_peak_rss_bytes": 210173952,
+            "transaction_dispatch_queue_samples": 5399,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2698,
+              "enqueued": 1,
+              "offered": 2699,
+              "sampled": 2699
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_tls_overhead.json",
+          "report_sha256": "41e406a6851502b79e3918ae4b39134ea332d922f87a0827bf302dc5ce821671",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 90.0,
+            "setup_p50_ns": 2054143,
+            "setup_p99_ns": 3631103,
+            "avg_cpu_pct": 45.43783721923828,
+            "sampled_peak_rss_mb": 199.40625,
+            "process_peak_rss_bytes": 210272256,
+            "transaction_dispatch_queue_samples": 5399,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2698,
+              "enqueued": 1,
+              "offered": 2699,
+              "sampled": 2699
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_tls_overhead.json",
+          "report_sha256": "6c3a1563a9adbf018f4904c4b078c8d7a261739b78f7c229f1adc434413dccfc",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2158591,
+            "setup_p99_ns": 4964351,
+            "avg_cpu_pct": 46.56023859977722,
+            "sampled_peak_rss_mb": 197.328125,
+            "process_peak_rss_bytes": 207798272,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2697,
+              "enqueued": 1,
+              "offered": 2698,
+              "sampled": 2698
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_tls_overhead.json",
+          "report_sha256": "f2d566cb5ea9f63e2bdb105a769fab837d64c17c8b3d47a19533da20c3ab0a49",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2092031,
+            "setup_p99_ns": 3760127,
+            "avg_cpu_pct": 43.120768141746524,
+            "sampled_peak_rss_mb": 200.21875,
+            "process_peak_rss_bytes": 211091456,
+            "transaction_dispatch_queue_samples": 5399,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": null,
+            "allocation_counter_kind": null,
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "mimalloc",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2698,
+              "enqueued": 1,
+              "offered": 2699,
+              "sampled": 2699
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    },
+    {
+      "mode": "stress",
+      "transport": "tls",
+      "allocator": "system",
+      "summary": "/private/tmp/rvoip-policy-6.2/tls-system-qualified/summary.json",
+      "summary_sha256": "5a5ebb053695358e21da1d07399407cc5d6329c73b8cee64fbc2b70198834400",
+      "command": [
+        "/usr/bin/time",
+        "-l",
+        "/private/tmp/rvoip-sip-policy-bench-target/release/deps/perf_tls_overhead-502f13bafd32a18f",
+        "--exact",
+        "perf_tls_overhead",
+        "--nocapture"
+      ],
+      "build_command": "cargo test --locked --offline --release --no-run --config profile.release.lto=false --config profile.release.codegen-units=16 --config profile.release.debug=false -p rvoip-sip --features perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator --test perf_call_setup_cps --test perf_tls_overhead --target-dir /private/tmp/rvoip-sip-policy-bench-target",
+      "commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+      "binary_sha256": "32263e932e22a46a67b1b1297b3a5a0c4254591ce98b71bb1bf4488a19037592",
+      "source_diff_sha256": "99a185a00ce369393fddd2a43a8267ce28bfd93fc48153ceacd2f7ff482a0138",
+      "benchmark_files_sha256": {
+        "crates/sip/rvoip-sip/tests/perf/perf_call_setup_cps.rs": "5403b663e76f6f368932b4ad1e1d523bb71f6fdcdac775d7ccdab3934c871c29",
+        "crates/sip/rvoip-sip/tests/perf/perf_tls_overhead.rs": "d52d72e3d7c0443fd2ea398bc0a1c2a27e8fbd1d816b0ad4f028da75fa026c81",
+        "crates/sip/rvoip-sip/tests/perf/support/sip_policy_baseline.rs": "f2f71e18fd580e417a76add9198a6ac777c5ed3878509dba2f1540af9e9c26a0",
+        "crates/sip/rvoip-sip/tests/perf/support/env.rs": "d9afc4347bd388bdb9ec67acb0cac57267c15a4ec831f069f1bb5bd227dbeb8d",
+        "scripts/bench/sip_policy_baseline.py": "255ba767c2f15721ff331ded0df83d5e939cd6256029c71acd9298c5b01c9718"
+      },
+      "environment_settings": {
+        "RVOIP_PERF_TARGET_CPS": "100",
+        "RVOIP_PERF_RAMP_SECS": "2",
+        "RVOIP_PERF_STEADY_SECS": "8",
+        "RVOIP_PERF_COOLDOWN_SECS": "2",
+        "RVOIP_PERF_CALL_TIMEOUT_SECS": "5",
+        "RVOIP_PERF_BUILD_FEATURES": "perf-tests,dev-insecure-tls,sip-policy,perf-system-allocator",
+        "RVOIP_PERF_SIP_POLICY_BASELINE": "1",
+        "RVOIP_PERF_SIP_POLICY_DIAGNOSTICS": "1",
+        "RVOIP_PERF_SIP_POLICY_COUNT_ALLOCATIONS": "1",
+        "RVOIP_PERF_SIP_POLICY_TELEMETRY_SATURATED": "1",
+        "RVOIP_PERF_SIP_POLICY_QUALIFICATION_STRESS": "1"
+      },
+      "measured_medians": {
+        "achieved_cps": 89.99,
+        "setup_p50_ns": 2217983,
+        "setup_p99_ns": 4366335,
+        "avg_cpu_pct": 45.876887226104735,
+        "sampled_peak_rss_mb": 181.28125,
+        "process_peak_rss_bytes": 191021056,
+        "transaction_dispatch_queue_samples": 5397,
+        "transaction_dispatch_queue_depth_max": 1,
+        "allocation_total_blocks": 6650421,
+        "transaction_dispatch_backpressure_samples": 0,
+        "udp_worker_queue_full": 0
+      },
+      "checks": {
+        "transaction_dispatch_queue_depth_max": {
+          "value": 1,
+          "limit": 3,
+          "passed": true
+        },
+        "rust_allocations_per_cycle_max": {
+          "value": 7389.356666666667,
+          "limit": 7757.464166666667,
+          "passed": true
+        }
+      },
+      "runs": [
+        {
+          "iteration": 0,
+          "phase": "warmup",
+          "exit_code": 0,
+          "log": "warmup/test.log",
+          "report": "warmup/perf-results/perf_tls_overhead.json",
+          "report_sha256": "173bf3ee76846c4f8cb7306390c5a6e2483aff2ba2fce28dfb622796c1a444eb",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2242559,
+            "setup_p99_ns": 4513791,
+            "avg_cpu_pct": 48.1202175617218,
+            "sampled_peak_rss_mb": 181.59375,
+            "process_peak_rss_bytes": 191070208,
+            "transaction_dispatch_queue_samples": 5404,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6656677,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2701,
+              "enqueued": 1,
+              "offered": 2702,
+              "sampled": 2702
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 1,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-01/test.log",
+          "report": "run-01/perf-results/perf_tls_overhead.json",
+          "report_sha256": "41756e850e81ce1ebd9224f4ed4a0c17aa4ae3a8352368885d7a61e5a1027686",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.98,
+            "setup_p50_ns": 2172927,
+            "setup_p99_ns": 5283839,
+            "avg_cpu_pct": 47.53106775283813,
+            "sampled_peak_rss_mb": 181.0625,
+            "process_peak_rss_bytes": 190791680,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6649403,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2697,
+              "enqueued": 1,
+              "offered": 2698,
+              "sampled": 2698
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 2,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-02/test.log",
+          "report": "run-02/perf-results/perf_tls_overhead.json",
+          "report_sha256": "27dca11612850c9ee17b76b2fc1dca9a3d668abdc796736be8b71d720e7b5410",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2230271,
+            "setup_p99_ns": 4366335,
+            "avg_cpu_pct": 43.4888671875,
+            "sampled_peak_rss_mb": 182.203125,
+            "process_peak_rss_bytes": 191791104,
+            "transaction_dispatch_queue_samples": 5397,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6649464,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2697,
+              "enqueued": 1,
+              "offered": 2698,
+              "sampled": 2698
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 3,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-03/test.log",
+          "report": "run-03/perf-results/perf_tls_overhead.json",
+          "report_sha256": "5d4b2c7c6dcf255f234e6ca0794a6f6d627d0ec6c56e744cd7a272e55cd8c851",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2140159,
+            "setup_p99_ns": 3950591,
+            "avg_cpu_pct": 44.609987592697145,
+            "sampled_peak_rss_mb": 180.8125,
+            "process_peak_rss_bytes": 190414848,
+            "transaction_dispatch_queue_samples": 5395,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6650626,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2697,
+              "enqueued": 1,
+              "offered": 2698,
+              "sampled": 2698
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 4,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-04/test.log",
+          "report": "run-04/perf-results/perf_tls_overhead.json",
+          "report_sha256": "359c0be61bd217ce233458693247c7b7551edf12d77e889ed83fd59eb1c93eae",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2217983,
+            "setup_p99_ns": 3858431,
+            "avg_cpu_pct": 45.876887226104735,
+            "sampled_peak_rss_mb": 181.28125,
+            "process_peak_rss_bytes": 191021056,
+            "transaction_dispatch_queue_samples": 5403,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6650421,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2700,
+              "enqueued": 1,
+              "offered": 2701,
+              "sampled": 2701
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1416,
+              "source_saturation_count": 1032,
+              "successful_reloads": 177
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        },
+        {
+          "iteration": 5,
+          "phase": "measured",
+          "exit_code": 0,
+          "log": "run-05/test.log",
+          "report": "run-05/perf-results/perf_tls_overhead.json",
+          "report_sha256": "2ac038d071cd60cc2a11ed4cd751ccee3b2d17b875ac84e2a85de81e90def0c5",
+          "metrics": {
+            "offered": 900,
+            "successful": 900,
+            "semantic_errors": 0,
+            "achieved_cps": 89.99,
+            "setup_p50_ns": 2242559,
+            "setup_p99_ns": 4915199,
+            "avg_cpu_pct": 46.23262505531311,
+            "sampled_peak_rss_mb": 182.03125,
+            "process_peak_rss_bytes": 191692800,
+            "transaction_dispatch_queue_samples": 5401,
+            "transaction_dispatch_queue_depth_max": 1,
+            "allocation_total_blocks": 6652956,
+            "allocation_counter_kind": "rust-system",
+            "transaction_dispatch_backpressure_samples": 0,
+            "udp_worker_queue_full": 0,
+            "tls_verified_test_ca": true,
+            "reported_allocator": "system",
+            "saturated_telemetry": {
+              "dropped_disconnected": 0,
+              "dropped_full": 2699,
+              "enqueued": 1,
+              "offered": 2700,
+              "sampled": 2700
+            },
+            "qualification_stress": {
+              "peak_tracked_sources": 64,
+              "reload_errors": 0,
+              "source_attempts": 1424,
+              "source_saturation_count": 1040,
+              "successful_reloads": 178
+            }
+          },
+          "workload_ok": true,
+          "profile_ok": true,
+          "requested_metrics_ok": true
+        }
+      ]
+    }
+  ]
+}

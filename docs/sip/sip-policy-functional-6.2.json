@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "item": "6.2",
+  "production_base_commit": "01fff742296bd3d83ad0a00d953867348e1a9d95",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "target": "aarch64-apple-darwin",
+  "profile": "debug functional verification",
+  "fixture_sha256": {
+    "crates/sip/rvoip-sip/tests/early_policy_screening.rs": "eb9625d211228eedc9610b1575c0c5fd1d08d931915c49fa26f10bb8da9d4148",
+    "crates/sip/sip-proxy/tests/proxy_real_transports.rs": "d8275a4a1ed2eb75a5f3e3d6d0cf1223009b5bf9cc34bc5a99af4ff428f0b4fa",
+    "crates/sip/sip-proxy/tests/proxy_route_policy.rs": "7755ffa17355c4a4f2776d6449aff5d9b54b51fb350fc6214930676321320aa1",
+    "examples/15-sip-policy/policy-pack.json": "eeea59f154ba1bf86af9982ac435f3e850d89cc3024c4095fd44ace6c34e4a9b"
+  },
+  "runs": [
+    {
+      "id": "standalone-minimal",
+      "package": "rvoip-sip-policy",
+      "command": "cargo test --locked --offline -p rvoip-sip-policy --no-default-features",
+      "target_directory": "/private/tmp/rvoip-policy-2.2-test-target",
+      "passed": 64,
+      "ignored": 1,
+      "log": "/private/tmp/rvoip-policy-6.2-standalone-minimal.log",
+      "sha256": "3f684568a2b0cc2c2060c4c2f542b45b9a7a6ad3115a71507dd234def1d9a25e"
+    },
+    {
+      "id": "standalone-all",
+      "package": "rvoip-sip-policy",
+      "command": "cargo test --locked --offline -p rvoip-sip-policy --all-features",
+      "target_directory": "/private/tmp/rvoip-policy-2.2-test-target",
+      "passed": 64,
+      "ignored": 1,
+      "log": "/private/tmp/rvoip-policy-6.2-standalone-all.log",
+      "sha256": "076641fb31eaa3034f978834727c67984ea56c232d25e499deb81ea6556051db"
+    },
+    {
+      "id": "transport",
+      "package": "rvoip-sip-transport",
+      "command": "cargo test --locked --offline -p rvoip-sip-transport --features sip-policy --lib --test ingress_policy_loopback --test stream_ingress_bounds --test udp_ingress_bounds --test ws_sip_receive_baseline --test mtls_server_auth --test tls_handshake_test --test ws_client_round_trip --test ws_handshake_admission",
+      "target_directory": "/private/tmp/rvoip-sip-policy-ws-target",
+      "passed": 222,
+      "ignored": 0,
+      "log": "/private/tmp/rvoip-policy-6.2-transport.log",
+      "sha256": "9d35651e99da99ba344ec58f3431a67694a3b9221df1d78cb21e46a924d8d46c"
+    },
+    {
+      "id": "plain-ws",
+      "package": "rvoip-sip-transport",
+      "command": "cargo test --locked --offline -p rvoip-sip-transport --no-default-features --features udp,tcp,tls,ws,sip-policy --test ingress_policy_loopback --test ws_sip_receive_baseline",
+      "target_directory": "/private/tmp/rvoip-sip-policy-ws-target",
+      "passed": 7,
+      "ignored": 0,
+      "log": "/private/tmp/rvoip-policy-6.2-plain-ws.log",
+      "sha256": "66b9107b692566a7b459a09da5b1855c10f5f421392304914a24d206bd7f8853"
+    },
+    {
+      "id": "native-final",
+      "package": "rvoip-sip",
+      "command": "cargo test --locked --offline -p rvoip-sip --features sip-policy,dev-insecure-tls --test early_policy_screening --test adapter_listener_tenant_binding --test route_policy_registration --test ingress_receive_paths --test server_signaling_equivalence --test tls_direct_routing_integration --test options_keepalive_integration --test sip_policy_acceptance_baseline --test new_call_admission --test new_call_admission_tls_policy",
+      "target_directory": "/private/tmp/rvoip-sip-policy-target",
+      "passed": 36,
+      "ignored": 0,
+      "log": "/private/tmp/rvoip-policy-6.2-native-final.log",
+      "sha256": "182bbf293e00b57b0c53517da700b0d4cf9fb837b907ead010d7c70d6e99d6d3"
+    },
+    {
+      "id": "proxy-final",
+      "package": "rvoip-sip-proxy",
+      "command": "cargo test --locked --offline -p rvoip-sip-proxy --features sip-policy --test proxy_real_transports --test proxy_route_policy --test proxy_routing_live --test stateful_proxy_single_target",
+      "target_directory": "/private/tmp/rvoip-sip-policy-proxy-target",
+      "passed": 60,
+      "ignored": 0,
+      "log": "/private/tmp/rvoip-policy-6.2-proxy-final.log",
+      "sha256": "130ba5def67687feed12804fd1dd508157007a27a20a49187862a9bc236cd29a"
+    },
+    {
+      "id": "examples-public",
+      "package": "sip-policy-examples",
+      "command": "cargo test --locked --offline --manifest-path examples/Cargo.toml -p sip-policy-examples --test demos",
+      "target_directory": "/private/tmp/rvoip-sip-policy-target",
+      "passed": 1,
+      "ignored": 0,
+      "log": "/private/tmp/rvoip-policy-6.2-examples-public.log",
+      "sha256": "6a5af6e36590468d0870bdef6ab05cfe7351e3038c79c1461a3e55cfb2cb0d89"
+    },
+    {
+      "id": "examples-minimal",
+      "package": "sip-policy-examples",
+      "command": "cargo run --locked --offline --manifest-path examples/Cargo.toml -p sip-policy-examples --no-default-features --bin policy-standalone",
+      "target_directory": "/private/tmp/rvoip-policy-2.2-test-target",
+      "passed": null,
+      "ignored": null,
+      "log": "/private/tmp/rvoip-policy-6.2-examples-minimal.log",
+      "sha256": "fa6f8ec3fbe740953b8e97b72cc6326adaf2009b90000fe26c4555863d8000f4"
+    },
+    {
+      "id": "facade",
+      "package": "rvoip",
+      "command": "cargo check --locked --offline -p rvoip --no-default-features --features sip-policy",
+      "target_directory": "/private/tmp/rvoip-sip-policy-2.1-check-target",
+      "passed": null,
+      "ignored": null,
+      "log": "/private/tmp/rvoip-policy-6.2-facade.log",
+      "sha256": "5452a4d5772a60ade184dc775e3614c517b4445c20b8ba84e526846623f6c7b3"
+    },
+    {
+      "id": "facade-default",
+      "package": "rvoip",
+      "command": "cargo check --locked --offline -p rvoip",
+      "target_directory": "/private/tmp/rvoip-sip-policy-2.1-check-target",
+      "passed": null,
+      "ignored": null,
+      "log": "/private/tmp/rvoip-policy-6.2-facade-default.log",
+      "sha256": "99c06fdd780c500c34ed3a5efd47fa8c0f96d185f1bb017758e5269d7abb8cff"
+    },
+    {
+      "id": "graph-default",
+      "package": "rvoip",
+      "command": "cargo tree --locked --offline -p rvoip --edges normal --prefix none --format '{p}'",
+      "target_directory": "/private/tmp/rvoip-sip-policy-2.1-check-target",
+      "passed": null,
+      "ignored": null,
+      "log": "/private/tmp/rvoip-policy-6.2-graph-default.log",
+      "sha256": "dd3611c68fdec7dfc45237a09f92a6a81a3d9c95f7e9f57659ffd1e275cf4a9a"
+    },
+    {
+      "id": "graph-opt-in",
+      "package": "rvoip",
+      "command": "cargo tree --locked --offline -p rvoip --no-default-features --features sip-policy --edges normal --prefix none --format '{p}'",
+      "target_directory": "/private/tmp/rvoip-sip-policy-2.1-check-target",
+      "passed": null,
+      "ignored": null,
+      "log": "/private/tmp/rvoip-policy-6.2-graph-opt-in.log",
+      "sha256": "c956bf3eba0031281e2110b604ad19dcae8da0e58e8ddb587243f41be2ab1cfc"
+    }
+  ]
+}

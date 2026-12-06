@@ -8,14 +8,14 @@ use tracing::trace;
 // fallback path below; gate the import the same way to avoid an
 // unused-import warning in the lib build.
 use super::socket::{bind_std_udp_socket, UdpSocketOptions};
+use super::MAX_UDP_DATAGRAM_BYTES;
 use crate::error::{Error, Result};
 #[cfg(test)]
 use tracing::error;
 
-// Large enough for every ordinary UDP payload. Using the previous 8 KiB
-// buffer let the kernel truncate a legal SIP datagram without telling the
-// parser that bytes were missing.
-const UDP_BUFFER_SIZE: usize = 65_535;
+// Keep room for a byte beyond the maximum accepted limit so a truncated
+// receive can never be mistaken for a permitted datagram.
+const UDP_BUFFER_SIZE: usize = MAX_UDP_DATAGRAM_BYTES + 1;
 
 /// UDP listener for receiving SIP messages
 pub struct UdpListener {
@@ -25,6 +25,7 @@ pub struct UdpListener {
     /// syscall on every `receive()` even though the value is fixed
     /// for the listener's lifetime.
     local_addr: SocketAddr,
+    max_datagram_bytes: usize,
 }
 
 impl UdpListener {
@@ -38,6 +39,23 @@ impl UdpListener {
         addr: SocketAddr,
         socket_options: UdpSocketOptions,
     ) -> Result<Self> {
+        Self::bind_with_datagram_limit(addr, socket_options, MAX_UDP_DATAGRAM_BYTES).await
+    }
+
+    /// Bind with an inbound datagram limit in bytes, independent of outbound MTU.
+    ///
+    /// A limit must be in `1..=MAX_UDP_DATAGRAM_BYTES`. Both receive methods
+    /// return `Error::MessageTooLarge` after consuming an oversized datagram.
+    pub async fn bind_with_datagram_limit(
+        addr: SocketAddr,
+        socket_options: UdpSocketOptions,
+        max_datagram_bytes: usize,
+    ) -> Result<Self> {
+        if !(1..=MAX_UDP_DATAGRAM_BYTES).contains(&max_datagram_bytes) {
+            return Err(Error::InvalidState(
+                "UDP datagram limit is out of range".into(),
+            ));
+        }
         let std_socket =
             bind_std_udp_socket(addr, socket_options).map_err(|e| Error::BindFailed(addr, e))?;
         let local_addr = std_socket.local_addr().map_err(Error::LocalAddrFailed)?;
@@ -55,6 +73,7 @@ impl UdpListener {
         Ok(Self {
             socket: Arc::new(socket),
             local_addr,
+            max_datagram_bytes,
         })
     }
 
@@ -90,10 +109,7 @@ impl UdpListener {
             .await
             .map_err(Error::ReceiveFailed)?;
 
-        let packet = Bytes::copy_from_slice(&buf[..len]);
-        trace!("Received {} bytes from {}", len, src);
-
-        Ok((packet, src, self.local_addr))
+        self.received_packet(&buf[..len], src)
     }
 
     /// Attempts to receive one packet without waiting.
@@ -105,14 +121,22 @@ impl UdpListener {
         let mut buf = [0u8; UDP_BUFFER_SIZE];
 
         match self.socket.try_recv_from(&mut buf) {
-            Ok((len, src)) => {
-                let packet = Bytes::copy_from_slice(&buf[..len]);
-                trace!("Received {} bytes from {}", len, src);
-                Ok(Some((packet, src, self.local_addr)))
-            }
+            Ok((len, src)) => self.received_packet(&buf[..len], src).map(Some),
             Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(Error::ReceiveFailed(error)),
         }
+    }
+
+    fn received_packet(
+        &self,
+        data: &[u8],
+        source: SocketAddr,
+    ) -> Result<(Bytes, SocketAddr, SocketAddr)> {
+        if data.len() > self.max_datagram_bytes {
+            return Err(Error::MessageTooLarge(data.len()));
+        }
+        trace!("Received {} bytes from {}", data.len(), source);
+        Ok((Bytes::copy_from_slice(data), source, self.local_addr))
     }
 
     /// Creates a default dummy listener (used for testing)
@@ -150,6 +174,7 @@ impl UdpListener {
         Self {
             socket: Arc::new(socket),
             local_addr,
+            max_datagram_bytes: MAX_UDP_DATAGRAM_BYTES,
         }
     }
 }

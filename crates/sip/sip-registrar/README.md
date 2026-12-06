@@ -38,7 +38,7 @@ SIP Client → rvoip-sip → rvoip-sip-registrar
 
 ```toml
 [dependencies]
-rvoip-sip-registrar = "0.5.3"
+rvoip-sip-registrar = "0.5.4"
 ```
 
 A runnable server is in [`examples/registrar_server.rs`](examples/registrar_server.rs):

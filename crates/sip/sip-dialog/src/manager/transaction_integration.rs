@@ -7132,11 +7132,13 @@ impl DialogManager {
                 Ok(())
             }
 
-            TransactionEvent::CancelReceived { .. } => {
+            TransactionEvent::CancelReceived { cancel_request, .. } => {
                 // RFC 3261 §9.2. The transaction layer has already handled
                 // the wire responses for this matched UAS-side CANCEL
                 // (200 to CANCEL, 487 to INVITE). Dialog-core still owns the
                 // dialog/session lifecycle notification.
+                self.record_cancel_remote_reasons(transaction_id, &cancel_request)
+                    .await;
                 self.terminate_dialog_for_tx_and_emit_cancelled_authoritative(
                     transaction_id,
                     "CANCEL received",
@@ -8114,6 +8116,18 @@ impl DialogManager {
                 error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&error),
                 "CANCEL compatibility facade could not deliver exact session lifecycle"
             );
+        }
+    }
+
+    /// Remember the RFC 3326 Reason values of an inbound CANCEL for the
+    /// dialog of the INVITE it cancels.
+    pub(crate) async fn record_cancel_remote_reasons(
+        &self,
+        invite_tx_id: &TransactionKey,
+        cancel_request: &Request,
+    ) {
+        if let Some(dialog_id) = self.dialog_id_for_invite_tx(invite_tx_id).await {
+            self.record_remote_reasons(&dialog_id, cancel_request);
         }
     }
 

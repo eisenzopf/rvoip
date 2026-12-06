@@ -230,6 +230,16 @@ impl Session {
         object
             .entry("input_mode")
             .or_insert_with(|| json!("INPUT_VOICE_DTMF"));
+        if object["input_mode"] == "INPUT_VOICE_DTMF" {
+            // Use the same collection settings as the gRPC transport.
+            object.entry("input_handling_config").or_insert_with(|| {
+                json!({"dtmf_config": {
+                    "inter_digit_timeout_msec": 3000,
+                    "termchar": "DTMF_DIGIT_POUND",
+                    "dtmf_input_length": 32
+                }})
+            });
+        }
         object
             .entry("input_sensitive")
             .or_insert_with(|| json!(false));

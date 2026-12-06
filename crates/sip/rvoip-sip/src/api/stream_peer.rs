@@ -1554,6 +1554,8 @@ fn media_security_state_from_event(event: Event) -> Option<(CallId, MediaSecurit
 /// ```
 pub struct StreamPeerBuilder {
     config: Config,
+    #[cfg(feature = "sip-policy")]
+    sip_ingress_policy: Option<crate::IngressPolicy>,
     nat: SipNatConfig,
     sdes_base64_mode: SdesBase64Mode,
     name: Option<String>,
@@ -1571,6 +1573,8 @@ impl StreamPeerBuilder {
     pub fn new() -> Self {
         Self {
             config: Config::default(),
+            #[cfg(feature = "sip-policy")]
+            sip_ingress_policy: None,
             nat: SipNatConfig::default(),
             sdes_base64_mode: SdesBase64Mode::default(),
             name: None,
@@ -1868,7 +1872,10 @@ impl StreamPeerBuilder {
         self
     }
 
-    /// Use a fully custom config (overrides all previous settings).
+    /// Use a fully custom config, replacing the previous config.
+    ///
+    /// A policy chosen with the dedicated builder setter overrides the
+    /// policy in the config when the peer starts.
     ///
     /// # Examples
     ///
@@ -1885,6 +1892,16 @@ impl StreamPeerBuilder {
     /// ```
     pub fn config(mut self, config: Config) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Screen incoming SIP before the peer receives a transaction event.
+    ///
+    /// The last handle chosen here overrides any policy supplied by
+    /// [`Self::config`], regardless of the order of the builder methods.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_sip_ingress_policy(mut self, policy: crate::IngressPolicy) -> Self {
+        self.sip_ingress_policy = Some(policy);
         self
     }
 
@@ -1963,6 +1980,11 @@ impl StreamPeerBuilder {
                 self.config.sip_port,
             );
         }
+        #[cfg(feature = "sip-policy")]
+        if let Some(policy) = self.sip_ingress_policy {
+            self.config = self.config.with_sip_ingress_policy(policy);
+        }
+
         let runtime = SipRuntimeConfig::default()
             .with_nat(self.nat)
             .with_sdes_base64_mode(self.sdes_base64_mode);

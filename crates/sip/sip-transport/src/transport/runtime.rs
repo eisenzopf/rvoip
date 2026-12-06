@@ -89,6 +89,20 @@ impl HandshakeAdmissionConfig {
                 "{transport} concurrent handshake limit must be greater than zero"
             )));
         }
+        let lifecycle = ConnectionLifecycleConfig::from_handshake(self);
+        if lifecycle.max_pending_dials > Semaphore::MAX_PERMITS {
+            return Err(Error::InvalidState(format!(
+                "{transport} concurrent handshake limit exceeds the dial permit capacity"
+            )));
+        }
+        if Instant::now()
+            .checked_add(lifecycle.authentication_lifetime)
+            .is_none()
+        {
+            return Err(Error::InvalidState(format!(
+                "{transport} handshake timeout exceeds the connection deadline range"
+            )));
+        }
         Ok(self)
     }
 }
@@ -609,6 +623,24 @@ mod tests {
             .validate("test")
             .is_err());
         assert!(HandshakeAdmissionConfig::new(Duration::from_secs(1), 0)
+            .validate("test")
+            .is_err());
+    }
+
+    #[test]
+    fn handshake_admission_rejects_unrepresentable_resource_bounds() {
+        let max_concurrent = Semaphore::MAX_PERMITS / 4;
+        assert!(
+            HandshakeAdmissionConfig::new(Duration::from_secs(1), max_concurrent)
+                .validate("test")
+                .is_ok()
+        );
+        assert!(
+            HandshakeAdmissionConfig::new(Duration::from_secs(1), max_concurrent + 1)
+                .validate("test")
+                .is_err()
+        );
+        assert!(HandshakeAdmissionConfig::new(Duration::MAX, 1)
             .validate("test")
             .is_err());
     }

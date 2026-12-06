@@ -22,6 +22,8 @@ pub mod multiplexed;
 pub mod trace;
 pub use multiplexed::MultiplexedTransport;
 pub use rvoip_sip_transport::transport::tls::TlsRole;
+#[cfg(feature = "sip-policy")]
+pub use rvoip_sip_transport::IngressPolicy;
 pub(crate) use trace::SipTraceRuntime;
 pub use trace::TraceRedactorFn;
 
@@ -347,6 +349,29 @@ async fn dispatch_transport_event(
     }
 }
 
+/// Key of the policy for a listener: the exact address, else an
+/// unspecified address of the same family on the same port.
+#[cfg(feature = "sip-policy")]
+fn ingress_policy_key<V>(
+    policies: &HashMap<(TransportType, SocketAddr), V>,
+    transport: TransportType,
+    bind_addr: SocketAddr,
+) -> Option<(TransportType, SocketAddr)> {
+    let exact = (transport, bind_addr);
+    if policies.contains_key(&exact) {
+        return Some(exact);
+    }
+    if bind_addr.ip().is_unspecified() {
+        return None;
+    }
+    let unspecified: std::net::IpAddr = match bind_addr {
+        SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let wildcard = (transport, SocketAddr::new(unspecified, bind_addr.port()));
+    policies.contains_key(&wildcard).then_some(wildcard)
+}
+
 /// Manages multiple transport types for SIP messages
 #[derive(Clone)]
 pub struct TransportManager {
@@ -369,6 +394,12 @@ pub struct TransportManager {
     sip_trace: Option<Arc<SipTraceRuntime>>,
     /// New-call admission gate shared with the transaction manager.
     new_call_admission: Arc<crate::transaction::overload::NewCallAdmission>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policies: HashMap<(TransportType, SocketAddr), IngressPolicy>,
+    /// Policy keys that some bound listener has picked up.
+    #[cfg(feature = "sip-policy")]
+    applied_ingress_policies:
+        Arc<std::sync::Mutex<std::collections::HashSet<(TransportType, SocketAddr)>>>,
 }
 
 impl TransportManager {
@@ -395,9 +426,75 @@ impl TransportManager {
             running: Arc::new(Mutex::new(false)),
             sip_trace: None,
             new_call_admission,
+            #[cfg(feature = "sip-policy")]
+            ingress_policies: HashMap::new(),
+            #[cfg(feature = "sip-policy")]
+            applied_ingress_policies: Arc::default(),
         };
 
         Ok((manager, event_rx))
+    }
+
+    /// Configure early screening for a transport before its listener is bound.
+    ///
+    /// Use the address passed to the corresponding add method or derived by
+    /// initialization. A port of zero matches a request for an ephemeral port.
+    /// A policy keyed by an unspecified address (`0.0.0.0` or `[::]`) also
+    /// applies to a listener on a concrete address of the same family, port
+    /// and transport when no exact policy exists for it. A policy that no
+    /// listener picks up during [`initialize`](Self::initialize) is reported
+    /// with a warning.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(
+        mut self,
+        transport: TransportType,
+        bind_addr: SocketAddr,
+        policy: IngressPolicy,
+    ) -> Self {
+        self.ingress_policies.insert((transport, bind_addr), policy);
+        self
+    }
+
+    /// Find the ingress policy for a listener about to bind, preferring an
+    /// exact address over a same-port unspecified-address policy.
+    #[cfg(feature = "sip-policy")]
+    fn ingress_policy_for(
+        &self,
+        transport: TransportType,
+        bind_addr: SocketAddr,
+    ) -> Option<IngressPolicy> {
+        let key = ingress_policy_key(&self.ingress_policies, transport, bind_addr)?;
+        if key.1 != bind_addr {
+            debug!(
+                ?transport,
+                listener = %bind_addr,
+                policy = %key.1,
+                "Applying unspecified-address ingress policy to listener"
+            );
+        }
+        self.applied_ingress_policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+        self.ingress_policies.get(&key).cloned()
+    }
+
+    #[cfg(feature = "sip-policy")]
+    fn warn_unmatched_ingress_policies(&self) {
+        let applied = self
+            .applied_ingress_policies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (transport, address) in self.ingress_policies.keys() {
+            if !applied.contains(&(*transport, *address)) {
+                warn!(
+                    ?transport,
+                    policy_address = %address,
+                    "Ingress policy matches no listener bound during initialization; \
+                     it applies only to a listener added later on a matching address"
+                );
+            }
+        }
     }
 
     /// The new-call admission gate shared with the transaction manager built
@@ -598,6 +695,9 @@ impl TransportManager {
             )));
         }
 
+        #[cfg(feature = "sip-policy")]
+        self.warn_unmatched_ingress_policies();
+
         // Start event processing
         self.start_event_processing();
 
@@ -654,15 +754,27 @@ impl TransportManager {
             self.config.udp_parse_dispatch,
             self.config.default_channel_capacity,
         );
-        let (transport, rx) = UdpTransport::bind_with_mtu_socket_options_and_parse_config(
+        #[cfg(feature = "sip-policy")]
+        let result = UdpTransport::bind_with_ingress_policy(
+            bind_addr,
+            Some(self.config.default_channel_capacity),
+            rvoip_sip_transport::transport::udp::UDP_SAFE_MAX_BYTES,
+            socket_options,
+            parse_config,
+            rvoip_sip_transport::transport::udp::MAX_UDP_DATAGRAM_BYTES,
+            self.ingress_policy_for(TransportType::Udp, bind_addr),
+        )
+        .await;
+        #[cfg(not(feature = "sip-policy"))]
+        let result = UdpTransport::bind_with_mtu_socket_options_and_parse_config(
             bind_addr,
             Some(self.config.default_channel_capacity),
             rvoip_sip_transport::transport::udp::UDP_SAFE_MAX_BYTES,
             socket_options,
             parse_config,
         )
-        .await
-        .map_err(|e| {
+        .await;
+        let (transport, rx) = result.map_err(|e| {
             Error::Transport(format!(
                 "Failed to bind UDP transport to {}: {}",
                 bind_addr, e
@@ -708,6 +820,13 @@ impl TransportManager {
                 client_key_path: self.config.tls_client_key_path.as_ref().map(PathBuf::from),
             };
 
+            let flow = self.tls_flow_config();
+            #[cfg(feature = "sip-policy")]
+            let flow = match self.ingress_policy_for(TransportType::Tls, bind_addr) {
+                Some(policy) => flow.with_ingress_policy(policy),
+                None => flow,
+            };
+
             // Pass the manager's combined event sender so TLS events
             // (incoming SIP messages, errors) flow through the same
             // pipeline as UDP/TCP — no separate forwarder task needed.
@@ -718,7 +837,7 @@ impl TransportManager {
                     Some(self.control_event_tx.clone()),
                     client_cfg,
                     HandshakeAdmissionConfig::default(),
-                    self.tls_flow_config(),
+                    flow,
                 )
                 .await
                 .map_err(|e| {
@@ -744,7 +863,7 @@ impl TransportManager {
                         self.config.tls_server_client_auth.clone(),
                         self.config.tls_role,
                         HandshakeAdmissionConfig::default(),
-                        self.tls_flow_config(),
+                        flow,
                     )
                     .await;
                     result.map_err(|e| {
@@ -764,12 +883,18 @@ impl TransportManager {
             let arc: Arc<dyn Transport> = Arc::new(transport);
             (arc, format!("tls:{}", actual))
         } else {
+            let flow = self.config.tcp_flow.clone();
+            #[cfg(feature = "sip-policy")]
+            let flow = match self.ingress_policy_for(TransportType::Tcp, bind_addr) {
+                Some(policy) => flow.with_ingress_policy(policy),
+                None => flow,
+            };
             let (transport, rx) = TcpTransport::bind_with_flow_config(
                 bind_addr,
                 Some(self.config.default_channel_capacity),
                 None,
                 Some(self.control_event_tx.clone()),
-                self.config.tcp_flow.clone(),
+                flow,
             )
             .await
             .map_err(|e| {
@@ -821,6 +946,16 @@ impl TransportManager {
             None
         };
 
+        #[cfg(all(feature = "ws", feature = "sip-policy"))]
+        let ingress_policy = self.ingress_policy_for(
+            if secure {
+                TransportType::Wss
+            } else {
+                TransportType::Ws
+            },
+            bind_addr,
+        );
+
         #[cfg(feature = "ws")]
         let result = if secure {
             let client_tls = rvoip_sip_transport::transport::tls::TlsClientConfig {
@@ -841,7 +976,21 @@ impl TransportManager {
                     .as_ref()
                     .map(std::path::PathBuf::from),
             };
-            WebSocketTransport::bind_with_tls_configs_handshake_and_control_sender(
+            #[cfg(feature = "sip-policy")]
+            let bind = WebSocketTransport::bind_with_tls_configs_and_ingress_policy(
+                bind_addr,
+                true,
+                _cert_path,
+                _key_path,
+                Some(self.config.default_channel_capacity),
+                Some(client_tls),
+                self.config.tls_server_client_auth.clone(),
+                rvoip_sip_transport::transport::HandshakeAdmissionConfig::default(),
+                Some(self.control_event_tx.clone()),
+                ingress_policy,
+            );
+            #[cfg(not(feature = "sip-policy"))]
+            let bind = WebSocketTransport::bind_with_tls_configs_handshake_and_control_sender(
                 bind_addr,
                 true,
                 _cert_path,
@@ -851,18 +1000,30 @@ impl TransportManager {
                 self.config.tls_server_client_auth.clone(),
                 rvoip_sip_transport::transport::HandshakeAdmissionConfig::default(),
                 self.control_event_tx.clone(),
-            )
-            .await
+            );
+            bind.await
         } else {
-            WebSocketTransport::bind_with_control_sender(
+            #[cfg(feature = "sip-policy")]
+            let bind = WebSocketTransport::bind_with_ingress_policy(
+                bind_addr,
+                false,
+                None,
+                None,
+                Some(self.config.default_channel_capacity),
+                rvoip_sip_transport::HandshakeAdmissionConfig::default(),
+                Some(self.control_event_tx.clone()),
+                ingress_policy,
+            );
+            #[cfg(not(feature = "sip-policy"))]
+            let bind = WebSocketTransport::bind_with_control_sender(
                 bind_addr,
                 false,
                 None,
                 None,
                 Some(self.config.default_channel_capacity),
                 self.control_event_tx.clone(),
-            )
-            .await
+            );
+            bind.await
         };
 
         #[cfg(not(feature = "ws"))]

@@ -338,9 +338,9 @@ pub use dialog_package::{DialogInfo, DialogInfoDocument, DialogPackageEvent, Dia
 pub use dialog_subscription::DialogSubscriptionHandle;
 pub use events::{
     CallAuthRetryDetails, CallId, DiagnosticEvent, Event, MediaQualityStats, MediaSecurityFailure,
-    MediaSecurityKeying, MediaSecurityProfile, MediaSecurityState, RenegotiationFailure,
-    SdesNegotiationFailure, SipTrace, SipTraceConfig, SipTraceDirection, SubscriptionState,
-    TransferKind, TransferTargetEvidence,
+    MediaSecurityKeying, MediaSecurityProfile, MediaSecurityState, RemoteReasonDetails,
+    RemoteReasonSource, RenegotiationFailure, SdesNegotiationFailure, SipTrace, SipTraceConfig,
+    SipTraceDirection, SubscriptionState, TransferKind, TransferTargetEvidence,
 };
 
 // Re-export builder

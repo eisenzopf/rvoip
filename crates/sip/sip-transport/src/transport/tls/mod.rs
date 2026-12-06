@@ -33,15 +33,19 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, error, info, warn};
 
 use crate::error::{Error, Result};
+#[cfg(feature = "sip-policy")]
+use crate::transport::IngressPolicy;
 use crate::transport::{
     connect_stream_from, next_transport_flow_id,
     runtime::{
         next_trust_context, ConnectionDirection, ConnectionLifecycleConfig, DialAdmission,
         OutboundDialCoordinator, TransportTaskSet,
     },
-    send_control_event, transport_authority_for_request, validate_typed_outbound_message,
-    HandshakeAdmissionConfig, TlsPeerIdentity, Transport, TransportAuthority,
-    TransportConnectionMetadata, TransportEvent, TransportFlowId, TransportRoute, TransportType,
+    send_control_event, stream_read_size, transport_authority_for_request,
+    validate_typed_outbound_message, HandshakeAdmissionConfig, IngressAdmissionId,
+    IngressFailureReason, IngressFailureStats, IngressFailures, PendingFrameRead, TlsPeerIdentity,
+    Transport, TransportAuthority, TransportConnectionMetadata, TransportEvent, TransportFlowId,
+    TransportRoute, TransportType,
 };
 
 #[derive(Clone, Debug)]
@@ -333,12 +337,43 @@ pub enum TlsReceiveBackpressurePolicy {
     Close,
 }
 
+/// Transport observations for one message submitted to a TLS ingress hook.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct TlsIngressContext<'a> {
+    /// Remote socket address of the TLS flow.
+    pub source: SocketAddr,
+    /// Receiving socket address of the TLS flow.
+    pub destination: SocketAddr,
+    /// Exact flow carrying the message.
+    pub flow_id: TransportFlowId,
+    /// Verified mutual TLS client certificate information when available.
+    pub connection_metadata: Option<&'a TransportConnectionMetadata>,
+    /// Whether the request is fully decoded. A recovered 400 envelope is not.
+    pub fully_decoded: bool,
+}
+
+impl fmt::Debug for TlsIngressContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsIngressContext")
+            .field("flow_id", &self.flow_id)
+            .field("fully_decoded", &self.fully_decoded)
+            .field(
+                "connection_metadata_present",
+                &self.connection_metadata.is_some(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// Decision of an [`IngressAdmissionHook`] for one parsed inbound message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IngressVerdict {
     /// Deliver the message to the transaction layer as usual.
     Pass,
+    /// Deliver this message together with the identity of its admission owner.
+    PassWithAdmission(IngressAdmissionId),
     /// Drop the message without a reply, for example the ACK for a stateless
     /// rejection the hook already sent.
     Absorb,
@@ -350,7 +385,7 @@ pub enum IngressVerdict {
 }
 
 type IngressAdmissionFn =
-    dyn Fn(&rvoip_sip_core::Message, SocketAddr) -> IngressVerdict + Send + Sync;
+    dyn Fn(&rvoip_sip_core::Message, &TlsIngressContext<'_>) -> IngressVerdict + Send + Sync;
 
 /// Application hook the TLS reader consults for every parsed message
 /// *before* the message enters the bounded transport event queue.
@@ -368,11 +403,26 @@ impl IngressAdmissionHook {
     where
         F: Fn(&rvoip_sip_core::Message, SocketAddr) -> IngressVerdict + Send + Sync + 'static,
     {
+        Self::with_context(move |message, context| hook(message, context.source))
+    }
+
+    /// Wrap a hook that also receives the transport's exact flow information.
+    pub fn with_context<F>(hook: F) -> Self
+    where
+        F: Fn(&rvoip_sip_core::Message, &TlsIngressContext<'_>) -> IngressVerdict
+            + Send
+            + Sync
+            + 'static,
+    {
         Self(Arc::new(hook))
     }
 
-    fn verdict(&self, message: &rvoip_sip_core::Message, source: SocketAddr) -> IngressVerdict {
-        (self.0)(message, source)
+    fn verdict(
+        &self,
+        message: &rvoip_sip_core::Message,
+        context: &TlsIngressContext<'_>,
+    ) -> IngressVerdict {
+        (self.0)(message, context)
     }
 }
 
@@ -422,6 +472,16 @@ pub struct TlsFlowConfig {
     /// (1 MiB). [`rvoip_sip_core::framing::MAX_SIP_MESSAGE_BYTES`] restores
     /// the earlier framing-only ceiling.
     pub max_message_bytes: usize,
+    /// Time allowed to finish a SIP frame after its first bytes arrive while
+    /// the transport is waiting on socket input. Time spent in a receive
+    /// backpressure pause does not count against it: a partial frame buffered
+    /// behind a paused message gets its unused allowance back when the
+    /// consumer resumes. Idle
+    /// connections with no buffered bytes use TLS connection lifecycle timeouts.
+    pub pending_read_timeout: Duration,
+    ingress_failures: Arc<IngressFailures>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
     counters: Arc<TlsFlowCounters>,
 }
 
@@ -434,6 +494,10 @@ impl Default for TlsFlowConfig {
             ingress_admission: None,
             bind_outbound_to_local_ip: false,
             max_message_bytes: crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+            pending_read_timeout: crate::DEFAULT_PENDING_READ_TIMEOUT,
+            ingress_failures: Arc::default(),
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
             counters: Arc::default(),
         }
     }
@@ -479,6 +543,19 @@ impl TlsFlowConfig {
         self
     }
 
+    /// Set the time allowed to finish an inbound SIP frame after its first bytes arrive.
+    pub fn with_pending_read_timeout(mut self, timeout: Duration) -> Self {
+        self.pending_read_timeout = timeout;
+        self
+    }
+
+    /// Screen fully decoded requests before the legacy ingress admission hook.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(mut self, policy: IngressPolicy) -> Self {
+        self.ingress_policy = Some(policy);
+        self
+    }
+
     /// Source address for a dialed socket of a transport whose local address
     /// is `local_addr`, or `None` to let the kernel choose.
     fn outbound_source(&self, local_addr: SocketAddr) -> Option<std::net::IpAddr> {
@@ -500,19 +577,38 @@ impl TlsFlowConfig {
         }
     }
 
-    /// Run the ingress admission hook, if any. Returns `true` when the
-    /// message continues to the transport event queue.
+    fn admit_parsed_ingress(
+        &self,
+        message: &rvoip_sip_core::Message,
+        context: &TlsIngressContext<'_>,
+        writer: &mpsc::Sender<Bytes>,
+    ) -> Option<TransportFlowId> {
+        #[cfg(feature = "sip-policy")]
+        if self
+            .ingress_policy
+            .as_ref()
+            .is_some_and(|policy| policy.discards(message, context.source, TransportType::Tls))
+        {
+            return None;
+        }
+        self.admit_ingress(message, context, writer)
+    }
+
+    /// Apply the hook and return a flow identity for the admitted event.
     fn admit_ingress(
         &self,
         message: &rvoip_sip_core::Message,
-        source: SocketAddr,
+        context: &TlsIngressContext<'_>,
         writer: &mpsc::Sender<Bytes>,
-    ) -> bool {
+    ) -> Option<TransportFlowId> {
         let Some(hook) = self.ingress_admission.as_ref() else {
-            return true;
+            return Some(context.flow_id);
         };
-        let counter = match hook.verdict(message, source) {
-            IngressVerdict::Pass => return true,
+        let counter = match hook.verdict(message, context) {
+            IngressVerdict::Pass => return Some(context.flow_id),
+            IngressVerdict::PassWithAdmission(id) => {
+                return Some(context.flow_id.with_ingress_admission(id))
+            }
             IngressVerdict::Absorb => &self.counters.ingress_absorbed,
             // Best effort by design: a full writer must never stall reads.
             IngressVerdict::Respond(response) => match writer.try_send(response) {
@@ -521,7 +617,7 @@ impl TlsFlowConfig {
             },
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        false
+        None
     }
 
     fn apply_socket_options(&self, stream: &TcpStream) {
@@ -961,9 +1057,10 @@ impl TlsTransport {
         server_client_auth: TlsServerClientAuthConfig,
         role: TlsRole,
         handshake_admission: HandshakeAdmissionConfig,
-        flow: TlsFlowConfig,
+        mut flow: TlsFlowConfig,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let handshake_admission = handshake_admission.validate("TLS")?;
+        flow.ingress_failures = Arc::default();
         let lifecycle = ConnectionLifecycleConfig::from_handshake(handshake_admission);
         // Server-side config (for incoming TLS connections).
         let server_config = build_server_config(cert_path, key_path, &server_client_auth, "TLS")?;
@@ -1142,15 +1239,21 @@ impl TlsTransport {
         self.flow.stats()
     }
 
+    /// Snapshot of bounded receive failures across this transport's flows.
+    pub fn ingress_failure_stats(&self) -> IngressFailureStats {
+        self.flow.ingress_failures.snapshot()
+    }
+
     async fn client_only_with_channels(
         local_addr: SocketAddr,
         event_tx: Option<mpsc::Sender<TransportEvent>>,
         control_event_tx: Option<mpsc::Sender<TransportEvent>>,
         client_cfg: TlsClientConfig,
         handshake_admission: HandshakeAdmissionConfig,
-        flow: TlsFlowConfig,
+        mut flow: TlsFlowConfig,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let handshake_admission = handshake_admission.validate("TLS")?;
+        flow.ingress_failures = Arc::default();
         let lifecycle = ConnectionLifecycleConfig::from_handshake(handshake_admission);
         let connector = TlsConnector::from(Arc::new(build_client_config(&client_cfg)?));
 
@@ -1257,6 +1360,8 @@ impl TlsTransport {
                                     {
                                         Ok(permit) => permit,
                                         Err(_) => {
+                                            flow.ingress_failures
+                                                .record(IngressFailureReason::ConnectionLimit);
                                             warn!(
                                                 source = %remote_addr,
                                                 "TLS established inbound connection limit reached"
@@ -1300,6 +1405,8 @@ impl TlsTransport {
                                 }
                                 Ok(Err(error)) => {
                                     drop(permit);
+                                    flow.ingress_failures
+                                        .record(IngressFailureReason::HandshakeFailed);
                                     // Warn, not error: a failed inbound
                                     // handshake is recoverable and usually
                                     // benign (misconfigured peer, expired
@@ -1316,6 +1423,8 @@ impl TlsTransport {
                                 }
                                 Err(_) => {
                                     drop(permit);
+                                    flow.ingress_failures
+                                        .record(IngressFailureReason::HandshakeTimeout);
                                     warn!(
                                         destination = %remote_addr,
                                         timeout_ms = handshake_admission.timeout.as_millis(),
@@ -1411,6 +1520,8 @@ impl TlsTransport {
         let Some(write_task) = (match write_task {
             Ok(task) => task,
             Err(_) => {
+                flow.ingress_failures
+                    .record(IngressFailureReason::HandshakeTimeout);
                 warn!(destination = %remote_addr, "TLS writer registration timed out");
                 return;
             }
@@ -1423,6 +1534,8 @@ impl TlsTransport {
             match tokio::time::timeout_at(registration_deadline, connections.lock()).await {
                 Ok(connections) => connections,
                 Err(_) => {
+                    flow.ingress_failures
+                        .record(IngressFailureReason::HandshakeTimeout);
                     warn!(destination = %remote_addr, "TLS connection registration timed out");
                     return;
                 }
@@ -1448,32 +1561,55 @@ impl TlsTransport {
         // reads (or bundle several into one), so we accumulate into a
         // `BytesMut` and pull frames off the front.
         let mut buffer = BytesMut::with_capacity(8192);
+        let mut pending = PendingFrameRead::default();
         let mut tmp = vec![0u8; 8192];
         let tx_for_pong = tx.clone();
         let established_at = tokio::time::Instant::now();
+        let ingress_context = TlsIngressContext {
+            source: remote_addr,
+            destination: local_addr,
+            flow_id,
+            connection_metadata: connection_metadata.as_ref(),
+            fully_decoded: true,
+        };
         'connection: loop {
             let deadline = lifecycle.next_deadline(*activity_rx.borrow(), established_at);
+            let read_size = stream_read_size(buffer.len(), flow.max_message_bytes, tmp.len());
+            pending.resume();
             let read = tokio::select! {
-                read = reader.read(&mut tmp) => Some(read),
+                biased;
+                _ = writer_done_rx.changed() => break 'connection,
+                _ = pending.expire(flow.pending_read_timeout) => {
+                    flow.ingress_failures.record(IngressFailureReason::PendingReadTimeout);
+                    break 'connection;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    flow.ingress_failures.record(IngressFailureReason::ConnectionExpired);
+                    debug!(destination = %remote_addr, "TLS connection lifecycle deadline reached");
+                    break 'connection;
+                }
+                read = reader.read(&mut tmp[..read_size]) => Some(read),
                 changed = activity_rx.changed() => {
                     if changed.is_err() {
                         break 'connection;
                     }
                     None
                 }
-                _ = writer_done_rx.changed() => break 'connection,
-                _ = tokio::time::sleep_until(deadline) => {
-                    debug!(destination = %remote_addr, "TLS connection lifecycle deadline reached");
-                    break 'connection;
-                }
             };
             let Some(read) = read else {
                 continue;
             };
             match read {
-                Ok(0) => break,
+                Ok(0) => {
+                    if !buffer.is_empty() {
+                        flow.ingress_failures
+                            .record(IngressFailureReason::IncompleteFrame);
+                    }
+                    break;
+                }
                 Ok(n) => {
                     activity_tx.send_replace(tokio::time::Instant::now());
+                    pending.mark_read();
                     buffer.extend_from_slice(&tmp[..n]);
                     // Drain all complete frames (keep-alive or SIP).
                     // RFC 5626 frames are only recognised at offset 0;
@@ -1483,6 +1619,7 @@ impl TlsTransport {
                     loop {
                         match try_consume_keepalive_frame(&mut buffer) {
                             Some(KeepAliveFrame::Pong) => {
+                                pending.advance(buffer.len());
                                 if !send_control_event(
                                     &control_event_tx,
                                     TransportEvent::KeepAlivePongReceived {
@@ -1498,6 +1635,7 @@ impl TlsTransport {
                                 continue;
                             }
                             Some(KeepAliveFrame::Ping) => {
+                                pending.advance(buffer.len());
                                 // RFC 5626 §3.5.1: reply with CRLF pong.
                                 if tx_for_pong.try_send(Bytes::from_static(b"\r\n")).is_err() {
                                     warn!(
@@ -1510,10 +1648,25 @@ impl TlsTransport {
                             }
                             None => {}
                         }
-                        match try_parse_tls_frame(&mut buffer, flow.max_message_bytes) {
+                        if buffer.as_ref() == b"\r" {
+                            break;
+                        }
+                        match try_parse_tls_frame(
+                            &mut buffer,
+                            flow.max_message_bytes,
+                            &flow.ingress_failures,
+                        ) {
                             Ok(Some(TlsFrame::MalformedRequest(request))) => {
+                                pending.advance(buffer.len());
                                 let message = rvoip_sip_core::Message::Request(request.clone());
-                                if !flow.admit_ingress(&message, remote_addr, &tx_for_pong) {
+                                let recovered_context = TlsIngressContext {
+                                    fully_decoded: false,
+                                    ..ingress_context
+                                };
+                                if flow
+                                    .admit_ingress(&message, &recovered_context, &tx_for_pong)
+                                    .is_none()
+                                {
                                     continue;
                                 }
                                 // Best effort: a 400 is never worth stalling reads.
@@ -1534,9 +1687,14 @@ impl TlsTransport {
                                 }
                             }
                             Ok(Some(TlsFrame::Message(message, raw_bytes))) => {
-                                if !flow.admit_ingress(&message, remote_addr, &tx_for_pong) {
+                                pending.advance(buffer.len());
+                                let Some(message_flow_id) = flow.admit_parsed_ingress(
+                                    &message,
+                                    &ingress_context,
+                                    &tx_for_pong,
+                                ) else {
                                     continue;
-                                }
+                                };
                                 if !enqueue_tls_receive(
                                     &event_tx,
                                     TransportEvent::MessageReceived {
@@ -1544,7 +1702,7 @@ impl TlsTransport {
                                         source: remote_addr,
                                         destination: local_addr,
                                         transport_type: TransportType::Tls,
-                                        flow_id: Some(flow_id),
+                                        flow_id: Some(message_flow_id),
                                         raw_bytes: Some(raw_bytes),
                                         timing: None,
                                         connection_metadata: connection_metadata.clone(),
@@ -1570,6 +1728,10 @@ impl TlsTransport {
                     }
                 }
                 Err(e) => {
+                    if !buffer.is_empty() {
+                        flow.ingress_failures
+                            .record(IngressFailureReason::IncompleteFrame);
+                    }
                     // `UnexpectedEof` is the normal close shape when
                     // the peer hangs up (RFC 8446 §6.1 close_notify
                     // followed by TCP FIN, or just TCP FIN against a
@@ -1588,6 +1750,7 @@ impl TlsTransport {
             }
         }
 
+        drop(buffer);
         write_task.abort();
 
         {
@@ -1993,6 +2156,10 @@ pub(crate) fn classify_tls_runtime_error(error: std::io::Error, context: String)
 
 #[async_trait]
 impl Transport for TlsTransport {
+    fn ingress_failure_stats(&self) -> Option<IngressFailureStats> {
+        Some(TlsTransport::ingress_failure_stats(self))
+    }
+
     async fn send_message(
         &self,
         message: rvoip_sip_core::Message,
@@ -3059,7 +3226,7 @@ mod auth_boundary_tests {
         assert!(Arc::ptr_eq(client.crypto_provider(), &provider));
     }
 
-    fn write_test_certificate() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(super) fn write_test_certificate() -> (tempfile::TempDir, PathBuf, PathBuf) {
         use std::io::Write;
 
         let directory = tempfile::tempdir().unwrap();
@@ -4054,7 +4221,11 @@ enum TlsFrame {
 /// [`try_parse_tls_frame`] for tests that expect a parsed message.
 #[cfg(test)]
 fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Message, bytes::Bytes)>> {
-    match try_parse_tls_frame(buffer, crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES)? {
+    match try_parse_tls_frame(
+        buffer,
+        crate::transport::DEFAULT_MAX_STREAM_MESSAGE_BYTES,
+        &IngressFailures::default(),
+    )? {
         Some(TlsFrame::Message(message, raw_bytes)) => Ok(Some((message, raw_bytes))),
         Some(TlsFrame::MalformedRequest(_)) => Err(Error::ParseError(
             "SIP parser rejected framed TLS message".to_string(),
@@ -4066,6 +4237,7 @@ fn try_parse_one(buffer: &mut BytesMut) -> Result<Option<(rvoip_sip_core::Messag
 fn try_parse_tls_frame(
     buffer: &mut BytesMut,
     max_message_bytes: usize,
+    ingress_failures: &IngressFailures,
 ) -> Result<Option<TlsFrame>> {
     if buffer.is_empty() {
         return Ok(None);
@@ -4074,6 +4246,7 @@ fn try_parse_tls_frame(
     let status = match inspect_sip_frame_with_policy(buffer, SipFramingPolicy::Stream) {
         Ok(status) => status,
         Err(error) => {
+            ingress_failures.record(IngressFailureReason::from_framing(error));
             warn!(
                 error_class = error.class(),
                 "Rejecting malformed SIP TLS frame"
@@ -4084,6 +4257,7 @@ fn try_parse_tls_frame(
     if let Err(error) =
         crate::transport::enforce_stream_message_limit(status, buffer.len(), max_message_bytes)
     {
+        ingress_failures.record(IngressFailureReason::FrameTooLarge);
         *buffer = BytesMut::new();
         warn!(
             max_message_bytes,
@@ -4105,27 +4279,31 @@ fn try_parse_tls_frame(
             buffer.advance(frame.total_bytes);
             Ok(Some(TlsFrame::Message(message, raw_bytes)))
         }
-        Err(_) => match rvoip_sip_core::validation::recover_request_for_rejection(&raw_bytes) {
-            Some(request) => {
-                debug!(
-                    error_class = "sip-syntax",
-                    "Answering malformed SIP TLS request with 400"
-                );
-                buffer.advance(frame.total_bytes);
-                Ok(Some(TlsFrame::MalformedRequest(request)))
-            }
-            None => {
+        Err(_) => {
+            ingress_failures.record(IngressFailureReason::Parse);
+            let Some(request) =
+                rvoip_sip_core::validation::recover_request_for_rejection(&raw_bytes)
+            else {
                 warn!(
                     error_class = "sip-syntax",
                     "Rejecting malformed SIP TLS message"
                 );
-                Err(Error::ParseError(
+                return Err(Error::ParseError(
                     "SIP parser rejected framed TLS message".to_string(),
-                ))
-            }
-        },
+                ));
+            };
+            debug!(
+                error_class = "sip-syntax",
+                "Answering malformed SIP TLS request with 400"
+            );
+            buffer.advance(frame.total_bytes);
+            Ok(Some(TlsFrame::MalformedRequest(request)))
+        }
     }
 }
+
+#[cfg(all(test, feature = "sip-policy"))]
+mod policy_tests;
 
 #[cfg(test)]
 mod inbound_framing_tests {
@@ -4238,7 +4416,7 @@ mod inbound_framing_tests {
         let declared = minimal_request(b"Content-Length: 2048", b"");
         let mut buffer = BytesMut::from(declared.as_slice());
         assert!(matches!(
-            try_parse_tls_frame(&mut buffer, 1024),
+            try_parse_tls_frame(&mut buffer, 1024, &IngressFailures::default()),
             Err(Error::MessageTooLarge(needed)) if needed > 1024
         ));
         assert!(buffer.is_empty());
@@ -4250,14 +4428,14 @@ mod inbound_framing_tests {
         }
         let mut buffer = BytesMut::from(partial.as_slice());
         assert!(matches!(
-            try_parse_tls_frame(&mut buffer, 1024),
+            try_parse_tls_frame(&mut buffer, 1024, &IngressFailures::default()),
             Err(Error::MessageTooLarge(_))
         ));
 
         let small = minimal_request(b"Content-Length: 4", b"body");
         let mut buffer = BytesMut::from(small.as_slice());
         assert!(matches!(
-            try_parse_tls_frame(&mut buffer, 1024),
+            try_parse_tls_frame(&mut buffer, 1024, &IngressFailures::default()),
             Ok(Some(TlsFrame::Message(..)))
         ));
     }

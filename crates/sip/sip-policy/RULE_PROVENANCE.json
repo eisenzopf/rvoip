@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "baseline-friendly-scanner",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": [
+        "decoded-user-agent-product",
+        "initial-request-scope"
+      ]
+    },
+    {
+      "id": "baseline-pplsip",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": [
+        "decoded-user-agent-product",
+        "initial-request-scope"
+      ]
+    },
+    {
+      "id": "baseline-sipcli",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": [
+        "decoded-user-agent-product",
+        "initial-request-scope"
+      ]
+    },
+    {
+      "id": "baseline-exact-route-permission",
+      "origin": "original",
+      "license": "MIT",
+      "catalog": "BASELINE_RULES.md",
+      "features": [
+        "exact-route-permission"
+      ]
+    },
+    {
+      "id": "crowdsec-asterisk-failed-auth-volume",
+      "origin": "adapted",
+      "license": "MIT",
+      "catalog": "AUTH_FAILURE_RULES.md",
+      "features": [
+        "verified-auth-failure-events",
+        "bounded-leaky-bucket"
+      ],
+      "upstream": {
+        "id": "crowdsecurity/asterisk_bf",
+        "url": "https://raw.githubusercontent.com/crowdsecurity/hub/075c70f3ba722a4079de918cf8668c06aaa41ac7/scenarios/crowdsecurity/asterisk_bf.yaml",
+        "revision": "075c70f3ba722a4079de918cf8668c06aaa41ac7",
+        "path": "docs/sip/provenance/crowdsec/asterisk_bf.yaml",
+        "sha256": "43bb0cfaf64bf6f4e2c3bcdb18d5791eae23443484838f79e8cb58d0d16b12a2"
+      },
+      "notices": [
+        {
+          "path": "notices/CROWDSEC-HUB-MIT.txt",
+          "sha256": "388fce2152078f636fcade06400ca4e895c1eaad1f44e2c8e5eb2cf390a03467"
+        }
+      ],
+      "qualification": {
+        "kind": "event-source-adaptation",
+        "path": "docs/sip/provenance/crowdsec/asterisk_bf.qualification.json",
+        "sha256": "5a69f9bd48818d107395f381cbec9a92cc5bfb11f88bd865792f369d5ece4139"
+      }
+    },
+    {
+      "id": "crowdsec-asterisk-distinct-targets",
+      "origin": "adapted",
+      "license": "MIT",
+      "catalog": "AUTH_FAILURE_RULES.md",
+      "features": [
+        "verified-auth-failure-events",
+        "bounded-leaky-bucket",
+        "distinct-target-window"
+      ],
+      "upstream": {
+        "id": "crowdsecurity/asterisk_user_enum",
+        "url": "https://raw.githubusercontent.com/crowdsecurity/hub/075c70f3ba722a4079de918cf8668c06aaa41ac7/scenarios/crowdsecurity/asterisk_user_enum.yaml",
+        "revision": "075c70f3ba722a4079de918cf8668c06aaa41ac7",
+        "path": "docs/sip/provenance/crowdsec/asterisk_user_enum.yaml",
+        "sha256": "34f8b68ab93046c9b1b746d0c5ecf6b749ef0eaef2ce15234a92e08c52bd01e0"
+      },
+      "notices": [
+        {
+          "path": "notices/CROWDSEC-HUB-MIT.txt",
+          "sha256": "388fce2152078f636fcade06400ca4e895c1eaad1f44e2c8e5eb2cf390a03467"
+        }
+      ],
+      "qualification": {
+        "kind": "event-source-adaptation",
+        "path": "docs/sip/provenance/crowdsec/asterisk_user_enum.qualification.json",
+        "sha256": "dcfe177476ef52e8923d2c939b287daffe5d031d09d78cc48451b326843aa767"
+      }
+    }
+  ],
+  "packs": []
+}
