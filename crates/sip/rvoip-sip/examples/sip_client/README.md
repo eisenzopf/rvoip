@@ -246,40 +246,13 @@ cargo run -p rvoip-sip --example sip_client -- \
   --dial sip:bob@127.0.0.1:5081
 ```
 
-### Against a FRITZ!Box
-
-Set up two IP phones on the box (Telefonie → Telefoniegeräte → Neues Gerät
-einrichten → Telefon → LAN/WLAN), then register one client per account.
-`192.168.178.10` stands for this machine's LAN address:
-
-```sh
-cargo run -p rvoip-sip --example sip_client -- \
-  --test pbx-callee --profile lan-pbx --registrar sip:192.168.178.1:5060 \
-  --username 620 --password secret \
-  --bind 0.0.0.0:5080 --advertise 192.168.178.10:5080 \
-  --media-public 192.168.178.10 \
-  --codecs 121,120,0,8,101 --test-expect-clock-rate 16000
-```
-
-```sh
-cargo run -p rvoip-sip --example sip_client -- \
-  --test pbx-caller --profile lan-pbx --registrar sip:192.168.178.1:5060 \
-  --username 621 --password secret \
-  --bind 0.0.0.0:5082 --advertise 192.168.178.10:5082 \
-  --media-public 192.168.178.10 \
-  --codecs 121,120,0,8,101 --test-expect-clock-rate 16000 \
-  --dial '**620'
-```
-
-Use the usernames you configured for `--username` and the internal numbers
-the box shows for `--dial`. The callee's audio check passes, but it then
-reports `did not receive expected DTMF`: the box relays DTMF to IP phones as
-SIP INFO (`application/dtmf-relay`), which rvoip does not handle yet. Without `--test`, the same flags start the TUI, so
-you can also call a DECT handset and listen.
-
-To check the media itself, capture the call (`http://fritz.box/html/capture.html`
-or `tcpdump`) and look at the RTP: payload type `120` or `121`, 320-byte
-payloads every 20 ms, and timestamps that advance by 320 per packet.
+A FRITZ!Box offers wideband G.711 to IP phones: set up two IP phones on the
+box, register one client per account with `--test pbx-callee` or
+`--test pbx-caller` (`--profile lan-pbx`, `--registrar sip:192.168.178.1:5060`
+and that account's `--username` and `--password`), and dial the internal
+number, such as `**620`. The audio check passes, but the callee then reports
+`did not receive expected DTMF`, because the box relays DTMF to IP phones as
+SIP INFO, which rvoip does not handle yet.
 
 ## Network Notes
 
