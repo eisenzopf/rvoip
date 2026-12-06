@@ -48,30 +48,18 @@ unmaintained = "none"
 # the two in step. Each entry names its only path, why the vulnerable code is
 # unreachable as rvoip uses it, and the upstream condition for removing it.
 ignore = [
-    # `rsa` 0.9.10, RUSTSEC-2023-0071 (Marvin: timing leak in RSA
-    # private-key decryption/signing).
-    # Only path: rvoip-webauthn -> webauthn-rs 0.6.1-dev -> webauthn-rs-core /
-    # webauthn-attestation-ca -> crypto-glue 0.1.15 -> rsa 0.9.10. Every other
-    # rsa user, users-core included, is on the fixed rsa 0.10.0.
-    # Unreachable: a WebAuthn relying party only verifies RS256 signatures
-    # with authenticators' public keys; it never holds or uses an RSA private
-    # key, which the attack needs.
-    # Remove when: crypto-glue publishes a release that targets rsa 0.10.0
-    # final (0.2.2 still requires `rsa ^0.10.0-rc.18` with feature `sha2`,
-    # which 0.10.0 final dropped), so webauthn-rs >= 0.6.2 can resolve next
-    # to users-core's rsa 0.10.0.
-    "RUSTSEC-2023-0071",
     # `crypto-bigint` 0.5.5, RUSTSEC-2026-0387 (non-constant-time arithmetic).
-    # Normal path: the same webauthn stack, crypto-glue 0.1.15 ->
-    # elliptic-curve / ecdsa / p256 / p384 / p521 0.13 -> crypto-bigint 0.5.5.
-    # Dev-only path: the `webrtc` 0.14 dev-dependency -> dtls 0.13.
-    # rtp-core's DTLS-SRTP stack (dtls 0.17.3, p256/p384 0.14) uses the fixed
+    # Only path: dev-only, the `webrtc` 0.14 dev-dependency of rvoip-rtc (its
+    # interop reference peer) -> dtls 0.13 -> p256/p384 0.13 ->
+    # crypto-bigint 0.5.5. cargo-deny excludes dev-dependencies and so reports
+    # this entry as not encountered; `cargo audit` reads the whole lockfile
+    # and still sees it, which is why the two lists keep it.
+    # rtp-core's DTLS-SRTP stack (dtls 0.17.3, p256/p384 0.14) and the
+    # webauthn stack (webauthn-rs 0.6.2 -> crypto-glue 0.2) use the fixed
     # crypto-bigint 0.7.
-    # Unreachable: the relying party only verifies ECDSA signatures over
-    # public data, with no secret scalars; the dev path never ships.
-    # Remove when: the crypto-glue release above lets webauthn-rs leave the
-    # elliptic-curve 0.13 stack, and the webrtc 0.14 dev-dependency moves off
-    # dtls 0.13 (or is dropped).
+    # Unreachable: the dev path never ships.
+    # Remove when: the webrtc 0.14 dev-dependency moves off dtls 0.13 (or is
+    # dropped).
     "RUSTSEC-2026-0387",
     # `curve25519-dalek` 4.1.3, RUSTSEC-2026-0620 (incorrect results from the
     # AVX-512 backend for scalar multiplication on attacker-chosen Edwards or
