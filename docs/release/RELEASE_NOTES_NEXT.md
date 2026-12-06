@@ -1,14 +1,17 @@
 # rvoip 0.5.4 Release Notes
 
+<!-- hand-written:summary:start -->
 0.5.4 adds the new `rvoip-sip-policy` crate for early SIP request screening,
 SIP `Reason` and Q.850 helpers, opt-in wideband G.711 and clearer failure
 diagnostics, and fixes how an outbound call ended by the far end is reported.
 The workspace publishes all 49 public crates together, including
 `rvoip-sip-policy` for the first time; the Rust requirement remains 1.95. The
 API is unchanged apart from additions.
+<!-- hand-written:summary:end -->
 
 ## Highlights
 
+<!-- hand-written:highlights:start -->
 - **SIP policy.** `rvoip-sip-policy` screens SIP requests with versioned,
   reloadable rule packs (Rust or JSON) before they reach the application. It is
   optional: enable the `sip-policy` feature on `rvoip-sip` or
@@ -25,6 +28,7 @@ API is unchanged apart from additions.
   now reaches the Orchestrator as `ConnectionEnded`, not `ConnectionFailed`.
 - **Webex BYOVA.** WebSocket responses now include the DTMF collection
   settings they advertise.
+<!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
 
@@ -63,6 +67,7 @@ them. The transfer `Referred-By` header remains optional.
 
 ## Compatibility
 
+<!-- hand-written:compatibility:start -->
 This patch keeps the 0.5 API; new behaviour arrives through added types,
 methods and setters. These default behaviours change:
 
@@ -78,6 +83,7 @@ methods and setters. These default behaviours change:
   repeated request;
 - an answered outbound call ended by a peer BYE is reported as
   `ConnectionEnded` instead of `ConnectionFailed`.
+<!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
 migrations in the historical 0.5.0 changelog.

@@ -702,19 +702,51 @@ def planned_release_metadata_edits(
                 f"active release metadata in {relative_path} does not reference "
                 f"workspace version {current_version}"
             )
-        if version in text:
-            updated = DEPENDENCY_EXAMPLE_VERSION.sub(
-                lambda match: match.group(0).replace(current_version, version),
-                text,
-            )
-            updated = CURRENT_WORKSPACE_RELEASE_VERSION.sub(
-                lambda match: f"{match.group('prefix')}{version}{match.group('suffix')}",
-                updated,
-            )
+        # Marked blocks (the release notes' generated changes and
+        # qualification record, and their hand-written prose) are written for
+        # one release by scripts/release/notes.py. A filled qualification
+        # record names the target version; it must not make the rest of the
+        # file look candidate-aware, and the version bump must not rewrite
+        # versions a change entry cites.
+        outside = "".join(
+            segment for segment, marked in marked_block_segments(text) if not marked
+        )
+        if version in outside:
+            def edit(segment: str) -> str:
+                segment = DEPENDENCY_EXAMPLE_VERSION.sub(
+                    lambda match: match.group(0).replace(current_version, version),
+                    segment,
+                )
+                return CURRENT_WORKSPACE_RELEASE_VERSION.sub(
+                    lambda match: f"{match.group('prefix')}{version}{match.group('suffix')}",
+                    segment,
+                )
         else:
-            updated = replace_version_outside_evidence(text, current_version, version)
+            def edit(segment: str) -> str:
+                return replace_version_outside_evidence(segment, current_version, version)
+        updated = "".join(
+            segment if marked else edit(segment)
+            for segment, marked in marked_block_segments(text)
+        )
         changes[path] = updated.encode()
     return changes
+
+
+MARKED_BLOCK = re.compile(
+    r"<!-- (?P<name>[a-z-]+:[a-z-]+):start -->.*?<!-- (?P=name):end -->", re.S
+)
+
+
+def marked_block_segments(text: str) -> list[tuple[str, bool]]:
+    """Split `text` into (segment, inside a marked block) pieces, in order."""
+    segments: list[tuple[str, bool]] = []
+    position = 0
+    for match in MARKED_BLOCK.finditer(text):
+        segments.append((text[position : match.start()], False))
+        segments.append((match.group(0), True))
+        position = match.end()
+    segments.append((text[position:], False))
+    return segments
 
 
 def release_evidence_line(line: str, version: str) -> bool:
@@ -940,6 +972,11 @@ def validate_changelog_release(root: Path, version: str) -> None:
         raise ReleaseError(f"{CHANGELOG_PATH} section '## {version}' is empty")
 
 
+# scripts/release/notes.py writes this into every section a person must write.
+RELEASE_NOTES_TODO = "RELEASE-NOTES-TODO"
+RELEASE_NOTES_CRATE_COUNT = re.compile(r"\ball\s+([0-9]+)\s+public\s+crates\b")
+
+
 def validate_release_notes_final(root: Path, version: str) -> None:
     """Reject publication while candidate-only documentation is unresolved."""
     path = root / "docs/release/RELEASE_NOTES_NEXT.md"
@@ -954,12 +991,29 @@ def validate_release_notes_final(root: Path, version: str) -> None:
     missing = [value for value in required if value not in text]
     if missing:
         raise ReleaseError(f"release notes lack required final evidence: {missing}")
+    if RELEASE_NOTES_TODO in text:
+        raise ReleaseError(
+            f"release notes still contain {RELEASE_NOTES_TODO} placeholders that "
+            "Prepare release PR left for a person to write: "
+            + "; ".join(
+                line.strip()[:100] for line in text.splitlines() if RELEASE_NOTES_TODO in line
+            )
+        )
     forbidden = ("Candidate Release Notes", "**Pending.**", "result pending")
     present = [value for value in forbidden if value in text]
     if present:
         raise ReleaseError(
             "release notes still contain candidate-only qualification markers: "
             f"{present}"
+        )
+    expected = expected_package_count(root)
+    counts = sorted(
+        {int(found) for found in RELEASE_NOTES_CRATE_COUNT.findall(text)} - {expected}
+    )
+    if counts:
+        raise ReleaseError(
+            f"release notes give the public crate count as {counts}; "
+            f"this tree publishes {expected}"
         )
 
 
