@@ -308,6 +308,60 @@ impl SipReason {
             text: Some(text.into()),
         }
     }
+
+    /// Build a `Q.850` Reason value (RFC 3326), as PSTN gateways and carriers
+    /// expect on a BYE or CANCEL.
+    ///
+    /// Named cause values are in [`rvoip_sip_core::types::q850`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rvoip_sip::SipReason;
+    /// use rvoip_sip_core::types::q850;
+    ///
+    /// let busy = SipReason::q850(q850::USER_BUSY, None);
+    /// assert_eq!(busy.protocol, "Q.850");
+    /// assert_eq!(busy.cause, 17);
+    /// assert_eq!(busy.text, None);
+    ///
+    /// let clearing = SipReason::q850(q850::NORMAL_CLEARING, Some("Normal call clearing"));
+    /// assert_eq!(clearing.text.as_deref(), Some("Normal call clearing"));
+    /// ```
+    pub fn q850(cause: u16, text: Option<&str>) -> Self {
+        Self {
+            protocol: rvoip_sip_core::types::q850::PROTOCOL.to_string(),
+            cause,
+            text: text.map(str::to_string),
+        }
+    }
+
+    /// Whether the protocol is `SIP` (compared case-insensitively).
+    pub fn is_sip(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case("SIP")
+    }
+
+    /// Whether the protocol is `Q.850` (compared case-insensitively).
+    pub fn is_q850(&self) -> bool {
+        self.protocol
+            .eq_ignore_ascii_case(rvoip_sip_core::types::q850::PROTOCOL)
+    }
+}
+
+impl From<rvoip_sip_core::types::reason::Reason> for SipReason {
+    fn from(reason: rvoip_sip_core::types::reason::Reason) -> Self {
+        Self::from(&reason)
+    }
+}
+
+impl From<&rvoip_sip_core::types::reason::Reason> for SipReason {
+    fn from(reason: &rvoip_sip_core::types::reason::Reason) -> Self {
+        Self {
+            protocol: reason.protocol().to_string(),
+            cause: reason.cause(),
+            text: reason.text().map(str::to_string),
+        }
+    }
 }
 
 /// How to correlate RFC 4235 dialog entries with a transfer target.

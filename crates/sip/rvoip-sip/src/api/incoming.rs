@@ -2052,6 +2052,25 @@ impl IncomingResponse {
         self.response.as_ref()
     }
 
+    /// RFC 3326 / RFC 6432 Reason values the remote party put on this
+    /// response, in order, for example
+    /// `Reason: Q.850;cause=17;text="User busy"` on a `486 Busy Here`.
+    ///
+    /// Reads every `Reason` header, including one with several
+    /// comma-separated values. Values that don't parse are skipped. Empty when
+    /// the response has none or was synthesized locally.
+    pub fn reasons(&self) -> Vec<crate::api::handle::SipReason> {
+        self.response
+            .as_ref()
+            .map(|response| {
+                rvoip_sip_core::types::reason::Reason::all_from_headers(&response.headers)
+                    .iter()
+                    .map(crate::api::handle::SipReason::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Zero-alloc header iteration.
     pub fn headers_named_iter<'a>(
         &'a self,
@@ -2581,6 +2600,41 @@ fn effective_transport_security_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_response_reasons_reads_every_reason_value() {
+        let raw = concat!(
+            "SIP/2.0 486 Busy Here\r\n",
+            "Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-reason\r\n",
+            "From: <sip:alice@example.invalid>;tag=a\r\n",
+            "To: <sip:bob@example.invalid>;tag=b\r\n",
+            "Call-ID: reason-test@127.0.0.1\r\n",
+            "CSeq: 1 INVITE\r\n",
+            "Reason: SIP;cause=486;text=\"Busy Here\", Q.850;cause=17;text=\"User busy\"\r\n",
+            "Reason: Q.850;cause=21\r\n",
+            "Content-Length: 0\r\n",
+            "\r\n",
+        );
+        let response = match rvoip_sip_core::parse_message(raw.as_bytes()).expect("parse") {
+            rvoip_sip_core::Message::Response(response) => response,
+            _ => panic!("expected a response"),
+        };
+        let incoming = IncomingResponse::with_response(
+            crate::state_table::types::SessionId("reason-test".to_string()),
+            486,
+            "Busy Here".to_string(),
+            None,
+            Arc::new(response),
+        );
+        assert_eq!(
+            incoming.reasons(),
+            vec![
+                crate::api::handle::SipReason::sip(486, "Busy Here"),
+                crate::api::handle::SipReason::q850(17, Some("User busy")),
+                crate::api::handle::SipReason::q850(21, None),
+            ]
+        );
+    }
 
     #[test]
     fn legacy_header_keys_use_canonical_wire_spelling_without_debug() {

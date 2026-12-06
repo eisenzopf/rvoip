@@ -659,9 +659,9 @@ pub use api::dialog_package::{
 pub use api::dialog_subscription::DialogSubscriptionHandle;
 pub use api::events::{
     CallAuthRetryDetails, DiagnosticEvent, Event, MediaQualityStats, MediaSecurityFailure,
-    MediaSecurityKeying, MediaSecurityProfile, MediaSecurityState, RenegotiationFailure,
-    SdesNegotiationFailure, SipTrace, SipTraceConfig, SipTraceDirection, SubscriptionState,
-    TransferKind, TransferTargetEvidence,
+    MediaSecurityKeying, MediaSecurityProfile, MediaSecurityState, RemoteReasonDetails,
+    RemoteReasonSource, RenegotiationFailure, SdesNegotiationFailure, SipTrace, SipTraceConfig,
+    SipTraceDirection, SubscriptionState, TransferKind, TransferTargetEvidence,
 };
 pub use api::lifecycle::NegotiatedMedia;
 

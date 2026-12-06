@@ -2201,6 +2201,45 @@ impl SessionCrossCrateEventHandler {
         );
     }
 
+    /// Publish the RFC 3326 Reason values the remote party sent on the BYE or
+    /// CANCEL that is ending this session, if it sent any. Runs before the
+    /// lifecycle transition, so the diagnostic precedes the terminal event.
+    fn publish_remote_reasons(
+        &self,
+        handle: &SessionRegistryHandle,
+        source: crate::api::events::RemoteReasonSource,
+    ) {
+        let Some(dialog_id) = self
+            .state_machine
+            .store
+            .registry()
+            .get_dialog_handle_exact(handle)
+            .map(rvoip_sip_dialog::DialogId::from)
+        else {
+            return;
+        };
+        let reasons = self
+            .dialog_adapter
+            .dialog_api
+            .take_remote_reasons(&dialog_id);
+        if reasons.is_empty() {
+            return;
+        }
+        self.app_event_publisher.publish_diagnostic_exact(
+            handle,
+            crate::api::events::DiagnosticEvent::RemoteReason(
+                crate::api::events::RemoteReasonDetails {
+                    call_id: handle.session_id().clone(),
+                    source,
+                    reasons: reasons
+                        .iter()
+                        .map(crate::api::handle::SipReason::from)
+                        .collect(),
+                },
+            ),
+        );
+    }
+
     fn publish_sdes_negotiation_failure(
         &self,
         handle: &SessionRegistryHandle,
@@ -6214,6 +6253,9 @@ impl SessionCrossCrateEventHandler {
             };
 
         info!("🎯 [handle_call_cancelled] session={}", session_id);
+        if matches!(initial_role, Role::UAS) {
+            self.publish_remote_reasons(handle, crate::api::events::RemoteReasonSource::Cancel);
+        }
 
         // The transaction/dialog owner already completed the wire mechanics.
         // Admit exactly one role-correct lifecycle fact into YAML: a UAC sees
@@ -6454,6 +6496,7 @@ impl SessionCrossCrateEventHandler {
         };
 
         rvoip_sip_dialog::diagnostics::record_bye_cleanup_delivered();
+        self.publish_remote_reasons(handle, crate::api::events::RemoteReasonSource::Bye);
         let bye_guard = cleanup_diag::stage_guard(CleanupStage::ByeReceivedHandling, &session_id.0);
         let result = process_event_exact_on_fresh_task(
             Arc::clone(&self.state_machine),

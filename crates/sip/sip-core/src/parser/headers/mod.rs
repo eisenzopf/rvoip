@@ -103,7 +103,7 @@ pub use priority::parse_priority;
 pub use proxy_authenticate::parse_proxy_authenticate;
 pub use proxy_authorization::parse_proxy_authorization;
 pub use proxy_require::parse_proxy_require;
-pub use reason::parse_reason;
+pub use reason::{parse_reason, parse_reason_list};
 pub use record_route::parse_record_route;
 pub use refer_to::parse_refer_to;
 pub use referred_by::parse_referred_by;

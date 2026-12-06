@@ -15,13 +15,19 @@
 //! Reason: SIP ;cause=200 ;text="Call completed elsewhere"
 //! Reason: Q.850 ;cause=16 ;text="Terminated"
 //! ```
+//!
+//! A single `Reason` header can carry several comma-separated values, one per
+//! protocol, as carriers send for example
+//! `Reason: SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16`.
+//! [`Reason`] holds one value; use [`Reason::parse_all`] or
+//! [`Reason::all_from_headers`] to read every value.
 
 use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{Error, Result};
 use crate::types::headers::HeaderValue;
-use crate::types::headers::{Header, HeaderName, TypedHeaderTrait};
+use crate::types::headers::{Header, HeaderName, TypedHeader, TypedHeaderTrait};
 use serde::{Deserialize, Serialize};
 
 /// The Reason header as defined in RFC 3326.
@@ -113,6 +119,196 @@ impl Reason {
     pub fn set_cause(&mut self, cause: u16) {
         self.cause = cause;
     }
+
+    /// Create a `Q.850` Reason value (RFC 3326, ITU-T Q.850).
+    ///
+    /// Named cause values are in [`crate::types::q850`].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rvoip_sip_core::types::{q850, reason::Reason};
+    ///
+    /// let reason = Reason::q850(q850::NORMAL_CLEARING, Some("Normal call clearing"));
+    /// assert!(reason.is_q850());
+    /// assert_eq!(reason.to_string(), "Q.850 ;cause=16 ;text=\"Normal call clearing\"");
+    /// ```
+    pub fn q850(cause: u16, text: Option<impl Into<String>>) -> Self {
+        Self::new(crate::types::q850::PROTOCOL, cause, text)
+    }
+
+    /// Whether the protocol is `SIP` (compared case-insensitively).
+    pub fn is_sip(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case("SIP")
+    }
+
+    /// Whether the protocol is `Q.850` (compared case-insensitively).
+    pub fn is_q850(&self) -> bool {
+        self.protocol
+            .eq_ignore_ascii_case(crate::types::q850::PROTOCOL)
+    }
+
+    /// Parse every comma-separated value of a `Reason` header value.
+    ///
+    /// Commas, semicolons and escaped quotes inside a quoted `text` parameter
+    /// do not split values. Empty list elements are skipped. Fails if any
+    /// value is malformed or if there is no value at all.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rvoip_sip_core::types::reason::Reason;
+    ///
+    /// let all = Reason::parse_all(
+    ///     "SIP;cause=200;text=\"Call completed elsewhere\", Q.850;cause=16",
+    /// )
+    /// .unwrap();
+    /// assert_eq!(all.len(), 2);
+    /// assert_eq!(all[0].cause(), 200);
+    /// assert_eq!(all[1].protocol(), "Q.850");
+    /// assert_eq!(all[1].cause(), 16);
+    /// ```
+    pub fn parse_all(s: &str) -> Result<Vec<Self>> {
+        let values = split_unquoted(s, ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(parse_single_reason)
+            .collect::<Result<Vec<_>>>()?;
+        if values.is_empty() {
+            return Err(Error::ParseError("Empty Reason header".to_string()));
+        }
+        Ok(values)
+    }
+
+    /// Collect every Reason value from a message's headers, in order.
+    ///
+    /// This reads each `Reason` header, including a header with several
+    /// comma-separated values (which the typed-header parser keeps as
+    /// received, as `TypedHeader::Other`). Values that don't parse are
+    /// skipped.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rvoip_sip_core::types::headers::{HeaderName, HeaderValue, TypedHeader};
+    /// use rvoip_sip_core::types::reason::Reason;
+    ///
+    /// let headers = vec![TypedHeader::Other(
+    ///     HeaderName::Reason,
+    ///     HeaderValue::text("SIP;cause=200;text=\"Call completed elsewhere\", Q.850;cause=16"),
+    /// )];
+    /// let all = Reason::all_from_headers(&headers);
+    /// assert_eq!(all.len(), 2);
+    /// assert!(all[1].is_q850());
+    /// ```
+    pub fn all_from_headers(headers: &[TypedHeader]) -> Vec<Self> {
+        let mut reasons = Vec::new();
+        for header in headers {
+            match header {
+                TypedHeader::Reason(reason) => reasons.push(reason.clone()),
+                TypedHeader::Other(HeaderName::Reason, value) => {
+                    let value = value.to_string();
+                    reasons.extend(
+                        split_unquoted(&value, ',')
+                            .into_iter()
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .filter_map(|value| parse_single_reason(value).ok()),
+                    );
+                }
+                _ => {}
+            }
+        }
+        reasons
+    }
+}
+
+/// Split `s` at each `separator` that is outside a quoted string. Inside a
+/// quoted string a backslash escapes the next character (RFC 3261
+/// `quoted-pair`).
+fn split_unquoted(s: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if in_quotes && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && c == separator {
+            parts.push(&s[start..index]);
+            start = index + c.len_utf8();
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Remove the surrounding quotes of a quoted string and undo its escapes.
+/// A value without surrounding quotes is returned as it is.
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    if !(value.len() >= 2 && value.starts_with('"') && value.ends_with('"')) {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() - 2);
+    let mut chars = value[1..value.len() - 1].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parse one Reason value (`protocol *(SEMI reason-param)`).
+fn parse_single_reason(s: &str) -> Result<Reason> {
+    let parts: Vec<&str> = split_unquoted(s.trim(), ';')
+        .into_iter()
+        .map(str::trim)
+        .collect();
+
+    // First part is the protocol
+    let protocol = parts[0].to_string();
+
+    // Parse cause and text from the parameters
+    let mut cause: Option<u16> = None;
+    let mut text: Option<String> = None;
+
+    for part in &parts[1..] {
+        let Some((name, value)) = part.split_once('=') else {
+            continue; // Ignore flag parameters
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("cause") {
+            match value.parse::<u16>() {
+                Ok(c) => cause = Some(c),
+                Err(_) => return Err(Error::ParseError(format!("Invalid cause value: {}", value))),
+            }
+        } else if name.eq_ignore_ascii_case("text") {
+            text = Some(unquote(value));
+        }
+        // Ignore other parameters
+    }
+
+    match cause {
+        Some(c) => Ok(Reason {
+            protocol,
+            cause: c,
+            text,
+        }),
+        None => Err(Error::ParseError(
+            "Missing required 'cause' parameter".to_string(),
+        )),
+    }
 }
 
 impl fmt::Display for Reason {
@@ -120,7 +316,14 @@ impl fmt::Display for Reason {
         write!(f, "{} ;cause={}", self.protocol, self.cause)?;
 
         if let Some(text) = &self.text {
-            write!(f, " ;text=\"{}\"", text)?;
+            f.write_str(" ;text=\"")?;
+            for c in text.chars() {
+                if c == '"' || c == '\\' {
+                    write!(f, "\\")?;
+                }
+                write!(f, "{}", c)?;
+            }
+            f.write_str("\"")?;
         }
 
         Ok(())
@@ -130,52 +333,17 @@ impl fmt::Display for Reason {
 impl FromStr for Reason {
     type Err = Error;
 
+    /// Parse a Reason value.
+    ///
+    /// If the input holds several comma-separated values, this returns the
+    /// first one; use [`Reason::parse_all`] to read them all.
     fn from_str(s: &str) -> Result<Self> {
-        let s = s.trim();
-
-        // Split by semicolons to get the parts
-        let parts: Vec<&str> = s.split(';').map(|p| p.trim()).collect();
-
-        if parts.is_empty() {
-            return Err(Error::ParseError("Empty Reason header".to_string()));
-        }
-
-        // First part is the protocol
-        let protocol = parts[0].to_string();
-
-        // Parse cause and text from the parameters
-        let mut cause: Option<u16> = None;
-        let mut text: Option<String> = None;
-
-        for part in &parts[1..] {
-            if let Some(param) = part.strip_prefix("cause=") {
-                match param.parse::<u16>() {
-                    Ok(c) => cause = Some(c),
-                    Err(_) => {
-                        return Err(Error::ParseError(format!("Invalid cause value: {}", param)))
-                    }
-                }
-            } else if let Some(param) = part.strip_prefix("text=") {
-                let param = param.trim();
-                if param.starts_with('"') && param.ends_with('"') && param.len() >= 2 {
-                    text = Some(param[1..param.len() - 1].to_string());
-                } else {
-                    text = Some(param.to_string());
-                }
-            }
-            // Ignore other parameters
-        }
-
-        match cause {
-            Some(c) => Ok(Reason {
-                protocol,
-                cause: c,
-                text,
-            }),
-            None => Err(Error::ParseError(
-                "Missing required 'cause' parameter".to_string(),
-            )),
-        }
+        let first = split_unquoted(s, ',')
+            .into_iter()
+            .map(str::trim)
+            .find(|value| !value.is_empty())
+            .ok_or_else(|| Error::ParseError("Empty Reason header".to_string()))?;
+        parse_single_reason(first)
     }
 }
 
@@ -235,6 +403,77 @@ mod tests {
         assert_eq!(reason.protocol(), "Q.850");
         assert_eq!(reason.cause(), 16);
         assert_eq!(reason.text(), None);
+    }
+
+    #[test]
+    fn test_reason_multiple_values() {
+        let input = "SIP;cause=200;text=\"Call completed elsewhere\", Q.850;cause=16";
+
+        // FromStr keeps returning one value: the first.
+        let first = Reason::from_str(input).unwrap();
+        assert_eq!(first.protocol(), "SIP");
+        assert_eq!(first.cause(), 200);
+        assert_eq!(first.text(), Some("Call completed elsewhere"));
+
+        let all = Reason::parse_all(input).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                Reason::new("SIP", 200, Some("Call completed elsewhere")),
+                Reason::q850(16, None::<String>),
+            ]
+        );
+        assert!(all[0].is_sip() && !all[0].is_q850());
+        assert!(all[1].is_q850() && !all[1].is_sip());
+
+        assert!(Reason::parse_all("").is_err());
+        assert!(Reason::parse_all(" , ").is_err());
+        assert!(Reason::parse_all("SIP;cause=200, Q.850").is_err());
+    }
+
+    #[test]
+    fn test_reason_quoted_text_with_separators_and_escapes() {
+        let input = r#"Q.850;cause=16;text="a; b, \"c\" \\ d", SIP ;cause=487"#;
+        let all = Reason::parse_all(input).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].cause(), 16);
+        assert_eq!(all[0].text(), Some(r#"a; b, "c" \ d"#));
+        assert_eq!(all[1].protocol(), "SIP");
+        assert_eq!(all[1].cause(), 487);
+
+        // Display escapes the text so it round-trips.
+        let rendered = all[0].to_string();
+        assert_eq!(rendered, r#"Q.850 ;cause=16 ;text="a; b, \"c\" \\ d""#);
+        assert_eq!(Reason::from_str(&rendered).unwrap(), all[0]);
+    }
+
+    #[test]
+    fn test_reason_all_from_headers() {
+        use crate::types::headers::HeaderValue;
+
+        let headers = vec![
+            TypedHeader::Reason(Reason::new("SIP", 486, Some("Busy Here"))),
+            TypedHeader::Other(
+                HeaderName::Reason,
+                HeaderValue::text(
+                    r#"SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16"#,
+                ),
+            ),
+            TypedHeader::Other(
+                HeaderName::Reason,
+                HeaderValue::text("garbage, Q.850;cause=17"),
+            ),
+            TypedHeader::Other(
+                HeaderName::Other("X-Reason".into()),
+                HeaderValue::text("Q.850;cause=1"),
+            ),
+        ];
+        let all = Reason::all_from_headers(&headers);
+        let causes: Vec<(&str, u16)> = all.iter().map(|r| (r.protocol(), r.cause())).collect();
+        assert_eq!(
+            causes,
+            vec![("SIP", 486), ("SIP", 200), ("Q.850", 16), ("Q.850", 17)]
+        );
     }
 
     #[test]

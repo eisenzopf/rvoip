@@ -393,6 +393,7 @@ pub mod identity;
 pub mod p_asserted_identity;
 pub mod pidf;
 pub mod priority;
+pub mod q850;
 pub mod reason;
 pub mod retry_after;
 pub mod server;

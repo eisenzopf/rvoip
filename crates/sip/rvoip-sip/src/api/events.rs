@@ -441,6 +441,47 @@ pub enum DiagnosticEvent {
     RenegotiationFailed(RenegotiationFailure),
     /// An inbound RFC 4568 SDES offer or answer failed validation.
     SdesNegotiationFailed(SdesNegotiationFailure),
+    /// The remote party ended the call with a BYE or CANCEL that carried
+    /// RFC 3326 Reason values. Published before the call's terminal event.
+    RemoteReason(RemoteReasonDetails),
+}
+
+/// Which received request carried [`RemoteReasonDetails`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RemoteReasonSource {
+    /// An inbound BYE ended an established call.
+    Bye,
+    /// An inbound CANCEL ended a call before it was answered.
+    Cancel,
+}
+
+/// RFC 3326 Reason values (protocol, cause, text) the remote party sent when
+/// it ended a call, for example
+/// `Reason: SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16`.
+///
+/// For a final failure response to an outgoing call, read the values with
+/// [`crate::api::incoming::IncomingResponse::reasons`] on
+/// [`Event::CallFailedDetailed`].
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct RemoteReasonDetails {
+    /// Session identifier for the ended call.
+    pub call_id: CallId,
+    /// The request that carried the values.
+    pub source: RemoteReasonSource,
+    /// Every Reason value, in header order.
+    pub reasons: Vec<crate::api::handle::SipReason>,
+}
+
+impl std::fmt::Debug for RemoteReasonDetails {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteReasonDetails")
+            .field("source", &self.source)
+            .field("reasons", &self.reasons)
+            .finish()
+    }
 }
 
 impl DiagnosticEvent {
@@ -450,6 +491,7 @@ impl DiagnosticEvent {
             Self::CallAuthRetrying(details) => &details.call_id,
             Self::RenegotiationFailed(details) => &details.call_id,
             Self::SdesNegotiationFailed(details) => &details.call_id,
+            Self::RemoteReason(details) => &details.call_id,
         }
     }
 }
@@ -467,6 +509,10 @@ impl std::fmt::Debug for DiagnosticEvent {
                 .finish(),
             Self::SdesNegotiationFailed(details) => formatter
                 .debug_tuple("SdesNegotiationFailed")
+                .field(details)
+                .finish(),
+            Self::RemoteReason(details) => formatter
+                .debug_tuple("RemoteReason")
                 .field(details)
                 .finish(),
         }
