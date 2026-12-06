@@ -15,7 +15,9 @@ use crate::{
 ///
 /// The bound includes the active pack, one rollback pack, and packs held by
 /// request snapshots. Multiple modes or handles for one revision share a pack.
-/// A newly compiled candidate counts after publication.
+/// A newly compiled candidate counts after publication. A reload past the
+/// bound returns [`ReloadError::RevisionCapacity`]; see
+/// [`PolicyEngine::reload`] for when that happens and how to retry.
 pub const MAX_LIVE_REVISIONS: usize = 4;
 
 struct Publication {
@@ -165,6 +167,25 @@ impl PolicyEngine {
     /// A successful reload advances the highest installed revision and keeps
     /// the replaced pack for rollback. Invalid, stale or capacity-limited input
     /// leaves the publication, revision high-water and rollback pack in place.
+    ///
+    /// # Revision capacity
+    ///
+    /// An engine retains at most [`MAX_LIVE_REVISIONS`] distinct compiled
+    /// revisions: the active pack, the rollback pack, and every older pack
+    /// still pinned by a [`PolicySnapshot`]. Callers that keep snapshots for
+    /// the life of a transaction hold old revisions for that long. For
+    /// example, `rvoip-sip-proxy` keeps a request's snapshot with its response
+    /// context for up to 64 seconds. Reloading more than about twice inside
+    /// that window, while traffic pinned each intermediate revision, fills
+    /// the bound.
+    ///
+    /// At the bound, the reload first drops a rollback pack that no snapshot
+    /// holds. If every retained revision is still pinned it returns
+    /// [`ReloadError::RevisionCapacity`] and changes nothing: the active pack
+    /// keeps serving and the candidate is not installed. Retry the same
+    /// reload after in-flight requests finish (on the proxy, after the
+    /// retention window); the error is transient and never needs a restart.
+    /// Batch rapid configuration changes into one revision where possible.
     pub fn reload(&self, pack: PolicyPack, mode: Mode) -> Result<(), ReloadError> {
         let pack = pack.compile().map_err(ReloadError::InvalidPack)?;
         let mut revisions = self.lock_revisions();
@@ -279,7 +300,12 @@ pub enum ReloadError {
         /// Highest successfully installed revision.
         highest: u64,
     },
-    /// The engine already retains the maximum number of compiled revisions.
+    /// The engine already retains [`MAX_LIVE_REVISIONS`] compiled revisions
+    /// and every one is still in use by the active pack, the rollback pack or
+    /// an in-flight request snapshot.
+    ///
+    /// Nothing changed. Retry once older requests release their snapshots;
+    /// see [`PolicyEngine::reload`].
     RevisionCapacity {
         /// Per-engine live revision bound.
         limit: usize,

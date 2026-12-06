@@ -397,6 +397,8 @@ struct JsonRule {
     scope: Option<JsonScope>,
     #[serde(default, deserialize_with = "deserialize_present")]
     action: Option<Action>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    initial_request_only: Option<bool>,
 }
 
 impl JsonRule {
@@ -412,10 +414,20 @@ impl JsonRule {
             Some(JsonScope::Any {}) | None => RuleScope::Any,
         };
         let default_action = condition.default_action();
-        Rule::new(self.id, self.stage, condition)
+        // A User-Agent rule screens new work by default, so an in-dialog BYE,
+        // ACK, CANCEL or re-INVITE from a matching product still completes.
+        let initial_request_only = self
+            .initial_request_only
+            .unwrap_or(matches!(condition, RuleCondition::UserAgentProduct { .. }));
+        let rule = Rule::new(self.id, self.stage, condition)
             .with_priority(self.priority.unwrap_or_default())
             .with_scope(scope)
-            .with_action(self.action.unwrap_or(default_action))
+            .with_action(self.action.unwrap_or(default_action));
+        if initial_request_only {
+            rule.with_initial_request_scope()
+        } else {
+            rule
+        }
     }
 }
 

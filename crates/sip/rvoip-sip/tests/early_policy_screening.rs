@@ -195,6 +195,78 @@ async fn managed_listener_discards_before_transaction_creation() {
 }
 
 #[tokio::test]
+async fn unspecified_address_policy_applies_to_a_concrete_managed_listener() {
+    let wildcard = policy();
+    let exact = policy();
+    let any_v4 = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+
+    // Only the unspecified-address policy: it applies on the same port.
+    let bind = loopback(0);
+    let (manager, transport_events) = TransportManager::new(TransportManagerConfig {
+        bind_addresses: vec![bind],
+        enable_tcp: false,
+        enable_ws: false,
+        ..TransportManagerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut manager = manager.with_ingress_policy(TransportType::Udp, any_v4, wildcard.clone());
+    manager.initialize().await.unwrap();
+    let destination = manager
+        .default_transport()
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (transactions, _events) =
+        TransactionManager::with_transport_manager(manager, transport_events, Some(16))
+            .await
+            .unwrap();
+    let client = UdpSocket::bind(loopback(0)).await.unwrap();
+    send(
+        &client,
+        destination,
+        "OPTIONS",
+        "wildcard-drop",
+        MATCHED,
+        "",
+    )
+    .await;
+    wait_for_one_discard(&wildcard).await;
+    assert_no_reply(&client).await;
+    transactions.shutdown().await;
+
+    // An exact policy for the listener takes precedence.
+    let (manager, transport_events) = TransportManager::new(TransportManagerConfig {
+        bind_addresses: vec![bind],
+        enable_tcp: false,
+        enable_ws: false,
+        ..TransportManagerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut manager = manager
+        .with_ingress_policy(TransportType::Udp, any_v4, wildcard.clone())
+        .with_ingress_policy(TransportType::Udp, bind, exact.clone());
+    manager.initialize().await.unwrap();
+    let destination = manager
+        .default_transport()
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (transactions, _events) =
+        TransactionManager::with_transport_manager(manager, transport_events, Some(16))
+            .await
+            .unwrap();
+    send(&client, destination, "OPTIONS", "exact-drop", MATCHED, "").await;
+    wait_for_one_discard(&exact).await;
+    assert_no_reply(&client).await;
+    assert_eq!(wildcard.stats().evaluated, 1);
+    transactions.shutdown().await;
+}
+
+#[tokio::test]
 async fn facade_listener_discards_before_the_endpoint_incoming_call() {
     const SDP: &str = concat!(
         "v=0\r\no=- 10 10 IN IP4 127.0.0.1\r\ns=fixture\r\n",

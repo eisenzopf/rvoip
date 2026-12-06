@@ -154,8 +154,53 @@ impl TransportFactory {
         Self::new(TransportFactoryConfig::default())
     }
 
+    /// Policy for a listener about to bind: the exact requested address, else
+    /// an unspecified address of the same family on the same port. Warns when
+    /// policies exist for this transport type and none applies.
+    #[cfg(feature = "sip-policy")]
+    fn ingress_policy_for(
+        &self,
+        transport_type: TransportType,
+        bind_addr: SocketAddr,
+    ) -> Option<IngressPolicy> {
+        if let Some(policy) = self.ingress_policies.get(&(transport_type, bind_addr)) {
+            return Some(policy.clone());
+        }
+        if !bind_addr.ip().is_unspecified() {
+            let unspecified: std::net::IpAddr = match bind_addr {
+                SocketAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+                SocketAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+            };
+            let wildcard = SocketAddr::new(unspecified, bind_addr.port());
+            if let Some(policy) = self.ingress_policies.get(&(transport_type, wildcard)) {
+                tracing::debug!(
+                    ?transport_type,
+                    listener = %bind_addr,
+                    policy = %wildcard,
+                    "Applying unspecified-address ingress policy to listener"
+                );
+                return Some(policy.clone());
+            }
+        }
+        for (configured, address) in self.ingress_policies.keys() {
+            if *configured == transport_type {
+                tracing::warn!(
+                    ?transport_type,
+                    listener = %bind_addr,
+                    policy_address = %address,
+                    "Listener binds without an ingress policy; the configured policy address does not match it"
+                );
+            }
+        }
+        None
+    }
+
     /// Configure early screening for a future transport bind, keyed by the
-    /// transport type and requested bind address.
+    /// transport type and requested bind address. A policy keyed by an
+    /// unspecified address (`0.0.0.0` or `[::]`) also applies to a listener on
+    /// a concrete address of the same family, port and transport when no
+    /// exact policy exists for it. A listener of the same transport type that
+    /// matches no policy logs a warning naming the unmatched policy address.
     #[cfg(feature = "sip-policy")]
     pub fn with_ingress_policy(
         mut self,
@@ -174,10 +219,7 @@ impl TransportFactory {
         bind_addr: SocketAddr,
     ) -> Result<(Arc<dyn Transport>, mpsc::Receiver<TransportEvent>)> {
         #[cfg(feature = "sip-policy")]
-        let ingress_policy = self
-            .ingress_policies
-            .get(&(transport_type, bind_addr))
-            .cloned();
+        let ingress_policy = self.ingress_policy_for(transport_type, bind_addr);
         match transport_type {
             TransportType::Udp => {
                 let options = UdpSocketOptions::new(
@@ -439,5 +481,70 @@ mod tests {
         assert_ne!(bound_addr.port(), 0);
 
         transport.close().await.unwrap();
+    }
+
+    #[cfg(feature = "sip-policy")]
+    #[test]
+    fn unspecified_address_ingress_policy_matches_concrete_listener_on_same_port() {
+        use rvoip_sip_policy::PolicyEngine;
+
+        fn options() -> rvoip_sip_core::Message {
+            rvoip_sip_core::parse_message(
+                b"OPTIONS sip:service@example.invalid SIP/2.0\r\n\
+                  Via: SIP/2.0/UDP 127.0.0.1:5070;branch=z9hG4bK-factory\r\n\
+                  From: <sip:caller@example.invalid>;tag=factory\r\n\
+                  To: <sip:service@example.invalid>\r\n\
+                  Call-ID: factory@example.invalid\r\n\
+                  CSeq: 1 OPTIONS\r\n\
+                  Max-Forwards: 70\r\n\
+                  Content-Length: 0\r\n\r\n",
+            )
+            .unwrap()
+        }
+        let engine = Arc::new(PolicyEngine::default());
+        let wildcard = IngressPolicy::new(Arc::clone(&engine), "wildcard");
+        let exact = IngressPolicy::new(Arc::clone(&engine), "exact");
+        let v6 = IngressPolicy::new(engine, "v6");
+        let factory = TransportFactory::with_defaults()
+            .with_ingress_policy(
+                TransportType::Udp,
+                "0.0.0.0:5070".parse().unwrap(),
+                wildcard.clone(),
+            )
+            .with_ingress_policy(
+                TransportType::Udp,
+                "127.0.0.1:5072".parse().unwrap(),
+                exact.clone(),
+            )
+            .with_ingress_policy(TransportType::Tcp, "[::]:5070".parse().unwrap(), v6.clone());
+        let source: SocketAddr = "127.0.0.1:5999".parse().unwrap();
+        let screen = |policy: Option<IngressPolicy>| {
+            policy.expect("policy").screen_message(&options(), source);
+        };
+
+        screen(factory.ingress_policy_for(TransportType::Udp, "127.0.0.1:5070".parse().unwrap()));
+        assert_eq!(wildcard.stats().evaluated, 1);
+        screen(factory.ingress_policy_for(TransportType::Udp, "0.0.0.0:5070".parse().unwrap()));
+        assert_eq!(wildcard.stats().evaluated, 2);
+        screen(factory.ingress_policy_for(TransportType::Udp, "127.0.0.1:5072".parse().unwrap()));
+        assert_eq!(exact.stats().evaluated, 1);
+        screen(factory.ingress_policy_for(TransportType::Tcp, "[::1]:5070".parse().unwrap()));
+        assert_eq!(v6.stats().evaluated, 1);
+
+        // Different port, family or transport: no policy.
+        for (transport, address) in [
+            (TransportType::Udp, "127.0.0.1:5071"),
+            (TransportType::Udp, "[::1]:5070"),
+            (TransportType::Tcp, "127.0.0.1:5070"),
+            (TransportType::Udp, "127.0.0.2:5072"),
+        ] {
+            assert!(
+                factory
+                    .ingress_policy_for(transport, address.parse().unwrap())
+                    .is_none(),
+                "{transport:?} {address}"
+            );
+        }
+        assert_eq!(wildcard.stats().evaluated, 2);
     }
 }
