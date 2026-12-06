@@ -638,6 +638,79 @@ rvoip-rtc = { path = "../rvoip-rtc" }
             ):
                 release.validate_release_notes_final(root, "0.3.10")
 
+    def test_release_notes_reject_prepare_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "docs/release/RELEASE_NOTES_NEXT.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "# rvoip 0.3.10 Release Notes\n"
+                "RELEASE-NOTES-TODO: say what this release adds.\n"
+                "Jambonz OSS\n## Performance evaluation\nmetrics\n"
+                "## Qualification record\n"
+                "The protected exact-candidate run passed.\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(release.ReleaseError, "RELEASE-NOTES-TODO"):
+                release.validate_release_notes_final(root, "0.3.10")
+
+    def test_release_notes_reject_a_crate_count_the_tree_does_not_publish(self) -> None:
+        # 0.5.4's prepared notes still said "48 public crates" from 0.5.3.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts/release.py").write_text("EXPECTED_PACKAGE_COUNT = 49\n")
+            path = root / "docs/release/RELEASE_NOTES_NEXT.md"
+            path.parent.mkdir(parents=True)
+            body = (
+                "# rvoip 0.3.10 Release Notes\n"
+                "The workspace publishes all {count} public crates together.\n"
+                "Jambonz OSS\n## Performance evaluation\nmetrics\n"
+                "## Qualification record\n"
+                "The protected exact-candidate run passed.\n"
+            )
+            path.write_text(body.format(count=48), encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, r"\[48\].*publishes 49"):
+                release.validate_release_notes_final(root, "0.3.10")
+            path.write_text(body.format(count=49), encoding="utf-8")
+            release.validate_release_notes_final(root, "0.3.10")
+
+    def test_metadata_bump_leaves_marked_release_notes_blocks_alone(self) -> None:
+        # A qualification record filled for 0.3.10 names 0.3.10. That used to
+        # make the whole file look candidate-aware, so the heading kept 0.3.9.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "docs/release/RELEASE_NOTES_NEXT.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                "# rvoip 0.3.9 Release Notes\n\n"
+                "**NOT RUN for 0.3.9.**\n\n"
+                "<!-- generated:changes:start -->\n"
+                "- 0.3.9 rejected such an offer; it is now accepted. (#1)\n"
+                "<!-- generated:changes:end -->\n\n"
+                "<!-- generated:qualification:start -->\n"
+                "The `0.3.10` version-bump commit must pass the same profile.\n"
+                "<!-- generated:qualification:end -->\n",
+                encoding="utf-8",
+            )
+            relative = Path("docs/release/RELEASE_NOTES_NEXT.md")
+            with mock.patch.object(release, "ACTIVE_RELEASE_METADATA_FILES", (relative,)):
+                edits = release.planned_release_metadata_edits(root, "0.3.9", "0.3.10")
+            updated = edits[path].decode()
+            self.assertTrue(updated.startswith("# rvoip 0.3.10 Release Notes\n"))
+            self.assertIn("**NOT RUN for 0.3.10.**", updated)
+            self.assertIn("- 0.3.9 rejected such an offer", updated)
+            self.assertIn("The `0.3.10` version-bump commit", updated)
+
+    def test_marked_block_segments_round_trip(self) -> None:
+        text = "a\n<!-- x:y:start -->\nb\n<!-- x:y:end -->\nc<!-- p:q:start -->d<!-- p:q:end -->"
+        segments = release.marked_block_segments(text)
+        self.assertEqual("".join(segment for segment, _ in segments), text)
+        self.assertEqual(
+            [segment for segment, marked in segments if marked],
+            ["<!-- x:y:start -->\nb\n<!-- x:y:end -->", "<!-- p:q:start -->d<!-- p:q:end -->"],
+        )
+
     def write_changelog(self, root: Path, text: str) -> Path:
         path = root / "CHANGELOG.md"
         path.write_text(text, encoding="utf-8")

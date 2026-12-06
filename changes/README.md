@@ -25,3 +25,6 @@ The **Prepare release PR** workflow appends them to `## Unreleased` in
 `CHANGELOG.md`, renders them into `docs/release/RELEASE_NOTES_NEXT.md`, and
 deletes them in the release PR. Hand-written changelog prose (for example the
 `### Highlights`) stays as it is.
+Fragments are the only source of release-note entries: a pull request without
+one is left out, and Prepare lists it in the release PR as a warning
+(`docs/RELEASING.md`, "Release notes").

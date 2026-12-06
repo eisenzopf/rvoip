@@ -147,7 +147,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          args=(assemble --version "$VERSION")
+          # Advisory: merged PRs since the last tag that left no fragment.
+          args=(assemble --version "$VERSION" --missing-fragments-report target/missing-fragments.md)
           if [[ -n "$QUALIFICATION_RUN_ID" ]]; then
             args+=(
               --qualification-evidence target/candidate-qualification
@@ -213,12 +214,17 @@ jobs:
           if [[ "$APP_CONFIGURED" != true ]]; then
             gate="- **Fallback mode (no release App):** this PR's own PR Gate run waits for a maintainer's **Approve and run**; the link is in a comment below. It includes the release-notes finality check, and the PR cannot merge until it passes."
           fi
-          body="Version bump of every workspace crate to v$VERSION on top of qualified candidate \`$CANDIDATE\`, with the changelog and release notes assembled from \`changes/\`."$'\n\n'"- Candidate qualification: $qualification"$'\n'"$gate"$'\n'"- After merge, requalify this PR's head commit with the matching release profile (\`release-patch-smoke\`, \`release-patch\`, or \`release-minor\`), \`first_candidate=false\` and the candidate's runs as \`prior_run_id\`; only the bookkeeping gates run. Then publish that commit."
+          notes="- Release notes: the summary, Highlights and Compatibility sections are \`RELEASE-NOTES-TODO\` placeholders unless they were written since the last release tag, and the qualification record is one unless a qualification run was given. The PR Gate's release-notes finality check fails until a person writes them on this branch."
+          missing=""
+          if [[ -s target/missing-fragments.md ]]; then
+            missing=$'\n\n'"Pull requests merged since the last release tag without a change fragment (not in the notes; add an entry by hand if a user would notice them):"$'\n\n'"$(cat target/missing-fragments.md)"
+          fi
+          body="Version bump of every workspace crate to v$VERSION on top of qualified candidate \`$CANDIDATE\`, with the changelog and release notes assembled from \`changes/\`."$'\n\n'"- Candidate qualification: $qualification"$'\n'"$notes"$'\n'"$gate"$'\n'"- After merge, requalify this PR's head commit with the matching release profile (\`release-patch-smoke\`, \`release-patch\`, or \`release-minor\`), \`first_candidate=false\` and the candidate's runs as \`prior_run_id\`; only the bookkeeping gates run. Then publish that commit."
           gh pr create \
             --base main \
             --head "$branch" \
             --title "Prepare v$VERSION" \
-            --body "$body"
+            --body "$body$missing"
 
       - name: "Fallback: dispatch the PR Gate and link the held run to approve"
         if: env.APP_CONFIGURED != 'true'

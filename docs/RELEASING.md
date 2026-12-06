@@ -32,13 +32,15 @@ profile for a version whose patch component is zero.
 
 ### Shorter patch release, step by step
 
-1. Prepare the hand-written release notes as described below, then select a
-   commit on `main` with passing CI. In GitHub Actions, run
+1. Select a commit on `main` with passing CI. In GitHub Actions, run
    **Release qualification** with that commit, `profile=release-patch-smoke`,
    and `first_candidate=true`.
 2. When it passes, run **Prepare release PR** with your patch version, the
-   same candidate, and its qualification run ID. Review the generated notes,
-   including the reduced test scope. Merge the version PR after CI passes.
+   same candidate, and its qualification run ID. On the release branch, write
+   the notes' `RELEASE-NOTES-TODO` placeholders (summary, Highlights,
+   Compatibility), add entries for any pull request the PR body lists as having
+   no fragment, and review the reduced test scope. Merge the version PR after
+   CI, including the release-notes finality check, passes.
 3. Run **Release qualification** on the merged release commit with the same
    `release-patch-smoke` profile, `first_candidate=false`, and the first run's
    ID in `prior_run_id`. Only evidence with exactly matching inputs is reused;
@@ -84,20 +86,51 @@ release day:
 
 Each pull request that changes behaviour adds `changes/<pr>.md`
 (`changes/README.md` has the format). The PR Gate validates every fragment.
-Prepare appends them to `## Unreleased` in `CHANGELOG.md`, renders them into
-the generated block of `docs/release/RELEASE_NOTES_NEXT.md`, fills the notes'
-qualification record from the candidate's qualification run, and deletes
-them. Hand-written changelog and notes prose stays as it is.
+Prepare appends them to `## Unreleased` in `CHANGELOG.md` and deletes them.
+Fragments are the only source of entries: Prepare warns, in its log and in the
+release PR's body, about every pull request merged since the last release tag
+that has no fragment (release PRs excepted). The warning does not stop the
+release; add an entry by hand on the release branch where a user would notice
+the change.
+
+## Release notes
+
+`docs/release/RELEASE_NOTES_NEXT.md` has five marked blocks.
+`scripts/release/notes.py assemble` (run by Prepare) rewrites each one for the
+release it prepares, so the notes never carry the previous release's text:
+
+| Block | What Prepare writes |
+| --- | --- |
+| `generated:changes` | This release's fragments under one "Changes in this release" heading, and nothing else. |
+| `generated:qualification` | The record from the candidate's qualification run (candidate SHA, profile, gate count, run link) when `qualification_run_id` is given; otherwise a `**Pending.** RELEASE-NOTES-TODO` placeholder. |
+| `hand-written:summary` | A `RELEASE-NOTES-TODO` placeholder with the crate count this tree publishes (`EXPECTED_PACKAGE_COUNT` in `scripts/release.py`) and the Rust requirement. |
+| `hand-written:highlights` | A `RELEASE-NOTES-TODO` placeholder. |
+| `hand-written:compatibility` | A `RELEASE-NOTES-TODO` placeholder. |
+
+A hand-written block is reset only when it still holds the text the last
+release tag published (or is empty or a placeholder). Prose written on `main`
+for this release before Prepare runs is kept. Text outside the blocks (the
+heading, release checks, performance and interoperability boundaries, the
+standing upgrade note) stays and moves to the new version with the rest of the
+active release metadata.
+
+`scripts/release.py notes-final`, which the release PR's PR Gate and
+publication run, rejects notes that still contain `RELEASE-NOTES-TODO` or
+`**Pending.**`, or that give a public crate count ("all N public crates")
+other than the tree's. A release PR therefore cannot merge until a person has
+written the summary, Highlights and Compatibility on its branch.
 
 ## Prepare
 
-Before selecting the candidate, update the heading and hand-written introduction
-in `docs/release/RELEASE_NOTES_NEXT.md` for the target version. Clear the previous
-release's generated changes between the `generated:changes` markers, keeping
-both markers; new change fragments will fill that block. Preserve historical
-benchmark and interoperability versions and state which checks the selected
-profile will run. Preparation preserves hand-written prose, and its metadata
-check rejects a heading that still names the previous release.
+Nothing in `docs/release/RELEASE_NOTES_NEXT.md` needs editing before Prepare
+(see "Release notes" above); write the hand-written blocks on the release
+branch, or on `main` beforehand if you prefer. If the selected profile differs
+from the last release's, update the release checks, performance and
+interoperability sections to say which checks it runs, preserving historical
+benchmark and interoperability versions. The version bump moves the heading to
+the target version; it skips the marked blocks, so a qualification record that
+names the target version, or a change entry that cites an older version, is
+left as written.
 
 Use the **Prepare release PR** workflow with the next version, for example
 `0.4.0`, and the candidate commit (default: the head of `main`). It branches
