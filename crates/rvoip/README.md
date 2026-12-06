@@ -1,7 +1,7 @@
 # rvoip — universal real-time gateway facade
 
-[![Crates.io](https://img.shields.io/crates/v/rvoip.svg?release=0.5.3)](https://crates.io/crates/rvoip/0.5.3)
-[![Documentation](https://img.shields.io/docsrs/rvoip/0.5.3?label=docs)](https://docs.rs/rvoip/0.5.3/rvoip/)
+[![Crates.io](https://img.shields.io/crates/v/rvoip.svg?release=0.5.4)](https://crates.io/crates/rvoip/0.5.4)
+[![Documentation](https://img.shields.io/docsrs/rvoip/0.5.4?label=docs)](https://docs.rs/rvoip/0.5.4/rvoip/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](../../LICENSE)
 
 `rvoip` is the facade for the workspace's shared conversation model and
@@ -11,10 +11,10 @@ transport adapters. It always provides the transport-independent
 applications opt into WebRTC, UCTP, Vapi voice agents, client,
 application-builder, and conversation-extension surfaces.
 
-> **Unified `0.5.3` release train.** The `sip` feature is the release-gated beta
+> **Unified `0.5.4` release train.** The `sip` feature is the release-gated beta
 > surface. Other facade features are available today as developer previews:
 > they are implemented and published, but API-unstable or outside the SIP beta
-> attestation. The `0.5.3` patch uses the regular correctness-test profile,
+> attestation. The `0.5.4` patch uses the regular correctness-test profile,
 > including integration, regression, example, doc, and TURN/ICE tests.
 > Benchmarks and extended external interoperability were not rerun. See the
 > [release notes](../../docs/release/RELEASE_NOTES_NEXT.md) for exact evidence;
@@ -31,7 +31,7 @@ The default feature is `sip`:
 
 ```toml
 [dependencies]
-rvoip = "0.5.3"
+rvoip = "0.5.4"
 ```
 
 The shared orchestrator is available with every feature combination:
@@ -101,13 +101,13 @@ Examples:
 
 ```toml
 # Shared conversation model plus SIP, WebRTC, UCTP, vCon, identity, and AI.
-rvoip = { version = "0.5.3", features = ["voip-3"] }
+rvoip = { version = "0.5.4", features = ["voip-3"] }
 
 # High-level cross-transport application builder.
-rvoip = { version = "0.5.3", features = ["app"] }
+rvoip = { version = "0.5.4", features = ["app"] }
 
 # Broad deployment bundle and codecs.
-rvoip = { version = "0.5.3", default-features = false, features = ["bundle-full-pure-rust"] }
+rvoip = { version = "0.5.4", default-features = false, features = ["bundle-full-pure-rust"] }
 ```
 
 The high-level SIP listener exposes the same fail-closed signalling, media,
@@ -181,15 +181,15 @@ For example:
 
 ```toml
 [dependencies]
-rvoip = { version = "0.5.3", features = ["sip"] }
-rvoip-keycloak = "0.5.3"
-rvoip-redis = "0.5.3"
-rvoip-audit = "0.5.3"
+rvoip = { version = "0.5.4", features = ["sip"] }
+rvoip-keycloak = "0.5.4"
+rvoip-redis = "0.5.4"
+rvoip-audit = "0.5.4"
 ```
 
 ## Specialized workspace products
 
-These products ship in the unified `0.5.3` train but are intentionally not
+These products ship in the unified `0.5.4` train but are intentionally not
 facade feature flags:
 
 | Product | Crate | Why it stays separate |
@@ -205,7 +205,7 @@ Enable `app` to declare transports, roles, assignment, and callbacks through
 one builder:
 
 ```toml
-rvoip = { version = "0.5.3", features = ["app"] }
+rvoip = { version = "0.5.4", features = ["app"] }
 ```
 
 ```rust,no_run
@@ -254,8 +254,8 @@ example for a complete cross-transport application.
 ## Documentation
 
 - [Workspace overview and complete extension catalog](../../README.md)
-- [Facade API](https://docs.rs/rvoip/0.5.3/rvoip/)
-- [SIP API](https://docs.rs/rvoip-sip/0.5.3/rvoip_sip/)
+- [Facade API](https://docs.rs/rvoip/0.5.4/rvoip/)
+- [SIP API](https://docs.rs/rvoip-sip/0.5.4/rvoip_sip/)
 - [SIP beta evidence](../sip/rvoip-sip/docs/)
 - [Architecture and protocol design](../../docs/)
 - [Changelog](../../CHANGELOG.md), [release notes](../../docs/release/RELEASE_NOTES_NEXT.md)
