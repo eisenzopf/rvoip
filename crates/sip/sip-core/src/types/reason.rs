@@ -500,7 +500,11 @@ mod tests {
             ("quote \"\r\n\\", r#"quote \" \\"#),
         ] {
             let rendered = Reason::q850(16, Some(text)).to_string();
-            assert_eq!(rendered, format!("Q.850 ;cause=16 ;text=\"{wire}\""), "{text:?}");
+            assert_eq!(
+                rendered,
+                format!("Q.850 ;cause=16 ;text=\"{wire}\""),
+                "{text:?}"
+            );
             assert!(!rendered.contains(['\r', '\n']));
             // What goes out parses back as one Reason value.
             assert_eq!(Reason::parse_all(&rendered).unwrap().len(), 1, "{text:?}");
