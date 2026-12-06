@@ -1277,15 +1277,53 @@ impl UctpCoordinator {
                 };
                 let is_replay = !self.record_replay_id(&env, false);
                 let this = Arc::clone(self);
+                let cancel = self.cancel.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let result = if is_replay {
-                        tokio::time::timeout(bound, handler.replay(context, env)).await
-                    } else {
-                        tokio::time::timeout(bound, handler.handle(context, env)).await
+                    let work = async move {
+                        if is_replay {
+                            handler.replay(context, env).await
+                        } else {
+                            handler.handle(context, env).await
+                        }
                     };
-                    let mut reply = match result {
-                        Ok(Ok(reply)) => reply,
+                    // Dropped as soon as the connection starts closing (`abort`,
+                    // `shutdown`, driver failure), so an in-flight call never
+                    // outlives its connection even if it ignores `closed`.
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        result = tokio::time::timeout(
+                            bound,
+                            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work)),
+                        ) => result,
+                    };
+                    let mut reply = match outcome {
+                        Ok(Ok(Ok(reply))) => reply,
+                        Ok(Ok(Err(error))) => UctpEnvelope::new(
+                            MessageType::Error,
+                            serde_json::json!({
+                                "code": error.code, "category": "application", "reason": error.reason
+                            }),
+                        ),
+                        Ok(Err(_panic)) => {
+                            warn!(
+                                transport = %this.transport,
+                                profile,
+                                "uctp.coordinator: application handler panicked"
+                            );
+                            let _ = this
+                                .emit_error_full(
+                                    request_id,
+                                    500,
+                                    "transient",
+                                    "application-handler-panic",
+                                    sid,
+                                    connid,
+                                )
+                                .await;
+                            return;
+                        }
                         Err(_elapsed) => {
                             warn!(
                                 transport = %this.transport,
@@ -1305,12 +1343,6 @@ impl UctpCoordinator {
                                 .await;
                             return;
                         }
-                        Ok(Err(error)) => UctpEnvelope::new(
-                            MessageType::Error,
-                            serde_json::json!({
-                                "code": error.code, "category": "application", "reason": error.reason
-                            }),
-                        ),
                     };
                     reply.in_reply_to = Some(request_id);
                     if reply.cid.is_none() {

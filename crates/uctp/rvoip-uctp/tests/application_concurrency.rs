@@ -16,7 +16,7 @@ use rvoip_uctp::{
 };
 use serde_json::json;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -31,6 +31,18 @@ struct BlockingHandler {
     calls: AtomicUsize,
     release: Semaphore,
     closed: Mutex<Option<CancellationToken>>,
+    /// Set once the in-flight `handle` future has been dropped.
+    dropped: Arc<AtomicBool>,
+}
+
+/// Flags the owning `handle` future as dropped, so a test can observe that the
+/// task really ended rather than only that the connection closed.
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl BlockingHandler {
@@ -39,6 +51,7 @@ impl BlockingHandler {
             calls: AtomicUsize::new(0),
             release: Semaphore::new(0),
             closed: Mutex::new(None),
+            dropped: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -64,6 +77,7 @@ impl ApplicationHandler for BlockingHandler {
     ) -> Result<UctpEnvelope, ApplicationError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.closed.lock().unwrap() = Some(context.closed);
+        let _drop_flag = DropFlag(self.dropped.clone());
         // Wait until the test releases this call.
         let _ = self.release.acquire().await;
         Ok(UctpEnvelope::new(
@@ -339,6 +353,51 @@ async fn connection_close_cancels_the_in_flight_handler() {
         closed.is_cancelled(),
         "an in-flight concurrent handler must observe the connection closing"
     );
+    // The handler ignores `closed`, so only the coordinator can end its task.
+    for _ in 0..300 {
+        if handler.dropped.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the in-flight handler task must end when the connection closes");
+}
+
+/// Panics on every call.
+struct PanicHandler;
+
+#[async_trait]
+impl ApplicationHandler for PanicHandler {
+    fn profile(&self) -> &'static str {
+        PROFILE
+    }
+
+    async fn handle(
+        &self,
+        _context: ApplicationContext,
+        _request: UctpEnvelope,
+    ) -> Result<UctpEnvelope, ApplicationError> {
+        panic!("handler panic under test")
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_handler_gets_an_error_reply_and_keeps_the_connection() {
+    let (coordinator, input, mut output) = coordinator_with(Arc::new(PanicHandler), caps_with(2));
+    authenticate(&input, &mut output).await;
+
+    // The panic is answered, not left pending, and the driver survives it: a
+    // second request on the same connection gets its own reply too.
+    for _ in 0..2 {
+        let request = command();
+        input.send(request.clone()).await.unwrap();
+        let reply = receive(&mut output).await;
+        assert_eq!(reply.msg_type, MessageType::Error);
+        assert_eq!(reply.payload["code"], 500);
+        assert_eq!(reply.payload["reason"], "application-handler-panic");
+        assert_eq!(reply.in_reply_to.as_deref(), Some(request.id.as_str()));
+    }
+    coordinator.shutdown().await;
 }
 
 /// A validator that grants the application scope, mirroring `bearer_stub`.
