@@ -50,8 +50,8 @@ thiserror = "2.0.17"
 # Runtime metrics use the zero-cost facade when no recorder is installed.
 # The metrics-prometheus feature adds the optional Prometheus exporter and
 # therefore also enables the relay runtime.
-metrics = { version = "0.24", optional = true }
-metrics-exporter-prometheus = { version = "0.18", optional = true }
+metrics = { version = "0.25", optional = true }
+metrics-exporter-prometheus = { version = "0.19", optional = true }
 
 [features]
 default = []
