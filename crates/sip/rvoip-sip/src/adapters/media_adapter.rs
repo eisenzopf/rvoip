@@ -10058,7 +10058,7 @@ a=fmtp:101 0-15\r\n";
             .media_audio(port, "RTP/AVP")
             .formats(&names);
         for (pt, rtpmap) in formats {
-            media = media.rtpmap(pt, rtpmap);
+            media = media.rtpmap(pt, *rtpmap);
         }
         media.done().build().unwrap()
     }
