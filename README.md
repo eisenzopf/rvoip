@@ -584,8 +584,9 @@ Remaining major items, beyond the developer-preview products above:
 - Deeper **AI participants** with multi-agent orchestration beyond today's provider harness.
 - Additional qualification and release gates for the developer-preview products.
 
-Detailed engineering gaps are tracked in [`docs/GAP_PLAN.md`](docs/GAP_PLAN.md)
-and in [issues](https://github.com/eisenzopf/rvoip/issues).
+Planned work, with what exists and what is left for each item, is in
+[`docs/ROADMAP.md`](docs/ROADMAP.md). Detailed engineering gaps are tracked in
+[`docs/GAP_PLAN.md`](docs/GAP_PLAN.md) and bugs in [issues](https://github.com/eisenzopf/rvoip/issues).
 
 ## Contributing
 
