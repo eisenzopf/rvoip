@@ -326,11 +326,11 @@ pub use crate::types::CallState;
 // Re-export the unified API
 pub use unified::{
     Config, DtlsActpassAnswerRole, DtlsSetupRole, MediaExecutorConfig, MediaExecutorMode,
-    MediaLanes, MediaMode, MediaRuntimeConfig, MediaSessionControllerConfig, RegistrationHandle,
-    RegistrationInfo, RegistrationStatus, RtpSessionBufferConfig, RtpTransportBufferConfig,
-    SdesBase64Mode, SessionCleanupConfig, SipContactMode, SipNatConfig, SipRuntimeConfig,
-    SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy, SymmetricRtpLatchPolicy, SymmetricRtpPolicy,
-    UnifiedCoordinator,
+    MediaLanes, MediaMode, MediaRuntimeConfig, MediaSessionControllerConfig, OptionsPolicy,
+    OptionsReadiness, RegistrationHandle, RegistrationInfo, RegistrationStatus,
+    RtpSessionBufferConfig, RtpTransportBufferConfig, SdesBase64Mode, SessionCleanupConfig,
+    SipContactMode, SipNatConfig, SipRuntimeConfig, SipTlsMode, SrtpKeyingMode, SrtpSuitePolicy,
+    SymmetricRtpLatchPolicy, SymmetricRtpPolicy, UnifiedCoordinator,
 };
 
 // Re-export event types
