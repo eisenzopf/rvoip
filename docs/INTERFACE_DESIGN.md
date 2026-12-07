@@ -96,7 +96,7 @@ rvoip                         facade crate; re-exports rvoip-core + adapters as 
 ├── rvoip-vcon                FIRST Rust implementation of the IETF vCon spec
 │                             (draft-ietf-vcon-vcon-core). Builder pattern, serde-based,
 │                             JWS General JSON sign/verify, redacted/amended lineage
-│                             models, voip-3 → vCon adapter; no JWE implementation
+│                             models, voip-3 → vCon adapter; opt-in JWE (`jwe`)
 ├── rvoip-identity            IdentityProvider trait + verifier implementations:
 │                             OAuth 2.1+DPoP (default), OIDC, SIP Digest, FIDO/passkeys,
 │                             AAuth (experimental, RFC 9421 HTTP Message Signatures).
@@ -128,7 +128,7 @@ The `rvoip` facade is feature-flagged so consumers compile only what they need:
 | `uctp` | rvoip-core, rvoip-uctp, rvoip-quic, rvoip-webtransport, rvoip-websocket, rvoip-media | UCTP-native server (lightest UCTP gateway) |
 | `sip` | rvoip-core, rvoip-sip, rvoip-rtp, rvoip-media | Pure SIP carrier (no UCTP) |
 | `webrtc` | rvoip-core, rvoip-webrtc, rvoip-rtp, rvoip-media | Pure WebRTC SFU-bridge use cases |
-| `vcon` | rvoip-vcon | Canonical vCon emission plus explicit JWS General JSON signing (default-on emission; no JWE) |
+| `vcon` | rvoip-vcon | Canonical vCon emission plus explicit JWS General JSON signing (default-on emission); JWE encryption behind rvoip-vcon's opt-in `jwe` feature |
 | `identity` | rvoip-identity | Identity backends (default-on; OAuth 2.1+DPoP minimum) |
 | `aauth-experimental` | rvoip-identity[aauth] | Enables the AAuth backend (RFC 9421 + Signature-Key headers); off-by-default |
 | `identity-fingerprint-binding` | rvoip-identity[fingerprint] | DTLS-SRTP fingerprint binding from Identity signing keys; off-by-default |
@@ -430,7 +430,7 @@ Lifecycle:
 - **On `ParticipantJoined`** rvoip-core appends a `Party` populated from the Participant's Identity (name, did/stir if present, `validation` reflecting `IdentityAssurance`).
 - **On Connection lifecycle** rvoip-core appends a `Dialog` per audio Stream + per text Stream + per transfer event. SIP signaling is captured into Attachments via `rvoip-sip` (when the SIP-signaling vCon extension is enabled).
 - **On harness/transcription events** the harness or transcription pipeline appends `Analysis` entries (transcripts with confidence, dialog-turn summaries, sentiment).
-- **On `SessionEnded`** rvoip-core converts the snapshot into the canonical model, validates it, serializes with serde, persists the unsigned bytes via `VconStore` (§11), and emits `VconReady` with a `VconHandle`. Conversion, validation, serialization, or storage failure suppresses `VconReady` without blocking `SessionEnded`. Signing is an explicit caller operation; JWE is absent.
+- **On `SessionEnded`** rvoip-core converts the snapshot into the canonical model, validates it, serializes with serde, persists the unsigned bytes via `VconStore` (§11), and emits `VconReady` with a `VconHandle`. Conversion, validation, serialization, or storage failure suppresses `VconReady` without blocking `SessionEnded`. Signing is an explicit caller operation, and so is JWE encryption (rvoip-vcon's opt-in `jwe` feature).
 
 ---
 

@@ -35,6 +35,16 @@ jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 
 thiserror = "2.0"
 
+# Opt-in JWE encryption. aws-lc-rs is already in the default graph through
+# jsonwebtoken's `aws_lc_rs` backend; zeroize clears key material.
+aws-lc-rs = { version = "1.18", optional = true }
+zeroize = { workspace = true, optional = true }
+
+[features]
+default = []
+# JWE General JSON encryption/decryption of signed vCons.
+jwe = ["dep:aws-lc-rs", "dep:zeroize"]
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 jsonschema = { version = "0.64.0", default-features = false }
