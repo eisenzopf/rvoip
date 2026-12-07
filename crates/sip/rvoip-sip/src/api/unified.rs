@@ -2652,7 +2652,7 @@ pub struct Config {
     /// [`Config::with_options_policy`] or
     /// [`Config::with_options_unavailable_while_draining`]; the default
     /// always answers `200 OK`.
-    inbound_options: InboundOptionsAnswer,
+    pub(crate) inbound_options: InboundOptionsAnswer,
 
     /// Optional local SIP TLS listener address. Used for
     /// [`SipTlsMode::ServerOnly`] and [`SipTlsMode::ClientAndServer`].
@@ -3968,7 +3968,7 @@ pub(crate) fn local_sip_uri(name: &str, ip: IpAddr, port: u16) -> String {
 
 /// How a coordinator answers inbound OPTIONS requests.
 #[derive(Clone, Debug, Default)]
-enum InboundOptionsAnswer {
+pub(crate) enum InboundOptionsAnswer {
     /// Always `200 OK`.
     #[default]
     Ready,
