@@ -216,6 +216,19 @@ pub struct UctpCoordinatorCaps {
     /// Upper bound on one application-profile handler call. See
     /// [`APPLICATION_HANDLER_TIMEOUT`].
     pub application_handler_timeout: Duration,
+    /// Maximum application-profile handler calls that may run concurrently on
+    /// one connection. `1` (default) keeps the historical inline behaviour:
+    /// the handler runs on the peer's signaling driver, so a command that
+    /// replies only when its effect completes (a speech that replies at the
+    /// end of playback) blocks every later command of the same connection.
+    ///
+    /// Above `1` each handler runs on its own task and sends its single reply
+    /// when it completes, so a cancellation command is dispatched while the
+    /// first is still pending. In-flight calls are bounded by this value: a
+    /// request that arrives with every slot taken gets
+    /// `error 429 transient/application-handler-busy` instead of being queued
+    /// behind a long-running handler.
+    pub application_handler_concurrency: usize,
 }
 
 impl Default for UctpCoordinatorCaps {
@@ -229,6 +242,7 @@ impl Default for UctpCoordinatorCaps {
             replay_protection: Some(DEFAULT_REPLAY_WINDOW),
             scope_policy: UctpScopePolicy::secure_defaults(),
             application_handler_timeout: APPLICATION_HANDLER_TIMEOUT,
+            application_handler_concurrency: 1,
         }
     }
 }
@@ -339,6 +353,9 @@ pub struct UctpCoordinator {
     /// authorization occurs in the coordinator before state/event commit.
     resource_bindings: OnceLock<Arc<PeerResourceBindings>>,
     application_handler: OnceLock<Arc<dyn crate::application::ApplicationHandler>>,
+    /// Bounds concurrent application handlers when
+    /// [`UctpCoordinatorCaps::application_handler_concurrency`] is above 1.
+    application_handler_slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     /// QUIC/WebTransport set this before accepting traffic so negotiated
     /// Streams are bound by the adapter's peer-scoped media router before any
     /// `stream.opened` envelope is emitted. Other substrates use the
@@ -542,6 +559,7 @@ impl UctpCoordinator {
             subscription_handler,
             resource_bindings: OnceLock::new(),
             application_handler: OnceLock::new(),
+            application_handler_slots: std::sync::OnceLock::new(),
             external_media_binding: AtomicBool::new(false),
             next_stream_local_id: Mutex::new(1),
             announced_stream_local_ids: Mutex::new(HashMap::new()),
@@ -639,6 +657,7 @@ impl UctpCoordinator {
             subscription_handler,
             resource_bindings: OnceLock::new(),
             application_handler: OnceLock::new(),
+            application_handler_slots: std::sync::OnceLock::new(),
             external_media_binding: AtomicBool::new(false),
             next_stream_local_id: Mutex::new(1),
             announced_stream_local_ids: Mutex::new(HashMap::new()),
@@ -738,6 +757,7 @@ impl UctpCoordinator {
             subscription_handler,
             resource_bindings: OnceLock::new(),
             application_handler: OnceLock::new(),
+            application_handler_slots: std::sync::OnceLock::new(),
             external_media_binding: AtomicBool::new(false),
             next_stream_local_id: Mutex::new(1),
             announced_stream_local_ids: Mutex::new(HashMap::new()),
@@ -975,7 +995,7 @@ impl UctpCoordinator {
         }
     }
 
-    async fn dispatch(&self, env: UctpEnvelope) -> Result<()> {
+    async fn dispatch(self: &Arc<Self>, env: UctpEnvelope) -> Result<()> {
         self.metric(
             "uctp_envelopes_total",
             "in",
@@ -1047,7 +1067,7 @@ impl UctpCoordinator {
         true
     }
 
-    async fn dispatch_inner(&self, env: UctpEnvelope) -> Result<()> {
+    async fn dispatch_inner(self: &Arc<Self>, env: UctpEnvelope) -> Result<()> {
         // §3.1 / §11.2 — version gate. This server only speaks v=1; any
         // envelope with a different `v` gets `505 version-not-supported`
         // (the payload includes the set of `v` values we do speak so
@@ -1228,6 +1248,124 @@ impl UctpCoordinator {
             let connid = env.connid.clone();
             let profile = handler.profile();
             let bound = self.caps.application_handler_timeout;
+            let concurrency = self.caps.application_handler_concurrency.max(1);
+            if concurrency > 1 {
+                // Concurrent dispatch: the handler runs on its own task and
+                // sends its single reply when it completes, so the driver keeps
+                // reading and a later command of the same connection (e.g. a
+                // cancellation) is dispatched while the first is pending.
+                // In-flight calls are bounded; a saturated connection is
+                // refused explicitly instead of queueing behind a long handler.
+                let slots = Arc::clone(
+                    self.application_handler_slots
+                        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(concurrency))),
+                );
+                let permit = match slots.try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return self
+                            .emit_error_full(
+                                request_id,
+                                429,
+                                "transient",
+                                "application-handler-busy",
+                                sid,
+                                connid,
+                            )
+                            .await;
+                    }
+                };
+                let is_replay = !self.record_replay_id(&env, false);
+                let this = Arc::clone(self);
+                let cancel = self.cancel.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let work = async move {
+                        if is_replay {
+                            handler.replay(context, env).await
+                        } else {
+                            handler.handle(context, env).await
+                        }
+                    };
+                    // Dropped as soon as the connection starts closing (`abort`,
+                    // `shutdown`, driver failure), so an in-flight call never
+                    // outlives its connection even if it ignores `closed`.
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        result = tokio::time::timeout(
+                            bound,
+                            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(work)),
+                        ) => result,
+                    };
+                    let mut reply = match outcome {
+                        Ok(Ok(Ok(reply))) => reply,
+                        Ok(Ok(Err(error))) => UctpEnvelope::new(
+                            MessageType::Error,
+                            serde_json::json!({
+                                "code": error.code, "category": "application", "reason": error.reason
+                            }),
+                        ),
+                        Ok(Err(_panic)) => {
+                            warn!(
+                                transport = %this.transport,
+                                profile,
+                                "uctp.coordinator: application handler panicked"
+                            );
+                            let _ = this
+                                .emit_error_full(
+                                    request_id,
+                                    500,
+                                    "transient",
+                                    "application-handler-panic",
+                                    sid,
+                                    connid,
+                                )
+                                .await;
+                            return;
+                        }
+                        Err(_elapsed) => {
+                            warn!(
+                                transport = %this.transport,
+                                profile,
+                                timeout_ms = bound.as_millis() as u64,
+                                "uctp.coordinator: application handler timed out"
+                            );
+                            let _ = this
+                                .emit_error_full(
+                                    request_id,
+                                    504,
+                                    "transient",
+                                    "application-handler-timeout",
+                                    sid,
+                                    connid,
+                                )
+                                .await;
+                            return;
+                        }
+                    };
+                    reply.in_reply_to = Some(request_id);
+                    if reply.cid.is_none() {
+                        reply.cid = cid;
+                    }
+                    if reply.sid.is_none() {
+                        reply.sid = sid;
+                    }
+                    if reply.connid.is_none() {
+                        reply.connid = connid;
+                    }
+                    if let Err(error) = this.send_out(reply).await {
+                        // The peer closed while the handler was running; the
+                        // reply has nowhere to go.
+                        debug!(
+                            transport = %this.transport,
+                            %error,
+                            "uctp.coordinator: application reply dropped (peer closed)"
+                        );
+                    }
+                });
+                return Ok(());
+            }
             let result = if self.record_replay_id(&env, false) {
                 tokio::time::timeout(bound, handler.handle(context, env)).await
             } else {
