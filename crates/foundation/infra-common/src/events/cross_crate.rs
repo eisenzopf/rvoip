@@ -2925,6 +2925,15 @@ pub enum RvoipCoreCrossCrateEvent {
         handle_url: String,
         content_hash: String,
     },
+    /// A recording belongs to a Session's finalized vCon; follows that
+    /// Session's `VconReady` with the same `handle_url` and `content_hash`.
+    RecordingVconLinked {
+        recording_id: String,
+        session_id: String,
+        connection_ids: Vec<String>,
+        handle_url: String,
+        content_hash: String,
+    },
     VconRedacted {
         session_id: String,
         old_url: String,
@@ -3042,6 +3051,7 @@ impl RvoipCoreCrossCrateEvent {
             Self::RecordingStopped { .. } => "rvoip_core.recording_stopped",
             Self::RecordingComplete { .. } => "rvoip_core.recording_complete",
             Self::VconReady { .. } => "rvoip_core.vcon_ready",
+            Self::RecordingVconLinked { .. } => "rvoip_core.recording_vcon_linked",
             Self::VconRedacted { .. } => "rvoip_core.vcon_redacted",
             Self::IdentityAssuranceChanged { .. } => "rvoip_core.identity_assurance_changed",
             Self::IdentityStepUpRequested { .. } => "rvoip_core.identity_step_up_requested",
