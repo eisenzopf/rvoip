@@ -2859,6 +2859,12 @@ pub enum RvoipCoreCrossCrateEvent {
     AiDetached {
         attachment_id: String,
     },
+    /// Bounded provider cleanup for an AI attachment did not finish cleanly.
+    /// `reason` is `timed_out`, `close_failed` or `task_failed`.
+    AiTeardownFailed {
+        attachment_id: String,
+        reason: String,
+    },
     ListenerAttached {
         listener_id: String,
     },
@@ -3022,6 +3028,7 @@ impl RvoipCoreCrossCrateEvent {
             Self::ParticipantRoleChanged { .. } => "rvoip_core.participant_role_changed",
             Self::AiAttached { .. } => "rvoip_core.ai_attached",
             Self::AiDetached { .. } => "rvoip_core.ai_detached",
+            Self::AiTeardownFailed { .. } => "rvoip_core.ai_teardown_failed",
             Self::ListenerAttached { .. } => "rvoip_core.listener_attached",
             Self::ListenerDetached { .. } => "rvoip_core.listener_detached",
             Self::MessageReceived { .. } => "rvoip_core.message_received",

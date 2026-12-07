@@ -204,15 +204,26 @@ async fn setup() -> (
     Arc<TestStream>,
     ConnectionId,
 ) {
+    setup_with_quotas(None).await
+}
+
+async fn setup_with_quotas(
+    quotas: Option<rvoip_core::config::TenantQuotas>,
+) -> (
+    Arc<Orchestrator>,
+    mpsc::Sender<AdapterEvent>,
+    Arc<TestStream>,
+    ConnectionId,
+) {
     let orch = Orchestrator::new(Config::default());
     let (adapter, tx, stream) = OneStreamAdapter::new();
     orch.register(adapter).unwrap();
+    let tenant = TenantId::new();
+    if let Some(quotas) = quotas {
+        orch.set_tenant_quotas(tenant.clone(), quotas).unwrap();
+    }
     let cid = orch
-        .open_conversation(
-            TenantId::new(),
-            ConversationPolicy::default(),
-            HashMap::new(),
-        )
+        .open_conversation(tenant, ConversationPolicy::default(), HashMap::new())
         .await
         .unwrap();
     let sid = orch
@@ -842,4 +853,458 @@ async fn resource_snapshot_zero_admission_capacity_has_zero_reservations() {
     assert_eq!(snapshot.core.connection_routes, 0);
     assert_eq!(snapshot.core.retired_connection_ids, 0);
     assert!(snapshot.adapters.is_empty());
+}
+
+// --- AI provider teardown -------------------------------------------------
+
+/// Where a fake provider blocks forever.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BlockAt {
+    Push,
+    Next,
+    Dialog,
+    Tts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CloseMode {
+    Ok,
+    Fail,
+    Hang,
+}
+
+#[derive(Default)]
+struct TeardownProbe {
+    opened: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicUsize,
+    blocked: std::sync::atomic::AtomicUsize,
+    tts_cancelled: std::sync::atomic::AtomicUsize,
+}
+
+impl TeardownProbe {
+    fn get(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn bump(counter: &std::sync::atomic::AtomicUsize) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn block(&self) -> ! {
+        Self::bump(&self.blocked);
+        std::future::pending().await
+    }
+}
+
+struct BlockingAsr {
+    probe: Arc<TeardownProbe>,
+    block: BlockAt,
+    close: CloseMode,
+}
+
+struct BlockingAsrStream {
+    probe: Arc<TeardownProbe>,
+    block: BlockAt,
+    close: CloseMode,
+    yielded: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrProvider for BlockingAsr {
+    async fn open_stream(
+        &self,
+        _: ConnectionId,
+        _: rvoip_harness::AsrConfig,
+    ) -> RvResult<Box<dyn rvoip_harness::AsrStream>> {
+        TeardownProbe::bump(&self.probe.opened);
+        Ok(Box::new(BlockingAsrStream {
+            probe: self.probe.clone(),
+            block: self.block,
+            close: self.close,
+            yielded: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrStream for BlockingAsrStream {
+    async fn push(&self, _: MediaFrame) -> RvResult<()> {
+        if self.block == BlockAt::Push {
+            self.probe.block().await;
+        }
+        Ok(())
+    }
+    async fn next(&self) -> Option<rvoip_harness::AsrResult> {
+        let yields_once = matches!(self.block, BlockAt::Dialog | BlockAt::Tts);
+        if yields_once && !self.yielded.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Some(rvoip_harness::AsrResult {
+                stream_id: StreamId::new(),
+                speaker: None,
+                text: "hello".into(),
+                confidence: 1.0,
+                is_final: true,
+            });
+        }
+        if self.block == BlockAt::Next {
+            self.probe.block().await;
+        }
+        std::future::pending().await
+    }
+    async fn close(&self) -> RvResult<()> {
+        TeardownProbe::bump(&self.probe.closed);
+        match self.close {
+            CloseMode::Ok => Ok(()),
+            CloseMode::Fail => Err(RvoipError::InvalidState("fake close failure")),
+            CloseMode::Hang => std::future::pending().await,
+        }
+    }
+}
+
+struct BlockingDialog {
+    probe: Arc<TeardownProbe>,
+    block: BlockAt,
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::DialogManager for BlockingDialog {
+    async fn turn(&self, _: &rvoip_harness::AsrResult) -> RvResult<rvoip_harness::DialogAction> {
+        match self.block {
+            BlockAt::Dialog => self.probe.block().await,
+            BlockAt::Tts => Ok(rvoip_harness::DialogAction::Say {
+                text: "hi".into(),
+                voice: None,
+            }),
+            _ => Ok(rvoip_harness::DialogAction::Listen),
+        }
+    }
+}
+
+struct BlockingTts {
+    probe: Arc<TeardownProbe>,
+}
+
+struct BlockingPlayback {
+    probe: Arc<TeardownProbe>,
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::TtsProvider for BlockingTts {
+    async fn synthesize(
+        &self,
+        _: rvoip_harness::TtsRequest,
+    ) -> RvResult<Box<dyn rvoip_harness::TtsPlayback>> {
+        Ok(Box::new(BlockingPlayback {
+            probe: self.probe.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::TtsPlayback for BlockingPlayback {
+    fn audio_format(&self) -> rvoip_harness::TtsAudioFormat {
+        rvoip_harness::TtsAudioFormat::Encoded {
+            codec: CodecInfo {
+                name: "PCMU".into(),
+                clock_rate_hz: 8_000,
+                channels: 1,
+                fmtp: None,
+                payload_type: None,
+            },
+        }
+    }
+    async fn next_frame(&self) -> Option<MediaFrame> {
+        self.probe.block().await
+    }
+    async fn cancel(&self) -> RvResult<()> {
+        TeardownProbe::bump(&self.probe.tts_cancelled);
+        Ok(())
+    }
+}
+
+struct AiFixture {
+    orch: Arc<Orchestrator>,
+    tx: mpsc::Sender<AdapterEvent>,
+    connid: ConnectionId,
+    probe: Arc<TeardownProbe>,
+}
+
+async fn ai_fixture(
+    block: BlockAt,
+    close: CloseMode,
+    quotas: Option<rvoip_core::config::TenantQuotas>,
+) -> AiFixture {
+    let (orch, tx, stream, connid) = setup_with_quotas(quotas).await;
+    let probe = Arc::new(TeardownProbe::default());
+    orch.register_asr_provider(
+        "blocking",
+        Arc::new(BlockingAsr {
+            probe: probe.clone(),
+            block,
+            close,
+        }),
+    );
+    orch.register_dialog_manager(
+        "blocking",
+        Arc::new(BlockingDialog {
+            probe: probe.clone(),
+            block,
+        }),
+    );
+    orch.register_tts_provider(
+        "blocking",
+        Arc::new(BlockingTts {
+            probe: probe.clone(),
+        }),
+    );
+    // Keep inbound audio flowing so the push path has frames to block on.
+    let inbound = stream.inbound_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            if inbound.send(playback_test_frame()).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    AiFixture {
+        orch,
+        tx,
+        connid,
+        probe,
+    }
+}
+
+async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Collect this attachment's teardown events up to and including AiDetached.
+async fn teardown_events(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    aid: &rvoip_core::ids::AiAttachmentId,
+) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("AiDetached within the teardown bound")
+            .expect("event channel open");
+        match &event {
+            Event::AiTeardownFailed { attachment_id, .. } if attachment_id == aid => {
+                seen.push(event)
+            }
+            Event::AiDetached { attachment_id, .. } if attachment_id == aid => {
+                seen.push(event);
+                return seen;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TeardownPath {
+    Detach,
+    ConnectionEnd,
+}
+
+#[tokio::test]
+async fn ai_teardown_closes_each_opened_stream_once_wherever_providers_block() {
+    for block in [BlockAt::Push, BlockAt::Next, BlockAt::Dialog, BlockAt::Tts] {
+        for path in [TeardownPath::Detach, TeardownPath::ConnectionEnd] {
+            let fx = ai_fixture(block, CloseMode::Ok, None).await;
+            let config = HashMap::from([
+                ("asr".to_string(), "blocking".to_string()),
+                ("dialog".to_string(), "blocking".to_string()),
+                ("tts".to_string(), "blocking".to_string()),
+            ]);
+            let aid = fx
+                .orch
+                .attach_ai(fx.connid.clone(), "blocking", config)
+                .await
+                .unwrap();
+            let probe = fx.probe.clone();
+            wait_until(&format!("{block:?} to block"), || {
+                TeardownProbe::get(&probe.blocked) > 0
+            })
+            .await;
+
+            let mut events = fx.orch.subscribe_events();
+            match path {
+                TeardownPath::Detach => fx
+                    .orch
+                    .detach(rvoip_core::commands::AttachmentRef::Ai(aid.clone()))
+                    .await
+                    .unwrap(),
+                TeardownPath::ConnectionEnd => fx
+                    .tx
+                    .send(AdapterEvent::Ended {
+                        connection_id: fx.connid.clone(),
+                        reason: EndReason::Normal,
+                    })
+                    .await
+                    .unwrap(),
+            }
+            let seen = teardown_events(&mut events, &aid).await;
+            assert_eq!(
+                seen.len(),
+                1,
+                "{block:?}/{path:?}: clean teardown emits only AiDetached: {seen:?}"
+            );
+            assert_eq!(TeardownProbe::get(&fx.probe.opened), 1);
+            assert_eq!(
+                TeardownProbe::get(&fx.probe.closed),
+                1,
+                "{block:?}/{path:?}: every opened ASR stream is closed exactly once"
+            );
+            if block == BlockAt::Tts {
+                assert_eq!(
+                    TeardownProbe::get(&fx.probe.tts_cancelled),
+                    1,
+                    "{path:?}: in-flight TTS playback is cancelled through the provider"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_ai_teardown_closes_once() {
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
+    let config = HashMap::from([
+        ("asr".to_string(), "blocking".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let aid = fx
+        .orch
+        .attach_ai(fx.connid.clone(), "blocking", config)
+        .await
+        .unwrap();
+    let probe = fx.probe.clone();
+    wait_until("ASR next to block", || {
+        TeardownProbe::get(&probe.blocked) > 0
+    })
+    .await;
+    let mut events = fx.orch.subscribe_events();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let orch = fx.orch.clone();
+        let aid = aid.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            orch.detach(rvoip_core::commands::AttachmentRef::Ai(aid))
+                .await
+                .is_ok()
+        }));
+    }
+    let tx = fx.tx.clone();
+    let connid = fx.connid.clone();
+    let end = tokio::spawn(async move {
+        barrier.wait().await;
+        tx.send(AdapterEvent::Ended {
+            connection_id: connid,
+            reason: EndReason::Normal,
+        })
+        .await
+        .unwrap();
+    });
+    let mut detached_ok = 0;
+    for task in tasks {
+        if task.await.unwrap() {
+            detached_ok += 1;
+        }
+    }
+    end.await.unwrap();
+    assert!(
+        detached_ok <= 1,
+        "at most one explicit detach owns teardown"
+    );
+    let seen = teardown_events(&mut events, &aid).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    // Nothing else may report or close the attachment afterwards.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(&event, Event::AiDetached { attachment_id, .. } if attachment_id == &aid),
+            "AiDetached reported twice"
+        );
+    }
+    assert_eq!(TeardownProbe::get(&fx.probe.opened), 1);
+    assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
+}
+
+#[tokio::test]
+async fn ai_teardown_reports_timeout_and_close_failure_and_releases_the_permit() {
+    for (close, expected) in [
+        (
+            CloseMode::Hang,
+            rvoip_core::ProviderTeardownFailure::TimedOut,
+        ),
+        (
+            CloseMode::Fail,
+            rvoip_core::ProviderTeardownFailure::CloseFailed,
+        ),
+    ] {
+        let quotas = rvoip_core::config::TenantQuotas::default().with_max_concurrent_ai_sessions(1);
+        let fx = ai_fixture(BlockAt::Next, close, Some(quotas)).await;
+        fx.orch
+            .set_provider_teardown_timeout(Duration::from_millis(200));
+        let config = HashMap::from([
+            ("asr".to_string(), "blocking".to_string()),
+            ("dialog".to_string(), "blocking".to_string()),
+            ("tts".to_string(), "blocking".to_string()),
+        ]);
+        let aid = fx
+            .orch
+            .attach_ai(fx.connid.clone(), "blocking", config.clone())
+            .await
+            .unwrap();
+        let probe = fx.probe.clone();
+        wait_until("ASR next to block", || {
+            TeardownProbe::get(&probe.blocked) > 0
+        })
+        .await;
+        let mut events = fx.orch.subscribe_events();
+
+        let started = tokio::time::Instant::now();
+        fx.orch
+            .detach(rvoip_core::commands::AttachmentRef::Ai(aid.clone()))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{close:?}: teardown stays bounded"
+        );
+        let seen = teardown_events(&mut events, &aid).await;
+        assert_eq!(seen.len(), 2, "{close:?}: {seen:?}");
+        assert!(
+            matches!(&seen[0], Event::AiTeardownFailed { reason, .. } if *reason == expected),
+            "{close:?}: {seen:?}"
+        );
+        assert_eq!(
+            TeardownProbe::get(&fx.probe.closed),
+            1,
+            "{close:?}: close is attempted exactly once"
+        );
+
+        // The quota of one was released despite the failed provider cleanup.
+        let again = fx
+            .orch
+            .attach_ai(fx.connid.clone(), "blocking", config)
+            .await
+            .expect("admission permit released after failed teardown");
+        fx.orch
+            .detach(rvoip_core::commands::AttachmentRef::Ai(again))
+            .await
+            .unwrap();
+    }
 }

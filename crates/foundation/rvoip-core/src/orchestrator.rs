@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::connection::{Direction, Transport};
 use crate::conversation::{Conversation, ConversationPolicy, ConversationState};
 use crate::error::{Result, RvoipError};
-use crate::events::Event;
+use crate::events::{Event, ProviderTeardownFailure};
 use crate::identity::AuthenticatedPrincipal;
 use crate::ids::{
     BridgeId, ConnectionId, ConversationId, MediaRouteId, MessageId, ParticipantId, SessionId,
@@ -1729,6 +1729,9 @@ pub struct Orchestrator {
     /// The admission reservation owned by each nonterminal Session. Removing
     /// the entry releases the reservation exactly once.
     session_reservations: Arc<DashMap<SessionId, SessionReservation>>,
+    /// Upper bound, in milliseconds, on cooperative provider teardown for an
+    /// AI attachment or transcription before its task is aborted.
+    provider_teardown_timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -1798,12 +1801,74 @@ impl Drop for MediaTapRoute {
 pub(crate) struct MediaTapHandle {
     routes: Vec<MediaTapRoute>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Cooperative stop signal for tasks that own provider resources and
+    /// must release them (for example `AsrStream::close`) before exiting.
+    shutdown: tokio_util::sync::CancellationToken,
+}
+
+/// Default bound on cooperative provider teardown. See
+/// [`Orchestrator::set_provider_teardown_timeout`].
+const DEFAULT_PROVIDER_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tasks and routes taken out of a [`MediaTapHandle`] by
+/// [`MediaTapHandle::begin_cooperative_stop`]. The tasks have been signalled
+/// but not aborted; [`Self::finish`] waits for them under a deadline.
+pub(crate) struct CooperativeStop {
+    routes: Vec<ManagedMediaRoute>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl CooperativeStop {
+    /// Remove the graph routes, then wait for every signalled task to finish
+    /// its own cleanup. A task still running at the deadline is aborted.
+    async fn finish(self, timeout: Duration) -> std::result::Result<(), ProviderTeardownFailure> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        for route in self.routes {
+            let _ = route.remove().await;
+        }
+        let mut outcome = Ok(());
+        for mut task in self.tasks {
+            match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    if outcome.is_ok() {
+                        outcome = Err(ProviderTeardownFailure::TaskFailed);
+                    }
+                }
+                Err(_) => {
+                    task.abort();
+                    outcome = Err(ProviderTeardownFailure::TimedOut);
+                }
+            }
+        }
+        outcome
+    }
 }
 
 impl MediaTapHandle {
     fn push(&mut self, route: MediaTapRoute, task: tokio::task::JoinHandle<()>) {
         self.routes.push(route);
         self.tasks.push(task);
+    }
+
+    /// A token that is cancelled when this handle begins a cooperative stop.
+    fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Signal every task to stop and take ownership of the tasks and routes
+    /// without aborting anything, so a task can still await its provider's
+    /// cleanup. Dropping the handle afterwards is a no-op.
+    fn begin_cooperative_stop(&mut self) -> CooperativeStop {
+        self.shutdown.cancel();
+        CooperativeStop {
+            routes: self
+                .routes
+                .drain(..)
+                .filter_map(|mut route| route.take())
+                .collect(),
+            tasks: self.tasks.drain(..).collect(),
+        }
     }
 
     fn stop(&mut self) {
@@ -1996,8 +2061,10 @@ pub(crate) struct AiAttachmentHandle {
     /// Same lifetime/retention rationale as `speaking` above.
     #[allow(dead_code)]
     pub speak_cancel: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
-    /// V2.B — admission permit; released on detach via Drop.
+    /// V2.B — admission permit; released once provider teardown finishes.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Set by the attachment task when `AsrStream::close` returns an error.
+    pub close_failed: Arc<AtomicBool>,
 }
 
 /// Removes the route even when a worker is aborted before its first poll.
@@ -2169,6 +2236,9 @@ impl Orchestrator {
             ai_sems: Arc::new(DashMap::new()),
             session_admissions: Arc::new(DashMap::new()),
             session_reservations: Arc::new(DashMap::new()),
+            provider_teardown_timeout_ms: std::sync::atomic::AtomicU64::new(
+                DEFAULT_PROVIDER_TEARDOWN_TIMEOUT.as_millis() as u64,
+            ),
         });
         orchestrator
             .self_weak
@@ -2265,6 +2335,9 @@ impl Orchestrator {
             ai_sems: Arc::new(DashMap::new()),
             session_admissions: Arc::new(DashMap::new()),
             session_reservations: Arc::new(DashMap::new()),
+            provider_teardown_timeout_ms: std::sync::atomic::AtomicU64::new(
+                DEFAULT_PROVIDER_TEARDOWN_TIMEOUT.as_millis() as u64,
+            ),
         });
         orchestrator
             .self_weak
@@ -5256,23 +5329,6 @@ impl Orchestrator {
         }
     }
 
-    /// Remove observer attachments that name an abruptly-ended Connection.
-    ///
-    /// Session-scoped attachments may own routes for several Connections. If
-    /// any source ends, the whole attachment is stopped: silently continuing a
-    /// partial recording/transcription would produce an artifact whose shape
-    /// no longer matches the caller's request.
-    fn spawn_route_removals(routes: Vec<ManagedMediaRoute>) {
-        if routes.is_empty() {
-            return;
-        }
-        tokio::spawn(async move {
-            for route in routes {
-                let _ = route.remove().await;
-            }
-        });
-    }
-
     fn remove_recording_owner(&self, recording_id: &crate::ids::RecordingId) -> bool {
         let Some((_, mut handle)) = self.recordings.remove(recording_id) else {
             return false;
@@ -5308,22 +5364,100 @@ impl Orchestrator {
         let Some((_, mut handle)) = self.transcriptions.remove(id) else {
             return false;
         };
-        let routes = handle.media.begin_stop();
+        // Signal rather than abort, so the task still closes its ASR stream.
+        let stop = handle.media.begin_cooperative_stop();
         drop(handle);
-        Self::spawn_route_removals(routes);
+        let timeout = self.provider_teardown_timeout();
+        tokio::spawn(async move {
+            let _ = stop.finish(timeout).await;
+        });
         true
+    }
+
+    /// Current bound on cooperative provider teardown.
+    fn provider_teardown_timeout(&self) -> Duration {
+        Duration::from_millis(self.provider_teardown_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// Set how long AI-attachment and transcription teardown waits for the
+    /// provider to finish (cancel in-flight TTS, close the ASR stream) before
+    /// the task is aborted. The default is five seconds. A teardown that
+    /// times out or whose ASR close fails emits [`Event::AiTeardownFailed`]
+    /// for AI attachments; local routes and admission permits are released
+    /// either way.
+    pub fn set_provider_teardown_timeout(&self, timeout: Duration) {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        self.provider_teardown_timeout_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
+    /// Finish an AI attachment teardown: wait (bounded) for the provider task
+    /// to close its ASR stream, release the admission permit, and report the
+    /// attachment terminal.
+    async fn complete_ai_teardown(
+        events: &broadcast::Sender<Event>,
+        cross_crate_publisher: Option<&CrossCrateEventPublisher>,
+        attachment_id: crate::ids::AiAttachmentId,
+        stop: CooperativeStop,
+        close_failed: Arc<AtomicBool>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        timeout: Duration,
+    ) {
+        let outcome = stop.finish(timeout).await.and_then(|()| {
+            if close_failed.load(Ordering::Acquire) {
+                Err(ProviderTeardownFailure::CloseFailed)
+            } else {
+                Ok(())
+            }
+        });
+        drop(permit);
+        if let Err(reason) = outcome {
+            let _ = Self::emit_to_channels(
+                events,
+                cross_crate_publisher,
+                Event::AiTeardownFailed {
+                    attachment_id: attachment_id.clone(),
+                    reason,
+                    at: Utc::now(),
+                },
+            );
+        }
+        let _ = Self::emit_to_channels(
+            events,
+            cross_crate_publisher,
+            Event::AiDetached {
+                attachment_id,
+                at: Utc::now(),
+            },
+        );
     }
 
     fn remove_ai_owner(&self, id: &crate::ids::AiAttachmentId) -> bool {
         let Some((_, mut handle)) = self.ai_attachments.remove(id) else {
             return false;
         };
-        let routes = handle.media.begin_stop();
+        // Signal rather than abort, so the task still cancels TTS and closes
+        // its ASR stream; the teardown finishes on a spawned task because this
+        // path runs from synchronous Connection cleanup.
+        let stop = handle.media.begin_cooperative_stop();
+        let permit = handle._permit.take();
+        let close_failed = Arc::clone(&handle.close_failed);
         drop(handle);
-        Self::spawn_route_removals(routes);
-        self.emit(Event::AiDetached {
-            attachment_id: id.clone(),
-            at: Utc::now(),
+        let events = self.events.clone();
+        let cross_crate_publisher = self.cross_crate_publisher.clone();
+        let timeout = self.provider_teardown_timeout();
+        let attachment_id = id.clone();
+        tokio::spawn(async move {
+            Self::complete_ai_teardown(
+                &events,
+                cross_crate_publisher.as_deref(),
+                attachment_id,
+                stop,
+                close_failed,
+                permit,
+                timeout,
+            )
+            .await;
         });
         true
     }
@@ -5413,6 +5547,12 @@ impl Orchestrator {
         }
     }
 
+    /// Remove observer attachments that name an abruptly-ended Connection.
+    ///
+    /// Session-scoped attachments may own routes for several Connections. If
+    /// any source ends, the whole attachment is stopped: silently continuing a
+    /// partial recording/transcription would produce an artifact whose shape
+    /// no longer matches the caller's request.
     fn cleanup_media_attachments_for_connection(&self, conn: &ConnectionId) {
         self.cancel_connection_playbacks(conn);
 
@@ -10902,14 +11042,27 @@ impl Orchestrator {
                 .open_stream(conn.clone(), crate::harness::AsrConfig::default())
                 .await?,
         );
-        let (route, mut receiver) = self.media_tap_for_connection(conn.clone(), 64).await?;
+        let (route, mut receiver) = match self.media_tap_for_connection(conn.clone(), 64).await {
+            Ok(tap) => tap,
+            Err(error) => {
+                let _ = stream.close().await;
+                return Err(error);
+            }
+        };
         let me = Arc::clone(self);
+        let mut media = MediaTapHandle::default();
+        let stop = media.shutdown_token();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    _ = stop.cancelled() => break,
                     frame = receiver.recv() => {
                         let Some(frame) = frame else { break; };
-                        if stream.push(frame).await.is_err() {
+                        let pushed = tokio::select! {
+                            _ = stop.cancelled() => break,
+                            pushed = stream.push(frame) => pushed,
+                        };
+                        if pushed.is_err() {
                             break;
                         }
                     }
@@ -10927,16 +11080,31 @@ impl Orchestrator {
                     }
                 }
             }
+            // Teardown signals `stop` and waits for this close under a
+            // deadline; aborting the task is only the timeout fallback.
             let _ = stream.close().await;
         });
-        let mut media = MediaTapHandle::default();
         media.push(route, task);
         let statuses = media.statuses();
         if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
-            media.stop_and_wait().await;
+            let _ = media
+                .begin_cooperative_stop()
+                .finish(self.provider_teardown_timeout())
+                .await;
             return Err(error);
         }
-        let lifecycle_guards = self.lock_connection_lifecycles(&lifecycle_tickets)?;
+        let lifecycle_guards = match self.lock_connection_lifecycles(&lifecycle_tickets) {
+            Ok(guards) => guards,
+            Err(error) => {
+                // Lifecycle guards are not Send, so finish teardown off-task.
+                tokio::spawn(
+                    media
+                        .begin_cooperative_stop()
+                        .finish(self.provider_teardown_timeout()),
+                );
+                return Err(error);
+            }
+        };
         self.transcriptions.insert(
             tid.clone(),
             TranscriptionHandle {
@@ -10951,7 +11119,9 @@ impl Orchestrator {
 
     pub async fn stop_transcription(&self, id: crate::ids::TranscriptionId) -> Result<()> {
         if let Some((_, mut handle)) = self.transcriptions.remove(&id) {
-            handle.media.stop_and_wait().await;
+            let stop = handle.media.begin_cooperative_stop();
+            drop(handle);
+            let _ = stop.finish(self.provider_teardown_timeout()).await;
             Ok(())
         } else {
             Err(RvoipError::AdmissionRejected("transcription not found"))
@@ -11070,27 +11240,58 @@ impl Orchestrator {
             asr.open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
                 .await?,
         );
-        let (route, mut receiver) = self
+        let (route, mut receiver) = match self
             .media_tap_for_connection(connection_id.clone(), 64)
-            .await?;
+            .await
+        {
+            Ok(tap) => tap,
+            Err(error) => {
+                let _ = stream.close().await;
+                return Err(error);
+            }
+        };
 
         let me = Arc::clone(self);
         let connection_id_for_task = connection_id.clone();
         let aid_for_task = aid.clone();
         let speaking_for_task = Arc::clone(&speaking);
         let speak_cancel_for_task = Arc::clone(&speak_cancel);
+        let mut media = MediaTapHandle::default();
+        // `stop` fires on detach/Connection teardown (parent token) or when
+        // either loop below ends on its own (local cancel).
+        let stop = media.shutdown_token().child_token();
+        let close_failed = Arc::new(AtomicBool::new(false));
+        let close_failed_for_task = Arc::clone(&close_failed);
+        // Half of the teardown budget lets an in-flight TTS playback cancel;
+        // the ASR close is always attempted afterwards.
+        let loop_grace = self.provider_teardown_timeout() / 2;
         let task = tokio::spawn(async move {
             let connection_id = connection_id_for_task;
             let stream_for_push = Arc::clone(&stream);
+            let stop_for_push = stop.clone();
             let push_loop = async move {
-                while let Some(frame) = receiver.recv().await {
-                    if stream_for_push.push(frame).await.is_err() {
+                loop {
+                    let frame = tokio::select! {
+                        _ = stop_for_push.cancelled() => break,
+                        frame = receiver.recv() => frame,
+                    };
+                    let Some(frame) = frame else { break };
+                    let pushed = tokio::select! {
+                        _ = stop_for_push.cancelled() => break,
+                        pushed = stream_for_push.push(frame) => pushed,
+                    };
+                    if pushed.is_err() {
                         break;
                     }
                 }
             };
             let dialog_loop = async {
-                while let Some(asr_result) = stream.next().await {
+                loop {
+                    let next = tokio::select! {
+                        _ = stop.cancelled() => break,
+                        next = stream.next() => next,
+                    };
+                    let Some(asr_result) = next else { break };
                     // P5 barge-in: if user speech detected while we're
                     // speaking, cancel current playback + fire event.
                     if speaking_for_task.load(std::sync::atomic::Ordering::Relaxed) {
@@ -11107,7 +11308,11 @@ impl Orchestrator {
                     if !asr_result.is_final {
                         continue;
                     }
-                    let action = match dialog.turn(&asr_result).await {
+                    let turn = tokio::select! {
+                        _ = stop.cancelled() => break,
+                        turn = dialog.turn(&asr_result) => turn,
+                    };
+                    let action = match turn {
                         Ok(a) => a,
                         Err(_) => break,
                     };
@@ -11127,15 +11332,16 @@ impl Orchestrator {
                                     }),
                                 Err(_) => None,
                             };
-                            let playback = match tts
-                                .synthesize(crate::harness::TtsRequest {
+                            let synthesized = tokio::select! {
+                                _ = stop.cancelled() => break,
+                                synthesized = tts.synthesize(crate::harness::TtsRequest {
                                     voice,
                                     text,
                                     sample_rate_hz: None,
                                     destination_codec: destination.as_ref().map(|a| a.codec()),
-                                })
-                                .await
-                            {
+                                }) => synthesized,
+                            };
+                            let playback = match synthesized {
                                 Ok(p) => p,
                                 Err(_) => continue,
                             };
@@ -11163,6 +11369,7 @@ impl Orchestrator {
                                 loop {
                                     let frame = tokio::select! {
                                         _ = &mut cancel_rx => break 'playback,
+                                        _ = stop.cancelled() => break 'playback,
                                         frame = frames.next_frame(playback.playback()) => frame,
                                     };
                                     let frame = match frame {
@@ -11176,6 +11383,7 @@ impl Orchestrator {
                                     let release = pacer.next_release();
                                     let sent = tokio::select! {
                                         _ = &mut cancel_rx => break 'playback,
+                                        _ = stop.cancelled() => break 'playback,
                                         sent = async {
                                             tokio::time::sleep_until(release).await;
                                             tx.send(frame).await
@@ -11204,24 +11412,58 @@ impl Orchestrator {
                 }
             };
             tokio::pin!(push_loop, dialog_loop);
+            let mut push_done = false;
+            let mut dialog_done = false;
             tokio::select! {
-                _ = &mut push_loop => {}
-                _ = &mut dialog_loop => {}
+                _ = &mut push_loop => push_done = true,
+                _ = &mut dialog_loop => dialog_done = true,
             }
-            let _ = stream.close().await;
+            // Whichever way the first loop ended, stop the other one
+            // cooperatively so an in-flight TTS playback is cancelled through
+            // the provider rather than only by the drop guard.
+            stop.cancel();
+            let _ = tokio::time::timeout(loop_grace, async {
+                if !push_done {
+                    (&mut push_loop).await;
+                }
+                if !dialog_done {
+                    (&mut dialog_loop).await;
+                }
+            })
+            .await;
+            // Exactly one close attempt per opened stream. Teardown awaits
+            // this under its deadline; abort is only the timeout fallback.
+            if stream.close().await.is_err() {
+                close_failed_for_task.store(true, Ordering::Release);
+            }
         });
-        let mut media = MediaTapHandle::default();
         media.push(route, task);
 
         // V2.B — permit (if any) stored in the handle; releases on
         // Drop when detach removes the entry.
         let _ = tenant_id;
         let statuses = media.statuses();
+        // The attachment is not reported until it is inserted, so failures
+        // below close the provider without emitting terminal events.
         if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
-            media.stop_and_wait().await;
+            let _ = media
+                .begin_cooperative_stop()
+                .finish(self.provider_teardown_timeout())
+                .await;
             return Err(error);
         }
-        let lifecycle_guards = self.lock_connection_lifecycles(&lifecycle_tickets)?;
+        let lifecycle_guards = match self.lock_connection_lifecycles(&lifecycle_tickets) {
+            Ok(guards) => guards,
+            Err(error) => {
+                // Lifecycle guards are not Send, so finish teardown off-task.
+                tokio::spawn(
+                    media
+                        .begin_cooperative_stop()
+                        .finish(self.provider_teardown_timeout()),
+                );
+                return Err(error);
+            }
+        };
         self.ai_attachments.insert(
             aid.clone(),
             AiAttachmentHandle {
@@ -11230,6 +11472,7 @@ impl Orchestrator {
                 speaking,
                 speak_cancel,
                 _permit: ai_permit,
+                close_failed,
             },
         );
         self.emit(Event::AiAttached {
@@ -11380,16 +11623,20 @@ impl Orchestrator {
         match attachment {
             AttachmentRef::Ai(id) => {
                 if let Some((_, mut handle)) = self.ai_attachments.remove(&id) {
-                    let routes = handle.media.begin_stop();
-                    // Release admission before waiting on graph acknowledgement.
-                    drop(handle._permit.take());
-                    for route in routes {
-                        let _ = route.remove().await;
-                    }
-                    self.emit(Event::AiDetached {
-                        attachment_id: id,
-                        at: Utc::now(),
-                    });
+                    let stop = handle.media.begin_cooperative_stop();
+                    let permit = handle._permit.take();
+                    let close_failed = Arc::clone(&handle.close_failed);
+                    drop(handle);
+                    Self::complete_ai_teardown(
+                        &self.events,
+                        self.cross_crate_publisher.as_deref(),
+                        id,
+                        stop,
+                        close_failed,
+                        permit,
+                        self.provider_teardown_timeout(),
+                    )
+                    .await;
                     Ok(())
                 } else {
                     Err(RvoipError::AdmissionRejected("ai attachment not found"))

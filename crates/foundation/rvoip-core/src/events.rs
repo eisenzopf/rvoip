@@ -13,6 +13,32 @@ use chrono::{DateTime, Utc};
 use rvoip_infra_common::events::cross_crate::{RvoipCoreCrossCrateEvent, RvoipCrossCrateEvent};
 use std::fmt;
 
+/// Why bounded provider teardown for an attachment did not finish cleanly.
+/// Carries no provider content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProviderTeardownFailure {
+    /// The provider did not finish within the configured teardown timeout
+    /// (see `Orchestrator::set_provider_teardown_timeout`); its task was
+    /// aborted.
+    TimedOut,
+    /// `AsrStream::close` returned an error.
+    CloseFailed,
+    /// The attachment task ended abnormally (for example, it panicked).
+    TaskFailed,
+}
+
+impl ProviderTeardownFailure {
+    /// Stable lowercase name, used by the cross-crate projection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TimedOut => "timed_out",
+            Self::CloseFailed => "close_failed",
+            Self::TaskFailed => "task_failed",
+        }
+    }
+}
+
 /// Normalized event vocabulary emitted by rvoip-core. Adapters produce
 /// `AdapterEvent`s, which are translated into these by the orchestrator.
 ///
@@ -177,6 +203,14 @@ pub enum Event {
     },
     AiDetached {
         attachment_id: AiAttachmentId,
+        at: DateTime<Utc>,
+    },
+    /// Bounded provider cleanup for an AI attachment did not finish cleanly.
+    /// Emitted before the attachment's [`Self::AiDetached`]; local routes and
+    /// the admission permit have already been released.
+    AiTeardownFailed {
+        attachment_id: AiAttachmentId,
+        reason: ProviderTeardownFailure,
         at: DateTime<Utc>,
     },
     ListenerAttached {
@@ -404,6 +438,10 @@ impl fmt::Debug for Event {
                 .field("provider_ref_bytes", &provider_ref.len())
                 .finish(),
             Self::AiDetached { .. } => formatter.write_str("AiDetached"),
+            Self::AiTeardownFailed { reason, .. } => formatter
+                .debug_struct("AiTeardownFailed")
+                .field("reason", reason)
+                .finish(),
             Self::ListenerAttached { .. } => formatter.write_str("ListenerAttached"),
             Self::ListenerDetached { .. } => formatter.write_str("ListenerDetached"),
             Self::MessageReceived { .. } => formatter.write_str("MessageReceived"),
@@ -745,6 +783,14 @@ impl Event {
             },
             AiDetached { attachment_id, .. } => RvoipCoreCrossCrateEvent::AiDetached {
                 attachment_id: attachment_id.to_string(),
+            },
+            AiTeardownFailed {
+                attachment_id,
+                reason,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiTeardownFailed {
+                attachment_id: attachment_id.to_string(),
+                reason: reason.as_str().to_string(),
             },
             ListenerAttached { listener_id, .. } => RvoipCoreCrossCrateEvent::ListenerAttached {
                 listener_id: listener_id.to_string(),
