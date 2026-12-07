@@ -320,14 +320,16 @@ impl RtpPlayoutBuffer {
 
             let nearest_timestamp = nearest_packet.timestamp();
             let Some(step) = self.timestamp_step.or_else(|| {
-                self.last_timestamp.zip(nearest_timestamp).and_then(|(previous, nearest)| {
-                    let elapsed = nearest.wrapping_sub(previous);
-                    // `distance` counts the missing packets after the last
-                    // played one; the received successor spans one more
-                    // interval than that.
-                    (elapsed < RTP_TIMESTAMP_HALF_RANGE)
-                        .then_some(elapsed / (u32::from(distance) + 1))
-                })
+                self.last_timestamp
+                    .zip(nearest_timestamp)
+                    .and_then(|(previous, nearest)| {
+                        let elapsed = nearest.wrapping_sub(previous);
+                        // `distance` counts the missing packets after the last
+                        // played one; the received successor spans one more
+                        // interval than that.
+                        (elapsed < RTP_TIMESTAMP_HALF_RANGE)
+                            .then_some(elapsed / (u32::from(distance) + 1))
+                    })
             }) else {
                 // A backward or discontinuous timestamp cannot size the gap,
                 // and dividing it by the distance once asked for a ~2^32
@@ -566,7 +568,13 @@ mod rtp_playout_tests {
         let at = |seq: u16| start + Duration::from_millis(20 * u64::from(seq));
         for seq in 1..=10 {
             buffer.push_into(packet(seq), at(seq), &mut ready);
-            assert_eq!(ready.drain(..).map(|item| sequence(&item)).collect::<Vec<_>>(), [seq]);
+            assert_eq!(
+                ready
+                    .drain(..)
+                    .map(|item| sequence(&item))
+                    .collect::<Vec<_>>(),
+                [seq]
+            );
         }
         for seq in 11..=23 {
             buffer.push_non_media_into(SSRC, seq, at(seq), &mut ready);
@@ -595,7 +603,11 @@ mod rtp_playout_tests {
             matches!(
                 ready.as_slice(),
                 [
-                    RtpPlayoutItem::Gap { sequence_number: 31, samples_per_channel: 160, .. },
+                    RtpPlayoutItem::Gap {
+                        sequence_number: 31,
+                        samples_per_channel: 160,
+                        ..
+                    },
                     RtpPlayoutItem::Packet(_)
                 ]
             ),
@@ -615,9 +627,21 @@ mod rtp_playout_tests {
         buffer.push_into(packet(1), start, &mut ready);
         buffer.push_non_media_into(SSRC, 3, start, &mut ready);
         buffer.push_into(packet(4), start, &mut ready);
-        assert_eq!(ready.drain(..).map(|item| sequence(&item)).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            ready
+                .drain(..)
+                .map(|item| sequence(&item))
+                .collect::<Vec<_>>(),
+            [1]
+        );
         buffer.push_into(packet(2), start + Duration::from_millis(10), &mut ready);
-        assert_eq!(ready.drain(..).map(|item| sequence(&item)).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(
+            ready
+                .drain(..)
+                .map(|item| sequence(&item))
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
         assert!(buffer.pending.is_empty());
         assert_eq!(buffer.next_deadline(start), None);
     }

@@ -1347,7 +1347,11 @@ pub trait InlineMediaSink: Send + 'static {
     /// use it to consume that sequence number instead of waiting for it as
     /// a gap. On `Demote`, the held packets go to the v1 consumer and this
     /// packet is not published. The default ignores it.
-    fn on_telephone_event(&mut self, _packet: &InlineRtpPacket<'_>, _now: Instant) -> InlineSinkVerdict {
+    fn on_telephone_event(
+        &mut self,
+        _packet: &InlineRtpPacket<'_>,
+        _now: Instant,
+    ) -> InlineSinkVerdict {
         InlineSinkVerdict::Continue
     }
 }

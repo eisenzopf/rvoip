@@ -929,7 +929,11 @@ impl InlineMediaSink for InlineAudioSink {
 
     /// A received RFC 4733 digit consumes its sequence numbers in the
     /// reorder window, so the media after it is not held as a gap (#365).
-    fn on_telephone_event(&mut self, packet: &InlineRtpPacket<'_>, now: Instant) -> InlineSinkVerdict {
+    fn on_telephone_event(
+        &mut self,
+        packet: &InlineRtpPacket<'_>,
+        now: Instant,
+    ) -> InlineSinkVerdict {
         if let Some(reason) = self.must_demote() {
             return self.demote(reason, now);
         }
@@ -1949,8 +1953,13 @@ mod tests {
             assert!(matches!(verdict, InlineSinkVerdict::Continue));
             assert_eq!(sink.rtp_playout.next_deadline(at(seq)), None, "seq {seq}");
             assert_eq!(sink.rtp_playout.gap_started_at, None, "seq {seq}");
-            let frame = audio_rx.try_recv().unwrap_or_else(|_| panic!("seq {seq} delivered on arrival"));
-            assert!(frame.samples.iter().any(|sample| *sample != 0), "seq {seq} is not concealment");
+            let frame = audio_rx
+                .try_recv()
+                .unwrap_or_else(|_| panic!("seq {seq} delivered on arrival"));
+            assert!(
+                frame.samples.iter().any(|sample| *sample != 0),
+                "seq {seq} is not concealment"
+            );
             delivered.push(frame.timestamp);
         }
         advance(&mut sink, at(30), at(30) + Duration::from_secs(1));
