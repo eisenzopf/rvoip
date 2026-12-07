@@ -82,6 +82,27 @@ other payload type fail the call.
 Vapi's speech events remain heuristics, not authoritative turn or audio
 completion barriers; see the implementation specification's risk register.
 
+### WebSocket playback profiles
+
+`AudioOutput::RawPcmu` is the default and retains the existing framed
+8 kHz output. `Session::with_playback_framing` selects an additional framing
+in its place, and `Session::with_answer_playback_framing` selects one for
+replies after the first. `PlaybackFraming::PcmuStream` emits 8,000-byte
+chunks and `PlaybackFraming::PcmuFixed(n)` uses a caller-selected size between
+`MIN_PCMU_CHUNK_BYTES` and `MAX_AUDIO_BYTES`. Fixed framings pad a short final
+tail with PCMU silence. `PlaybackFraming::PcmuPassthrough` preserves each
+nonempty frame up to the maximum size, including frames shorter than the
+framed profiles’ minimum. Use it only with flows verified to accept the
+smaller payloads. `Session::audio_output` and `Session::playback_framing`
+report whichever is in effect.
+
+The `wav-compat` feature adds `PlaybackFraming::Pcm16Raw16k` and
+`PlaybackFraming::Pcm16Raw16k250ms` for headerless little-endian PCM16
+diagnostics. `Session::with_stripped_wav_header` keeps WAV pacing and sample
+content while omitting the header. The session also exposes independent
+controls for DTMF collection settings (`with_dtmf_config`) and the per-prompt
+barge-in flag (`with_barge_in`). Both are enabled by default.
+
 ## Authentication
 
 [`WebexJwsValidator`] verifies Cisco's BYODS JWS against a key set the host
