@@ -82,6 +82,22 @@ other payload type fail the call.
 Vapi's speech events remain heuristics, not authoritative turn or audio
 completion barriers; see the implementation specification's risk register.
 
+### WebSocket playback profiles
+
+`AudioOutput::RawPcmu` is the default and retains the existing framed
+8 kHz output. `RawPcmuStream` emits 8,000-byte chunks and `RawPcmuFixed(n)`
+uses a caller-selected size between `MIN_PCMU_CHUNK_BYTES` and
+`MAX_AUDIO_BYTES`. Fixed profiles pad a short final tail with PCMU silence.
+`RawPcmuPassthrough` preserves each nonempty frame up to the maximum size,
+including frames shorter than the framed profiles’ minimum. Use that profile
+only with flows verified to accept the smaller payloads.
+
+The `wav-compat` feature adds `Pcm16Raw16k` and `Pcm16Raw16k250ms` for
+headerless little-endian PCM16 diagnostics. `Session::with_stripped_wav_header`
+keeps WAV pacing and sample content while omitting the header. The session
+also exposes independent controls for DTMF collection settings and the
+per-prompt barge-in flag. Both are enabled by default.
+
 ## Authentication
 
 [`WebexJwsValidator`] verifies Cisco's BYODS JWS against a key set the host

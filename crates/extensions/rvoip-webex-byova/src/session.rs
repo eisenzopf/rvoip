@@ -39,7 +39,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
 use serde_json::{json, Value};
 
-const MIN_CHUNK: usize = 320;
+/// Minimum raw PCMU payload for the framed profiles, in bytes at 8 kHz.
+pub const MIN_PCMU_CHUNK_BYTES: usize = 320;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReplyId(u64);
@@ -48,6 +49,19 @@ pub struct ReplyId(u64);
 pub enum AudioOutput {
     #[default]
     RawPcmu,
+    /// Stream raw PCMU in 8,000-byte CHUNK messages.
+    RawPcmuStream,
+    /// Stream raw PCMU in fixed-size CHUNK messages with a short tail on FINAL.
+    RawPcmuFixed(usize),
+    /// Emit one raw PCMU CHUNK per nonempty input frame. This opt-in mode
+    /// permits frames shorter than the framed profiles’ minimum payload.
+    RawPcmuPassthrough,
+    /// Stream headerless mono little-endian PCM16 at 16 kHz in one-second messages.
+    #[cfg(feature = "wav-compat")]
+    Pcm16Raw16k,
+    /// Stream headerless mono PCM16 at 16 kHz in 8,000-byte messages.
+    #[cfg(feature = "wav-compat")]
+    Pcm16Raw16k250ms,
     /// Each prompt is a complete PCM16 WAV. Sandbox-qualified separately from raw WS.
     #[cfg(feature = "wav-compat")]
     Pcm16Wav,
@@ -58,6 +72,25 @@ pub enum AudioOutput {
     /// Bounded to 60 seconds; exceeds the public raw-profile chunk limit.
     #[cfg(feature = "wav-compat")]
     Pcm16WavWhole,
+}
+
+impl AudioOutput {
+    fn is_pcmu(self) -> bool {
+        matches!(
+            self,
+            Self::RawPcmu | Self::RawPcmuStream | Self::RawPcmuFixed(_) | Self::RawPcmuPassthrough
+        )
+    }
+
+    fn fixed_chunk_samples(self) -> Option<usize> {
+        match self {
+            Self::RawPcmuStream => Some(8_000),
+            Self::RawPcmuFixed(samples) => Some(samples),
+            #[cfg(feature = "wav-compat")]
+            Self::Pcm16Raw16k250ms => Some(2_000),
+            _ => None,
+        }
+    }
 }
 
 /// Own on one task; every output is returned in required serialization order.
@@ -73,6 +106,10 @@ pub struct Session {
     pending: Vec<u8>,
     ended: bool,
     audio_output: AudioOutput,
+    send_dtmf_config: bool,
+    barge_in_enabled: bool,
+    #[cfg(feature = "wav-compat")]
+    strip_wav_header: bool,
     answer_audio_output: Option<AudioOutput>,
     emitted_audio: bool,
     start_parameters: Value,
@@ -91,6 +128,10 @@ impl Session {
             pending: Vec::new(),
             ended: false,
             audio_output: AudioOutput::RawPcmu,
+            send_dtmf_config: true,
+            barge_in_enabled: true,
+            #[cfg(feature = "wav-compat")]
+            strip_wav_header: false,
             answer_audio_output: None,
             emitted_audio: false,
             start_parameters: Value::Null,
@@ -103,10 +144,36 @@ impl Session {
         self
     }
 
+    /// Set whether responses advertising DTMF include the collection settings.
+    /// The default is enabled. This does not change accepted keypad input.
+    pub fn with_dtmf_config(mut self, enabled: bool) -> Self {
+        self.send_dtmf_config = enabled;
+        self
+    }
+
+    /// Set the interruption flag on outbound audio prompts. The default is
+    /// enabled. This does not change the session’s interruption events.
+    pub fn with_barge_in(mut self, enabled: bool) -> Self {
+        self.barge_in_enabled = enabled;
+        self
+    }
+
     /// Preserve the first reply's format/buffering and configure subsequent replies.
     pub fn with_answer_audio_output(mut self, output: AudioOutput) -> Self {
         self.answer_audio_output = Some(output);
         self
+    }
+
+    /// Remove the WAV header from each audio message without changing framing.
+    #[cfg(feature = "wav-compat")]
+    pub fn with_stripped_wav_header(mut self) -> Self {
+        self.strip_wav_header = true;
+        self
+    }
+
+    /// Return the current output profile, including any subsequent-reply override.
+    pub fn audio_output(&self) -> AudioOutput {
+        self.audio_output
     }
 
     pub fn conversation_id(&self) -> Option<&str> {
@@ -230,7 +297,7 @@ impl Session {
         object
             .entry("input_mode")
             .or_insert_with(|| json!("INPUT_VOICE_DTMF"));
-        if object["input_mode"] == "INPUT_VOICE_DTMF" {
+        if self.send_dtmf_config && object["input_mode"] == "INPUT_VOICE_DTMF" {
             // Use the same collection settings as the gRPC transport.
             object.entry("input_handling_config").or_insert_with(|| {
                 json!({"dtmf_config": {
@@ -296,21 +363,49 @@ impl Session {
 
     fn audio_message(&mut self, bytes: &[u8]) -> Result<Value, ProtocolError> {
         let encoded = match self.audio_output {
-            AudioOutput::RawPcmu => STANDARD.encode(bytes),
+            AudioOutput::RawPcmu
+            | AudioOutput::RawPcmuStream
+            | AudioOutput::RawPcmuFixed(_)
+            | AudioOutput::RawPcmuPassthrough => STANDARD.encode(bytes),
+            #[cfg(feature = "wav-compat")]
+            AudioOutput::Pcm16Raw16k | AudioOutput::Pcm16Raw16k250ms => {
+                STANDARD.encode(crate::wav::pcmu_to_pcm16_raw_16k(bytes)?)
+            }
             #[cfg(feature = "wav-compat")]
             AudioOutput::Pcm16Wav | AudioOutput::Pcm16WavFastStart | AudioOutput::Pcm16WavWhole => {
-                STANDARD.encode(crate::wav::pcmu_to_pcm16_wav(bytes)?)
+                let wav = crate::wav::pcmu_to_pcm16_wav(bytes)?;
+                let offset = if self.strip_wav_header {
+                    crate::wav::PCM16_WAV_HEADER_BYTES
+                } else {
+                    0
+                };
+                STANDARD.encode(&wav[offset..])
             }
         };
         self.response(
             json!({"response_type":"CHUNK","input_mode":"INPUT_VOICE_DTMF",
-            "disable_prompt_cancellation":self.audio_output != AudioOutput::RawPcmu,
-            "prompts":[{"audio_content_b64":encoded,"is_barge_in_enabled":true}]}),
+            "disable_prompt_cancellation":!self.audio_output.is_pcmu(),
+            "prompts":[{"audio_content_b64":encoded,"is_barge_in_enabled":self.barge_in_enabled}]}),
         )
     }
 
     pub fn audio(&mut self, id: ReplyId, bytes: &[u8]) -> Result<Vec<Value>, ProtocolError> {
         self.check_reply(id)?;
+        if self.audio_output == AudioOutput::RawPcmuPassthrough {
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            if bytes.len() > MAX_AUDIO_BYTES {
+                return Err(ProtocolError::Limit);
+            }
+            return Ok(vec![self.audio_message(bytes)?]);
+        }
+        let chunk_samples = self.audio_output.fixed_chunk_samples();
+        if let Some(samples) = chunk_samples {
+            if !(MIN_PCMU_CHUNK_BYTES..=MAX_AUDIO_BYTES).contains(&samples) {
+                return Err(ProtocolError::Limit);
+            }
+        }
         if bytes.len() > 262_144 {
             return Err(ProtocolError::Limit);
         }
@@ -324,26 +419,44 @@ impl Session {
         }
         self.pending.extend_from_slice(bytes);
         let mut output = Vec::new();
+        if let Some(samples) = chunk_samples {
+            while self.pending.len() >= samples {
+                let remaining = self.pending.split_off(samples);
+                let ready = std::mem::replace(&mut self.pending, remaining);
+                output.push(self.audio_message(&ready)?);
+            }
+            return Ok(output);
+        }
         // A complete WAV per tiny provider frame creates hundreds of separate
         // playback prompts. Aggregate the compatibility path to one second of
         // samples, retaining the minimum tail for a valid audio-bearing FINAL.
         // Raw streaming retains its existing behavior. No playback clock/sleep.
         loop {
             let (target, limit) = match self.audio_output {
-                AudioOutput::RawPcmu => (MIN_CHUNK, MAX_AUDIO_BYTES),
+                AudioOutput::RawPcmu => (MIN_PCMU_CHUNK_BYTES, MAX_AUDIO_BYTES),
+                AudioOutput::RawPcmuStream | AudioOutput::RawPcmuFixed(_) => {
+                    unreachable!("fixed-size streaming is handled above")
+                }
+                AudioOutput::RawPcmuPassthrough => unreachable!("passthrough is handled above"),
                 #[cfg(feature = "wav-compat")]
-                AudioOutput::Pcm16Wav => (8_000, 8_000),
+                AudioOutput::Pcm16Wav | AudioOutput::Pcm16Raw16k => (8_000, 8_000),
                 #[cfg(feature = "wav-compat")]
-                AudioOutput::Pcm16WavFastStart if !self.emitted_audio => (MIN_CHUNK, 8_000),
+                AudioOutput::Pcm16Raw16k250ms => {
+                    unreachable!("fixed-size raw streaming is handled above")
+                }
+                #[cfg(feature = "wav-compat")]
+                AudioOutput::Pcm16WavFastStart if !self.emitted_audio => {
+                    (MIN_PCMU_CHUNK_BYTES, 8_000)
+                }
                 #[cfg(feature = "wav-compat")]
                 AudioOutput::Pcm16WavFastStart => (8_000, 8_000),
                 #[cfg(feature = "wav-compat")]
                 AudioOutput::Pcm16WavWhole => unreachable!("whole replies buffer above"),
             };
-            if self.pending.len() < target + MIN_CHUNK {
+            if self.pending.len() < target + MIN_PCMU_CHUNK_BYTES {
                 break;
             }
-            let count = (self.pending.len() - MIN_CHUNK).min(limit);
+            let count = (self.pending.len() - MIN_PCMU_CHUNK_BYTES).min(limit);
             let tail = self.pending.split_off(count);
             let ready = std::mem::replace(&mut self.pending, tail);
             output.push(self.audio_message(&ready)?);
@@ -355,8 +468,12 @@ impl Session {
     /// The caller supplies an authoritative completion; this method never guesses it.
     pub fn finish(&mut self, id: ReplyId) -> Result<Vec<Value>, ProtocolError> {
         self.check_reply(id)?;
-        if !self.pending.is_empty() && self.pending.len() < MIN_CHUNK {
-            return Err(ProtocolError::ShortAudio);
+        if !self.pending.is_empty() && self.pending.len() < MIN_PCMU_CHUNK_BYTES {
+            if self.audio_output.fixed_chunk_samples().is_none() {
+                return Err(ProtocolError::ShortAudio);
+            }
+            // Webex requires at least 40 ms in an audio-bearing message.
+            self.pending.resize(MIN_PCMU_CHUNK_BYTES, 0xff);
         }
         let mut final_message = if !self.pending.is_empty() {
             let bytes = std::mem::take(&mut self.pending);

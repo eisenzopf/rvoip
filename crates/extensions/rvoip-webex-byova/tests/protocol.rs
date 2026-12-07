@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rvoip_webex_byova::{Input, ProtocolError, Session};
+use rvoip_webex_byova::{AudioOutput, Input, ProtocolError, Session, MAX_AUDIO_BYTES};
 use serde_json::{json, Value};
 
 fn request(seq: u64, input: Value) -> String {
@@ -107,6 +107,168 @@ fn voice_and_dtmf_responses_include_collection_settings() {
                 "dtmf_input_length": 32
             })
         );
+    }
+}
+
+fn prompt_audio(message: &Value) -> Vec<u8> {
+    STANDARD
+        .decode(
+            message["payload"]["prompts"][0]["audio_content_b64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn passthrough_preserves_frames_and_rejects_stale_audio() {
+    let mut session = started().with_audio_output(AudioOutput::RawPcmuPassthrough);
+    let reply = session.begin_reply().unwrap();
+    assert!(session.audio(reply, &[]).unwrap().is_empty());
+
+    for len in [1, 160, 319, 341, MAX_AUDIO_BYTES] {
+        let frame: Vec<u8> = (0..len).map(|byte| (byte % 251) as u8).collect();
+        let [chunk]: [Value; 1] = session.audio(reply, &frame).unwrap().try_into().unwrap();
+        assert_eq!(chunk["payload"]["response_type"], "CHUNK");
+        assert_eq!(chunk["payload"]["disable_prompt_cancellation"], false);
+        assert_eq!(prompt_audio(&chunk), frame);
+    }
+    assert_eq!(
+        session.audio(reply, &vec![0; MAX_AUDIO_BYTES + 1]),
+        Err(ProtocolError::Limit)
+    );
+    let interrupted = session.interrupt().unwrap();
+    assert_eq!(
+        interrupted[0]["payload"]["output_events"][0]["event_type"],
+        "START_OF_INPUT"
+    );
+    assert_eq!(interrupted[1]["payload"]["response_type"], "FINAL");
+    assert_eq!(interrupted[1]["payload"]["prompts"], json!([]));
+    assert_eq!(session.audio(reply, &[0]), Err(ProtocolError::StaleReply));
+}
+
+#[test]
+fn fixed_pcmu_reframes_across_provider_frames_and_pads_a_short_tail() {
+    let minimum = rvoip_webex_byova::MIN_PCMU_CHUNK_BYTES;
+    for (mode, size) in [
+        (AudioOutput::RawPcmuFixed(minimum), minimum),
+        (AudioOutput::RawPcmuFixed(2_000), 2_000),
+        (AudioOutput::RawPcmuStream, 8_000),
+    ] {
+        let mut session = started().with_audio_output(mode);
+        let reply = session.begin_reply().unwrap();
+        let samples: Vec<u8> = (0..size * 2 + 17).map(|byte| (byte % 251) as u8).collect();
+        let mut messages = Vec::new();
+        for frame in samples.chunks(341) {
+            messages.extend(session.audio(reply, frame).unwrap());
+        }
+        assert_eq!(messages.len(), 2);
+        for (message, expected) in messages.iter().zip(samples.chunks_exact(size)) {
+            assert_eq!(message["payload"]["response_type"], "CHUNK");
+            assert_eq!(message["payload"]["disable_prompt_cancellation"], false);
+            assert_eq!(prompt_audio(message).as_slice(), expected);
+        }
+        let [final_message]: [Value; 1] = session.finish(reply).unwrap().try_into().unwrap();
+        assert_eq!(final_message["payload"]["response_type"], "FINAL");
+        let audio = prompt_audio(&final_message);
+        assert_eq!(audio.len(), minimum);
+        assert_eq!(&audio[..17], &samples[size * 2..]);
+        assert!(audio[17..].iter().all(|&sample| sample == 0xff));
+    }
+}
+
+#[test]
+fn fixed_pcmu_rejects_chunk_sizes_outside_the_payload_bounds() {
+    for size in [
+        rvoip_webex_byova::MIN_PCMU_CHUNK_BYTES - 1,
+        MAX_AUDIO_BYTES + 1,
+    ] {
+        let mut session = started().with_audio_output(AudioOutput::RawPcmuFixed(size));
+        let reply = session.begin_reply().unwrap();
+        assert_eq!(
+            session.audio(reply, &[0xff; 640]),
+            Err(ProtocolError::Limit)
+        );
+    }
+}
+
+#[test]
+fn audio_and_dtmf_flags_are_opt_in_overrides() {
+    let mut session = started().with_dtmf_config(false).with_barge_in(false);
+    let reply = session.begin_reply().unwrap();
+    let mut messages = session.audio(reply, &[0x7f; 960]).unwrap();
+    messages.push(session.event("START_OF_INPUT", None).unwrap());
+    messages.extend(session.finish(reply).unwrap());
+    assert_eq!(messages.len(), 3);
+
+    for message in &messages {
+        let payload = &message["payload"];
+        assert_eq!(payload["input_mode"], "INPUT_VOICE_DTMF");
+        assert!(payload.get("input_handling_config").is_none());
+    }
+    assert_eq!(
+        messages[0]["payload"]["prompts"][0]["is_barge_in_enabled"],
+        false
+    );
+    assert_eq!(
+        messages[2]["payload"]["prompts"][0]["is_barge_in_enabled"],
+        false
+    );
+}
+
+#[cfg(feature = "wav-compat")]
+#[test]
+fn raw_pcm16_profiles_emit_little_endian_samples_without_headers() {
+    let sample = codec_core::codecs::g711::ulaw_expand(0x13).to_le_bytes();
+    let pair = [sample[0], sample[1], sample[0], sample[1]];
+    for (mode, chunk, submitted) in [
+        (AudioOutput::Pcm16Raw16k, 8_000, 8_320),
+        (AudioOutput::Pcm16Raw16k250ms, 2_000, 2_320),
+    ] {
+        let mut session = started().with_audio_output(mode);
+        let reply = session.begin_reply().unwrap();
+        let [message]: [Value; 1] = session
+            .audio(reply, &vec![0x13; submitted])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(message["payload"]["response_type"], "CHUNK");
+        assert_eq!(prompt_audio(&message), pair.repeat(chunk));
+        let [final_message]: [Value; 1] = session.finish(reply).unwrap().try_into().unwrap();
+        assert_eq!(final_message["payload"]["response_type"], "FINAL");
+        assert_eq!(prompt_audio(&final_message), pair.repeat(320));
+    }
+}
+
+#[cfg(feature = "wav-compat")]
+#[test]
+fn removing_wav_headers_preserves_initial_and_subsequent_reply_framing() {
+    let configured = || {
+        started()
+            .with_audio_output(AudioOutput::Pcm16Wav)
+            .with_answer_audio_output(AudioOutput::Pcm16WavFastStart)
+    };
+    let mut wav = configured();
+    let mut raw = configured().with_stripped_wav_header();
+    for expected in [AudioOutput::Pcm16Wav, AudioOutput::Pcm16WavFastStart] {
+        let wav_reply = wav.begin_reply().unwrap();
+        let raw_reply = raw.begin_reply().unwrap();
+        assert_eq!(raw.audio_output(), expected);
+        let mut wav_messages = wav.audio(wav_reply, &[0x13; 8_320]).unwrap();
+        let mut raw_messages = raw.audio(raw_reply, &[0x13; 8_320]).unwrap();
+        wav_messages.extend(wav.finish(wav_reply).unwrap());
+        raw_messages.extend(raw.finish(raw_reply).unwrap());
+        assert_eq!(wav_messages.len(), 2);
+        assert_eq!(raw_messages.len(), wav_messages.len());
+        for (raw_message, wav_message) in raw_messages.iter().zip(&wav_messages) {
+            assert_eq!(
+                raw_message["payload"]["response_type"],
+                wav_message["payload"]["response_type"]
+            );
+            let wav_audio = prompt_audio(wav_message);
+            assert_eq!(&wav_audio[..4], b"RIFF");
+            assert_eq!(prompt_audio(raw_message).as_slice(), &wav_audio[44..]);
+        }
     }
 }
 
