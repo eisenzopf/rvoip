@@ -965,6 +965,8 @@ def specialty_commands(
                     "-p",
                     "rvoip-vcon",
                     "--all-targets",
+                    "--features",
+                    "jwe",
                     "--locked",
                 ],
                 None,
