@@ -1722,6 +1722,25 @@ pub struct Orchestrator {
     tenant_quota_update_lock: Mutex<()>,
     recording_sems: Arc<DashMap<TenantId, Arc<Semaphore>>>,
     ai_sems: Arc<DashMap<TenantId, Arc<Semaphore>>>,
+    /// Per-tenant count of Sessions holding an admission reservation. Every
+    /// tenant is counted, with or without a quota, so a quota installed later
+    /// sees the live Sessions.
+    session_admissions: Arc<DashMap<TenantId, Arc<AtomicUsize>>>,
+    /// The admission reservation owned by each nonterminal Session. Removing
+    /// the entry releases the reservation exactly once.
+    session_reservations: Arc<DashMap<SessionId, SessionReservation>>,
+}
+
+/// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
+/// returns the slot.
+pub(crate) struct SessionReservation {
+    in_use: Arc<AtomicUsize>,
+}
+
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        self.in_use.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// P5 — internal handles for live attachments.
@@ -2148,6 +2167,8 @@ impl Orchestrator {
             tenant_quota_update_lock: Mutex::new(()),
             recording_sems: Arc::new(DashMap::new()),
             ai_sems: Arc::new(DashMap::new()),
+            session_admissions: Arc::new(DashMap::new()),
+            session_reservations: Arc::new(DashMap::new()),
         });
         orchestrator
             .self_weak
@@ -2242,6 +2263,8 @@ impl Orchestrator {
             tenant_quota_update_lock: Mutex::new(()),
             recording_sems: Arc::new(DashMap::new()),
             ai_sems: Arc::new(DashMap::new()),
+            session_admissions: Arc::new(DashMap::new()),
+            session_reservations: Arc::new(DashMap::new()),
         });
         orchestrator
             .self_weak
@@ -6173,46 +6196,74 @@ impl Orchestrator {
         })
     }
 
-    fn check_session_quota(&self, conv_id: &ConversationId) -> Result<()> {
-        let Some(tenant) = self.conversations.get(conv_id).map(|e| {
+    fn tenant_of_conversation(&self, conv_id: &ConversationId) -> Option<TenantId> {
+        self.conversations.get(conv_id).map(|e| {
             e.value()
                 .read()
                 .expect("conv lock poisoned")
                 .tenant_id
                 .clone()
-        }) else {
-            return Ok(());
-        };
-        let Some(quotas) = self.tenant_quotas.get(&tenant).map(|e| *e.value()) else {
-            return Ok(());
-        };
-        if let Some(max) = quotas.max_concurrent_sessions {
-            // Count active sessions for this tenant.
-            let mut active = 0usize;
-            if let Some(convs) = self.conversations_by_tenant.get(&tenant) {
-                for cid in convs.iter() {
-                    if let Some(conv_arc) =
-                        self.conversations.get(&*cid).map(|e| Arc::clone(e.value()))
-                    {
-                        for sid in &conv_arc.read().expect("conv lock poisoned").sessions {
-                            if let Some(sess) = self.sessions.get(sid) {
-                                if sess.value().read().expect("sess lock poisoned").state
-                                    == SessionState::Active
-                                {
-                                    active += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if active >= max {
-                return Err(RvoipError::AdmissionRejected(
-                    "tenant max_concurrent_sessions exceeded",
-                ));
-            }
+        })
+    }
+
+    fn session_admission_counter(&self, tenant: &TenantId) -> Arc<AtomicUsize> {
+        Arc::clone(
+            self.session_admissions
+                .entry(tenant.clone())
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .value(),
+        )
+    }
+
+    /// Reserve a Session slot for the Conversation's tenant. The check and
+    /// the increment are one atomic step, so concurrent starts can never
+    /// exceed `max_concurrent_sessions`. The reservation covers every
+    /// nonterminal Session state (`Initiating`, `Active`, `Ending`) and is
+    /// released when the Session ends or is removed.
+    fn reserve_session_admission(&self, conv_id: &ConversationId) -> Result<SessionReservation> {
+        let tenant = self
+            .tenant_of_conversation(conv_id)
+            .ok_or_else(|| RvoipError::ConversationNotFound(conv_id.clone()))?;
+        let max = self
+            .tenant_quotas
+            .get(&tenant)
+            .and_then(|q| q.value().max_concurrent_sessions);
+        let in_use = self.session_admission_counter(&tenant);
+        in_use
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| match max {
+                Some(max) if current >= max => None,
+                _ => Some(current + 1),
+            })
+            .map_err(|_| {
+                RvoipError::AdmissionRejected("tenant max_concurrent_sessions exceeded")
+            })?;
+        Ok(SessionReservation { in_use })
+    }
+
+    /// Return a Session's admission reservation. Idempotent.
+    fn release_session_admission(&self, session_id: &SessionId) {
+        self.session_reservations.remove(session_id);
+    }
+
+    /// Session admission for a tenant: the configured
+    /// `max_concurrent_sessions`, how many Sessions hold a reservation now
+    /// (every `Initiating`, `Active` or `Ending` Session started under the
+    /// tenant), and how many more can start.
+    pub fn tenant_session_usage(&self, tenant: &TenantId) -> crate::config::TenantSessionUsage {
+        let configured = self
+            .tenant_quotas
+            .get(tenant)
+            .and_then(|q| q.value().max_concurrent_sessions);
+        let in_use = self
+            .session_admissions
+            .get(tenant)
+            .map(|counter| counter.value().load(Ordering::Acquire))
+            .unwrap_or(0);
+        crate::config::TenantSessionUsage {
+            configured,
+            in_use,
+            available: configured.map(|max| max.saturating_sub(in_use)),
         }
-        Ok(())
     }
 
     /// Close a Conversation. `force=false` rejects with `InvalidState`
@@ -6347,6 +6398,7 @@ impl Orchestrator {
             self.drop_session_subscriptions(sid);
             self.session_quality.remove(sid);
             self.sessions.remove(sid);
+            self.release_session_admission(sid);
         }
         if let Some(index) = self.conversations_by_tenant.get(&conv.tenant_id) {
             index.remove(id);
@@ -6421,8 +6473,9 @@ impl Orchestrator {
                 ));
             }
         }
-        // P6 — quota check.
-        self.check_session_quota(&conversation_id)?;
+        // P6 — quota admission. The reservation is owned by the Session from
+        // here on; nothing below can fail before it is stored.
+        let reservation = self.reserve_session_admission(&conversation_id)?;
 
         let sid = SessionId::new();
         let now = Utc::now();
@@ -6442,6 +6495,7 @@ impl Orchestrator {
         };
         self.sessions
             .insert(sid.clone(), Arc::new(RwLock::new(session)));
+        self.session_reservations.insert(sid.clone(), reservation);
         // P3 — every Session gets a vCon builder bound to it on start
         // when canonical vCon support is enabled.
         #[cfg(feature = "vcon")]
@@ -6496,6 +6550,7 @@ impl Orchestrator {
             sess.state = SessionState::Ended;
             sess.ended_at = Some(now);
             sess.end_reason = Some(reason);
+            self.release_session_admission(&session_id);
             // Binding commits insert the membership and the reverse index
             // together under this session lock and refuse an Ended session,
             // so this snapshot covers every binding this session owns.
@@ -6962,6 +7017,7 @@ impl Orchestrator {
             sess.state = SessionState::Ended;
             sess.ended_at = Some(now);
             sess.end_reason = Some(EndReason::Normal);
+            self.release_session_admission(&sid);
         }
         self.drop_session_subscriptions(&sid);
         if let Some(conv_arc) = self
