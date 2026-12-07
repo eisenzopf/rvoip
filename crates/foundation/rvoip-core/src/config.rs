@@ -36,6 +36,20 @@ impl TenantQuotas {
     }
 }
 
+/// A tenant's Session admission, from `Orchestrator::tenant_session_usage`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TenantSessionUsage {
+    /// The tenant's `max_concurrent_sessions`; `None` means unlimited.
+    pub configured: Option<usize>,
+    /// Sessions holding a reservation: every `Initiating`, `Active` or
+    /// `Ending` Session started under the tenant.
+    pub in_use: usize,
+    /// Sessions that can still start; `None` when unlimited. Zero while
+    /// `in_use` is at or above a lowered limit.
+    pub available: Option<usize>,
+}
+
 /// Orchestrator configuration.
 ///
 /// Phase-2 admission semaphore default per `PERFORMANCE_PLAN.md`:
