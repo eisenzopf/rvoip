@@ -8360,6 +8360,7 @@ name = "rvoip-vcon"
 version = "0.5.4"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "chrono",
  "dashmap",
@@ -8374,6 +8375,7 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser 0.18.1",
+ "zeroize",
 ]
 
 [[package]]
