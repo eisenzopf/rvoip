@@ -31,13 +31,14 @@ use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
 use tracing::{warn, Instrument};
 
 use crate::client::{connect_websocket, CreatedCall, VapiHttpClient, VapiSocket};
-use crate::config::VapiConfig;
+use crate::config::{VapiApiKey, VapiConfig};
 use crate::error::{Result, VapiError};
 use crate::events::{VapiEvent, VapiEventEnvelope, VapiOrderedEvent};
 use crate::health::VapiMediaHealth;
 use crate::media::{AudioFramer, VapiMediaStream};
 use crate::types::{
-    AddedMessage, VapiCallOptions, VapiCommand, VapiExistingCall, VapiMediaDelivery,
+    AddedMessage, VapiCallInfo, VapiCallOptions, VapiCommand, VapiExistingCall, VapiMediaDelivery,
+    VapiTerminateOutcome,
 };
 
 pub const ADAPTER_EVENT_CAPACITY: usize = 256;
@@ -349,6 +350,69 @@ impl VapiAdapter {
 
     pub async fn unmute_assistant(&self, connection_id: &ConnectionId) -> Result<()> {
         self.send_control(connection_id, "unmute-assistant").await
+    }
+
+    /// Whether Vapi call creation can be made idempotent with a
+    /// caller-supplied key. Always `false`: Vapi's `POST /call` documents no
+    /// idempotency mechanism, so a key set with
+    /// [`VapiCallOptions::with_operation_key`] makes creation fail with
+    /// [`VapiError::IdempotencyUnsupported`] before any request.
+    pub fn supports_idempotent_create(&self) -> bool {
+        false
+    }
+
+    /// Look up an existing Vapi call by its provider reference
+    /// (`GET /call/{id}`) with the adapter's credential. Never creates a call.
+    ///
+    /// Use it to reconcile a call whose creation outcome is uncertain, then
+    /// re-attach it with [`VapiCallInfo::existing_call`] and
+    /// [`VapiAdapter::attach_existing_agent`], or end it with
+    /// [`VapiAdapter::terminate_call`].
+    pub async fn get_call(&self, reference: &ExternalConnectionReference) -> Result<VapiCallInfo> {
+        self.http.get_call(&self.config, reference).await
+    }
+
+    /// [`Self::get_call`] with a tenant credential instead of the adapter's.
+    pub async fn get_call_with_api_key(
+        &self,
+        reference: &ExternalConnectionReference,
+        api_key: &VapiApiKey,
+    ) -> Result<VapiCallInfo> {
+        let config = self.config_with_key(api_key);
+        self.http.get_call(&config, reference).await
+    }
+
+    /// End an existing Vapi call, including one this process did not create
+    /// or no longer tracks.
+    ///
+    /// Looks the call up first: an ended call returns
+    /// [`VapiTerminateOutcome::AlreadyEnded`] without sending anything.
+    /// Otherwise it sends Vapi's `end-call` command to the call's control
+    /// URL. A call created by an assistant with live control disabled has no
+    /// control URL and returns [`VapiError::CallControlUnavailable`]. For a
+    /// call attached in this process, prefer [`crate::VapiAgentCall::end`],
+    /// which also tears down the rvoip side.
+    pub async fn terminate_call(
+        &self,
+        reference: &ExternalConnectionReference,
+    ) -> Result<VapiTerminateOutcome> {
+        self.http.end_call(&self.config, reference).await
+    }
+
+    /// [`Self::terminate_call`] with a tenant credential for the lookup.
+    pub async fn terminate_call_with_api_key(
+        &self,
+        reference: &ExternalConnectionReference,
+        api_key: &VapiApiKey,
+    ) -> Result<VapiTerminateOutcome> {
+        let config = self.config_with_key(api_key);
+        self.http.end_call(&config, reference).await
+    }
+
+    fn config_with_key(&self, api_key: &VapiApiKey) -> VapiConfig {
+        let mut config = self.config.clone();
+        config.api_key = Some(api_key.clone());
+        config
     }
 
     async fn send_control(

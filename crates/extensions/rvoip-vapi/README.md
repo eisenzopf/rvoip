@@ -63,6 +63,30 @@ supplies its own WebSocket credential through `with_api_key`, which never
 becomes the adapter's default. `VapiAgentCall::wait_shared` observes paired
 teardown while other owners retain call-control handles.
 
+### Recovering a provider call
+
+`VapiAgentCall::external_reference` returns the Vapi call reference (kind
+`VAPI_CALL_REFERENCE_KIND`) once the call is active. It is redacted in
+`Debug`. Reveal it with `expose_secret()` only to persist it. With a
+persisted reference, a fresh process can:
+
+- look the call up with `VapiAdapter::get_call`, which never creates a call;
+- re-attach a live call with `VapiCallInfo::existing_call` and
+  `attach_existing_agent`;
+- end it with `VapiAdapter::terminate_call`, which sends Vapi's `end-call`
+  command to the call's control URL. It reports `AlreadyEnded` for an ended
+  call, and it never sends the private API key to the control URL.
+
+Vapi's `POST /call` has no idempotency mechanism. A key set with
+`VapiCallOptions::with_operation_key` therefore makes creation fail with
+`VapiError::IdempotencyUnsupported` before any request is sent, and
+`VapiAdapter::supports_idempotent_create()` returns `false`. Nothing is
+created or billed. The adapter does not imitate idempotency in process
+memory. Persist the reference as soon as `attach_agent` returns it. A crash
+after Vapi accepts the call but before `attach_agent` returns still leaves
+the outcome uncertain, because Vapi offers no caller-keyed lookup that
+would close that window.
+
 Call events are available through `VapiAgentCall::subscribe_events` and
 `VapiAdapter::subscribe_vapi_events`. Unknown event types are preserved rather
 than closing the audio session. The first per-call subscriber also receives

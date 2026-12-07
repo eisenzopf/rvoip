@@ -28,8 +28,9 @@ pub use error::{Result, VapiError};
 pub use events::{VapiEvent, VapiEventEnvelope, VapiOrderedEvent};
 pub use health::VapiMediaHealth;
 pub use types::{
-    VapiAssistant, VapiAudioFormat, VapiCallOptions, VapiExistingCall, VapiMediaDelivery,
-    VapiPeerFailurePolicy,
+    VapiAssistant, VapiAudioFormat, VapiCallInfo, VapiCallOptions, VapiCallStatus,
+    VapiExistingCall, VapiMediaDelivery, VapiOperationKey, VapiPeerFailurePolicy,
+    VapiTerminateOutcome, MAX_VAPI_OPERATION_KEY_BYTES,
 };
 
 /// Start a reqwest client builder whose TLS runs on the ring rustls provider.
