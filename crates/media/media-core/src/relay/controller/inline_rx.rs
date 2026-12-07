@@ -2287,8 +2287,10 @@ mod tests {
         let media = |frames: &Frames| -> Frames {
             frames
                 .iter()
-                .filter(|(timestamp, _)| {
-                    [1, 2, 3, 10, 11, 12, 13].map(timestamp).contains(timestamp)
+                .filter(|(frame_timestamp, _)| {
+                    [1, 2, 3, 10, 11, 12, 13]
+                        .map(timestamp)
+                        .contains(frame_timestamp)
                 })
                 .cloned()
                 .collect()
