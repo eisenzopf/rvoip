@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 pub struct ConfigLoader {
     base_path: PathBuf,
     environment: String,
+    strict_unknown_fields: bool,
 }
 
 impl ConfigLoader {
@@ -20,7 +21,28 @@ impl ConfigLoader {
         ConfigLoader {
             base_path: base_path.as_ref().to_path_buf(),
             environment: environment.to_string(),
+            strict_unknown_fields: false,
         }
+    }
+
+    /// Reject configuration keys that the target type does not use.
+    ///
+    /// Off by default, so existing callers keep serde's usual behaviour of
+    /// ignoring unknown keys. When on, every `load_*` method fails with
+    /// [`Error::Config`] naming the unused key paths (never their values).
+    /// Environment overrides count too: a stray `PREFIX__TYPO` variable is
+    /// reported like a misspelt key in a file.
+    ///
+    /// Keys swallowed by `#[serde(flatten)]` maps or `serde_json::Value`
+    /// fields are "used" as far as serde is concerned and are not reported.
+    pub fn with_strict_unknown_fields(mut self, strict: bool) -> Self {
+        self.strict_unknown_fields = strict;
+        self
+    }
+
+    /// Whether strict unknown-field checking is on.
+    pub fn strict_unknown_fields(&self) -> bool {
+        self.strict_unknown_fields
     }
 
     /// Load configuration from a file
@@ -39,9 +61,7 @@ impl ConfigLoader {
         }
 
         let config = self.build_config(Some(&full_path))?;
-        let typed_config: T = config
-            .try_deserialize()
-            .map_err(|e| Error::Config(format!("Failed to deserialize config: {}", e)))?;
+        let typed_config: T = self.deserialize(config, "Failed to deserialize config")?;
 
         Ok(BasicConfigProvider::new(
             full_path.to_string_lossy().to_string(),
@@ -81,9 +101,7 @@ impl ConfigLoader {
             .build()
             .map_err(|e| Error::Config(format!("Failed to add env overrides: {}", e)))?;
 
-        let typed_config: T = config
-            .try_deserialize()
-            .map_err(|e| Error::Config(format!("Failed to deserialize config: {}", e)))?;
+        let typed_config: T = self.deserialize(config, "Failed to deserialize config")?;
 
         Ok(BasicConfigProvider::new(
             name.to_string(),
@@ -104,15 +122,35 @@ impl ConfigLoader {
             .build()
             .map_err(|e| Error::Config(format!("Failed to load env config: {}", e)))?;
 
-        let typed_config: T = config
-            .try_deserialize()
-            .map_err(|e| Error::Config(format!("Failed to deserialize env config: {}", e)))?;
+        let typed_config: T = self.deserialize(config, "Failed to deserialize env config")?;
 
         Ok(BasicConfigProvider::new(
             format!("{}_env", prefix),
             ConfigSource::Environment,
             typed_config,
         ))
+    }
+
+    // Deserialize the collected layers into `T`, honouring strict mode.
+    fn deserialize<T: DeserializeOwned>(&self, config: Config, context: &str) -> Result<T> {
+        if !self.strict_unknown_fields {
+            return config
+                .try_deserialize()
+                .map_err(|e| Error::Config(format!("{}: {}", context, e)));
+        }
+        let mut unknown = Vec::new();
+        let typed = serde_ignored::deserialize(config, |path| unknown.push(path.to_string()))
+            .map_err(|e| Error::Config(format!("{}: {}", context, e)))?;
+        if unknown.is_empty() {
+            Ok(typed)
+        } else {
+            unknown.sort();
+            unknown.dedup();
+            Err(Error::Config(format!(
+                "Unknown configuration fields: {}",
+                unknown.join(", ")
+            )))
+        }
     }
 
     // Helper to build a Config object from a path

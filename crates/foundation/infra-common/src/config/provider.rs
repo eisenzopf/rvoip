@@ -70,6 +70,16 @@ impl<T: DeserializeOwned + Send + Sync + 'static> BasicConfigProvider<T> {
     pub fn config(&self) -> Arc<T> {
         self.config.clone()
     }
+
+    /// The effective configuration with secrets redacted, safe to log.
+    ///
+    /// See [`redacted_view`](crate::config::secret::redacted_view).
+    pub fn redacted_view(&self) -> Result<serde_json::Value>
+    where
+        T: serde::Serialize,
+    {
+        crate::config::secret::redacted_view(&*self.config)
+    }
 }
 
 impl<T: DeserializeOwned + Send + Sync + Debug + serde::Serialize + 'static> ConfigProvider
