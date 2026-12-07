@@ -1339,6 +1339,17 @@ pub trait InlineMediaSink: Send + 'static {
 
     /// The deadline returned by [`Self::next_deadline`] has passed.
     fn on_deadline(&mut self, now: Instant) -> InlineSinkVerdict;
+
+    /// One RFC 4733 telephone-event packet that the session has accounted.
+    /// It shares the SSRC's sequence space with the media (RFC 4733 §2.1)
+    /// but is not media: the event itself reaches consumers as
+    /// `DtmfReceived`. A sink that orders packets by sequence number can
+    /// use it to consume that sequence number instead of waiting for it as
+    /// a gap. On `Demote`, the held packets go to the v1 consumer and this
+    /// packet is not published. The default ignores it.
+    fn on_telephone_event(&mut self, _packet: &InlineRtpPacket<'_>, _now: Instant) -> InlineSinkVerdict {
+        InlineSinkVerdict::Continue
+    }
 }
 
 /// Transport → session seam. The socket owner hands each authenticated,

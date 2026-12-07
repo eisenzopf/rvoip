@@ -926,6 +926,28 @@ impl InlineMediaSink for InlineAudioSink {
         }
         InlineSinkVerdict::Continue
     }
+
+    /// A received RFC 4733 digit consumes its sequence numbers in the
+    /// reorder window, so the media after it is not held as a gap (#365).
+    fn on_telephone_event(&mut self, packet: &InlineRtpPacket<'_>, now: Instant) -> InlineSinkVerdict {
+        if let Some(reason) = self.must_demote() {
+            return self.demote(reason, now);
+        }
+        if self.stopped || self.codec.is_none() {
+            return InlineSinkVerdict::Continue;
+        }
+        self.rtp_playout.push_non_media_into(
+            packet.ssrc,
+            packet.sequence_number,
+            now,
+            &mut self.playout_items,
+        );
+        self.service(now);
+        if !self.stopped {
+            self.service_consumer(now);
+        }
+        InlineSinkVerdict::Continue
+    }
 }
 
 /// The packet half of `enqueue_rtp_playout_items` for stateless G.711: the
@@ -1890,6 +1912,50 @@ mod tests {
         }
         let expected: Vec<u32> = (1..=14).map(timestamp).collect();
         assert_same_frames(&script, &expected).await;
+    }
+
+    /// Issue #365: media 1..=10, one RFC 4733 digit on sequence numbers
+    /// 11..=23, media 24..=30, 20 ms apart. Each media frame reaches the
+    /// consumer when its packet arrives; the digit arms no reorder hold
+    /// and produces no concealment frame.
+    #[test]
+    fn a_received_digit_costs_no_reorder_hold_and_no_gap() {
+        let dialog = DialogId::new("inline-dtmf-hold");
+        let (audio_tx, mut audio_rx) = mpsc::channel(256);
+        let maps = LeaseMaps::new(&dialog, None, audio_tx);
+        let mut sink = InlineAudioSink::new(dialog, Arc::clone(&maps.lease), false, false);
+        let start = Instant::now();
+        let at = |seq: u16| start + Duration::from_millis(20 * u64::from(seq));
+        let mut payload = [0u8; 160];
+        let event_payload = [5_u8, 0x0a, 0x00, 0xa0];
+        let mut delivered = Vec::new();
+        for seq in (1..=10).chain(24..=30) {
+            if seq == 24 {
+                for event_seq in 11..=23 {
+                    let event = Rtp {
+                        pt: 101,
+                        seq: event_seq,
+                        ts: timestamp(11),
+                        ssrc: SSRC,
+                    };
+                    let verdict =
+                        sink.on_telephone_event(&inline_rtp(event, &event_payload), at(event_seq));
+                    assert!(matches!(verdict, InlineSinkVerdict::Continue));
+                    assert_eq!(sink.rtp_playout.next_deadline(at(event_seq)), None);
+                }
+            }
+            payload.fill(payload_byte(seq));
+            let verdict = sink.on_packet(&inline_packet(seq, &payload), at(seq));
+            assert!(matches!(verdict, InlineSinkVerdict::Continue));
+            assert_eq!(sink.rtp_playout.next_deadline(at(seq)), None, "seq {seq}");
+            assert_eq!(sink.rtp_playout.gap_started_at, None, "seq {seq}");
+            let frame = audio_rx.try_recv().unwrap_or_else(|_| panic!("seq {seq} delivered on arrival"));
+            assert!(frame.samples.iter().any(|sample| *sample != 0), "seq {seq} is not concealment");
+            delivered.push(frame.timestamp);
+        }
+        advance(&mut sink, at(30), at(30) + Duration::from_secs(1));
+        assert!(audio_rx.try_recv().is_err(), "nothing further is released");
+        assert_eq!(delivered.len(), 17);
     }
 
     #[test]
