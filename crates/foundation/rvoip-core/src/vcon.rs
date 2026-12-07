@@ -15,7 +15,8 @@ use uuid::Uuid;
 /// Opaque reference to a vCon document.
 ///
 /// `RecordingComplete.vcon_ref` is not wired yet and remains `None`;
-/// finalized documents are announced separately through `VconReady`.
+/// finalized documents are announced separately through `VconReady`, and
+/// `RecordingVconLinked` links each recording to its Session's vCon.
 /// These variants preserve the planned reference shape without claiming
 /// that recording completion owns Session-level vCon finalization.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

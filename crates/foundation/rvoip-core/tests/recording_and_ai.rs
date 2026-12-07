@@ -1308,3 +1308,70 @@ async fn ai_teardown_reports_timeout_and_close_failure_and_releases_the_permit()
             .unwrap();
     }
 }
+
+#[cfg(feature = "vcon")]
+#[tokio::test]
+async fn recordings_are_linked_to_the_session_vcon_when_it_is_ready() {
+    let (orch, _tx, _stream, connid) = setup().await;
+    let sid = orch
+        .session_of(&connid)
+        .expect("connection joined a session");
+    orch.register_recording_sink("link", Arc::new(VecRecordingSink::new("memory:rec/link")));
+    let mut events = orch.subscribe_events();
+
+    // One recording finishes before the Session ends; one is still running.
+    let stopped = orch
+        .start_recording(RecordingTarget::Connection(connid.clone()), "link")
+        .await
+        .unwrap();
+    orch.stop_recording(stopped.clone()).await.unwrap();
+    let running = orch
+        .start_recording(RecordingTarget::Session(sid.clone()), "link")
+        .await
+        .unwrap();
+
+    orch.end_session(sid.clone(), rvoip_core::adapter::EndReason::Normal)
+        .await
+        .unwrap();
+
+    let mut ready = None;
+    let mut linked = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while linked.len() < 2 {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("VconReady and both links arrive")
+            .expect("event channel open");
+        match event {
+            Event::VconReady {
+                session_id, handle, ..
+            } if session_id == sid => ready = Some(handle),
+            Event::RecordingVconLinked {
+                recording_id,
+                session_id,
+                connection_ids,
+                handle,
+                ..
+            } => {
+                let ready = ready.as_ref().expect("links follow VconReady");
+                assert_eq!(session_id, sid);
+                assert_eq!(connection_ids, vec![connid.clone()]);
+                assert_eq!(handle.url, ready.url);
+                assert_eq!(handle.content_hash, ready.content_hash);
+                linked.push(recording_id);
+            }
+            _ => {}
+        }
+    }
+    linked.sort_by_key(|id| id.to_string());
+    let mut expected = vec![stopped, running];
+    expected.sort_by_key(|id| id.to_string());
+    assert_eq!(linked, expected, "each recording is linked exactly once");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, Event::RecordingVconLinked { .. }),
+            "no duplicate links"
+        );
+    }
+}

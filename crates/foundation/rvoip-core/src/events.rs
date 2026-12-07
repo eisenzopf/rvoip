@@ -278,7 +278,9 @@ pub enum Event {
         /// Reserved for future recording-level linkage.
         ///
         /// This is always `None` for now; session-level vCons are announced
-        /// separately through [`Self::VconReady`].
+        /// separately through [`Self::VconReady`], and
+        /// [`Self::RecordingVconLinked`] links each recording to its
+        /// Session's vCon once that vCon is ready.
         vcon_ref: Option<VconRef>,
         at: DateTime<Utc>,
     },
@@ -286,6 +288,19 @@ pub enum Event {
     // --- vCon ---
     VconReady {
         session_id: SessionId,
+        handle: VconHandle,
+        at: DateTime<Utc>,
+    },
+    /// A recording started under a Session belongs to that Session's
+    /// finalized vCon. Emitted once per recording, right after the Session's
+    /// [`Self::VconReady`], with the same `handle`. `connection_ids` are the
+    /// Connections the recording tapped. Use it to correlate a
+    /// [`Self::RecordingComplete`] with the vCon without keeping a
+    /// Recording-to-Session index.
+    RecordingVconLinked {
+        recording_id: RecordingId,
+        session_id: SessionId,
+        connection_ids: Vec<ConnectionId>,
         handle: VconHandle,
         at: DateTime<Utc>,
     },
@@ -480,6 +495,10 @@ impl fmt::Debug for Event {
                 .field("vcon_ref_present", &vcon_ref.is_some())
                 .finish(),
             Self::VconReady { .. } => formatter.write_str("VconReady"),
+            Self::RecordingVconLinked { connection_ids, .. } => formatter
+                .debug_struct("RecordingVconLinked")
+                .field("connections", &connection_ids.len())
+                .finish(),
             Self::VconRedacted { .. } => formatter.write_str("VconRedacted"),
             Self::IdentityAssuranceChanged { identity_id, .. } => formatter
                 .debug_struct("IdentityAssuranceChanged")
@@ -872,6 +891,19 @@ impl Event {
                 session_id, handle, ..
             } => RvoipCoreCrossCrateEvent::VconReady {
                 session_id: session_id.to_string(),
+                handle_url: handle.url.clone(),
+                content_hash: handle.content_hash.clone(),
+            },
+            RecordingVconLinked {
+                recording_id,
+                session_id,
+                connection_ids,
+                handle,
+                ..
+            } => RvoipCoreCrossCrateEvent::RecordingVconLinked {
+                recording_id: recording_id.to_string(),
+                session_id: session_id.to_string(),
+                connection_ids: connection_ids.iter().map(ToString::to_string).collect(),
                 handle_url: handle.url.clone(),
                 content_hash: handle.content_hash.clone(),
             },

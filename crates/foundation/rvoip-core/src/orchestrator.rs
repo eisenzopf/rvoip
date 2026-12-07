@@ -1732,6 +1732,10 @@ pub struct Orchestrator {
     /// Upper bound, in milliseconds, on cooperative provider teardown for an
     /// AI attachment or transcription before its task is aborted.
     provider_teardown_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Recordings started under each Session, with the Connections each one
+    /// taps. Drained when the Session's vCon is finalized so every recording
+    /// can be linked to it with `Event::RecordingVconLinked`.
+    session_recordings: Arc<DashMap<SessionId, Vec<(crate::ids::RecordingId, Vec<ConnectionId>)>>>,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -2239,6 +2243,7 @@ impl Orchestrator {
             provider_teardown_timeout_ms: std::sync::atomic::AtomicU64::new(
                 DEFAULT_PROVIDER_TEARDOWN_TIMEOUT.as_millis() as u64,
             ),
+            session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
             .self_weak
@@ -2338,6 +2343,7 @@ impl Orchestrator {
             provider_teardown_timeout_ms: std::sync::atomic::AtomicU64::new(
                 DEFAULT_PROVIDER_TEARDOWN_TIMEOUT.as_millis() as u64,
             ),
+            session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
             .self_weak
@@ -6539,6 +6545,7 @@ impl Orchestrator {
             self.session_quality.remove(sid);
             self.sessions.remove(sid);
             self.release_session_admission(sid);
+            self.session_recordings.remove(sid);
         }
         if let Some(index) = self.conversations_by_tenant.get(&conv.tenant_id) {
             index.remove(id);
@@ -6711,6 +6718,15 @@ impl Orchestrator {
                 .remove_if(&connection_id, |_, owner| owner == &session_id);
         }
 
+        // Recordings started under this Session; linked to its vCon below.
+        let session_recordings = self
+            .session_recordings
+            .remove(&session_id)
+            .map(|(_, recordings)| recordings)
+            .unwrap_or_default();
+        #[cfg(not(feature = "vcon"))]
+        drop(session_recordings);
+
         // P3 — finalize the Session's vCon: convert into the canonical
         // model, validate, serialize, persist, then emit VconReady.
         // Every stage is best-effort and never blocks SessionEnded.
@@ -6741,8 +6757,8 @@ impl Orchestrator {
                             {
                                 Ok(handle) => {
                                     let ev = Event::VconReady {
-                                        session_id: sid_clone,
-                                        handle,
+                                        session_id: sid_clone.clone(),
+                                        handle: handle.clone(),
                                         at: Utc::now(),
                                     };
                                     let _ = Self::emit_to_channels(
@@ -6750,6 +6766,19 @@ impl Orchestrator {
                                         cross_crate_publisher.as_deref(),
                                         ev,
                                     );
+                                    for (recording_id, connection_ids) in session_recordings {
+                                        let _ = Self::emit_to_channels(
+                                            &events_tx,
+                                            cross_crate_publisher.as_deref(),
+                                            Event::RecordingVconLinked {
+                                                recording_id,
+                                                session_id: sid_clone.clone(),
+                                                connection_ids,
+                                                handle: handle.clone(),
+                                                at: Utc::now(),
+                                            },
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     warn!(?e, "VconStore::put failed; VconReady not emitted")
@@ -10794,6 +10823,11 @@ impl Orchestrator {
             ));
         }
 
+        // The Session this recording belongs to, for vCon linkage.
+        let recording_session = match &target {
+            RecordingTarget::Connection(c) => self.session_of(c),
+            RecordingTarget::Session(sid) => Some(sid.clone()),
+        };
         // Resolve target → list of Connections to tap.
         let (conns, tenant_id) = match target {
             RecordingTarget::Connection(c) => {
@@ -10933,6 +10967,12 @@ impl Orchestrator {
                 _permit: permit,
             },
         );
+        if let Some(session_id) = recording_session {
+            self.session_recordings
+                .entry(session_id)
+                .or_default()
+                .push((rid.clone(), connection_ids.clone()));
+        }
         self.emit(Event::RecordingStarted {
             recording_id: rid.clone(),
             at: Utc::now(),
