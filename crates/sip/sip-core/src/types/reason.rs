@@ -22,7 +22,7 @@
 //! [`Reason`] holds one value; use [`Reason::parse_all`] or
 //! [`Reason::all_from_headers`] to read every value.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 use crate::error::{Error, Result};
@@ -311,18 +311,51 @@ fn parse_single_reason(s: &str) -> Result<Reason> {
     }
 }
 
+/// Whether `c` may not appear on the wire inside a Reason value.
+///
+/// RFC 3261 §25.1 allows no CR or LF in a quoted-string, not even as a
+/// quoted-pair, and no other control character outside a quoted-pair.
+/// HTAB is linear whitespace and stays.
+fn is_wire_control(c: char) -> bool {
+    c.is_ascii_control() && c != '\t'
+}
+
+/// Write `value`, replacing each run of control characters with one space,
+/// so application text can never end the header line or start a new one.
+/// With `quote`, also escape `"` and `\` for a quoted-string.
+fn write_sanitized(f: &mut fmt::Formatter<'_>, value: &str, quote: bool) -> fmt::Result {
+    let mut in_control_run = false;
+    for c in value.chars() {
+        if is_wire_control(c) {
+            if !in_control_run {
+                f.write_char(' ')?;
+                in_control_run = true;
+            }
+            continue;
+        }
+        in_control_run = false;
+        if quote && (c == '"' || c == '\\') {
+            f.write_char('\\')?;
+        }
+        f.write_char(c)?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Reason {
+    /// Render the value for the wire.
+    ///
+    /// The `text` parameter is a quoted-string: `"` and `\` are escaped, and
+    /// each run of control characters other than HTAB (CR and LF included)
+    /// becomes one space, so application-supplied text cannot break the
+    /// header. Control characters in the protocol are replaced the same way.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ;cause={}", self.protocol, self.cause)?;
+        write_sanitized(f, &self.protocol, false)?;
+        write!(f, " ;cause={}", self.cause)?;
 
         if let Some(text) = &self.text {
             f.write_str(" ;text=\"")?;
-            for c in text.chars() {
-                if c == '"' || c == '\\' {
-                    write!(f, "\\")?;
-                }
-                write!(f, "{}", c)?;
-            }
+            write_sanitized(f, text, true)?;
             f.write_str("\"")?;
         }
 
@@ -445,6 +478,48 @@ mod tests {
         let rendered = all[0].to_string();
         assert_eq!(rendered, r#"Q.850 ;cause=16 ;text="a; b, \"c\" \\ d""#);
         assert_eq!(Reason::from_str(&rendered).unwrap(), all[0]);
+    }
+
+    #[test]
+    fn test_reason_text_control_characters_never_reach_the_wire() {
+        let reason = Reason::q850(16, Some("a\r\nb"));
+        assert_eq!(reason.to_string(), r#"Q.850 ;cause=16 ;text="a b""#);
+        // The stored value is what the application gave.
+        assert_eq!(reason.text(), Some("a\r\nb"));
+
+        // Bare CR, bare LF, a header-injection attempt, other controls and
+        // DEL each collapse to one space per run; HTAB stays.
+        for (text, wire) in [
+            ("a\rb", "a b"),
+            ("a\nb", "a b"),
+            ("a\r\n\r\nb", "a b"),
+            ("x\r\nX-Injected: 1", "x X-Injected: 1"),
+            ("nul\0bell\x07del\x7f", "nul bell del "),
+            ("\r\nleading", " leading"),
+            ("tab\tkept", "tab\tkept"),
+            ("quote \"\r\n\\", r#"quote \" \\"#),
+        ] {
+            let rendered = Reason::q850(16, Some(text)).to_string();
+            assert_eq!(
+                rendered,
+                format!("Q.850 ;cause=16 ;text=\"{wire}\""),
+                "{text:?}"
+            );
+            assert!(!rendered.contains(['\r', '\n']));
+            // What goes out parses back as one Reason value.
+            assert_eq!(Reason::parse_all(&rendered).unwrap().len(), 1, "{text:?}");
+        }
+
+        let header = Reason::new("SIP\r\nX-Injected: 1", 200, None::<String>).to_header();
+        let wire = header.value.to_string();
+        assert!(!wire.contains(['\r', '\n']), "{wire:?}");
+        assert_eq!(wire, "SIP X-Injected: 1 ;cause=200");
+
+        // Text without controls is rendered exactly as before.
+        assert_eq!(
+            Reason::q850(16, Some("Normal call clearing")).to_string(),
+            r#"Q.850 ;cause=16 ;text="Normal call clearing""#
+        );
     }
 
     #[test]
