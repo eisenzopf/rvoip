@@ -2259,6 +2259,13 @@ mod tests {
         (frames, digits, inline)
     }
 
+    /// The frames the inline sink plays for [`real_dialog_run`]: the digit's
+    /// sequence numbers 4..=8 are consumed without a gap (#365), so only
+    /// the comfort-noise packet at 9 is concealed, at its own timestamp.
+    fn inline_real_dialog_timestamps() -> Vec<u32> {
+        [1, 2, 3, 9, 10, 11, 12, 13].map(timestamp).to_vec()
+    }
+
     #[tokio::test]
     async fn a_real_dialog_delivers_identical_audio_and_dtmf_on_v1_and_v2() {
         let before = inline_executor_counters();
@@ -2270,9 +2277,24 @@ mod tests {
             v2_digits, v1_digits,
             "DTMF keeps the broadcast to the v1 handler"
         );
+        // v1 never learns the digit's sequence numbers (its `DtmfReceived`
+        // carries none), so it still conceals 4..=9 after one hold.
+        let v1_timestamps: Vec<u32> = v1_frames.iter().map(|(timestamp, _)| *timestamp).collect();
+        assert_eq!(v1_timestamps, (1..=13).map(timestamp).collect::<Vec<_>>());
         let timestamps: Vec<u32> = v2_frames.iter().map(|(timestamp, _)| *timestamp).collect();
-        assert_eq!(timestamps, (1..=13).map(timestamp).collect::<Vec<_>>());
-        assert_eq!(v2_frames, v1_frames);
+        assert_eq!(timestamps, inline_real_dialog_timestamps());
+        // Every received audio frame is identical on both paths.
+        let media = |frames: &Frames| -> Frames {
+            frames
+                .iter()
+                .filter(|(timestamp, _)| {
+                    [1, 2, 3, 10, 11, 12, 13].map(timestamp).contains(timestamp)
+                })
+                .cloned()
+                .collect()
+        };
+        assert_eq!(media(&v2_frames), media(&v1_frames));
+        assert_eq!(media(&v2_frames).len(), 7);
         assert!(inline_executor_counters().inline_sinks > before.inline_sinks);
     }
 
@@ -2289,7 +2311,7 @@ mod tests {
         assert_eq!(on_digits, off_digits);
         assert_eq!(on_frames, off_frames);
         let timestamps: Vec<u32> = on_frames.iter().map(|(timestamp, _)| *timestamp).collect();
-        assert_eq!(timestamps, (1..=13).map(timestamp).collect::<Vec<_>>());
+        assert_eq!(timestamps, inline_real_dialog_timestamps());
     }
 
     #[tokio::test]

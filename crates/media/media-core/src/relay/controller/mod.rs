@@ -343,10 +343,16 @@ impl RtpPlayoutBuffer {
             if step == 0 {
                 break;
             }
+            // Without a played predecessor (the slot before the gap was a
+            // telephone event), the missing packet sits `distance` frames
+            // before the received one.
             let Some(timestamp) = self
                 .last_timestamp
                 .map(|previous| previous.wrapping_add(step))
-                .or(nearest_timestamp)
+                .or_else(|| {
+                    nearest_timestamp
+                        .map(|nearest| nearest.wrapping_sub(step.wrapping_mul(u32::from(distance))))
+                })
             else {
                 // Nothing to place the concealment frame at: the gap ends at
                 // a telephone event right after one. Resume at it.
@@ -610,6 +616,41 @@ mod rtp_playout_tests {
                     },
                     RtpPlayoutItem::Packet(_)
                 ]
+            ),
+            "{ready:?}"
+        );
+    }
+
+    /// A packet lost right after a digit is concealed at its own place on
+    /// the media clock, one frame before its received successor, not on
+    /// top of that successor.
+    #[test]
+    fn a_loss_right_after_a_digit_is_concealed_at_its_own_timestamp() {
+        const SSRC: u32 = 0x0102_0304;
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut ready = Vec::new();
+        for seq in 1..=3 {
+            buffer.push_into(packet(seq), start, &mut ready);
+        }
+        for seq in 4..=8 {
+            buffer.push_non_media_into(SSRC, seq, start, &mut ready);
+        }
+        ready.clear();
+        buffer.push_into(packet(10), start, &mut ready);
+        assert!(ready.is_empty());
+        buffer.tick_into(start + RTP_REORDER_HOLD, &mut ready);
+        assert!(
+            matches!(
+                ready.as_slice(),
+                [
+                    RtpPlayoutItem::Gap {
+                        sequence_number: 9,
+                        timestamp: 1_440,
+                        samples_per_channel: 160,
+                    },
+                    RtpPlayoutItem::Packet(p),
+                ] if p.header.sequence_number == 10
             ),
             "{ready:?}"
         );
