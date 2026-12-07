@@ -35,7 +35,7 @@ use rvoip_core::stream::{
 };
 use rvoip_vapi::{
     VapiAdapter, VapiAgentOutcome, VapiApiKey, VapiAssistant, VapiAudioFormat, VapiCallOptions,
-    VapiConfig, VapiError, VapiEvent, VapiExistingCall, VapiMediaDelivery,
+    VapiConfig, VapiError, VapiEvent, VapiExistingCall, VapiMediaDelivery, VapiOperationKey,
     VAPI_CALL_REFERENCE_KIND,
 };
 use serde_json::{json, Value};
@@ -1973,6 +1973,67 @@ async fn attach_agent_attributes_vapi_to_distinct_ai_participant() {
         .expect("AI participant on conversation");
     assert_eq!(ai.kind, ParticipantKind::Ai);
     assert_eq!(ai.role, ParticipantRole::Agent);
+    server.abort();
+}
+
+#[tokio::test]
+async fn attach_agent_exposes_redacted_vapi_call_reference() {
+    let (api_base, _state, _observed, server) =
+        start_mock_with_behavior(Duration::ZERO, SocketBehavior::Interactive, Vec::new()).await;
+    let mut config = VapiConfig::new(VapiApiKey::new("mock-api-key").expect("mock key"))
+        .with_api_base(api_base)
+        .with_loopback_test_transport();
+    config.heartbeat_interval = Duration::from_secs(60);
+    let adapter = VapiAdapter::new(config).expect("adapter");
+    let (orchestrator, caller_connection_id) = setup_caller().await;
+    let call = adapter
+        .attach_agent(
+            &orchestrator,
+            caller_connection_id,
+            VapiCallOptions::new(VapiAssistant::saved("assistant-mock")),
+        )
+        .await
+        .expect("attach Vapi agent");
+
+    let reference = call.external_reference().expect("Vapi call reference");
+    assert_eq!(reference.kind(), VAPI_CALL_REFERENCE_KIND);
+    assert_eq!(reference.expose_secret(), "call-mock-1");
+    let debug = format!("{call:?} {reference:?}");
+    assert!(!debug.contains("call-mock-1"), "{debug}");
+    call.end().await.expect("end call");
+    server.abort();
+}
+
+#[tokio::test]
+async fn attach_agent_with_operation_key_fails_before_any_spend() {
+    let (api_base, state, _observed, server) =
+        start_mock_with_behavior(Duration::ZERO, SocketBehavior::Interactive, Vec::new()).await;
+    let config = VapiConfig::new(VapiApiKey::new("mock-api-key").expect("mock key"))
+        .with_api_base(api_base)
+        .with_loopback_test_transport();
+    let adapter = VapiAdapter::new(config).expect("adapter");
+    let (orchestrator, caller_connection_id) = setup_caller().await;
+    let error = adapter
+        .attach_agent(
+            &orchestrator,
+            caller_connection_id.clone(),
+            VapiCallOptions::new(VapiAssistant::saved("assistant-mock"))
+                .with_operation_key(VapiOperationKey::new("operation-canary").expect("key")),
+        )
+        .await
+        .expect_err("idempotent creation is unsupported");
+    let RvoipError::Adapter(detail) = &error else {
+        panic!("expected an adapter error, got {error:?}");
+    };
+    assert_eq!(detail, &VapiError::IdempotencyUnsupported.to_string());
+    assert!(!format!("{error:?}").contains("operation-canary"));
+    assert_eq!(state.create_count.load(Ordering::SeqCst), 0);
+    // The caller's Session is untouched: no AI participant joined.
+    let session_id = orchestrator
+        .session_of(&caller_connection_id)
+        .expect("caller session");
+    let session = orchestrator.session(&session_id).expect("session");
+    assert_eq!(session.read().expect("session lock").connections.len(), 1);
     server.abort();
 }
 

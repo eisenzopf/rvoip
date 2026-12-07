@@ -279,6 +279,7 @@ pub struct VapiCallOptions {
     pub peer_failure_policy: VapiPeerFailurePolicy,
     /// Paced RTP-style delivery (the default) or ordered, unpaced delivery.
     pub media_delivery: VapiMediaDelivery,
+    pub(crate) operation_key: Option<VapiOperationKey>,
 }
 
 impl VapiCallOptions {
@@ -291,7 +292,40 @@ impl VapiCallOptions {
             metadata: None,
             peer_failure_policy: VapiPeerFailurePolicy::default(),
             media_delivery: VapiMediaDelivery::default(),
+            operation_key: None,
         }
+    }
+
+    /// Ask for idempotent call creation under a caller-chosen operation key.
+    ///
+    /// Vapi's `POST /call` has no idempotency mechanism, so creating a call
+    /// with a key set fails with [`VapiError::IdempotencyUnsupported`]
+    /// before any request is sent. Nothing is created or billed, and the
+    /// caller learns up front that a retry after a lost response could
+    /// create a second call. Recover such calls by their provider reference
+    /// instead: [`crate::VapiAgentCall::external_reference`],
+    /// [`crate::VapiAdapter::get_call`] and
+    /// [`crate::VapiAdapter::attach_existing_agent`].
+    ///
+    /// The key is ignored by `attach_existing_agent`, which never creates a
+    /// call.
+    pub fn with_operation_key(mut self, key: VapiOperationKey) -> Self {
+        self.operation_key = Some(key);
+        self
+    }
+
+    /// The operation key, if one was set.
+    pub fn operation_key(&self) -> Option<&VapiOperationKey> {
+        self.operation_key.as_ref()
+    }
+
+    /// Fail before any spend when these options ask for a creation
+    /// guarantee Vapi cannot give.
+    pub(crate) fn ensure_create_supported(&self) -> Result<()> {
+        if self.operation_key.is_some() {
+            return Err(VapiError::IdempotencyUnsupported);
+        }
+        Ok(())
     }
 
     /// Select [`VapiMediaDelivery::Ordered`] for an application-protocol
@@ -380,8 +414,169 @@ impl fmt::Debug for VapiCallOptions {
             .field("metadata_present", &self.metadata.is_some())
             .field("peer_failure_policy", &self.peer_failure_policy)
             .field("media_delivery", &self.media_delivery)
+            .field("operation_key_present", &self.operation_key.is_some())
             .finish()
     }
+}
+
+/// Longest accepted [`VapiOperationKey`], in bytes.
+pub const MAX_VAPI_OPERATION_KEY_BYTES: usize = 255;
+
+/// A caller-chosen stable key for one logical call-creation operation.
+///
+/// Printable ASCII, 1 to [`MAX_VAPI_OPERATION_KEY_BYTES`] bytes. `Debug`
+/// never shows the value. See [`VapiCallOptions::with_operation_key`] for
+/// how Vapi creation treats it.
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct VapiOperationKey(String);
+
+impl VapiOperationKey {
+    pub fn new(key: impl Into<String>) -> Result<Self> {
+        let key = key.into();
+        if key.is_empty()
+            || key.len() > MAX_VAPI_OPERATION_KEY_BYTES
+            || !key.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(VapiError::InvalidCallOptions(
+                "the operation key is invalid",
+            ));
+        }
+        Ok(Self(key))
+    }
+
+    /// Explicitly reveal the key to its durable owner. Do not log it.
+    pub fn expose_value(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for VapiOperationKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("VapiOperationKey([redacted])")
+    }
+}
+
+/// Provider-side state of a Vapi call, from `GET /call/{id}`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum VapiCallStatus {
+    Scheduled,
+    Queued,
+    Ringing,
+    InProgress,
+    Forwarding,
+    Ended,
+    NotFound,
+    DeletionFailed,
+    /// A status this version does not know.
+    Unknown,
+}
+
+impl VapiCallStatus {
+    pub(crate) fn from_wire(value: &str) -> Self {
+        match value {
+            "scheduled" => Self::Scheduled,
+            "queued" => Self::Queued,
+            "ringing" => Self::Ringing,
+            "in-progress" => Self::InProgress,
+            "forwarding" => Self::Forwarding,
+            "ended" => Self::Ended,
+            "not-found" => Self::NotFound,
+            "deletion-failed" => Self::DeletionFailed,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Whether the call can no longer carry media or be controlled.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Ended | Self::NotFound | Self::DeletionFailed)
+    }
+}
+
+/// A Vapi call looked up by its provider reference.
+///
+/// `Debug` shows only the status and which endpoints are present; the call
+/// ID, WebSocket URL and control URL are never formatted.
+#[derive(Clone)]
+pub struct VapiCallInfo {
+    pub(crate) reference: rvoip_core::adapter::ExternalConnectionReference,
+    pub(crate) status: VapiCallStatus,
+    pub(crate) ended_reason: Option<String>,
+    pub(crate) websocket_url: Option<url::Url>,
+    pub(crate) control_url: Option<url::Url>,
+}
+
+impl VapiCallInfo {
+    /// The redacted provider reference of this call.
+    pub fn reference(&self) -> &rvoip_core::adapter::ExternalConnectionReference {
+        &self.reference
+    }
+
+    pub fn status(&self) -> VapiCallStatus {
+        self.status
+    }
+
+    /// Vapi's `endedReason`, when the call has ended. It is a provider
+    /// enumeration value such as `customer-ended-call`.
+    pub fn ended_reason(&self) -> Option<&str> {
+        self.ended_reason.as_deref()
+    }
+
+    /// Whether Vapi reported a WebSocket transport URL for this call.
+    pub fn has_websocket_transport(&self) -> bool {
+        self.websocket_url.is_some()
+    }
+
+    /// Whether Vapi issued a live control URL for this call.
+    pub fn has_control(&self) -> bool {
+        self.control_url.is_some()
+    }
+
+    /// Build a [`VapiExistingCall`] from this lookup so a recovered call can
+    /// be re-attached with [`crate::VapiAdapter::attach_existing_agent`]
+    /// without another create request.
+    ///
+    /// Fails when the call has ended or has no WebSocket transport.
+    pub fn existing_call(&self, options: VapiCallOptions) -> Result<VapiExistingCall> {
+        if self.status.is_terminal() {
+            return Err(VapiError::NotActive);
+        }
+        let websocket_url = self
+            .websocket_url
+            .clone()
+            .ok_or(VapiError::InvalidResponse(
+                "the call has no WebSocket transport",
+            ))?;
+        VapiExistingCall::new(
+            options,
+            self.reference.expose_secret().to_owned(),
+            websocket_url,
+        )
+    }
+}
+
+impl fmt::Debug for VapiCallInfo {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VapiCallInfo")
+            .field("reference", &self.reference)
+            .field("status", &self.status)
+            .field("ended_reason_present", &self.ended_reason.is_some())
+            .field("websocket_transport", &self.websocket_url.is_some())
+            .field("control", &self.control_url.is_some())
+            .finish()
+    }
+}
+
+/// Result of asking Vapi to end an existing call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum VapiTerminateOutcome {
+    /// Vapi accepted the `end-call` control command. Ending is asynchronous;
+    /// confirm with [`crate::VapiAdapter::get_call`] if needed.
+    EndRequested,
+    /// The call had already ended; nothing was sent.
+    AlreadyEnded,
 }
 
 #[derive(Clone, Serialize)]
@@ -414,6 +609,30 @@ pub(crate) struct AddedMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_key_is_bounded_and_redacted() {
+        let key = VapiOperationKey::new("op-key-canary").unwrap();
+        assert!(!format!("{key:?}").contains("canary"));
+        assert_eq!(key.expose_value(), "op-key-canary");
+        for bad in ["", "has space", "tab\t", "\u{e9}"] {
+            assert!(VapiOperationKey::new(bad).is_err());
+        }
+        assert!(VapiOperationKey::new("k".repeat(MAX_VAPI_OPERATION_KEY_BYTES)).is_ok());
+        assert!(VapiOperationKey::new("k".repeat(MAX_VAPI_OPERATION_KEY_BYTES + 1)).is_err());
+
+        let options =
+            VapiCallOptions::new(VapiAssistant::saved("assistant")).with_operation_key(key.clone());
+        assert!(!format!("{options:?}").contains("canary"));
+        assert_eq!(options.operation_key(), Some(&key));
+        assert_eq!(
+            options.ensure_create_supported(),
+            Err(VapiError::IdempotencyUnsupported)
+        );
+        assert!(VapiCallOptions::new(VapiAssistant::saved("assistant"))
+            .ensure_create_supported()
+            .is_ok());
+    }
 
     #[test]
     fn existing_call_rejects_unsafe_transport_metadata() {

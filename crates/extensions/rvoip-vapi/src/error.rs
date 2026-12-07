@@ -35,6 +35,18 @@ pub enum VapiError {
     ControlMessageTooLarge,
     #[error("Vapi connection is not active")]
     NotActive,
+    /// A caller-supplied operation key asked for idempotent call creation,
+    /// which Vapi's call API does not offer. Returned before any request is
+    /// sent, so nothing was created or billed.
+    #[error("Vapi call creation does not support idempotency keys")]
+    IdempotencyUnsupported,
+    /// The provider call has no live control endpoint, so it cannot be ended
+    /// remotely.
+    #[error("Vapi call control is unavailable for this call")]
+    CallControlUnavailable,
+    /// The external reference is not a Vapi call reference.
+    #[error("the reference is not a Vapi call reference")]
+    InvalidCallReference,
 }
 
 pub type Result<T> = std::result::Result<T, VapiError>;

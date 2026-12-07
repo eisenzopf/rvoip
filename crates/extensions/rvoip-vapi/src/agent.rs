@@ -3,7 +3,9 @@
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use rvoip_core::adapter::{ConnectionAdapter, EndReason, OriginateRequest};
+use rvoip_core::adapter::{
+    ConnectionAdapter, EndReason, ExternalConnectionReference, OriginateRequest,
+};
 use rvoip_core::connection::{Direction, Transport};
 use rvoip_core::error::{Result as RvoipResult, RvoipError};
 use rvoip_core::events::Event;
@@ -15,7 +17,7 @@ use tokio::sync::{broadcast, watch};
 use crate::adapter::VapiAdapter;
 use crate::error::Result;
 use crate::events::VapiEvent;
-use crate::types::{VapiCallOptions, VapiExistingCall, VapiPeerFailurePolicy};
+use crate::types::{VapiCallInfo, VapiCallOptions, VapiExistingCall, VapiPeerFailurePolicy};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -37,6 +39,8 @@ pub struct VapiAgentCall {
     vapi_connection_id: ConnectionId,
     ai_participant_id: ParticipantId,
     bridge_id: BridgeId,
+    external_reference: Option<ExternalConnectionReference>,
+    api_key: Option<crate::VapiApiKey>,
     events: broadcast::Sender<VapiEvent>,
     initial_events: StdMutex<Option<broadcast::Receiver<VapiEvent>>>,
     completion: watch::Receiver<Option<VapiAgentOutcome>>,
@@ -57,6 +61,31 @@ impl VapiAgentCall {
 
     pub fn bridge_id(&self) -> &BridgeId {
         &self.bridge_id
+    }
+
+    /// The Vapi call reference (kind [`crate::VAPI_CALL_REFERENCE_KIND`])
+    /// learned when the call was activated.
+    ///
+    /// It is redacted in `Debug`; reveal it only to its durable owner with
+    /// [`ExternalConnectionReference::expose_secret`]. Persist it to recover
+    /// the call after a restart with [`VapiAdapter::get_call`],
+    /// [`VapiAdapter::attach_existing_agent`] or
+    /// [`VapiAdapter::terminate_call`].
+    pub fn external_reference(&self) -> Option<&ExternalConnectionReference> {
+        self.external_reference.as_ref()
+    }
+
+    /// Look this call up at Vapi (`GET /call/{id}`), with the call's own
+    /// credential when it was given one.
+    pub async fn provider_call(&self) -> Result<VapiCallInfo> {
+        let reference = self
+            .external_reference
+            .as_ref()
+            .ok_or(crate::VapiError::NotActive)?;
+        match &self.api_key {
+            Some(key) => self.adapter.get_call_with_api_key(reference, key).await,
+            None => self.adapter.get_call(reference).await,
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<VapiEvent> {
@@ -153,6 +182,7 @@ impl fmt::Debug for VapiAgentCall {
             .field("vapi_connection_id", &self.vapi_connection_id)
             .field("ai_participant_id", &self.ai_participant_id)
             .field("bridge_id", &self.bridge_id)
+            .field("external_reference", &self.external_reference)
             .finish()
     }
 }
@@ -228,6 +258,17 @@ impl VapiAdapter {
         existing: Option<VapiExistingCall>,
     ) -> RvoipResult<VapiAgentCall> {
         options.validate().map_err(RvoipError::from)?;
+        if existing.is_none() {
+            // Refuse an unsupported creation guarantee before joining the
+            // Session or reaching Vapi.
+            options
+                .ensure_create_supported()
+                .map_err(RvoipError::from)?;
+        }
+        let api_key = existing
+            .as_ref()
+            .and_then(|call| call.api_key.clone())
+            .or_else(|| options.api_key.clone());
         self.ensure_registered(orchestrator)?;
 
         let session_id = orchestrator
@@ -288,6 +329,12 @@ impl VapiAdapter {
         };
         let handle = orchestrator.originate_connection(request).await?;
         let vapi_connection_id = handle.connection.id.clone();
+        let external_reference = handle
+            .outbound_activation()
+            .external_references()
+            .iter()
+            .find(|reference| reference.kind() == crate::VAPI_CALL_REFERENCE_KIND)
+            .cloned();
         let initial_events = self.subscribe_call_events(&vapi_connection_id)?;
         let call_events = self.call_event_sender(&vapi_connection_id)?;
 
@@ -336,6 +383,8 @@ impl VapiAdapter {
             vapi_connection_id,
             ai_participant_id,
             bridge_id,
+            external_reference,
+            api_key,
             events: call_events,
             initial_events: StdMutex::new(Some(initial_events)),
             completion,

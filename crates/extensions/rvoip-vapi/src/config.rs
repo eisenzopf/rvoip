@@ -274,6 +274,11 @@ impl VapiConfig {
         Ok(())
     }
 
+    pub(crate) fn permits_http_url(&self, url: &Url) -> bool {
+        url.scheme() == "https"
+            || (self.allow_insecure_transport && url.scheme() == "http" && is_loopback_url(url))
+    }
+
     pub(crate) fn permits_websocket_url(&self, url: &Url) -> bool {
         url.scheme() == "wss"
             || (self.allow_insecure_transport && url.scheme() == "ws" && is_loopback_url(url))
