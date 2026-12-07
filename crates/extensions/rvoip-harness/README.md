@@ -30,6 +30,19 @@ so committed dialogue state remains attached to the stable AI connection.
 `InProcessAiMedia::subscribe_lifecycle` remains an observation-only media-gate
 signal; it does not satisfy the provider acknowledgement contract. `end` is
 idempotent for a bounded history of completed connection IDs.
+
+`ConnectionAdapter::mute` and `unmute` fence one direction without pausing
+the provider. Directions are scoped to the Connection, as with the Vapi
+adapter. `Receive` mutes the AI's output. `InProcessAiMedia::send` discards
+frames and returns `Ok`, and the AI keeps hearing the caller, so it stays
+"listening only". `Send` mutes caller audio toward the AI: queued input is
+flushed and nothing is replayed after unmute. `Both` mutes both. The flags
+change under the same transition fence that hold and resume use, so no frame
+in a muted direction crosses after `mute` returns. Agent frames handed over
+before the call may already be queued in the media graph. Mute is idempotent
+and independent of hold. A muted direction stays muted across hold and resume.
+`InProcessAiMedia::is_output_muted` and `is_input_muted` let a provider skip
+work nobody will hear.
 `resource_snapshot` exposes only aggregate live route, active/held session,
 session-task, and media-task counts for leak checks.
 Each media queue uses bounded backpressure: a full queue suspends its producer

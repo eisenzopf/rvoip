@@ -478,6 +478,13 @@ struct InProcessAiMediaGate {
     state: AtomicU8,
     transition: RwLock<()>,
     updates: watch::Sender<InProcessAiLifecycleState>,
+    /// Connection-scoped `mute(Send)`: caller audio toward the provider is
+    /// discarded. Independent of, and preserved across, hold/resume.
+    input_muted: AtomicBool,
+    /// Connection-scoped `mute(Receive)`: provider output toward the caller
+    /// is discarded at the fence. Independent of, and preserved across,
+    /// hold/resume.
+    output_muted: AtomicBool,
 }
 
 impl InProcessAiMediaGate {
@@ -487,11 +494,51 @@ impl InProcessAiMediaGate {
             state: AtomicU8::new(InProcessAiLifecycleState::Running as u8),
             transition: RwLock::new(()),
             updates,
+            input_muted: AtomicBool::new(false),
+            output_muted: AtomicBool::new(false),
         })
     }
 
     fn state(&self) -> InProcessAiLifecycleState {
         InProcessAiLifecycleState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    fn input_muted(&self) -> bool {
+        self.input_muted.load(Ordering::Acquire)
+    }
+
+    fn output_muted(&self) -> bool {
+        self.output_muted.load(Ordering::Acquire)
+    }
+
+    /// Whether a caller frame may reach the provider right now. Callers that
+    /// need the fence guarantee recheck this under the read side of
+    /// `transition`.
+    fn admits_input(&self) -> bool {
+        self.state() == InProcessAiLifecycleState::Running && !self.input_muted()
+    }
+
+    /// Change the per-direction mute flags under the write side of the
+    /// transition fence. Once this returns, no frame in a muted direction
+    /// can cross until the matching unmute returns: every crossing rechecks
+    /// the flags under the read side.
+    async fn set_muted(&self, input: Option<bool>, output: Option<bool>) -> Result<()> {
+        let _transition = self.transition.write().await;
+        if self.state() == InProcessAiLifecycleState::Stopped {
+            return Err(RvoipError::InvalidState(
+                "in-process AI media gate is stopped",
+            ));
+        }
+        if let Some(muted) = input {
+            self.input_muted.store(muted, Ordering::Release);
+        }
+        if let Some(muted) = output {
+            self.output_muted.store(muted, Ordering::Release);
+        }
+        // Wake media waiters so they re-evaluate the flags. The lifecycle
+        // state itself is unchanged.
+        self.updates.send_replace(self.state());
+        Ok(())
     }
 
     async fn pause(&self) -> Result<()> {
@@ -602,11 +649,28 @@ impl fmt::Debug for InProcessAiMedia {
 }
 
 impl InProcessAiMedia {
-    /// Observe media-gate pause/resume/stop transitions. This watch is useful
+    /// Observe media-gate pause/resume/stop transitions. A mute or unmute
+    /// also marks the watch changed, with the same state. This watch is useful
     /// for diagnostics, but it does not acknowledge provider quiescence; session
     /// implementations must service the lifecycle receiver passed to `run`.
     pub fn subscribe_lifecycle(&self) -> watch::Receiver<InProcessAiLifecycleState> {
         self.gate.subscribe()
+    }
+
+    /// Whether the Connection's output is muted (`mute(Receive)` or
+    /// `mute(Both)`). While it is, [`Self::send`] discards frames and returns
+    /// `Ok(())`. A provider may check this to skip or cancel synthesis it
+    /// knows nobody will hear; correctness does not depend on it.
+    #[must_use]
+    pub fn is_output_muted(&self) -> bool {
+        self.gate.output_muted()
+    }
+
+    /// Whether caller audio toward this provider is muted (`mute(Send)` or
+    /// `mute(Both)`). While it is, [`Self::recv`] delivers no caller frames.
+    #[must_use]
+    pub fn is_input_muted(&self) -> bool {
+        self.gate.input_muted()
     }
 
     pub async fn recv(&mut self) -> Option<MediaFrame> {
@@ -615,6 +679,13 @@ impl InProcessAiMedia {
             match self.gate.state() {
                 InProcessAiLifecycleState::Stopped => return None,
                 InProcessAiLifecycleState::Paused => {
+                    if updates.changed().await.is_err() {
+                        return None;
+                    }
+                }
+                InProcessAiLifecycleState::Running if self.gate.input_muted() => {
+                    // Wait without holding the input lock, so mute's flush
+                    // can drain it.
                     if updates.changed().await.is_err() {
                         return None;
                     }
@@ -633,11 +704,12 @@ impl InProcessAiMedia {
                     };
                     drop(caller_audio);
                     let _transition = self.gate.transition.read().await;
-                    if self.gate.state() == InProcessAiLifecycleState::Running {
+                    if self.gate.admits_input() {
                         return Some(frame);
                     }
-                    // A pause won the fence after channel receipt. Drop this
-                    // frame rather than delivering it after acknowledgement.
+                    // A pause or input mute won the fence after channel
+                    // receipt. Drop this frame rather than delivering it
+                    // after acknowledgement.
                 }
             }
         }
@@ -662,6 +734,17 @@ impl InProcessAiMedia {
                 }
                 InProcessAiLifecycleState::Running => {}
             }
+            if self.gate.output_muted() {
+                // Muted output is discarded, not queued: the provider keeps
+                // its real-time pace and nothing replays after unmute.
+                let _transition = self.gate.transition.read().await;
+                if self.gate.state() == InProcessAiLifecycleState::Running
+                    && self.gate.output_muted()
+                {
+                    return Ok(());
+                }
+                continue;
+            }
             let permit = tokio::select! {
                 biased;
                 changed = updates.changed() => {
@@ -678,6 +761,11 @@ impl InProcessAiMedia {
             };
             let _transition = self.gate.transition.read().await;
             match self.gate.state() {
+                InProcessAiLifecycleState::Running if self.gate.output_muted() => {
+                    // Muted while waiting for capacity: discard.
+                    drop(permit);
+                    return Ok(());
+                }
                 InProcessAiLifecycleState::Running => {
                     permit.send(frame);
                     return Ok(());
@@ -837,7 +925,7 @@ impl PendingInputGate {
                 }
                 frame = self.caller_audio.recv() => {
                     let Some(frame) = frame else { return; };
-                    if gate.state() != InProcessAiLifecycleState::Running {
+                    if !gate.admits_input() {
                         continue;
                     }
                     let permit = tokio::select! {
@@ -855,7 +943,7 @@ impl PendingInputGate {
                         }
                     };
                     let _transition = gate.transition.read().await;
-                    if gate.state() == InProcessAiLifecycleState::Running {
+                    if gate.admits_input() {
                         permit.send(frame);
                     }
                 }
@@ -902,6 +990,9 @@ impl GatedFrameInput for GatedCallerInput {
             return GatedFrameAdmission::Closed;
         }
         match self.gate.state() {
+            InProcessAiLifecycleState::Running if self.gate.input_muted() => {
+                GatedFrameAdmission::Discard
+            }
             InProcessAiLifecycleState::Running => GatedFrameAdmission::Open,
             InProcessAiLifecycleState::Paused => GatedFrameAdmission::Discard,
             InProcessAiLifecycleState::Stopped => GatedFrameAdmission::Closed,
@@ -925,7 +1016,7 @@ impl GatedFrameInput for GatedCallerInput {
         let Ok(_transition) = self.gate.transition.try_read() else {
             return false;
         };
-        if self.gate.state() != InProcessAiLifecycleState::Running {
+        if !self.gate.admits_input() {
             return false;
         }
         permit.send(frame);
@@ -1412,6 +1503,46 @@ impl InProcessAiAdapter {
             return Err(RvoipError::InvalidState(
                 "in-process AI drain retained session resources",
             ));
+        }
+        Ok(())
+    }
+
+    async fn set_mute(
+        &self,
+        connection_id: ConnectionId,
+        direction: MuteDirection,
+        muted: bool,
+    ) -> Result<()> {
+        let route = self
+            .routes
+            .get(&connection_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| RvoipError::ConnectionNotFound(connection_id.clone()))?;
+        if !route.live.load(Ordering::Acquire) || !route.active.load(Ordering::Acquire) {
+            return Err(RvoipError::InvalidState(
+                "in-process AI session is not active",
+            ));
+        }
+        // Serialise with hold/resume so a mute cannot interleave with a
+        // lifecycle transition's flush and acknowledgement.
+        let _operation = route.lifecycle_operation.lock().await;
+        let (input, output) = match direction {
+            MuteDirection::Send => (Some(muted), None),
+            MuteDirection::Receive => (None, Some(muted)),
+            MuteDirection::Both => (Some(muted), Some(muted)),
+        };
+        route.gate.set_muted(input, output).await?;
+        if muted && input.is_some() {
+            // Caller audio queued before the fence must not reach the
+            // provider after mute returns.
+            tokio::time::timeout(
+                self.config.lifecycle_ack_timeout,
+                route.flush_caller_input(),
+            )
+            .await
+            .map_err(|_| {
+                RvoipError::Adapter("in-process AI mute input flush timed out".into())
+            })??;
         }
         Ok(())
     }
@@ -2182,12 +2313,33 @@ impl ConnectionAdapter for InProcessAiAdapter {
         }
     }
 
-    async fn mute(&self, _connection_id: ConnectionId, _direction: MuteDirection) -> Result<()> {
-        Err(RvoipError::NotImplemented("in-process AI mute"))
+    /// Mute one direction of the AI Connection without pausing the
+    /// provider session.
+    ///
+    /// Directions are Connection-scoped, as for other adapters (the Vapi
+    /// adapter maps `Receive` to `mute-assistant`):
+    ///
+    /// - `Receive` fences the AI's output. [`InProcessAiMedia::send`]
+    ///   discards frames and returns `Ok(())`, so the provider keeps
+    ///   listening, thinking and pacing, but nothing it says reaches the
+    ///   caller ("listening only").
+    /// - `Send` fences caller audio toward the AI. Queued caller audio is
+    ///   flushed, and [`InProcessAiMedia::recv`] delivers nothing until
+    ///   unmute.
+    /// - `Both` does both.
+    ///
+    /// The flags change under the same transition fence hold/resume use, so
+    /// once this returns no frame in a muted direction crosses until the
+    /// matching unmute returns. Agent frames the provider handed over before
+    /// the call may already be queued in the media graph. Mute is
+    /// idempotent, independent of hold/resume and preserved across them.
+    async fn mute(&self, connection_id: ConnectionId, direction: MuteDirection) -> Result<()> {
+        self.set_mute(connection_id, direction, true).await
     }
 
-    async fn unmute(&self, _connection_id: ConnectionId, _direction: MuteDirection) -> Result<()> {
-        Err(RvoipError::NotImplemented("in-process AI unmute"))
+    /// Undo [`Self::mute`] for `direction`. Idempotent.
+    async fn unmute(&self, connection_id: ConnectionId, direction: MuteDirection) -> Result<()> {
+        self.set_mute(connection_id, direction, false).await
     }
 
     fn subscribe_events(&self) -> mpsc::Receiver<AdapterEvent> {
@@ -4297,5 +4449,285 @@ mod tests {
         assert!(!debug.contains("secret-assistant"));
         assert!(!debug.contains("provider-token"));
         assert!(!debug.contains("secret-provider-reference"));
+    }
+
+    /// Echoes caller audio and reports every frame it heard, plus whether
+    /// its output was muted when it heard it.
+    struct TapFactory {
+        heard: mpsc::UnboundedSender<(Bytes, bool)>,
+    }
+
+    struct TapSession {
+        heard: mpsc::UnboundedSender<(Bytes, bool)>,
+    }
+
+    #[async_trait]
+    impl InProcessAiSessionFactory for TapFactory {
+        async fn create(
+            &self,
+            _request: InProcessAiSessionRequest,
+        ) -> Result<Box<dyn InProcessAiSession>> {
+            Ok(Box::new(TapSession {
+                heard: self.heard.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl InProcessAiSession for TapSession {
+        async fn run(
+            self: Box<Self>,
+            mut media: InProcessAiMedia,
+            mut lifecycle: InProcessAiSessionLifecycle,
+            cancellation: CancellationToken,
+        ) -> Result<()> {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(()),
+                    request = lifecycle.recv() => {
+                        let Some(request) = request else { return Ok(()); };
+                        request.acknowledge();
+                    }
+                    frame = media.recv() => {
+                        let Some(frame) = frame else { return Ok(()); };
+                        let _ = self.heard.send((frame.payload.clone(), media.is_output_muted()));
+                        media.send(frame).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn active_tap_route(
+        config: &InProcessAiConfig,
+    ) -> (
+        Arc<InProcessAiAdapter>,
+        ConnectionId,
+        Arc<dyn MediaStream>,
+        mpsc::Receiver<MediaFrame>,
+        mpsc::Sender<MediaFrame>,
+        mpsc::UnboundedReceiver<(Bytes, bool)>,
+    ) {
+        let (heard, heard_rx) = mpsc::unbounded_channel();
+        let adapter = InProcessAiAdapter::new(config.clone(), Arc::new(TapFactory { heard }))
+            .expect("valid tap adapter");
+        let handle = adapter
+            .originate(originate_request(config))
+            .await
+            .expect("prepare tap connection");
+        let connection_id = handle.connection.id;
+        adapter
+            .activate_outbound(connection_id.clone())
+            .await
+            .expect("activate tap connection");
+        let stream = adapter
+            .streams(connection_id.clone())
+            .await
+            .expect("query active stream")
+            .into_iter()
+            .next()
+            .expect("one audio stream");
+        let agent_output = stream
+            .reserve_frames_in()
+            .expect("reserve AI output receiver")
+            .commit();
+        let caller_input = stream.try_frames_out().expect("caller input sender");
+        (
+            adapter,
+            connection_id,
+            stream,
+            agent_output,
+            caller_input,
+            heard_rx,
+        )
+    }
+
+    async fn expect_echo(output: &mut mpsc::Receiver<MediaFrame>, payload: &'static [u8]) {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), output.recv())
+                .await
+                .expect("echo deadline")
+                .expect("echo")
+                .payload,
+            Bytes::from_static(payload)
+        );
+    }
+
+    async fn expect_silence(output: &mut mpsc::Receiver<MediaFrame>, what: &str) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(75), output.recv())
+                .await
+                .is_err(),
+            "{what}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mute_receive_silences_output_while_the_ai_keeps_listening() {
+        let config = InProcessAiConfig {
+            lifecycle_ack_timeout: Duration::from_millis(250),
+            ..InProcessAiConfig::default()
+        };
+        let (adapter, connection_id, stream, mut output, input, mut heard) =
+            active_tap_route(&config).await;
+        let mut ai_events = adapter.subscribe_ai_events();
+
+        input
+            .send(test_frame(stream.id(), b"before-mute", 320))
+            .await
+            .expect("send");
+        expect_echo(&mut output, b"before-mute").await;
+        assert_eq!(
+            heard.recv().await,
+            Some((Bytes::from_static(b"before-mute"), false))
+        );
+
+        adapter
+            .mute(connection_id.clone(), MuteDirection::Receive)
+            .await
+            .expect("mute output");
+        adapter
+            .mute(connection_id.clone(), MuteDirection::Receive)
+            .await
+            .expect("repeated mute is idempotent");
+
+        input
+            .send(test_frame(stream.id(), b"while-muted", 640))
+            .await
+            .expect("send");
+        // The AI still hears the caller (context is kept) and knows it is muted ...
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), heard.recv())
+                .await
+                .expect("heard deadline"),
+            Some((Bytes::from_static(b"while-muted"), true))
+        );
+        // ... but nothing it says crosses the fence.
+        expect_silence(&mut output, "no AI output may cross after mute returns").await;
+
+        adapter
+            .unmute(connection_id.clone(), MuteDirection::Receive)
+            .await
+            .expect("unmute output");
+        input
+            .send(test_frame(stream.id(), b"after-unmute", 960))
+            .await
+            .expect("send");
+        // The muted frame was discarded, not queued for replay.
+        expect_echo(&mut output, b"after-unmute").await;
+
+        // Mute changes neither the session nor its lifecycle.
+        assert!(
+            ai_events.try_recv().is_err(),
+            "mute must not pause or restart the AI session"
+        );
+        assert_eq!(adapter.resource_snapshot().held_sessions, 0);
+        assert_eq!(adapter.resource_snapshot().running_session_tasks, 1);
+        adapter
+            .end(connection_id, EndReason::Normal)
+            .await
+            .expect("end");
+    }
+
+    #[tokio::test]
+    async fn mute_send_stops_the_ai_hearing_without_replay() {
+        let config = InProcessAiConfig {
+            lifecycle_ack_timeout: Duration::from_millis(250),
+            ..InProcessAiConfig::default()
+        };
+        let (adapter, connection_id, stream, mut output, input, mut heard) =
+            active_tap_route(&config).await;
+
+        adapter
+            .mute(connection_id.clone(), MuteDirection::Send)
+            .await
+            .expect("mute input");
+        input
+            .send(test_frame(stream.id(), b"unheard", 320))
+            .await
+            .expect("muted input remains a live bounded route");
+        expect_silence(&mut output, "muted caller audio must not reach the AI").await;
+        assert!(
+            heard.try_recv().is_err(),
+            "the AI must not hear muted input"
+        );
+
+        adapter
+            .unmute(connection_id.clone(), MuteDirection::Send)
+            .await
+            .expect("unmute input");
+        input
+            .send(test_frame(stream.id(), b"heard-again", 640))
+            .await
+            .expect("send");
+        expect_echo(&mut output, b"heard-again").await;
+        assert_eq!(
+            heard.recv().await,
+            Some((Bytes::from_static(b"heard-again"), false)),
+            "input muted before unmute must not be replayed"
+        );
+        adapter
+            .end(connection_id, EndReason::Normal)
+            .await
+            .expect("end");
+    }
+
+    #[tokio::test]
+    async fn mute_is_independent_of_hold_and_survives_resume() {
+        let config = InProcessAiConfig {
+            lifecycle_ack_timeout: Duration::from_millis(250),
+            ..InProcessAiConfig::default()
+        };
+        let (adapter, connection_id, stream, mut output, input, _heard) =
+            active_tap_route(&config).await;
+
+        adapter
+            .mute(connection_id.clone(), MuteDirection::Both)
+            .await
+            .expect("mute both");
+        adapter.hold(connection_id.clone()).await.expect("hold");
+        adapter.resume(connection_id.clone()).await.expect("resume");
+        input
+            .send(test_frame(stream.id(), b"still-muted", 320))
+            .await
+            .expect("send");
+        expect_silence(&mut output, "resume must not clear a mute").await;
+
+        // Unmuting one direction leaves the other muted.
+        adapter
+            .unmute(connection_id.clone(), MuteDirection::Send)
+            .await
+            .expect("unmute input");
+        input
+            .send(test_frame(stream.id(), b"heard-not-said", 640))
+            .await
+            .expect("send");
+        expect_silence(&mut output, "output stays muted").await;
+
+        adapter
+            .unmute(connection_id.clone(), MuteDirection::Both)
+            .await
+            .expect("unmute both");
+        input
+            .send(test_frame(stream.id(), b"live", 960))
+            .await
+            .expect("send");
+        expect_echo(&mut output, b"live").await;
+
+        adapter
+            .end(connection_id.clone(), EndReason::Normal)
+            .await
+            .expect("end");
+        assert!(adapter
+            .mute(connection_id.clone(), MuteDirection::Receive)
+            .await
+            .is_err());
+        assert!(matches!(
+            adapter
+                .mute(ConnectionId::new(), MuteDirection::Receive)
+                .await,
+            Err(RvoipError::ConnectionNotFound(_))
+        ));
     }
 }
