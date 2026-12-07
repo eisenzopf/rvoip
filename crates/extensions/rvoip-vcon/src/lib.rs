@@ -4,16 +4,25 @@
 //! commit `2342aba64bdb71d9e80ab6e274a3921e2b1c769e`.
 //! Unsigned vCons are represented by [`Vcon`]. Signed vCons use JWS
 //! General JSON Serialization through [`SignedVcon`]; signing is always
-//! explicit and this crate does not implement JWE encryption.
+//! explicit. With the opt-in `jwe` feature, a signed vCon can be encrypted
+//! with JWE General JSON Serialization through [`encrypt_jwe`].
 
 pub mod builder;
 mod hash;
+#[cfg(feature = "jwe")]
+mod jwe;
 mod jws;
 pub mod store;
 pub mod types;
 
 pub use builder::VconBuilder;
 pub use hash::{content_hash, encode_base64url};
+#[cfg(feature = "jwe")]
+pub use jwe::{
+    decrypt_jwe_slice, decrypt_jwe_with, encrypt_jwe, EncryptedVcon, JweAlgorithm,
+    JweDecryptionKey, JweEncryption, JweEncryptionKey, JweError, JweLimits, JweRecipient,
+    JweRecipientInfo, DEFAULT_MAX_JWE_BYTES, JWE_CONTENT_TYPE,
+};
 pub use jws::{
     append_signature, sign_jws, verify_jws, verify_jws_with, CertificateReference, JwsHeader,
     JwsProtectedHeader, JwsSignature, SignedVcon, TrustedKey,

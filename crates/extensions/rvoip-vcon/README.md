@@ -60,8 +60,47 @@ JSON Serialization required by the draft:
 `append_signature` adds another signature over the unchanged payload.
 Verification requires a caller-provided trusted key; embedded `x5c` or `x5u`
 metadata is never trusted automatically. RS256 is the recommended signing
-algorithm for interoperability. HMAC signing is rejected, and JWE encryption
-is not implemented.
+algorithm for interoperability. HMAC signing is rejected.
+
+## Encryption (`jwe` feature)
+
+JWE support is opt-in: enable the `jwe` feature. It adds no dependencies to
+default builds.
+
+As the draft requires, the plaintext is the signed vCon. `encrypt_jwe`
+produces the General JWE JSON Serialization for one recipient, with `cty`,
+`enc` and `uuid` in the shared unprotected header:
+
+```json
+{
+  "unprotected": { "cty": "application/vcon", "enc": "A256CBC-HS512", "uuid": "<vCon uuid>" },
+  "recipients": [{ "header": { "alg": "RSA-OAEP" }, "encrypted_key": "<base64url>" }],
+  "iv": "<base64url>",
+  "ciphertext": "<base64url>",
+  "tag": "<base64url>"
+}
+```
+
+The caller chooses the algorithms:
+
+- Key management (`alg`): `RSA-OAEP` (the draft's recommendation),
+  `RSA-OAEP-256`, `A256KW`, `ECDH-ES+A256KW` on P-256, or `dir`.
+- Content encryption (`enc`): `A256CBC-HS512` (the draft's recommendation)
+  or `A256GCM`.
+
+`decrypt_jwe_with` and `decrypt_jwe_slice` take a caller-supplied key
+resolver. It sees `alg`, `enc`, `kid` and the vCon UUID, so tenant key
+selection and key rotation stay with the caller. There is no global key
+store. They also enforce these rules:
+
+- The returned key must match the document's `alg`.
+- Input over the configured `JweLimits` is rejected before it is parsed.
+- Any tampering fails authentication.
+- The decrypted vCon's UUID must match the header.
+
+Errors never contain key material or plaintext. The decrypted `SignedVcon`
+still has to be verified with `verify_jws_with`. Documents with more than
+one recipient, compressed content, or `crit` headers are rejected for now.
 
 ## License
 
