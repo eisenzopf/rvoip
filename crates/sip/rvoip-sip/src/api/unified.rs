@@ -4941,20 +4941,6 @@ impl Config {
         config
     }
 
-    /// Replace the SDES-SRTP offer suite list with a named policy.
-    ///
-    /// This only changes the advertised suite order/list. Callers still choose
-    /// whether SRTP is offered or mandatory with [`Config::offer_srtp`] and
-    /// [`Config::srtp_required`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use rvoip_sip::{Config, SrtpSuitePolicy};
-    /// let config = Config::local("alice", 5060)
-    ///     .with_srtp_suite_policy(SrtpSuitePolicy::FreeSwitchCompatible);
-    /// assert_eq!(config.srtp_offered_suites.len(), 4);
-    /// ```
     /// Answer inbound OPTIONS requests (keepalives and health checks from
     /// SBCs, proxies or load balancers) with `policy`: `200 OK` while it
     /// returns [`OptionsReadiness::Ready`], `503 Service Unavailable` (with
@@ -5005,6 +4991,20 @@ impl Config {
         self
     }
 
+    /// Replace the SDES-SRTP offer suite list with a named policy.
+    ///
+    /// This only changes the advertised suite order/list. Callers still choose
+    /// whether SRTP is offered or mandatory with [`Config::offer_srtp`] and
+    /// [`Config::srtp_required`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use rvoip_sip::{Config, SrtpSuitePolicy};
+    /// let config = Config::local("alice", 5060)
+    ///     .with_srtp_suite_policy(SrtpSuitePolicy::FreeSwitchCompatible);
+    /// assert_eq!(config.srtp_offered_suites.len(), 4);
+    /// ```
     pub fn with_srtp_suite_policy(mut self, policy: SrtpSuitePolicy) -> Self {
         self.srtp_offered_suites = policy.suites();
         self
