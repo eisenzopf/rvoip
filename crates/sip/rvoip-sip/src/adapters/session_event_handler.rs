@@ -5655,6 +5655,14 @@ impl SessionCrossCrateEventHandler {
             "Committing exact outbound BYE lifecycle completion"
         );
 
+        // The end reason depends on the transition that sent this BYE: a
+        // hangup moves the call to Terminating ("Local hangup"), a
+        // builder-sent BYE leaves it where it was ("Local BYE"). The sending
+        // lane writes the BYE before it commits that transition, so a
+        // loopback or LAN peer's 200 can arrive while the store still shows
+        // the pre-send state. Read the state only after that lane has
+        // published, so the reported reason never depends on timing.
+        self.await_sending_lane_publication(&handle).await;
         let (state_before_completion, local_end_reason) = self
             .state_machine
             .store
@@ -9714,6 +9722,27 @@ Content-Length: {}\r\n\r\n\
             .expect("exact local-BYE terminal release");
         assert!(transition < release);
         assert!(!bye.contains("CallTerminating"));
+    }
+
+    #[test]
+    fn outbound_bye_end_reason_reads_state_after_the_sending_lane() {
+        // A hangup sends BYE inside its Active -> Terminating transition and
+        // commits Terminating only when it releases the lane. Reading the
+        // state before that reported a fast 200 as "Local BYE" instead of
+        // "Local hangup", depending on timing.
+        let source = include_str!("session_event_handler.rs");
+        let bye = source
+            .split("async fn handle_outbound_bye_completed_parts")
+            .nth(1)
+            .and_then(|tail| tail.split("\n    async fn ").next())
+            .expect("outbound BYE completion source");
+        let barrier = bye
+            .find("self.await_sending_lane_publication(&handle).await")
+            .expect("outbound BYE completion must wait for the sending lane");
+        let snapshot = bye
+            .find("let (state_before_completion, local_end_reason)")
+            .expect("end-reason state read");
+        assert!(barrier < snapshot);
     }
 
     #[test]
