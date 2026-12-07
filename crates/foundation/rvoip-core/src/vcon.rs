@@ -1265,26 +1265,29 @@ mod tests {
             let cases: Vec<Box<dyn Fn(&mut rvoip_vcon::Vcon)>> = vec![
                 Box::new(|v| v.extensions.clear()),
                 Box::new(|v| {
-                    v.extra[CONVERSATION_PARAMETER]["version"] = 2.into();
+                    v.extra.get_mut(CONVERSATION_PARAMETER).unwrap()["version"] = 2.into();
                 }),
                 Box::new(|v| {
-                    v.extra[CONVERSATION_PARAMETER]["conversation"] = "short".into();
+                    v.extra.get_mut(CONVERSATION_PARAMETER).unwrap()["conversation"] =
+                        "short".into();
                 }),
                 Box::new(|v| {
-                    v.extra[CONVERSATION_PARAMETER]["session"] = 5.into();
+                    v.extra.get_mut(CONVERSATION_PARAMETER).unwrap()["session"] = 5.into();
                 }),
                 Box::new(|v| {
-                    v.extra[CONVERSATION_PARAMETER]["related"] = serde_json::json!(["sha256-abc"]);
+                    v.extra.get_mut(CONVERSATION_PARAMETER).unwrap()["related"] =
+                        serde_json::json!(["sha256-abc"]);
                 }),
                 Box::new(|v| {
                     let hash = rvoip_vcon::content_hash(b"x");
-                    v.extra[CONVERSATION_PARAMETER]["related"] = serde_json::json!([hash, hash]);
+                    v.extra.get_mut(CONVERSATION_PARAMETER).unwrap()["related"] =
+                        serde_json::json!([hash, hash]);
                 }),
                 Box::new(|v| {
                     let many: Vec<String> = (0..=MAX_RELATED_HASHES)
                         .map(|i| rvoip_vcon::content_hash(i.to_string()))
                         .collect();
-                    v.extra[CONVERSATION_PARAMETER]["related"] = many.into();
+                    v.extra.get_mut(CONVERSATION_PARAMETER).unwrap()["related"] = many.into();
                 }),
                 Box::new(|v| {
                     v.extra
