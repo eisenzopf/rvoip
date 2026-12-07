@@ -23,8 +23,13 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Fail without echoing `text`: it is the output under test and, on
+/// failure, holds the canary.
 fn assert_clean(text: &str) {
-    assert!(!text.contains(CANARY), "canary leaked into: {text}");
+    assert!(
+        !text.contains(CANARY),
+        "canary leaked into diagnostic output"
+    );
 }
 
 struct TempDir(PathBuf);
@@ -371,8 +376,8 @@ password = "p"
         .load_from_file::<AppConfig, _>("bad.toml")
         .unwrap_err()
         .to_string();
-    assert!(!error.contains("987654321"), "{error}");
-    assert!(!error.contains("BAD-NAME"), "{error}");
+    assert!(!error.contains("987654321"), "error echoed a secret value");
+    assert!(!error.contains("BAD-NAME"), "error echoed a reference name");
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,8 +417,14 @@ fn strict_mode_rejects_unknown_fields_only_when_requested() {
     let Error::Config(message) = error else {
         panic!("expected a config error");
     };
-    assert!(message.contains("hots"), "{message}");
-    assert!(message.contains("nested.prot"), "{message}");
+    assert!(
+        message.contains("hots"),
+        "unknown top-level key not reported"
+    );
+    assert!(
+        message.contains("nested.prot"),
+        "unknown nested key not reported"
+    );
     assert_clean(&message);
 
     // Environment overlays are checked as well.
@@ -425,6 +436,9 @@ fn strict_mode_rejects_unknown_fields_only_when_requested() {
         .load_with_env::<Strict>("strictenv")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("typo"), "{error}");
+    assert!(
+        error.contains("typo"),
+        "unknown environment key not reported"
+    );
     assert_clean(&error);
 }
