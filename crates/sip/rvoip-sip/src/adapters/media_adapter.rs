@@ -439,6 +439,7 @@ pub(crate) fn rtpmap_for_pt(pt: u8) -> Option<&'static str> {
         13 => Some("CN/8000"),
         18 => Some("G729/8000"),
         101 => Some("telephone-event/8000"),
+        TELEPHONE_EVENT_WB_PT => Some("telephone-event/16000"),
         // RFC 4867 transport configurations are mutually incompatible bit
         // patterns, so each is offered as its own payload type rather than
         // negotiated down. Wideband first: it is the HD-voice codec.
@@ -468,6 +469,47 @@ pub(crate) const AMR_NB_OA_PT: u8 = 107;
 pub(crate) const PCMA_WB_PT: u8 = 120;
 /// G.711 μ-law sampled at 16 kHz (`121 PCMU/16000`).
 pub(crate) const PCMU_WB_PT: u8 = 121;
+
+/// RFC 4733 telephone-event on the 16 kHz clock (`122 telephone-event/16000`).
+///
+/// RFC 4733 events share the audio stream's SSRC and timestamp clock, so a
+/// call on a 16 kHz codec (wideband G.711, AMR-WB) needs a 16 kHz
+/// telephone-event format. It is offered next to 101 only when the offer
+/// carries a 16 kHz codec, and an answer keeps the telephone-event format
+/// whose clock matches the chosen codec (RFC 4733 §7.1.1). Calls on 8 kHz
+/// codecs, and the default configuration, never see it.
+pub(crate) const TELEPHONE_EVENT_WB_PT: u8 = 122;
+
+/// Whether `pt` is one of this stack's 16 kHz audio payload types, the ones
+/// that bring [`TELEPHONE_EVENT_WB_PT`] into an offer.
+fn is_16_khz_audio_pt(pt: u8) -> bool {
+    matches!(pt, PCMU_WB_PT | PCMA_WB_PT | AMR_WB_BE_PT | AMR_WB_OA_PT)
+}
+
+/// Whether `pt` is an auxiliary format in `session`'s audio stream rather
+/// than a codec: comfort noise (13) or RFC 4733 telephone-event (101, or any
+/// payload type mapped to `telephone-event`).
+fn is_auxiliary_audio_payload(session: &SdpSession, pt: u8) -> bool {
+    matches!(pt, 13 | 101) || is_telephone_event_payload(session, pt)
+}
+
+/// Whether `session`'s audio stream maps `pt` to `telephone-event`.
+fn is_telephone_event_payload(session: &SdpSession, pt: u8) -> bool {
+    audio_rtpmap(session, pt).is_some_and(|mapping| {
+        mapping
+            .encoding_name
+            .eq_ignore_ascii_case("telephone-event")
+    })
+}
+
+/// The RTP clock rate of `pt` in `session`'s audio stream: its rtpmap's, or
+/// 8 kHz for the static payload types this stack knows.
+fn audio_payload_clock_rate(session: &SdpSession, pt: u8) -> Option<u32> {
+    match audio_rtpmap(session, pt) {
+        Some(mapping) => Some(mapping.clock_rate),
+        None => matches!(pt, 0 | 8 | 9 | 13 | 18 | 101).then_some(8_000),
+    }
+}
 
 /// Whether `pt` is one of this stack's wideband G.711 payload types.
 pub(crate) fn is_wideband_g711_pt(pt: u8) -> bool {
@@ -537,6 +579,11 @@ fn answer_rtpmap_for_pt(offer: &SdpSession, pt: u8) -> Option<String> {
 /// which modes may be used rather than how a frame is laid out, and an
 /// answerer states its own.
 fn answer_fmtp_for_pt(offer: &SdpSession, pt: u8, g729_annex_b: bool) -> Option<String> {
+    if pt != 101 && is_telephone_event_payload(offer, pt) {
+        // Telephone-event on the offer's own number: the DTMF events this
+        // endpoint handles, as on 101.
+        return Some("0-15".to_string());
+    }
     if !sdp_payload_is_amr(offer, pt) {
         return fmtp_for_pt_with_g729_annex_b(pt, g729_annex_b).map(ToString::to_string);
     }
@@ -647,7 +694,7 @@ pub(crate) fn fmtp_for_pt_with_g729_annex_b(pt: u8, g729_annex_b: bool) -> Optio
     match pt {
         18 if g729_annex_b => Some("annexb=yes"),
         18 => Some("annexb=no"),
-        101 => Some("0-15"),
+        101 | TELEPHONE_EVENT_WB_PT => Some("0-15"),
         // `max-red=0` says this endpoint wants no redundant transmissions.
         // RFC 4867 §8.1 makes an *absent* max-red mean no limit, so a peer in
         // poor coverage may start repeating frames without asking — and this
@@ -735,7 +782,7 @@ fn codec_name_for_payload(payload_type: u8, g729_annex_b: bool) -> String {
         13 => "CN",
         18 if g729_annex_b => "G729BA",
         18 => "G729A",
-        101 => "telephone-event",
+        101 | TELEPHONE_EVENT_WB_PT => "telephone-event",
         AMR_WB_BE_PT | AMR_WB_OA_PT => "AMR-WB",
         AMR_NB_BE_PT | AMR_NB_OA_PT => "AMR",
         PCMU_WB_PT => "PCMU",
@@ -748,7 +795,7 @@ fn codec_name_for_payload(payload_type: u8, g729_annex_b: bool) -> String {
 
 fn payload_codec_available(payload_type: u8) -> bool {
     match payload_type {
-        0 | 8 | 13 | 101 => true,
+        0 | 8 | 13 | 101 | TELEPHONE_EVENT_WB_PT => true,
         PCMU_WB_PT | PCMA_WB_PT => true,
         18 => cfg!(feature = "g729"),
         111 => cfg!(feature = "opus"),
@@ -792,6 +839,9 @@ fn sdp_payload_codec_available(session: &SdpSession, payload_type: u8) -> bool {
                 || mapping_matches("AMR", 8_000, &[1]) && cfg!(feature = "amr-nb")
                 || mapping_matches("PCMU", 16_000, &[1])
                 || mapping_matches("PCMA", 16_000, &[1])
+                // RFC 4733 events on the 16 kHz clock, on whatever number
+                // the offer chose (ours is `TELEPHONE_EVENT_WB_PT`).
+                || mapping_matches("telephone-event", 16_000, &[1])
         }
         _ => false,
     }
@@ -828,12 +878,16 @@ fn negotiated_telephone_event(
             .find(|media| media.media.eq_ignore_ascii_case("audio"))
     }
     let offered = audio(offer)?;
-    audio(answer)?
-        .formats
-        .iter()
-        .filter(|format| offered.formats.contains(format))
-        .filter_map(|format| format.parse::<u8>().ok())
-        .find_map(|payload_type| {
+    let answered = audio(answer)?;
+    let common = || {
+        answered
+            .formats
+            .iter()
+            .filter(|format| offered.formats.contains(format))
+            .filter_map(|format| format.parse::<u8>().ok())
+    };
+    let candidates: Vec<_> = common()
+        .filter_map(|payload_type| {
             let mapping = audio_rtpmap(answer, payload_type)?;
             mapping
                 .encoding_name
@@ -843,6 +897,17 @@ fn negotiated_telephone_event(
                     clock_rate: mapping.clock_rate,
                 })
         })
+        .collect();
+    // An answer that kept more than one: the one on the codec's clock
+    // (RFC 4733 §7.1.1), since the events share its timestamps.
+    let primary_clock = common()
+        .find(|payload_type| !is_auxiliary_audio_payload(answer, *payload_type))
+        .and_then(|payload_type| audio_payload_clock_rate(answer, payload_type));
+    candidates
+        .iter()
+        .find(|format| Some(format.clock_rate) == primary_clock)
+        .or_else(|| candidates.first())
+        .copied()
 }
 
 fn negotiated_audio_shape_from_sdp(
@@ -994,7 +1059,7 @@ fn validate_uac_audio_answer(
         if !sdp_payload_codec_available(answer, payload_type) {
             return Err(bounded_sdp_failure("remote-answer", "unsupported-payload"));
         }
-        if !matches!(payload_type, 13 | 101) {
+        if !is_auxiliary_audio_payload(answer, payload_type) {
             // RFC 3264 permits an answer to retain multiple formats from the
             // offer. Validate every dynamic primary payload before choosing
             // the answerer's first (preferred) format for this media session.
@@ -2279,12 +2344,38 @@ impl MediaAdapter {
     /// `offered_codecs` with comfort-noise (PT 13) inserted in front
     /// of DTMF (PT 101) when enabled, preserving the legacy ordering
     /// the byte-fixture tests pin.
+    ///
+    /// With DTMF (PT 101) and a 16 kHz codec in the list,
+    /// `telephone-event/16000` ([`TELEPHONE_EVENT_WB_PT`]) follows 101, so
+    /// the answerer can pick the format on its codec's clock (RFC 4733
+    /// §7.1.1). Lists without a 16 kHz codec are unchanged.
     fn effective_offered_formats_for(&self, requested: &[u8]) -> Vec<u8> {
-        let offered: Vec<u8> = requested
+        let mut offered: Vec<u8> = Vec::with_capacity(requested.len() + 1);
+        for payload_type in requested.iter().copied() {
+            if !payload_codec_available(payload_type) || offered.contains(&payload_type) {
+                continue;
+            }
+            offered.push(payload_type);
+        }
+        if offered.contains(&101)
+            && !offered.contains(&TELEPHONE_EVENT_WB_PT)
+            && offered
+                .iter()
+                .any(|payload_type| is_16_khz_audio_pt(*payload_type))
+        {
+            let after_dtmf = offered
+                .iter()
+                .position(|pt| *pt == 101)
+                .map_or(0, |at| at + 1);
+            offered.insert(after_dtmf, TELEPHONE_EVENT_WB_PT);
+        } else if !offered
             .iter()
-            .copied()
-            .filter(|payload_type| payload_codec_available(*payload_type))
-            .collect();
+            .any(|payload_type| is_16_khz_audio_pt(*payload_type))
+        {
+            // Telephone-event on a 16 kHz clock means nothing without a
+            // 16 kHz codec to share it with.
+            offered.retain(|payload_type| *payload_type != TELEPHONE_EVENT_WB_PT);
+        }
         if !self.comfort_noise_enabled {
             return offered;
         }
@@ -5128,7 +5219,7 @@ impl MediaAdapter {
         if !self
             .effective_offered_formats_for(offered_codecs)
             .into_iter()
-            .any(|payload_type| !matches!(payload_type, 13 | 101))
+            .any(|payload_type| !matches!(payload_type, 13 | 101 | TELEPHONE_EVENT_WB_PT))
         {
             return Err(SessionError::SDPNegotiationFailed(
                 "per-session offer contains no available audio codec".to_string(),
@@ -5147,7 +5238,7 @@ impl MediaAdapter {
         if !self
             .effective_offered_formats_for(offered_codecs)
             .into_iter()
-            .any(|payload_type| !matches!(payload_type, 13 | 101))
+            .any(|payload_type| !matches!(payload_type, 13 | 101 | TELEPHONE_EVENT_WB_PT))
         {
             return Err(SessionError::SDPNegotiationFailed(
                 "per-session offer contains no available audio codec".to_string(),
@@ -6594,7 +6685,12 @@ fn apply_inbound_offer_policy(formats: Vec<u8>, policy: Option<&[String]>) -> Re
     if selected.is_empty() {
         return Err(bounded_sdp_failure("local-offer", "no-policy-overlap"));
     }
-    selected.extend(formats.into_iter().filter(|pt| matches!(pt, 13 | 101)));
+    let wideband = selected.iter().any(|pt| is_16_khz_audio_pt(*pt));
+    selected.extend(
+        formats
+            .into_iter()
+            .filter(|pt| matches!(pt, 13 | 101) || (*pt == TELEPHONE_EVENT_WB_PT && wideband)),
+    );
     Ok(selected)
 }
 
@@ -6660,6 +6756,38 @@ fn compute_answer_formats_with_policy(
                     supported.push(format.clone());
                 } else if !wanted && is_wideband_g711_pt(payload_type) {
                     // Our number, but the offer uses it for something else.
+                    supported.retain(|existing| existing != format);
+                }
+            }
+        }
+    }
+
+    // Telephone-event on the 16 kHz clock, keyed on the rtpmap like wideband
+    // G.711: our number stands for the format, the offer's number is what
+    // the answer uses. Before the codec loops, which add our number back if
+    // the offer uses it for a codec we answer.
+    if offered_codecs.contains(&TELEPHONE_EVENT_WB_PT) {
+        if let Some(audio) = offer
+            .media_descriptions
+            .iter()
+            .find(|media| media.media.eq_ignore_ascii_case("audio"))
+        {
+            for format in &audio.formats {
+                let Ok(payload_type) = format.parse::<u8>() else {
+                    continue;
+                };
+                if !(96..=127).contains(&payload_type) || payload_type == 101 {
+                    continue;
+                }
+                let wanted = audio_rtpmap(offer, payload_type).is_some_and(|mapping| {
+                    mapping.clock_rate == 16_000
+                        && mapping
+                            .encoding_name
+                            .eq_ignore_ascii_case("telephone-event")
+                });
+                if wanted && !supported.contains(format) {
+                    supported.push(format.clone());
+                } else if !wanted && payload_type == TELEPHONE_EVENT_WB_PT {
                     supported.retain(|existing| existing != format);
                 }
             }
@@ -6778,7 +6906,7 @@ fn compute_answer_formats_with_policy(
         if !sdp_payload_codec_available(offer, payload_type) {
             continue;
         }
-        if matches!(payload_type, 13 | 101) {
+        if is_auxiliary_audio_payload(offer, payload_type) {
             auxiliary.push(format);
         } else {
             let rank = match policy {
@@ -6819,10 +6947,49 @@ fn compute_answer_formats_with_policy(
     }
 
     let primary = primary.ok_or_else(|| bounded_sdp_failure("format-match", "no-primary"))?;
+    let auxiliary = retain_telephone_event_for_clock(offer, &primary, auxiliary);
     let mut answer = Vec::with_capacity(1 + auxiliary.len());
     answer.push(primary);
     answer.extend(auxiliary);
     Ok(answer)
+}
+
+/// Keep the telephone-event format on the chosen codec's clock.
+///
+/// RFC 4733 §7.1.1: events share the audio stream's timestamps, so an
+/// answerer offered telephone-event at several rates keeps the one matching
+/// the codec it chose. When none matches (an offer with only
+/// `telephone-event/8000` for a 16 kHz or Opus codec) the 8 kHz format
+/// stays, as it always has. Other auxiliary formats are untouched.
+fn retain_telephone_event_for_clock(
+    offer: &SdpSession,
+    primary: &str,
+    auxiliary: Vec<String>,
+) -> Vec<String> {
+    let clock = |format: &str| {
+        format
+            .parse::<u8>()
+            .ok()
+            .and_then(|payload_type| audio_payload_clock_rate(offer, payload_type))
+    };
+    let is_telephone_event = |format: &str| {
+        format.parse::<u8>().is_ok_and(|payload_type| {
+            payload_type != 13 && is_auxiliary_audio_payload(offer, payload_type)
+        })
+    };
+    let primary_clock = clock(primary);
+    let matches_primary = auxiliary
+        .iter()
+        .any(|format| is_telephone_event(format) && clock(format) == primary_clock);
+    let wanted_clock = if matches_primary {
+        primary_clock
+    } else {
+        Some(8_000)
+    };
+    auxiliary
+        .into_iter()
+        .filter(|format| !is_telephone_event(format) || clock(format) == wanted_clock)
+        .collect()
 }
 
 #[cfg(test)]
@@ -7301,6 +7468,64 @@ mod sdp_format_tests {
                 "rendering a rejected/unanswered offer must not replace stable negotiated media"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn telephone_event_16000_is_offered_only_beside_a_16_khz_codec() {
+        use crate::session_store::SessionStore;
+        use rvoip_media_core::relay::controller::MediaSessionController;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let mut adapter = MediaAdapter::new(
+            Arc::new(MediaSessionController::new()),
+            Arc::new(SessionStore::new()),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            16_000,
+            16_100,
+        );
+        let te = TELEPHONE_EVENT_WB_PT;
+        // The default list and any narrowband list are unchanged.
+        for list in [
+            vec![0, 8, 101],
+            vec![8, 101],
+            vec![0, 8, 101, te],
+            vec![0, 8],
+        ] {
+            let expected: Vec<u8> = list.iter().copied().filter(|pt| *pt != te).collect();
+            assert_eq!(
+                adapter.effective_offered_formats_for(&list),
+                expected,
+                "{list:?}"
+            );
+        }
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[PCMU_WB_PT, 101]),
+            vec![PCMU_WB_PT, 101, te]
+        );
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[0, 8, PCMA_WB_PT, PCMU_WB_PT, 101]),
+            vec![0, 8, PCMA_WB_PT, PCMU_WB_PT, 101, te]
+        );
+        // Already listed: kept once, where it was.
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[PCMU_WB_PT, te, 101]),
+            vec![PCMU_WB_PT, te, 101]
+        );
+        // No DTMF configured, no telephone-event added.
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[PCMU_WB_PT]),
+            vec![PCMU_WB_PT]
+        );
+        // Comfort noise still goes in front of DTMF.
+        adapter.comfort_noise_enabled = true;
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[PCMU_WB_PT, 101]),
+            vec![PCMU_WB_PT, 13, 101, te]
+        );
+        assert_eq!(
+            adapter.effective_offered_formats_for(&[0, 8, 101]),
+            vec![0, 8, 13, 101]
+        );
     }
 
     #[tokio::test]
@@ -9821,6 +10046,176 @@ a=fmtp:101 0-15\r\n";
         );
         assert_eq!(rtpmap_for_pt(PCMU_WB_PT), Some("PCMU/16000"));
         assert_eq!(rtpmap_for_pt(PCMA_WB_PT), Some("PCMA/16000"));
+    }
+
+    /// An audio SDP with `formats`, each `(payload type, rtpmap)`.
+    fn telephone_event_sdp(port: u16, formats: &[(&str, &str)]) -> SdpSession {
+        let names: Vec<&str> = formats.iter().map(|(pt, _)| *pt).collect();
+        let mut media = SdpBuilder::new("Session")
+            .origin("-", "1", "0", "IN", "IP4", "127.0.0.1")
+            .connection("IN", "IP4", "127.0.0.1")
+            .time("0", "0")
+            .media_audio(port, "RTP/AVP")
+            .formats(&names);
+        for (pt, rtpmap) in formats {
+            media = media.rtpmap(pt, *rtpmap);
+        }
+        media.done().build().unwrap()
+    }
+
+    const TE8: &str = "telephone-event/8000";
+    const TE16: &str = "telephone-event/16000";
+
+    #[test]
+    fn uas_answers_the_telephone_event_on_the_codec_clock() {
+        let ours = [PCMU_WB_PT, 0, 101, TELEPHONE_EVENT_WB_PT];
+        let answer = |offer: &[(&str, &str)], ours: &[u8], strict: bool| {
+            compute_answer_formats(
+                &telephone_event_sdp(16_000, offer),
+                ours,
+                strict,
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        for strict in [false, true] {
+            // Both rates offered, wideband chosen: the 16 kHz one only.
+            assert_eq!(
+                answer(
+                    &[("121", "PCMU/16000"), ("101", TE8), ("122", TE16)],
+                    &ours,
+                    strict
+                ),
+                ["121", "122"]
+            );
+            // The offer's own number for telephone-event/16000.
+            assert_eq!(
+                answer(
+                    &[("121", "PCMU/16000"), ("101", TE8), ("100", TE16)],
+                    &ours,
+                    strict
+                ),
+                ["121", "100"]
+            );
+            // Narrowband chosen from the same kind of offer: 8 kHz only.
+            assert_eq!(
+                answer(
+                    &[("0", "PCMU/8000"), ("101", TE8), ("122", TE16)],
+                    &ours,
+                    strict
+                ),
+                ["0", "101"]
+            );
+            // Wideband with only telephone-event/8000 offered keeps it, as
+            // before.
+            assert_eq!(
+                answer(&[("121", "PCMU/16000"), ("101", TE8)], &ours, strict),
+                ["121", "101"]
+            );
+            // Without wideband configured (the default list) a 16 kHz
+            // telephone-event is never answered.
+            assert_eq!(
+                answer(
+                    &[("0", "PCMU/8000"), ("101", TE8), ("122", TE16)],
+                    &[0, 8, 101],
+                    strict
+                ),
+                ["0", "101"]
+            );
+            // Our number used by the offer for something else is not
+            // telephone-event.
+            assert_eq!(
+                answer(
+                    &[("121", "PCMU/16000"), ("101", TE8), ("122", "ISAC/16000")],
+                    &ours,
+                    strict
+                ),
+                ["121", "101"]
+            );
+        }
+
+        let offer = telephone_event_sdp(16_000, &[("121", "PCMU/16000"), ("100", TE16)]);
+        assert_eq!(
+            answer_rtpmap_for_pt(&offer, 100).as_deref(),
+            Some("telephone-event/16000")
+        );
+        assert_eq!(
+            answer_fmtp_for_pt(&offer, 100, false).as_deref(),
+            Some("0-15")
+        );
+        assert_eq!(rtpmap_for_pt(TELEPHONE_EVENT_WB_PT), Some(TE16));
+        assert_eq!(fmtp_for_pt(TELEPHONE_EVENT_WB_PT), Some("0-15"));
+    }
+
+    #[test]
+    fn uac_accepts_and_uses_a_telephone_event_16000_answer() {
+        let offer = telephone_event_sdp(
+            16_000,
+            &[
+                ("121", "PCMU/16000"),
+                ("0", "PCMU/8000"),
+                ("101", TE8),
+                ("122", TE16),
+            ],
+        );
+        let te = |payload_type, clock_rate| {
+            Some(rvoip_media_core::relay::controller::TelephoneEventFormat {
+                payload_type,
+                clock_rate,
+            })
+        };
+
+        let answer = telephone_event_sdp(16_002, &[("121", "PCMU/16000"), ("122", TE16)]);
+        assert_eq!(
+            validate_uac_audio_answer(&offer, &answer, true, false).unwrap(),
+            (121, "PCMU".to_string(), 16_000, 1)
+        );
+        assert_eq!(negotiated_telephone_event(&answer, &offer), te(122, 16_000));
+
+        // An answer keeping both picks the one on the codec's clock.
+        let both = telephone_event_sdp(
+            16_002,
+            &[("121", "PCMU/16000"), ("101", TE8), ("122", TE16)],
+        );
+        assert!(validate_uac_audio_answer(&offer, &both, true, false).is_ok());
+        assert_eq!(negotiated_telephone_event(&both, &offer), te(122, 16_000));
+        let narrow =
+            telephone_event_sdp(16_002, &[("0", "PCMU/8000"), ("101", TE8), ("122", TE16)]);
+        assert_eq!(
+            validate_uac_audio_answer(&offer, &narrow, true, false).unwrap(),
+            (0, "PCMU".to_string(), 8_000, 1)
+        );
+        assert_eq!(negotiated_telephone_event(&narrow, &offer), te(101, 8_000));
+
+        // Telephone-event is never the primary codec, wherever it is listed.
+        let first = telephone_event_sdp(16_002, &[("122", TE16), ("121", "PCMU/16000")]);
+        assert_eq!(
+            validate_uac_audio_answer(&offer, &first, true, false)
+                .unwrap()
+                .0,
+            121
+        );
+    }
+
+    #[test]
+    fn inbound_offer_policy_keeps_telephone_event_16000_only_with_wideband() {
+        assert_eq!(
+            apply_inbound_offer_policy(
+                vec![PCMU_WB_PT, 0, 101, TELEPHONE_EVENT_WB_PT],
+                Some(&["PCMU".into()])
+            )
+            .unwrap(),
+            vec![PCMU_WB_PT, 0, 101, TELEPHONE_EVENT_WB_PT]
+        );
+        assert_eq!(
+            apply_inbound_offer_policy(
+                vec![PCMU_WB_PT, 8, 101, TELEPHONE_EVENT_WB_PT],
+                Some(&["PCMA".into()])
+            )
+            .unwrap(),
+            vec![8, 101]
+        );
     }
 
     #[test]

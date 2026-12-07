@@ -544,7 +544,8 @@ impl MediaSessionController {
             .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
 
         let transmitter =
-            DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id));
+            DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id))
+                .with_payload_type(self.telephone_event_send_payload_type(dialog_id));
         let _handle = transmitter.send_digit(digit, duration_ms);
         // Drop the handle — fire-and-forget. The schedule runs to
         // completion in the background and logs any wire-level send
@@ -568,6 +569,18 @@ impl MediaSessionController {
             .map_or(8_000, |entry| entry.value().format.clock_rate)
     }
 
+    /// The payload type this dialog sends RFC 4733 events on: the negotiated
+    /// telephone-event format's ([`MediaConfig::with_telephone_event`]),
+    /// else 101 by convention.
+    ///
+    /// [`MediaConfig::with_telephone_event`]: super::MediaConfig::with_telephone_event
+    fn telephone_event_send_payload_type(&self, dialog_id: &DialogId) -> u8 {
+        self.sessions
+            .get(dialog_id)
+            .and_then(|entry| entry.value().config.telephone_event())
+            .map_or(101, |format| format.payload_type)
+    }
+
     /// Send a bounded RFC 4733 sequence with non-overlapping tones.
     ///
     /// Validation covers the complete sequence before the RTP session is
@@ -589,6 +602,7 @@ impl MediaSessionController {
             .await
             .ok_or_else(|| Error::session_not_found(dialog_id.as_str()))?;
         DtmfTransmitter::with_clock_rate(rtp_session, self.negotiated_clock_rate(dialog_id))
+            .with_payload_type(self.telephone_event_send_payload_type(dialog_id))
             .send_sequence(digits, duration_ms, inter_digit_ms)
             .await
     }

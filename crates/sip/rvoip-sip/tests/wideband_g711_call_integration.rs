@@ -284,3 +284,116 @@ async fn answerer_prefers_wideband_g711_in_a_narrowband_first_offer() {
     assert!(offer.contains("a=rtpmap:120 PCMA/16000"), "{offer}");
     assert!(offer.contains("a=rtpmap:121 PCMU/16000"), "{offer}");
 }
+
+/// `telephone-event/16000`, offered next to `telephone-event/8000` with
+/// wideband G.711.
+const TELEPHONE_EVENT_WB_PT: u8 = 122;
+
+/// A wideband call offers `telephone-event/16000` next to 101, the answerer
+/// keeps the one on its codec's 16 kHz clock (RFC 4733 §7.1.1), and DTMF
+/// crosses the call on it: a session that negotiated telephone-event
+/// decodes only that payload type, so the digit arrives only if both sides
+/// agreed on 122 and the sender used it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wideband_call_negotiates_and_carries_telephone_event_16000() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let (alice_sip, bob_sip) = (42_404, 42_405);
+    let mut bob = StreamPeer::with_config(config(
+        "bob",
+        bob_sip,
+        (42_740, 42_790),
+        vec![PCMU_WB_PT, TELEPHONE_EVENT_PT],
+    ))
+    .await
+    .expect("bob peer starts");
+    let mut alice = StreamPeer::with_config(config(
+        "alice",
+        alice_sip,
+        (42_800, 42_850),
+        vec![PCMU_WB_PT, TELEPHONE_EVENT_PT],
+    ))
+    .await
+    .expect("alice peer starts");
+
+    let (digit_tx, digit_rx) = tokio::sync::oneshot::channel();
+    let (offer_tx, offer_rx) = tokio::sync::oneshot::channel();
+    let bob_task = tokio::spawn(async move {
+        let incoming = tokio::time::timeout(Duration::from_secs(10), bob.wait_for_incoming())
+            .await
+            .expect("bob timed out waiting for the INVITE")
+            .expect("bob received an incoming call");
+        let _ = offer_tx.send(incoming.sdp.clone().unwrap_or_default());
+        let handle = incoming.accept().await.expect("bob accepts the call");
+        let mut events = handle.events().await.expect("bob's call events");
+        let digit = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.next().await {
+                if let rvoip_sip::api::events::Event::DtmfReceived { digit, .. } = event {
+                    return Some(digit);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        let _ = digit_tx.send(digit);
+        let _ = handle.wait_for_end(Some(Duration::from_secs(5))).await;
+    });
+
+    let call_id = alice
+        .invite(format!("sip:bob@127.0.0.1:{bob_sip}"))
+        .send()
+        .await
+        .expect("alice sends the INVITE");
+    let handle = tokio::time::timeout(Duration::from_secs(10), alice.wait_for_answered(&call_id))
+        .await
+        .expect("alice timed out waiting for the answer")
+        .expect("alice's call was answered");
+    let media = handle
+        .negotiated_media()
+        .await
+        .expect("negotiated media")
+        .expect("alice negotiated media");
+    assert_eq!((media.payload_type, media.clock_rate), (PCMU_WB_PT, RATE));
+
+    // Let bob subscribe to his call's events before the digit goes out.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    handle.send_dtmf('5').await.expect("alice sends DTMF");
+    let digit = tokio::time::timeout(Duration::from_secs(12), digit_rx)
+        .await
+        .expect("bob reports a DTMF result")
+        .expect("bob's task reported");
+    assert_eq!(digit, Some('5'), "bob did not decode DTMF on 122");
+
+    let offer = tokio::time::timeout(Duration::from_secs(1), offer_rx)
+        .await
+        .expect("offer captured")
+        .expect("offer sent");
+    assert!(
+        offer.contains(&format!(
+            "m=audio {} RTP/AVP {PCMU_WB_PT} {TELEPHONE_EVENT_PT} {TELEPHONE_EVENT_WB_PT}\r\n",
+            offer
+                .lines()
+                .find_map(|line| line.strip_prefix("m=audio "))
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_default()
+        )),
+        "{offer}"
+    );
+    assert!(
+        offer.contains("a=rtpmap:122 telephone-event/16000\r\n"),
+        "{offer}"
+    );
+    assert!(offer.contains("a=fmtp:122 0-15\r\n"), "{offer}");
+    assert!(
+        offer.contains("a=rtpmap:101 telephone-event/8000\r\n"),
+        "{offer}"
+    );
+
+    handle.hangup().await.expect("alice hangs up");
+    let _ = tokio::time::timeout(Duration::from_secs(5), alice.wait_for_ended(&call_id)).await;
+    tokio::time::timeout(Duration::from_secs(10), bob_task)
+        .await
+        .expect("bob finishes")
+        .expect("bob's task did not panic");
+}
