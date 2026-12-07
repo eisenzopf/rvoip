@@ -80,9 +80,25 @@ fn concealment_sample_count(
     samples_per_channel.checked_mul(usize::from(channels))
 }
 
+/// One reorder-window slot.
 #[derive(Debug)]
-struct PendingRtpPacket {
-    packet: RtpPacket,
+enum PendingRtpPacket {
+    Media(RtpPacket),
+    /// A sequence number of the stream that carried no audio: an RFC 4733
+    /// telephone event shares the media SSRC's sequence space (RFC 4733
+    /// §2.1) but is taken out of the media path before playout. Its slot
+    /// is consumed without a gap, so a received digit costs no reorder
+    /// hold.
+    NonMedia,
+}
+
+impl PendingRtpPacket {
+    fn timestamp(&self) -> Option<u32> {
+        match self {
+            Self::Media(packet) => Some(packet.header.timestamp),
+            Self::NonMedia => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -156,7 +172,38 @@ impl RtpPlayoutBuffer {
         }
         self.pending
             .entry(sequence)
-            .or_insert(PendingRtpPacket { packet });
+            .or_insert(PendingRtpPacket::Media(packet));
+        self.startup_started_at.get_or_insert(now);
+
+        self.tick_into(now, ready)
+    }
+
+    /// Account a sequence number of `ssrc` that carries no audio (an RFC
+    /// 4733 telephone event), appending any packets it unblocks to `ready`.
+    ///
+    /// Its slot is consumed in order without a [`RtpPlayoutItem::Gap`], so
+    /// the media after a digit is released on arrival instead of after
+    /// [`RTP_REORDER_HOLD`]. A telephone event from an SSRC other than the
+    /// active media source, or behind the playout point, changes nothing.
+    fn push_non_media_into(
+        &mut self,
+        ssrc: u32,
+        sequence: u16,
+        now: Instant,
+        ready: &mut Vec<RtpPlayoutItem>,
+    ) {
+        if self.active_ssrc.is_some_and(|active| active != ssrc) {
+            return;
+        }
+        self.active_ssrc = Some(ssrc);
+        if self.expected_sequence.is_some_and(|expected| {
+            sequence != expected && sequence.wrapping_sub(expected) >= 32_768
+        }) {
+            return;
+        }
+        self.pending
+            .entry(sequence)
+            .or_insert(PendingRtpPacket::NonMedia);
         self.startup_started_at.get_or_insert(now);
 
         self.tick_into(now, ready)
@@ -232,10 +279,18 @@ impl RtpPlayoutBuffer {
                 break;
             };
             if let Some(buffered) = self.pending.remove(&expected) {
-                self.observe_timestamp(buffered.packet.header.timestamp);
                 self.expected_sequence = Some(expected.wrapping_add(1));
                 self.gap_started_at = None;
-                ready.push(RtpPlayoutItem::Packet(buffered.packet));
+                match buffered {
+                    PendingRtpPacket::Media(packet) => {
+                        self.observe_timestamp(packet.header.timestamp);
+                        ready.push(RtpPlayoutItem::Packet(packet));
+                    }
+                    // The media timestamp steps over the event's duration
+                    // when audio resumes; that step is not a frame size, so
+                    // the cadence learned before the event is kept.
+                    PendingRtpPacket::NonMedia => self.last_timestamp = None,
+                }
                 continue;
             }
 
@@ -263,19 +318,18 @@ impl RtpPlayoutBuffer {
                 continue;
             }
 
+            let nearest_timestamp = nearest_packet.timestamp();
             let Some(step) = self.timestamp_step.or_else(|| {
-                self.last_timestamp.and_then(|previous| {
-                    let elapsed = nearest_packet
-                        .packet
-                        .header
-                        .timestamp
-                        .wrapping_sub(previous);
-                    // `distance` counts the missing packets after the last
-                    // played one; the received successor spans one more
-                    // interval than that.
-                    (elapsed < RTP_TIMESTAMP_HALF_RANGE)
-                        .then_some(elapsed / (u32::from(distance) + 1))
-                })
+                self.last_timestamp
+                    .zip(nearest_timestamp)
+                    .and_then(|(previous, nearest)| {
+                        let elapsed = nearest.wrapping_sub(previous);
+                        // `distance` counts the missing packets after the last
+                        // played one; the received successor spans one more
+                        // interval than that.
+                        (elapsed < RTP_TIMESTAMP_HALF_RANGE)
+                            .then_some(elapsed / (u32::from(distance) + 1))
+                    })
             }) else {
                 // A backward or discontinuous timestamp cannot size the gap,
                 // and dividing it by the distance once asked for a ~2^32
@@ -289,11 +343,23 @@ impl RtpPlayoutBuffer {
             if step == 0 {
                 break;
             }
-            let timestamp = self
+            // Without a played predecessor (the slot before the gap was a
+            // telephone event), the missing packet sits `distance` frames
+            // before the received one.
+            let Some(timestamp) = self
                 .last_timestamp
-                .map_or(nearest_packet.packet.header.timestamp, |previous| {
-                    previous.wrapping_add(step)
-                });
+                .map(|previous| previous.wrapping_add(step))
+                .or_else(|| {
+                    nearest_timestamp
+                        .map(|nearest| nearest.wrapping_sub(step.wrapping_mul(u32::from(distance))))
+                })
+            else {
+                // Nothing to place the concealment frame at: the gap ends at
+                // a telephone event right after one. Resume at it.
+                self.expected_sequence = Some(nearest_sequence);
+                self.gap_started_at = None;
+                continue;
+            };
             self.last_timestamp = Some(timestamp);
             self.timestamp_step = Some(step);
             self.expected_sequence = Some(expected.wrapping_add(1));
@@ -350,7 +416,10 @@ impl RtpPlayoutBuffer {
             .or_else(|| self.oldest_pending_sequence());
         let mut held: Vec<RtpPacket> = std::mem::take(&mut self.pending)
             .into_values()
-            .map(|pending| pending.packet)
+            .filter_map(|pending| match pending {
+                PendingRtpPacket::Media(packet) => Some(packet),
+                PendingRtpPacket::NonMedia => None,
+            })
             .collect();
         if let Some(base) = base {
             held.sort_by_key(|packet| packet.header.sequence_number.wrapping_sub(base));
@@ -490,6 +559,156 @@ mod rtp_playout_tests {
             payload: Bytes::from(vec![0xff; 160]),
             padding_size: 0,
         }
+    }
+
+    /// Issue #365: a received RFC 4733 digit (telephone-event sequence
+    /// numbers 11..=23 between media 1..=10 and 24..) is not a gap. Every
+    /// media packet is released on arrival, no reorder hold is armed and no
+    /// concealment frame is produced.
+    #[test]
+    fn telephone_event_sequence_numbers_cost_no_hold_and_no_gap() {
+        const SSRC: u32 = 0x0102_0304;
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut ready = Vec::new();
+        let at = |seq: u16| start + Duration::from_millis(20 * u64::from(seq));
+        for seq in 1..=10 {
+            buffer.push_into(packet(seq), at(seq), &mut ready);
+            assert_eq!(
+                ready
+                    .drain(..)
+                    .map(|item| sequence(&item))
+                    .collect::<Vec<_>>(),
+                [seq]
+            );
+        }
+        for seq in 11..=23 {
+            buffer.push_non_media_into(SSRC, seq, at(seq), &mut ready);
+            assert!(ready.is_empty(), "a telephone event releases no audio");
+            assert_eq!(buffer.next_deadline(at(seq)), None, "seq {seq}");
+        }
+        for seq in 24..=30 {
+            assert!(buffer.releases_immediately(SSRC, seq), "seq {seq}");
+            buffer.push_into(packet(seq), at(seq), &mut ready);
+            let released: Vec<_> = ready.drain(..).collect();
+            assert!(
+                matches!(released.as_slice(), [RtpPlayoutItem::Packet(p)] if p.header.sequence_number == seq),
+                "seq {seq}: {released:?}"
+            );
+            assert_eq!(buffer.next_deadline(at(seq)), None);
+            assert_eq!(buffer.gap_started_at, None);
+        }
+        // The media clock stepped over the digit (24 follows 10 by 14
+        // frames); that step is not the frame size used for concealment.
+        assert_eq!(buffer.timestamp_step, Some(160));
+        let lost_at = at(32);
+        buffer.push_into(packet(32), lost_at, &mut ready);
+        assert!(ready.is_empty());
+        buffer.tick_into(lost_at + RTP_REORDER_HOLD, &mut ready);
+        assert!(
+            matches!(
+                ready.as_slice(),
+                [
+                    RtpPlayoutItem::Gap {
+                        sequence_number: 31,
+                        samples_per_channel: 160,
+                        ..
+                    },
+                    RtpPlayoutItem::Packet(_)
+                ]
+            ),
+            "{ready:?}"
+        );
+    }
+
+    /// A packet lost right after a digit is concealed at its own place on
+    /// the media clock, one frame before its received successor, not on
+    /// top of that successor.
+    #[test]
+    fn a_loss_right_after_a_digit_is_concealed_at_its_own_timestamp() {
+        const SSRC: u32 = 0x0102_0304;
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut ready = Vec::new();
+        for seq in 1..=3 {
+            buffer.push_into(packet(seq), start, &mut ready);
+        }
+        for seq in 4..=8 {
+            buffer.push_non_media_into(SSRC, seq, start, &mut ready);
+        }
+        ready.clear();
+        buffer.push_into(packet(10), start, &mut ready);
+        assert!(ready.is_empty());
+        buffer.tick_into(start + RTP_REORDER_HOLD, &mut ready);
+        assert!(
+            matches!(
+                ready.as_slice(),
+                [
+                    RtpPlayoutItem::Gap {
+                        sequence_number: 9,
+                        timestamp: 1_440,
+                        samples_per_channel: 160,
+                    },
+                    RtpPlayoutItem::Packet(p),
+                ] if p.header.sequence_number == 10
+            ),
+            "{ready:?}"
+        );
+    }
+
+    /// A telephone event that arrives while an earlier media packet is
+    /// still missing fills its own slot: once the missing packet arrives,
+    /// everything behind the event is released with no gap.
+    #[test]
+    fn telephone_event_behind_a_reordered_packet_fills_its_slot() {
+        const SSRC: u32 = 0x0102_0304;
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut ready = Vec::new();
+        buffer.push_into(packet(1), start, &mut ready);
+        buffer.push_non_media_into(SSRC, 3, start, &mut ready);
+        buffer.push_into(packet(4), start, &mut ready);
+        assert_eq!(
+            ready
+                .drain(..)
+                .map(|item| sequence(&item))
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        buffer.push_into(packet(2), start + Duration::from_millis(10), &mut ready);
+        assert_eq!(
+            ready
+                .drain(..)
+                .map(|item| sequence(&item))
+                .collect::<Vec<_>>(),
+            [2, 4]
+        );
+        assert!(buffer.pending.is_empty());
+        assert_eq!(buffer.next_deadline(start), None);
+    }
+
+    /// A telephone event of another SSRC or behind the playout point
+    /// leaves the media stream's reorder state alone, and demotion hands
+    /// back only media.
+    #[test]
+    fn foreign_or_late_telephone_events_change_nothing() {
+        const SSRC: u32 = 0x0102_0304;
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut ready = Vec::new();
+        buffer.push_into(packet(1), start, &mut ready);
+        buffer.push_non_media_into(0x0505_0505, 2, start, &mut ready);
+        buffer.push_non_media_into(SSRC, 1, start, &mut ready);
+        assert_eq!(buffer.expected_sequence, Some(2));
+        assert_eq!(buffer.active_ssrc, Some(SSRC));
+        buffer.push_into(packet(4), start, &mut ready);
+        buffer.push_non_media_into(SSRC, 5, start, &mut ready);
+        let held: Vec<u16> = buffer
+            .take_pending_in_order()
+            .iter()
+            .map(|packet| packet.header.sequence_number)
+            .collect();
+        assert_eq!(held, [4]);
     }
 
     #[test]

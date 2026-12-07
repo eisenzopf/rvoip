@@ -926,6 +926,32 @@ impl InlineMediaSink for InlineAudioSink {
         }
         InlineSinkVerdict::Continue
     }
+
+    /// A received RFC 4733 digit consumes its sequence numbers in the
+    /// reorder window, so the media after it is not held as a gap (#365).
+    fn on_telephone_event(
+        &mut self,
+        packet: &InlineRtpPacket<'_>,
+        now: Instant,
+    ) -> InlineSinkVerdict {
+        if let Some(reason) = self.must_demote() {
+            return self.demote(reason, now);
+        }
+        if self.stopped || self.codec.is_none() {
+            return InlineSinkVerdict::Continue;
+        }
+        self.rtp_playout.push_non_media_into(
+            packet.ssrc,
+            packet.sequence_number,
+            now,
+            &mut self.playout_items,
+        );
+        self.service(now);
+        if !self.stopped {
+            self.service_consumer(now);
+        }
+        InlineSinkVerdict::Continue
+    }
 }
 
 /// The packet half of `enqueue_rtp_playout_items` for stateless G.711: the
@@ -1892,6 +1918,55 @@ mod tests {
         assert_same_frames(&script, &expected).await;
     }
 
+    /// Issue #365: media 1..=10, one RFC 4733 digit on sequence numbers
+    /// 11..=23, media 24..=30, 20 ms apart. Each media frame reaches the
+    /// consumer when its packet arrives; the digit arms no reorder hold
+    /// and produces no concealment frame.
+    #[test]
+    fn a_received_digit_costs_no_reorder_hold_and_no_gap() {
+        let dialog = DialogId::new("inline-dtmf-hold");
+        let (audio_tx, mut audio_rx) = mpsc::channel(256);
+        let maps = LeaseMaps::new(&dialog, None, audio_tx);
+        let mut sink = InlineAudioSink::new(dialog, Arc::clone(&maps.lease), false, false);
+        let start = Instant::now();
+        let at = |seq: u16| start + Duration::from_millis(20 * u64::from(seq));
+        let mut payload = [0u8; 160];
+        let event_payload = [5_u8, 0x0a, 0x00, 0xa0];
+        let mut delivered = Vec::new();
+        for seq in (1..=10).chain(24..=30) {
+            if seq == 24 {
+                for event_seq in 11..=23 {
+                    let event = Rtp {
+                        pt: 101,
+                        seq: event_seq,
+                        ts: timestamp(11),
+                        ssrc: SSRC,
+                    };
+                    let verdict =
+                        sink.on_telephone_event(&inline_rtp(event, &event_payload), at(event_seq));
+                    assert!(matches!(verdict, InlineSinkVerdict::Continue));
+                    assert_eq!(sink.rtp_playout.next_deadline(at(event_seq)), None);
+                }
+            }
+            payload.fill(payload_byte(seq));
+            let verdict = sink.on_packet(&inline_packet(seq, &payload), at(seq));
+            assert!(matches!(verdict, InlineSinkVerdict::Continue));
+            assert_eq!(sink.rtp_playout.next_deadline(at(seq)), None, "seq {seq}");
+            assert_eq!(sink.rtp_playout.gap_started_at, None, "seq {seq}");
+            let frame = audio_rx
+                .try_recv()
+                .unwrap_or_else(|_| panic!("seq {seq} delivered on arrival"));
+            assert!(
+                frame.samples.iter().any(|sample| *sample != 0),
+                "seq {seq} is not concealment"
+            );
+            delivered.push(frame.timestamp);
+        }
+        advance(&mut sink, at(30), at(30) + Duration::from_secs(1));
+        assert!(audio_rx.try_recv().is_err(), "nothing further is released");
+        assert_eq!(delivered.len(), 17);
+    }
+
     #[test]
     fn fast_path_state_matches_push_for_in_order_packets() {
         // Interleave fast-path and push on twin buffers; their observable
@@ -2184,6 +2259,13 @@ mod tests {
         (frames, digits, inline)
     }
 
+    /// The frames the inline sink plays for [`real_dialog_run`]: the digit's
+    /// sequence numbers 4..=8 are consumed without a gap (#365), so only
+    /// the comfort-noise packet at 9 is concealed, at its own timestamp.
+    fn inline_real_dialog_timestamps() -> Vec<u32> {
+        [1, 2, 3, 9, 10, 11, 12, 13].map(timestamp).to_vec()
+    }
+
     #[tokio::test]
     async fn a_real_dialog_delivers_identical_audio_and_dtmf_on_v1_and_v2() {
         let before = inline_executor_counters();
@@ -2195,9 +2277,26 @@ mod tests {
             v2_digits, v1_digits,
             "DTMF keeps the broadcast to the v1 handler"
         );
+        // v1 never learns the digit's sequence numbers (its `DtmfReceived`
+        // carries none), so it still conceals 4..=9 after one hold.
+        let v1_timestamps: Vec<u32> = v1_frames.iter().map(|(timestamp, _)| *timestamp).collect();
+        assert_eq!(v1_timestamps, (1..=13).map(timestamp).collect::<Vec<_>>());
         let timestamps: Vec<u32> = v2_frames.iter().map(|(timestamp, _)| *timestamp).collect();
-        assert_eq!(timestamps, (1..=13).map(timestamp).collect::<Vec<_>>());
-        assert_eq!(v2_frames, v1_frames);
+        assert_eq!(timestamps, inline_real_dialog_timestamps());
+        // Every received audio frame is identical on both paths.
+        let media = |frames: &Frames| -> Frames {
+            frames
+                .iter()
+                .filter(|(frame_timestamp, _)| {
+                    [1, 2, 3, 10, 11, 12, 13]
+                        .map(timestamp)
+                        .contains(frame_timestamp)
+                })
+                .cloned()
+                .collect()
+        };
+        assert_eq!(media(&v2_frames), media(&v1_frames));
+        assert_eq!(media(&v2_frames).len(), 7);
         assert!(inline_executor_counters().inline_sinks > before.inline_sinks);
     }
 
@@ -2214,7 +2313,7 @@ mod tests {
         assert_eq!(on_digits, off_digits);
         assert_eq!(on_frames, off_frames);
         let timestamps: Vec<u32> = on_frames.iter().map(|(timestamp, _)| *timestamp).collect();
-        assert_eq!(timestamps, (1..=13).map(timestamp).collect::<Vec<_>>());
+        assert_eq!(timestamps, inline_real_dialog_timestamps());
     }
 
     #[tokio::test]

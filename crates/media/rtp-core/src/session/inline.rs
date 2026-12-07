@@ -291,13 +291,18 @@ impl InlineRtpIngress for InlineSessionIngress {
     }
 
     /// The sequence accounting of a telephone event (issue #366). Nothing is
-    /// published or handed to the sink: the event reached consumers as
-    /// `DtmfReceived` through the transport broadcast.
+    /// published: the event reached consumers as `DtmfReceived` through the
+    /// transport broadcast. An inline sink is told, so its reorder window
+    /// can consume the sequence number instead of holding for it (#365).
     fn on_telephone_event(&mut self, packet: &InlineRtpPacket<'_>, now: Instant) {
         if self.account(packet, now, false) {
             let _ = self
                 .event_tx
                 .send(RtpSessionEvent::NewStreamDetected { ssrc: packet.ssrc });
+        }
+        if let Downstream::Sink(sink) = &mut self.downstream {
+            let verdict = sink.on_telephone_event(packet, now);
+            self.apply(verdict, None);
         }
     }
 
@@ -662,6 +667,7 @@ mod tests {
     /// Records inline packets; optionally demotes on the nth packet.
     struct RecordingSink {
         seen: Arc<parking_lot::Mutex<Vec<u16>>>,
+        telephone: Arc<parking_lot::Mutex<Vec<u16>>>,
         dropped: Arc<AtomicBool>,
         demote_on: Option<usize>,
         held: Vec<RtpPacket>,
@@ -694,6 +700,15 @@ mod tests {
         fn on_deadline(&mut self, _now: Instant) -> InlineSinkVerdict {
             InlineSinkVerdict::Continue
         }
+
+        fn on_telephone_event(
+            &mut self,
+            packet: &InlineRtpPacket<'_>,
+            _now: Instant,
+        ) -> InlineSinkVerdict {
+            self.telephone.lock().push(packet.sequence_number);
+            InlineSinkVerdict::Continue
+        }
     }
 
     fn recording_sink(
@@ -708,6 +723,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let sink = Box::new(RecordingSink {
             seen: seen.clone(),
+            telephone: Arc::default(),
             dropped: dropped.clone(),
             demote_on,
             held,
@@ -1835,12 +1851,14 @@ mod tests {
     }
 
     /// With an inline sink installed, telephone events are accounted on the
-    /// socket owner and never reach the sink (which would reject their
-    /// payload as audio).
+    /// socket owner and never reach the sink as media (which would reject
+    /// their payload as audio); the sink is told their sequence numbers
+    /// through `on_telephone_event` (#365).
     #[tokio::test]
     async fn telephone_events_are_accounted_inline_without_reaching_the_sink() {
         let mut session = session_in(MediaExecutorMode::V2).await;
         let (sink, seen, _dropped) = recording_sink(None, Vec::new());
+        let telephone = Arc::clone(&sink.telephone);
         assert!(session.install_inline_media_sink(sink).is_ok());
         let mut events = session.subscribe();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1858,6 +1876,7 @@ mod tests {
         .await;
         wait_for(|| seen.lock().len() == 2).await;
         assert_eq!(*seen.lock(), [1, 4]);
+        assert_eq!(*telephone.lock(), [2, 3]);
         assert_nothing_more_published(&mut events).await;
         let stats = session.get_stats();
         assert_eq!(
