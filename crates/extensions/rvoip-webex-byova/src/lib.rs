@@ -31,5 +31,5 @@ pub use error::{Result, WebexError};
 #[cfg(feature = "grpc")]
 pub use grpc_server::WebexByovaGrpcService;
 pub use protocol::{Input, ProtocolError, MAX_AUDIO_BYTES, MAX_TEXT_BYTES};
-pub use session::{AudioOutput, ReplyId, Session, MIN_PCMU_CHUNK_BYTES};
+pub use session::{AudioOutput, PlaybackFraming, ReplyId, Session, MIN_PCMU_CHUNK_BYTES};
 pub use websocket::WebexWebSocket;

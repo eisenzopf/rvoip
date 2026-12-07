@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rvoip_webex_byova::{AudioOutput, Input, ProtocolError, Session, MAX_AUDIO_BYTES};
+use rvoip_webex_byova::{Input, PlaybackFraming, ProtocolError, Session, MAX_AUDIO_BYTES};
 use serde_json::{json, Value};
 
 fn request(seq: u64, input: Value) -> String {
@@ -122,7 +122,7 @@ fn prompt_audio(message: &Value) -> Vec<u8> {
 
 #[test]
 fn passthrough_preserves_frames_and_rejects_stale_audio() {
-    let mut session = started().with_audio_output(AudioOutput::RawPcmuPassthrough);
+    let mut session = started().with_playback_framing(PlaybackFraming::PcmuPassthrough);
     let reply = session.begin_reply().unwrap();
     assert!(session.audio(reply, &[]).unwrap().is_empty());
 
@@ -151,11 +151,11 @@ fn passthrough_preserves_frames_and_rejects_stale_audio() {
 fn fixed_pcmu_reframes_across_provider_frames_and_pads_a_short_tail() {
     let minimum = rvoip_webex_byova::MIN_PCMU_CHUNK_BYTES;
     for (mode, size) in [
-        (AudioOutput::RawPcmuFixed(minimum), minimum),
-        (AudioOutput::RawPcmuFixed(2_000), 2_000),
-        (AudioOutput::RawPcmuStream, 8_000),
+        (PlaybackFraming::PcmuFixed(minimum), minimum),
+        (PlaybackFraming::PcmuFixed(2_000), 2_000),
+        (PlaybackFraming::PcmuStream, 8_000),
     ] {
-        let mut session = started().with_audio_output(mode);
+        let mut session = started().with_playback_framing(mode);
         let reply = session.begin_reply().unwrap();
         let samples: Vec<u8> = (0..size * 2 + 17).map(|byte| (byte % 251) as u8).collect();
         let mut messages = Vec::new();
@@ -183,13 +183,39 @@ fn fixed_pcmu_rejects_chunk_sizes_outside_the_payload_bounds() {
         rvoip_webex_byova::MIN_PCMU_CHUNK_BYTES - 1,
         MAX_AUDIO_BYTES + 1,
     ] {
-        let mut session = started().with_audio_output(AudioOutput::RawPcmuFixed(size));
+        let mut session = started().with_audio_output(PlaybackFraming::PcmuFixed(size));
         let reply = session.begin_reply().unwrap();
         assert_eq!(
             session.audio(reply, &[0xff; 640]),
             Err(ProtocolError::Limit)
         );
     }
+}
+
+#[test]
+fn answer_playback_framing_applies_from_the_second_reply() {
+    let mut session = started().with_answer_playback_framing(PlaybackFraming::PcmuPassthrough);
+    let first = session.begin_reply().unwrap();
+    assert_eq!(session.audio_output(), Some(Default::default()));
+    assert_eq!(session.playback_framing(), None);
+    assert!(session.audio(first, &[0xff; 160]).unwrap().is_empty());
+    assert_eq!(session.finish(first), Err(ProtocolError::ShortAudio));
+
+    let mut session = started().with_answer_playback_framing(PlaybackFraming::PcmuPassthrough);
+    let first = session.begin_reply().unwrap();
+    session.finish(first).unwrap();
+    let second = session.begin_reply().unwrap();
+    assert_eq!(session.audio_output(), None);
+    assert_eq!(
+        session.playback_framing(),
+        Some(PlaybackFraming::PcmuPassthrough)
+    );
+    let [chunk]: [Value; 1] = session
+        .audio(second, &[0xff; 160])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(prompt_audio(&chunk), vec![0xff; 160]);
 }
 
 #[test]
@@ -222,10 +248,10 @@ fn raw_pcm16_profiles_emit_little_endian_samples_without_headers() {
     let sample = codec_core::codecs::g711::ulaw_expand(0x13).to_le_bytes();
     let pair = [sample[0], sample[1], sample[0], sample[1]];
     for (mode, chunk, submitted) in [
-        (AudioOutput::Pcm16Raw16k, 8_000, 8_320),
-        (AudioOutput::Pcm16Raw16k250ms, 2_000, 2_320),
+        (PlaybackFraming::Pcm16Raw16k, 8_000, 8_320),
+        (PlaybackFraming::Pcm16Raw16k250ms, 2_000, 2_320),
     ] {
-        let mut session = started().with_audio_output(mode);
+        let mut session = started().with_playback_framing(mode);
         let reply = session.begin_reply().unwrap();
         let [message]: [Value; 1] = session
             .audio(reply, &vec![0x13; submitted])
@@ -242,7 +268,27 @@ fn raw_pcm16_profiles_emit_little_endian_samples_without_headers() {
 
 #[cfg(feature = "wav-compat")]
 #[test]
+fn raw_pcm16_one_second_tail_stays_within_the_message_limit() {
+    let mut session = started().with_playback_framing(PlaybackFraming::Pcm16Raw16k);
+    let reply = session.begin_reply().unwrap();
+    assert!(session.audio(reply, &[0x13; 8_319]).unwrap().is_empty());
+    let messages = session.finish(reply).unwrap();
+    let types: Vec<_> = messages
+        .iter()
+        .map(|message| message["payload"]["response_type"].clone())
+        .collect();
+    assert_eq!(types, ["CHUNK", "FINAL"]);
+    assert_eq!(prompt_audio(&messages[0]).len(), 7_999 * 4);
+    assert_eq!(prompt_audio(&messages[1]).len(), 320 * 4);
+    assert!(messages
+        .iter()
+        .all(|message| prompt_audio(message).len() <= MAX_AUDIO_BYTES));
+}
+
+#[cfg(feature = "wav-compat")]
+#[test]
 fn removing_wav_headers_preserves_initial_and_subsequent_reply_framing() {
+    use rvoip_webex_byova::AudioOutput;
     let configured = || {
         started()
             .with_audio_output(AudioOutput::Pcm16Wav)
@@ -253,7 +299,8 @@ fn removing_wav_headers_preserves_initial_and_subsequent_reply_framing() {
     for expected in [AudioOutput::Pcm16Wav, AudioOutput::Pcm16WavFastStart] {
         let wav_reply = wav.begin_reply().unwrap();
         let raw_reply = raw.begin_reply().unwrap();
-        assert_eq!(raw.audio_output(), expected);
+        assert_eq!(raw.audio_output(), Some(expected));
+        assert_eq!(raw.playback_framing(), None);
         let mut wav_messages = wav.audio(wav_reply, &[0x13; 8_320]).unwrap();
         let mut raw_messages = raw.audio(raw_reply, &[0x13; 8_320]).unwrap();
         wav_messages.extend(wav.finish(wav_reply).unwrap());
