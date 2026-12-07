@@ -183,7 +183,7 @@ fn fixed_pcmu_rejects_chunk_sizes_outside_the_payload_bounds() {
         rvoip_webex_byova::MIN_PCMU_CHUNK_BYTES - 1,
         MAX_AUDIO_BYTES + 1,
     ] {
-        let mut session = started().with_audio_output(PlaybackFraming::PcmuFixed(size));
+        let mut session = started().with_playback_framing(PlaybackFraming::PcmuFixed(size));
         let reply = session.begin_reply().unwrap();
         assert_eq!(
             session.audio(reply, &[0xff; 640]),
