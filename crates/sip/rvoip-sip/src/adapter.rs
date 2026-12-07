@@ -2149,6 +2149,7 @@ impl SipAdapter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.draining.store(true, Ordering::Release);
+            self.coordinator.mark_options_draining();
 
             let outbound = self
                 .outbound_routes
@@ -6554,6 +6555,119 @@ Signal=5\r\nDuration=160\r\n";
             )),
             (500, "Server Internal Error")
         );
+    }
+
+    /// Send one out-of-dialog OPTIONS to `port` and return the response's
+    /// status and `Retry-After` delay.
+    async fn options_answer(port: u16, call_id: &str) -> (u16, Option<u32>) {
+        use rvoip_sip_core::builder::SimpleRequestBuilder;
+        use rvoip_sip_core::types::{ContentLength, HeaderName, TypedHeader};
+        use rvoip_sip_core::{parse_message, Message as SipMessage, Method};
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = socket.local_addr().unwrap();
+        let target = format!("sip:edge@127.0.0.1:{port}");
+        let request = SimpleRequestBuilder::new(Method::Options, &target)
+            .unwrap()
+            .from("Monitor", "sip:monitor@example.com", Some("monitor-tag"))
+            .to("Edge", &target, None)
+            .call_id(call_id)
+            .cseq(1)
+            .via(
+                &source.to_string(),
+                "UDP",
+                Some(&format!("z9hG4bK-{call_id}")),
+            )
+            .max_forwards(70)
+            .header(TypedHeader::ContentLength(ContentLength::new(0)))
+            .build();
+        socket
+            .send_to(
+                &SipMessage::Request(request).to_bytes(),
+                ("127.0.0.1", port),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .expect("OPTIONS response")
+            .unwrap();
+        let SipMessage::Response(response) = parse_message(&buf[..len]).unwrap() else {
+            panic!("expected an OPTIONS response");
+        };
+        rvoip_sip_core::validation::validate_wire_response(&response).unwrap();
+        assert!(response.header(&HeaderName::Allow).is_some());
+        let retry_after = match response.header(&HeaderName::RetryAfter) {
+            Some(TypedHeader::RetryAfter(retry_after)) => Some(retry_after.delay),
+            _ => None,
+        };
+        (response.status_code(), retry_after)
+    }
+
+    /// Issue #207: an application policy decides 200 or 503 + Retry-After
+    /// per inbound OPTIONS, and follows the application's own drain flag.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inbound_options_follow_the_application_policy() {
+        use crate::api::unified::{OptionsPolicy, OptionsReadiness};
+
+        let draining = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&draining);
+        let policy = OptionsPolicy::new(move |_, _| {
+            if flag.load(Ordering::Acquire) {
+                OptionsReadiness::unavailable(Duration::from_secs(30))
+            } else {
+                OptionsReadiness::Ready
+            }
+        });
+        let (coordinator, port) = crate::test_ports::coordinator_on_free_udp_port(|port| {
+            let mut config =
+                ApiConfig::local("options-policy", port).with_options_policy(policy.clone());
+            config.media_mode = crate::api::unified::MediaMode::SignalingOnly { sdp_rtp_port: 9 };
+            config
+        })
+        .await;
+        assert_eq!(options_answer(port, "options-policy-1").await, (200, None));
+        draining.store(true, Ordering::Release);
+        assert_eq!(
+            options_answer(port, "options-policy-2").await,
+            (503, Some(30))
+        );
+        draining.store(false, Ordering::Release);
+        assert_eq!(options_answer(port, "options-policy-3").await, (200, None));
+        let _ = coordinator.shutdown_gracefully(None).await;
+    }
+
+    /// Issue #207: the built-in rule answers 200 until the SIP adapter
+    /// drains, then 503 with Retry-After. Without it, a drained adapter's
+    /// coordinator still answers 200, as before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inbound_options_answer_503_once_the_adapter_drains_when_opted_in() {
+        for opted_in in [true, false] {
+            let (coordinator, port) = crate::test_ports::coordinator_on_free_udp_port(|port| {
+                let mut config = ApiConfig::local("options-drain", port);
+                if opted_in {
+                    config = config
+                        .with_options_unavailable_while_draining(Duration::from_millis(4_500));
+                }
+                config.media_mode =
+                    crate::api::unified::MediaMode::SignalingOnly { sdp_rtp_port: 9 };
+                config
+            })
+            .await;
+            let adapter = SipAdapter::new(Arc::clone(&coordinator))
+                .await
+                .expect("adapter");
+            assert_eq!(options_answer(port, "options-drain-1").await, (200, None));
+            adapter.drain().await.expect("drain");
+            let expected = if opted_in {
+                (503, Some(5))
+            } else {
+                (200, None)
+            };
+            assert_eq!(options_answer(port, "options-drain-2").await, expected);
+            let _ = coordinator.shutdown_gracefully(None).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

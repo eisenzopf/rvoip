@@ -115,6 +115,7 @@ use serde::{Deserialize, Serialize};
 use crate::subscription::SubscriptionPolicy;
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Maximum number of [`SipTlsProxyFlowPolicy`] entries a [`DialogConfig`]
@@ -499,10 +500,115 @@ pub struct DialogConfig {
     /// creates (RFC 3515) is not affected.
     #[serde(default)]
     pub subscription_policy: SubscriptionPolicy,
+
+    /// How an inbound OPTIONS request is answered. `None` (the default)
+    /// always answers `200 OK`. Not serialized: set it in code with
+    /// [`DialogConfig::with_options_policy`].
+    #[serde(skip)]
+    options_policy: Option<OptionsPolicy>,
 }
 
 fn default_min_se() -> u32 {
     90
+}
+
+/// The answer an [`OptionsPolicy`] chooses for one inbound OPTIONS request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OptionsReadiness {
+    /// Serving: answer `200 OK` with Allow, Accept and Supported, exactly as
+    /// without a policy.
+    Ready,
+    /// Not taking new work, for example while draining: answer
+    /// `503 Service Unavailable` with the same Allow, Accept and Supported
+    /// headers, plus `Retry-After` when `retry_after` is set (RFC 3261
+    /// §21.5.4, §20.33). The delay is sent in whole seconds, rounded up.
+    Unavailable {
+        /// How long the peer should wait before trying this endpoint again.
+        retry_after: Option<Duration>,
+    },
+}
+
+impl OptionsReadiness {
+    /// `503` with `Retry-After` set to `retry_after`.
+    pub fn unavailable(retry_after: Duration) -> Self {
+        Self::Unavailable {
+            retry_after: Some(retry_after),
+        }
+    }
+
+    /// The `Retry-After` value in seconds, rounded up and at least 1, for an
+    /// [`OptionsReadiness::Unavailable`] answer that sets one.
+    pub fn retry_after_secs(&self) -> Option<u32> {
+        match self {
+            Self::Ready | Self::Unavailable { retry_after: None } => None,
+            Self::Unavailable {
+                retry_after: Some(delay),
+            } => {
+                let whole = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
+                Some(u32::try_from(whole).unwrap_or(u32::MAX).max(1))
+            }
+        }
+    }
+}
+
+type OptionsPolicyFn =
+    dyn Fn(&rvoip_sip_core::Request, SocketAddr) -> OptionsReadiness + Send + Sync;
+
+/// An application policy for answering inbound OPTIONS requests, such as
+/// keepalives and health checks from an SBC or load balancer.
+///
+/// The function receives the request and its source address and returns
+/// [`OptionsReadiness::Ready`] (`200`) or [`OptionsReadiness::Unavailable`]
+/// (`503`, optionally with `Retry-After`). It runs on the SIP receive path
+/// for every out-of-dialog OPTIONS request, so it must return quickly and
+/// must not block; reading an atomic flag is the intended use.
+///
+/// ```rust
+/// use std::sync::atomic::{AtomicBool, Ordering};
+/// use std::sync::Arc;
+/// use std::time::Duration;
+/// use rvoip_sip_dialog::api::{DialogConfig, OptionsPolicy, OptionsReadiness};
+///
+/// let draining = Arc::new(AtomicBool::new(false));
+/// let flag = Arc::clone(&draining);
+/// let config = DialogConfig::default().with_options_policy(OptionsPolicy::new(
+///     move |_request, _source| {
+///         if flag.load(Ordering::Acquire) {
+///             OptionsReadiness::unavailable(Duration::from_secs(30))
+///         } else {
+///             OptionsReadiness::Ready
+///         }
+///     },
+/// ));
+/// assert!(config.options_policy().is_some());
+/// ```
+#[derive(Clone)]
+pub struct OptionsPolicy(Arc<OptionsPolicyFn>);
+
+impl OptionsPolicy {
+    /// Wrap a policy function.
+    pub fn new<F>(policy: F) -> Self
+    where
+        F: Fn(&rvoip_sip_core::Request, SocketAddr) -> OptionsReadiness + Send + Sync + 'static,
+    {
+        Self(Arc::new(policy))
+    }
+
+    /// Choose the answer for one inbound OPTIONS request.
+    pub fn evaluate(
+        &self,
+        request: &rvoip_sip_core::Request,
+        source: SocketAddr,
+    ) -> OptionsReadiness {
+        (self.0)(request, source)
+    }
+}
+
+impl fmt::Debug for OptionsPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OptionsPolicy(..)")
+    }
 }
 
 impl Default for DialogConfig {
@@ -528,6 +634,7 @@ impl Default for DialogConfig {
             session_timer_min_se: default_min_se(),
             uas_capabilities: rvoip_sip_core::validation::UasCapabilities::default(),
             subscription_policy: SubscriptionPolicy::default(),
+            options_policy: None,
         }
     }
 }
@@ -586,6 +693,25 @@ impl DialogConfig {
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
         self
+    }
+
+    /// Answer inbound OPTIONS requests with `policy` instead of always
+    /// `200 OK` (see [`OptionsPolicy`]).
+    pub fn with_options_policy(mut self, policy: OptionsPolicy) -> Self {
+        self.options_policy = Some(policy);
+        self
+    }
+
+    /// Answer every inbound OPTIONS request with `200 OK` again, the
+    /// default.
+    pub fn without_options_policy(mut self) -> Self {
+        self.options_policy = None;
+        self
+    }
+
+    /// The installed inbound OPTIONS policy, if any.
+    pub fn options_policy(&self) -> Option<&OptionsPolicy> {
+        self.options_policy.as_ref()
     }
 
     /// Set what this UAS implements (see [`DialogConfig::uas_capabilities`]).

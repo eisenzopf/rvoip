@@ -641,10 +641,10 @@ pub use api::lifecycle::{
 // Configuration & registration
 pub use api::unified::{
     AudioSource, BridgeError, BridgeHandle, BridgeMode, MediaExecutorConfig, MediaExecutorMode,
-    MediaLanes, MediaRuntimeConfig, MediaSessionControllerConfig, Registration, RelUsage,
-    RtpSessionBufferConfig, RtpTransportBufferConfig, SessionCleanupConfig, SipNatConfig,
-    SipRuntimeConfig, SubscriptionAdmission, SubscriptionPolicy, SymmetricRtpLatchPolicy,
-    SymmetricRtpPolicy,
+    MediaLanes, MediaRuntimeConfig, MediaSessionControllerConfig, OptionsPolicy, OptionsReadiness,
+    Registration, RelUsage, RtpSessionBufferConfig, RtpTransportBufferConfig, SessionCleanupConfig,
+    SipNatConfig, SipRuntimeConfig, SubscriptionAdmission, SubscriptionPolicy,
+    SymmetricRtpLatchPolicy, SymmetricRtpPolicy,
 };
 pub use api::{
     Config, DtlsActpassAnswerRole, DtlsSetupRole, MediaMode, RegistrationHandle, RegistrationInfo,

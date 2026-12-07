@@ -2586,6 +2586,25 @@ impl EndpointBuilder {
         self
     }
 
+    /// Answer inbound OPTIONS requests with `policy` (see
+    /// [`Config::with_options_policy`]). Without one, every inbound OPTIONS
+    /// is answered `200 OK`.
+    pub fn options_policy(self, policy: crate::api::unified::OptionsPolicy) -> Self {
+        self.configure(move |config| {
+            config.inbound_options = crate::api::unified::InboundOptionsAnswer::Policy(policy);
+        })
+    }
+
+    /// Answer inbound OPTIONS with `503` and `Retry-After` once the endpoint
+    /// starts to shut down (see
+    /// [`Config::with_options_unavailable_while_draining`]).
+    pub fn options_unavailable_while_draining(self, retry_after: Duration) -> Self {
+        self.configure(move |config| {
+            config.inbound_options =
+                crate::api::unified::InboundOptionsAnswer::UnavailableWhileDraining { retry_after };
+        })
+    }
+
     /// Mutate the generated [`Config`] immediately before the endpoint starts.
     pub fn configure(mut self, f: impl FnOnce(&mut Config) + Send + 'static) -> Self {
         self.configurators.push(Box::new(f));
@@ -3366,6 +3385,36 @@ mod tests {
         );
         assert_eq!(bare.header("X-Trunk-Id"), None);
         coordinator.shutdown();
+    }
+
+    #[test]
+    fn endpoint_builder_sets_the_inbound_options_answer() {
+        use crate::api::unified::{InboundOptionsAnswer, OptionsPolicy, OptionsReadiness};
+
+        let default_parts = Endpoint::builder().name("alice").build_parts().unwrap();
+        assert!(matches!(
+            default_parts.config.inbound_options,
+            InboundOptionsAnswer::Ready
+        ));
+        let parts = Endpoint::builder()
+            .name("alice")
+            .options_policy(OptionsPolicy::new(|_, _| OptionsReadiness::Ready))
+            .build_parts()
+            .unwrap();
+        assert!(matches!(
+            parts.config.inbound_options,
+            InboundOptionsAnswer::Policy(_)
+        ));
+        let parts = Endpoint::builder()
+            .name("alice")
+            .options_unavailable_while_draining(Duration::from_secs(7))
+            .build_parts()
+            .unwrap();
+        assert!(matches!(
+            parts.config.inbound_options,
+            InboundOptionsAnswer::UnavailableWhileDraining { retry_after }
+                if retry_after == Duration::from_secs(7)
+        ));
     }
 
     #[test]

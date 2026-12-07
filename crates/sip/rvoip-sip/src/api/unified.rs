@@ -99,6 +99,7 @@ pub use rvoip_rtp_core::{RtpSessionBufferConfig, RtpTransportBufferConfig};
 pub use rvoip_sip_core::validation::UasCapabilities;
 pub use rvoip_sip_dialog::api::RelUsage;
 pub use rvoip_sip_dialog::api::SipTlsProxyFlowPolicy;
+pub use rvoip_sip_dialog::api::{OptionsPolicy, OptionsReadiness};
 pub use rvoip_sip_dialog::subscription::{SubscriptionAdmission, SubscriptionPolicy};
 
 const MAX_INBOUND_INVITE_OBSERVERS: usize = 16;
@@ -2647,6 +2648,12 @@ pub struct Config {
     /// when [`Config::use_100rel`] is [`RelUsage::NotSupported`].
     pub uas_capabilities: UasCapabilities,
 
+    /// How inbound OPTIONS requests are answered. Set with
+    /// [`Config::with_options_policy`] or
+    /// [`Config::with_options_unavailable_while_draining`]; the default
+    /// always answers `200 OK`.
+    pub(crate) inbound_options: InboundOptionsAnswer,
+
     /// Optional local SIP TLS listener address. Used for
     /// [`SipTlsMode::ServerOnly`] and [`SipTlsMode::ClientAndServer`].
     /// When unset, rvoip-sip-dialog retains its legacy default of deriving the
@@ -3840,6 +3847,7 @@ impl std::fmt::Debug for Config {
             )
             .field("sip_subscription_policy", &self.sip_subscription_policy)
             .field("uas_capabilities", &self.uas_capabilities)
+            .field("inbound_options", &self.inbound_options)
             .field("tls_bind_configured", &self.tls_bind_addr.is_some())
             .field(
                 "tls_advertised_configured",
@@ -3966,6 +3974,40 @@ pub(crate) fn local_sip_uri(name: &str, ip: IpAddr, port: u16) -> String {
     format!("sip:{}@{}", name, SocketAddr::new(ip, port))
 }
 
+/// How a coordinator answers inbound OPTIONS requests.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum InboundOptionsAnswer {
+    /// Always `200 OK`.
+    #[default]
+    Ready,
+    /// The application's policy.
+    Policy(OptionsPolicy),
+    /// `503` with `Retry-After` once the coordinator or its SIP adapter has
+    /// started to drain or shut down.
+    UnavailableWhileDraining { retry_after: Duration },
+}
+
+impl InboundOptionsAnswer {
+    /// The dialog-layer policy, reading `draining` for the built-in rule.
+    fn dialog_policy(&self, draining: &Arc<AtomicBool>) -> Option<OptionsPolicy> {
+        match self {
+            Self::Ready => None,
+            Self::Policy(policy) => Some(policy.clone()),
+            Self::UnavailableWhileDraining { retry_after } => {
+                let draining = Arc::clone(draining);
+                let retry_after = *retry_after;
+                Some(OptionsPolicy::new(move |_, _| {
+                    if draining.load(Ordering::Acquire) {
+                        OptionsReadiness::unavailable(retry_after)
+                    } else {
+                        OptionsReadiness::Ready
+                    }
+                }))
+            }
+        }
+    }
+}
+
 impl Config {
     /// Default RTP media port range start.
     pub const DEFAULT_MEDIA_PORT_START: u16 = DEFAULT_RTP_PORT_RANGE_START;
@@ -4083,6 +4125,7 @@ impl Config {
             sip_retain_outbound_tls_flow: false,
             sip_subscription_policy: SubscriptionPolicy::default(),
             uas_capabilities: UasCapabilities::default(),
+            inbound_options: InboundOptionsAnswer::default(),
             tls_bind_addr: None,
             tls_advertised_addr: None,
             contact_uri: None,
@@ -4241,6 +4284,7 @@ impl Config {
             sip_retain_outbound_tls_flow: false,
             sip_subscription_policy: SubscriptionPolicy::default(),
             uas_capabilities: UasCapabilities::default(),
+            inbound_options: InboundOptionsAnswer::default(),
             tls_bind_addr: None,
             tls_advertised_addr: None,
             contact_uri: None,
@@ -4903,6 +4947,56 @@ impl Config {
         config.options_keepalive_targets = vec![peer_uri.into()];
         config.options_keepalive_interval_secs = Self::DEFAULT_OPTIONS_KEEPALIVE_INTERVAL_SECS;
         config
+    }
+
+    /// Answer inbound OPTIONS requests (keepalives and health checks from
+    /// SBCs, proxies or load balancers) with `policy`: `200 OK` while it
+    /// returns [`OptionsReadiness::Ready`], `503 Service Unavailable` (with
+    /// `Retry-After` when set) while it returns
+    /// [`OptionsReadiness::Unavailable`]. The policy runs on the SIP receive
+    /// path, so it must return quickly; reading an atomic flag that the
+    /// application flips when it starts to drain is the intended use.
+    ///
+    /// Without a policy (the default) every inbound OPTIONS is answered
+    /// `200 OK`, unchanged.
+    ///
+    /// ```rust
+    /// use std::sync::atomic::{AtomicBool, Ordering};
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    /// use rvoip_sip::{Config, OptionsPolicy, OptionsReadiness};
+    ///
+    /// let draining = Arc::new(AtomicBool::new(false));
+    /// let flag = Arc::clone(&draining);
+    /// let config = Config::local("edge", 5060).with_options_policy(OptionsPolicy::new(
+    ///     move |_request, _source| {
+    ///         if flag.load(Ordering::Acquire) {
+    ///             OptionsReadiness::unavailable(Duration::from_secs(30))
+    ///         } else {
+    ///             OptionsReadiness::Ready
+    ///         }
+    ///     },
+    /// ));
+    /// # let _ = config;
+    /// ```
+    pub fn with_options_policy(mut self, policy: OptionsPolicy) -> Self {
+        self.inbound_options = InboundOptionsAnswer::Policy(policy);
+        self
+    }
+
+    /// Answer inbound OPTIONS with `503 Service Unavailable` and
+    /// `Retry-After: retry_after` (whole seconds, rounded up) once this
+    /// coordinator starts a graceful shutdown or a SIP adapter built on it
+    /// starts to drain, and `200 OK` before that.
+    pub fn with_options_unavailable_while_draining(mut self, retry_after: Duration) -> Self {
+        self.inbound_options = InboundOptionsAnswer::UnavailableWhileDraining { retry_after };
+        self
+    }
+
+    /// Answer every inbound OPTIONS request with `200 OK`, the default.
+    pub fn without_options_policy(mut self) -> Self {
+        self.inbound_options = InboundOptionsAnswer::Ready;
+        self
     }
 
     /// Replace the SDES-SRTP offer suite list with a named policy.
@@ -9987,6 +10081,10 @@ pub struct UnifiedCoordinator {
     /// Cancellation-safe singleflight for ordered dependency shutdown.
     shutdown_flights: CoordinatorShutdownFlights,
 
+    /// Set once a graceful shutdown or an adapter drain starts; read by the
+    /// built-in OPTIONS drain policy.
+    options_draining: Arc<AtomicBool>,
+
     /// Per-call lifecycle index for deterministic late waiters.
     lifecycle: LifecycleIndex,
 
@@ -11638,11 +11736,13 @@ impl UnifiedCoordinator {
             .then(|| format!("sip-trace-{}", uuid::Uuid::new_v4()));
 
         // Create adapters
+        let options_draining = Arc::new(AtomicBool::new(false));
         let dialog_api = Self::create_dialog_api(
             &config,
             global_coordinator.clone(),
             sip_trace_owner_id.clone(),
             listener_auth_policy,
+            &options_draining,
         )
         .await?;
 
@@ -11920,6 +12020,7 @@ impl UnifiedCoordinator {
             config,
             shutdown_tx,
             shutdown_flights: CoordinatorShutdownFlights::default(),
+            options_draining,
             lifecycle: lifecycle.clone(),
             app_event_publisher: app_event_publisher.clone(),
             setup_teardown_scheduler: Arc::new(SetupTeardownDeadlineScheduler::default()),
@@ -12275,7 +12376,14 @@ impl UnifiedCoordinator {
             .into_result()
     }
 
+    /// Mark this coordinator as draining for the built-in inbound OPTIONS
+    /// policy ([`Config::with_options_unavailable_while_draining`]). One-way.
+    pub(crate) fn mark_options_draining(&self) {
+        self.options_draining.store(true, Ordering::Release);
+    }
+
     fn begin_shutdown_attempt(&self, timeout: Duration) -> Arc<CoordinatorShutdownAttempt> {
+        self.mark_options_draining();
         let (attempt, should_start) = self.shutdown_flights.begin();
         if !should_start {
             return attempt;
@@ -15354,6 +15462,7 @@ impl UnifiedCoordinator {
         global_coordinator: Arc<GlobalEventCoordinator>,
         sip_trace_owner_id: Option<String>,
         listener_auth_policy: crate::auth::SipListenerAuthPolicy,
+        options_draining: &Arc<AtomicBool>,
     ) -> Result<Arc<rvoip_sip_dialog::api::unified::UnifiedDialogApi>> {
         use rvoip_sip_dialog::api::unified::UnifiedDialogApi;
         use rvoip_sip_dialog::config::DialogManagerConfig;
@@ -15580,7 +15689,10 @@ impl UnifiedCoordinator {
                 dialog.max_dialogs = Some(config.dialog_index_capacity_hint());
                 dialog.event_dispatch_workers = config.sip_dialog_dispatch_workers;
                 dialog.event_dispatch_queue_capacity = config.sip_dialog_dispatch_queue_capacity;
-                dialog
+                match config.inbound_options.dialog_policy(options_draining) {
+                    Some(policy) => dialog.with_options_policy(policy),
+                    None => dialog,
+                }
             })
             .build();
 

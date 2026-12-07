@@ -4214,6 +4214,22 @@ impl DialogManager {
             .unwrap_or_default()
     }
 
+    /// The answer the configured [`crate::api::OptionsPolicy`] chooses for
+    /// an inbound OPTIONS request; `Ready` (today's `200`) without one.
+    pub(crate) fn options_readiness(
+        &self,
+        request: &rvoip_sip_core::Request,
+        source: std::net::SocketAddr,
+    ) -> crate::api::OptionsReadiness {
+        let policy = self.config.read().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|c| c.dialog_config().options_policy().cloned())
+        });
+        policy.map_or(crate::api::OptionsReadiness::Ready, |policy| {
+            policy.evaluate(request, source)
+        })
+    }
+
     pub(crate) fn tls_contact_compatibility_enabled(&self) -> bool {
         self.config
             .read()

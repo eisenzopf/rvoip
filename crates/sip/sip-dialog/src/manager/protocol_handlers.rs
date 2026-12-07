@@ -212,16 +212,17 @@ impl ProtocolHandlers for DialogManager {
         // Auto mode sends the canonical response directly. In application
         // observation mode the same response is still transaction-owned; the
         // request is reported only after that wire outcome commits.
+        let readiness = self.options_readiness(&request, source);
         if self.should_auto_respond_to_options() {
             debug!("Auto-responding to OPTIONS request (configured for auto-response)");
-            self.send_basic_options_response(&transaction_id, &request)
+            self.send_basic_options_response(&transaction_id, &request, readiness)
                 .await?;
         } else {
             // Standalone OPTIONS is transaction-owned. Commit the canonical
             // capability response before publishing the application copy so
             // an absent, stalled, or failing observer cannot alter the wire
             // outcome or become a second response authority.
-            self.send_basic_options_response(&transaction_id, &request)
+            self.send_basic_options_response(&transaction_id, &request, readiness)
                 .await?;
 
             debug!("Publishing post-response OPTIONS observation");
@@ -873,22 +874,36 @@ mod notify_causal_authority_tests {
 
 /// Helper methods for protocol coordination
 impl DialogManager {
-    /// Send basic OPTIONS response with supported methods
+    /// Send the OPTIONS response with supported methods: `200`, or `503`
+    /// (with `Retry-After` when set) when the OPTIONS policy reports the
+    /// endpoint unavailable.
     async fn send_basic_options_response(
         &self,
         transaction_id: &TransactionKey,
         request: &Request,
+        readiness: crate::api::OptionsReadiness,
     ) -> DialogResult<()> {
         // The capabilities a UAS lists in a 200 to OPTIONS (RFC 3261 §11.2):
         // the same ones its requests are checked against.
         let capabilities = self.uas_capabilities();
-        let mut response = crate::transaction::utils::response_builders::create_response(
-            request,
-            rvoip_sip_core::StatusCode::Ok,
-        );
+        let status = match readiness {
+            crate::api::OptionsReadiness::Ready => rvoip_sip_core::StatusCode::Ok,
+            crate::api::OptionsReadiness::Unavailable { .. } => {
+                rvoip_sip_core::StatusCode::ServiceUnavailable
+            }
+        };
+        let mut response =
+            crate::transaction::utils::response_builders::create_response(request, status);
         response.headers.push(capabilities.allow_header());
         response.headers.push(capabilities.accept_header());
         response.headers.push(capabilities.supported_header());
+        if let Some(seconds) = readiness.retry_after_secs() {
+            response
+                .headers
+                .push(rvoip_sip_core::TypedHeader::RetryAfter(
+                    rvoip_sip_core::types::retry_after::RetryAfter::new(seconds),
+                ));
+        }
 
         self.transaction_manager
             .send_response(transaction_id, response)
