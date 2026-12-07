@@ -1704,19 +1704,12 @@ run_dependency_audit() {
   cat > "$security_dir/accepted-advisories.md" <<'EOF'
 # Accepted Dependency Advisories
 
-- advisory: `RUSTSEC-2023-0071`
-- package: `rsa` 0.9.10
-- status: accepted, unreachable
-- path: `rvoip-webauthn` -> `webauthn-rs` 0.6.1-dev -> `crypto-glue` 0.1.15 -> `rsa` 0.9.10. Every other `rsa` user, `users-core` included, is on the fixed 0.10.0.
-- reason: the attack needs RSA private-key operations; a WebAuthn relying party only verifies RS256 signatures with authenticators' public keys.
-- remove when: `crypto-glue` targets `rsa` 0.10.0 final, so `webauthn-rs` >= 0.6.2 resolves next to `rsa` 0.10.0.
-
 - advisory: `RUSTSEC-2026-0387`
 - package: `crypto-bigint` 0.5.5
 - status: accepted, unreachable
-- paths: the same `webauthn-rs` -> `crypto-glue` 0.1.15 -> `elliptic-curve` 0.13 stack; dev-only via the `webrtc` 0.14 dev-dependency -> `dtls` 0.13. rtp-core's DTLS-SRTP (`dtls` 0.17.3) uses the fixed `crypto-bigint` 0.7.
-- reason: the relying party only verifies ECDSA signatures over public data; the dev path never ships.
-- remove when: the same `crypto-glue` release, and the `webrtc` 0.14 dev-dependency moves off `dtls` 0.13.
+- path: dev-only, the `webrtc` 0.14 dev-dependency of `rvoip-rtc` -> `dtls` 0.13 -> `p256`/`p384` 0.13. rtp-core's DTLS-SRTP (`dtls` 0.17.3) and the webauthn stack (`webauthn-rs` 0.6.2 -> `crypto-glue` 0.2) use the fixed `crypto-bigint` 0.7.
+- reason: the dev path never ships.
+- remove when: the `webrtc` 0.14 dev-dependency moves off `dtls` 0.13.
 
 - advisory: `RUSTSEC-2026-0620`
 - package: `curve25519-dalek` 4.1.3
@@ -1733,9 +1726,9 @@ EOF
       exit 127
     fi
     set +e
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 > "$SECURITY_DIR/cargo-audit.txt" 2>&1
+    cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 > "$SECURITY_DIR/cargo-audit.txt" 2>&1
     audit_status=$?
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --json > "$SECURITY_DIR/cargo-audit.json" 2> "$SECURITY_DIR/cargo-audit-json.stderr"
+    cargo audit --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --json > "$SECURITY_DIR/cargo-audit.json" 2> "$SECURITY_DIR/cargo-audit-json.stderr"
     json_status=$?
     set -e
     {
@@ -2351,8 +2344,7 @@ if [ -f "$ARTIFACT_DIR/security/accepted-advisories.md" ]; then
 
 ## Accepted Dependency Advisories
 
-- `RUSTSEC-2023-0071` (`rsa` 0.9.10) and `RUSTSEC-2026-0387` (`crypto-bigint` 0.5.5): accepted, unreachable; only via `rvoip-webauthn`'s `crypto-glue` 0.1.15 (signature verification only) and a dev-only `dtls` 0.13. See `deny.toml` for paths and removal conditions.
-- Affected paths: `users-core` RS256/JWK support and `webauthn-rs` transitive crypto.
+- `RUSTSEC-2026-0387` (`crypto-bigint` 0.5.5): accepted, unreachable; only via the dev-only `webrtc` 0.14 -> `dtls` 0.13 interop peer. `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3): accepted, unreachable. See `deny.toml` for paths and removal conditions.
 - Evidence: `security/accepted-advisories.md`.
 EOF
 fi
