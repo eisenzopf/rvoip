@@ -1,7 +1,12 @@
 # rvoip 0.5.5 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+0.5.5 adds an application policy for inbound SIP OPTIONS, Webex BYOVA
+playback controls, Vapi call recovery, harness mute, redacted secrets in
+configuration, opt-in JWE for vCons, and links from vCons to Conversations and
+recordings. It fixes AI provider teardown, makes per-tenant session admission
+atomic, and removes a 45 ms audio hold after each received DTMF digit. The
+API is unchanged apart from additions.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +14,29 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- **OPTIONS policy.** Answer inbound OPTIONS with `503` and `Retry-After`
+  while the application is not ready, or automatically while draining. Without
+  a policy, OPTIONS is answered `200 OK` as before.
+- **AI teardown.** Detaching an AI attachment closes its ASR stream and
+  cancels TTS playback, waiting up to a bounded timeout, instead of aborting
+  it. A failed or slow close emits `Event::AiTeardownFailed`.
+- **Session admission.** Per-tenant `max_concurrent_sessions` can no longer be
+  exceeded by concurrent `start_session` calls, and
+  `Orchestrator::tenant_session_usage` reports current use.
+- **DTMF and audio.** A received RFC 4733 digit no longer delays the audio
+  after it, and wideband calls negotiate DTMF on the 16 kHz clock.
+- **Webex BYOVA.** New WebSocket playback framings (PCMU chunks, per-frame
+  passthrough, headerless PCM16) and switches for DTMF collection and barge-in.
+- **Vapi.** Look up, reattach and terminate an existing Vapi call, and read its
+  redacted call reference.
+- **Harness.** `mute` and `unmute` work on in-process AI connections.
+- **vCon.** Opt-in JWE encryption (`jwe` feature), a signed
+  `rvoip-conversation` extension that groups vCons by Conversation, and
+  `Event::RecordingVconLinked` linking recordings to their vCon.
+- **Secrets.** `rvoip-infra-common` adds `SecretString`, `SecretRef` and a
+  redacted config view, with an opt-in strict mode for unknown keys.
+- **UCTP.** Application-profile handlers can run concurrently on one
+  connection (opt-in).
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +77,22 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+Every change is additive or opt-in; existing code compiles and runs
+unchanged. A few default behaviours change:
+
+- Detaching an AI attachment, or ending its Connection, now waits up to 5
+  seconds for the provider's ASR stream to close before `AiDetached` is
+  emitted. Set it with `Orchestrator::set_provider_teardown_timeout`.
+- `max_concurrent_sessions` now counts Sessions from `Initiating` through
+  `Ending`, not only `Active` ones, so a tenant at its limit can see a new
+  start rejected slightly sooner. Lowering the limit no longer waits for live
+  Sessions to drain.
+- A local hangup always reports "Local hangup" as its end reason.
+- Control characters in outgoing SIP `Reason` text are written as a space.
+- A request whose UCTP application-profile handler panics now gets a `500`
+  error reply instead of none.
+- `rvoip-amazon-connect` pins aws-sdk-connect 1.227.0 and aws-smithy-types
+  1.9.5.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
