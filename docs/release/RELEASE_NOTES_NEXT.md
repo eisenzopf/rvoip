@@ -1,33 +1,42 @@
-# rvoip 0.5.4 Release Notes
+# rvoip 0.5.5 Release Notes
 
 <!-- hand-written:summary:start -->
-0.5.4 adds the new `rvoip-sip-policy` crate for early SIP request screening,
-SIP `Reason` and Q.850 helpers, opt-in wideband G.711 and clearer failure
-diagnostics, and fixes how an outbound call ended by the far end is reported.
-The workspace publishes all 49 public crates together, including
-`rvoip-sip-policy` for the first time; the Rust requirement remains 1.95. The
+0.5.5 adds an application policy for inbound SIP OPTIONS, Webex BYOVA
+playback controls, Vapi call recovery, harness mute, redacted secrets in
+configuration, opt-in JWE for vCons, and links from vCons to Conversations and
+recordings. It fixes AI provider teardown, makes per-tenant session admission
+atomic, and removes a 45 ms audio hold after each received DTMF digit. The
 API is unchanged apart from additions.
+
+The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
 
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- **SIP policy.** `rvoip-sip-policy` screens SIP requests with versioned,
-  reloadable rule packs (Rust or JSON) before they reach the application. It is
-  optional: enable the `sip-policy` feature on `rvoip-sip` or
-  `rvoip-sip-transport`. Without it, nothing new is compiled in.
-- **Reason and Q.850.** Build Q.850 `Reason` values with named cause codes,
-  parse headers that carry several Reason values, and read the Reason the
-  remote party sent on a failure response, BYE or CANCEL.
-- **Wideband G.711.** PCMU and PCMA at 16 kHz on a dynamic payload type, as
-  offered by HD telephony routers. Opt-in through `Config::offered_codecs`.
-- **Diagnostics.** Failed state-machine actions are logged by name, and
-  `EndpointBuilder::trace_passthrough_for_development()` turns on an
-  unredacted SIP trace in one call for lab work.
-- **Call end reporting.** An answered outbound call that the far end hangs up
-  now reaches the Orchestrator as `ConnectionEnded`, not `ConnectionFailed`.
-- **Webex BYOVA.** WebSocket responses now include the DTMF collection
-  settings they advertise.
+- **OPTIONS policy.** Answer inbound OPTIONS with `503` and `Retry-After`
+  while the application is not ready, or automatically while draining. Without
+  a policy, OPTIONS is answered `200 OK` as before.
+- **AI teardown.** Detaching an AI attachment closes its ASR stream and
+  cancels TTS playback, waiting up to a bounded timeout, instead of aborting
+  it. A failed or slow close emits `Event::AiTeardownFailed`.
+- **Session admission.** Per-tenant `max_concurrent_sessions` can no longer be
+  exceeded by concurrent `start_session` calls, and
+  `Orchestrator::tenant_session_usage` reports current use.
+- **DTMF and audio.** A received RFC 4733 digit no longer delays the audio
+  after it, and wideband calls negotiate DTMF on the 16 kHz clock.
+- **Webex BYOVA.** New WebSocket playback framings (PCMU chunks, per-frame
+  passthrough, headerless PCM16) and switches for DTMF collection and barge-in.
+- **Vapi.** Look up, reattach and terminate an existing Vapi call, and read its
+  redacted call reference.
+- **Harness.** `mute` and `unmute` work on in-process AI connections.
+- **vCon.** Opt-in JWE encryption (`jwe` feature), a signed
+  `rvoip-conversation` extension that groups vCons by Conversation, and
+  `Event::RecordingVconLinked` linking recordings to their vCon.
+- **Secrets.** `rvoip-infra-common` adds `SecretString`, `SecretRef` and a
+  redacted config view, with an opt-in strict mode for unknown keys.
+- **UCTP.** Application-profile handlers can run concurrently on one
+  connection (opt-in).
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -44,10 +53,10 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.5.4.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.5.5.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The 0.5.0 benchmark reports remain historical evidence for their recorded
-commits and environments; they are not a new performance measurement of 0.5.4.
+commits and environments; they are not a new performance measurement of 0.5.5.
 General-user 10,000 CPS full-media capability remains outside this release's
 claims.
 
@@ -68,21 +77,22 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-This patch keeps the 0.5 API; new behaviour arrives through added types,
-methods and setters. These default behaviours change:
+Every change is additive or opt-in; existing code compiles and runs
+unchanged. A few default behaviours change:
 
-- TCP and TLS close a connection whose partially received SIP message is not
-  completed within 10 s of socket wait time. Time the application spends
-  applying backpressure does not count. `with_pending_read_timeout` changes it;
-- a WebSocket connection closes on an oversize message or a protocol error,
-  instead of skipping the message;
-- the proxy sends no further forked INVITE once the request is cancelled or a
-  branch returns a 2xx, and `ProxyCoordinator::new` returns an error instead of
-  panicking;
-- with overload admission on, a TLS decision cache replays a cached 503 to a
-  repeated request;
-- an answered outbound call ended by a peer BYE is reported as
-  `ConnectionEnded` instead of `ConnectionFailed`.
+- Detaching an AI attachment, or ending its Connection, now waits up to 5
+  seconds for the provider's ASR stream to close before `AiDetached` is
+  emitted. Set it with `Orchestrator::set_provider_teardown_timeout`.
+- `max_concurrent_sessions` now counts Sessions from `Initiating` through
+  `Ending`, not only `Active` ones, so a tenant at its limit can see a new
+  start rejected slightly sooner. Lowering the limit no longer waits for live
+  Sessions to drain.
+- A local hangup always reports "Local hangup" as its end reason.
+- Control characters in outgoing SIP `Reason` text are written as a space.
+- A request whose UCTP application-profile handler panics now gets a `500`
+  error reply instead of none.
+- `rvoip-amazon-connect` pins aws-sdk-connect 1.227.0 and aws-smithy-types
+  1.9.5.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
@@ -93,108 +103,120 @@ migrations in the historical 0.5.0 changelog.
 
 ### Added
 
-- New crate `rvoip-sip-policy`: transport-independent SIP policy evaluation.
-  Build a rule pack in Rust or load a versioned JSON pack, compile it with
-  `PolicyEngine`, and reload it atomically at runtime. Ingress rules screen
-  requests by User-Agent product per listener (initial requests only by
-  default), authorization rules require verified route permissions, and
-  observe mode records decisions without rejecting. It is an optional
-  dependency of `rvoip-sip` and `rvoip-sip-transport` behind the `sip-policy`
-  feature; attach a policy to a listener with `with_ingress_policy`. (#516)
+- Application-profile handlers can run concurrently on one connection with `UctpCoordinatorCaps::application_handler_concurrency`. The default of `1` keeps the existing inline behaviour, so a cancellation sent during a long handler waits for it. Above `1`, each handler runs on its own task, is bounded by that limit (a request arriving with every slot taken gets `429`), and is dropped when the connection closes. A panicking handler now receives a `500` error reply instead of leaving its request unanswered. (#506)
+- Wideband calls negotiate RFC 4733 DTMF on the 16 kHz clock. With
+  telephone-event (`101`) and a 16 kHz codec (wideband G.711 `120`/`121`,
+  AMR-WB `104`/`105`) in `Config::offered_codecs`, offers also carry
+  `122 telephone-event/16000`, and answers keep the telephone-event format
+  on the chosen codec's clock (RFC 4733 §7.1.1), on the payload type the
+  offer used. DTMF is sent on the negotiated telephone-event payload type
+  (new `DtmfTransmitter::with_payload_type` in `rvoip-media-core`), and
+  received durations are read at its clock. Calls on 8 kHz codecs and the
+  default configuration are offered and answered exactly as before. (#533)
+- `rvoip-webex-byova` adds WebSocket playback controls. `Session::with_playback_framing`
+  and `Session::with_answer_playback_framing` select a new `PlaybackFraming`:
+  8,000-byte or fixed-size PCMU chunks, per-frame PCMU passthrough, and, with
+  `wav-compat`, headerless PCM16/16 kHz. `with_stripped_wav_header` omits the
+  WAV header while keeping WAV framing, and `with_dtmf_config` and
+  `with_barge_in` turn off the DTMF collection settings and the per-prompt
+  barge-in flag. `Session::audio_output`, `Session::playback_framing` and
+  `MIN_PCMU_CHUNK_BYTES` are also new. `AudioOutput` and the default output are
+  unchanged. (#536)
+- `rvoip-infra-common` adds redacted secret handling to its configuration
+  module. `SecretString` never shows its value in `Debug`, `Display` or
+  serialized output, and it is zeroized on drop. `SecretRef` accepts a
+  literal or `env:NAME`, where `NAME` takes precedence over a bounded
+  `NAME_FILE` secret file. `redacted_view` gives an effective-config view
+  that is safe to log. `ConfigLoader::with_strict_unknown_fields(true)` makes
+  loading fail on unknown keys. Strict mode is off by default. (#537)
+- `rvoip-vcon` can encrypt signed vCons with JWE behind a new opt-in `jwe` feature. It uses the General JWE JSON form from the vCon draft. You choose the key management algorithm (`RSA-OAEP`, `RSA-OAEP-256`, `A256KW`, `ECDH-ES+A256KW` or `dir`) and the content encryption (`A256CBC-HS512` or `A256GCM`).
 
-- Wideband G.711: PCMU and PCMA sampled at 16 kHz on a dynamic payload type
-  (`121 PCMU/16000`, `120 PCMA/16000`). It is opt-in: list `120` and/or `121`
-  in `Config::offered_codecs`. An answer matches it by rtpmap and, without an
-  inbound trunk policy, prefers it over every other codec in the offer: 8 kHz
-  G.711, and also Opus and AMR-WB. Set an inbound trunk policy to rank those
-  above it. `EndpointCall::negotiated_media()` reports the negotiated
-  sample rate, so frames can be sent at 16 kHz. This is not G.711.1
-  (`PCMU-WB`/`PCMA-WB`). (#491)
-- `EndpointBuilder::trace_passthrough_for_development()` turns on an unredacted
-  SIP trace in one call. It enables the trace and sets both the verbatim trace
-  policy and the passthrough trace redactor. Setting only
-  `SipTraceConfig::verbatim_for_development()` still left the transport's
-  default redactor in place. Use it for lab and test work only: verbatim traces
-  can contain credentials, phone numbers and SDP keys. Failed state-machine
-  actions are now logged with a class for each action (for example
-  `action=send-bye-with-options`) instead of the generic
-  `action=state-machine-action`. (#523)
-- SIP `Reason` header support for carrier interop (RFC 3326, RFC 6432).
-  `SipReason::q850(cause, text)` builds a Q.850 value. Named Q.850 cause values
-  are in `rvoip_sip_core::types::q850` (for example `NORMAL_CLEARING`,
-  `USER_BUSY`, `NO_ANSWER`). Reason parsing now handles headers with several
-  comma-separated values, such as
-  `Reason: SIP;cause=200;text="Call completed elsewhere", Q.850;cause=16`, and
-  quoted text that contains `;`, `,` or `\"`. Use `Reason::parse_all` or
-  `Reason::all_from_headers` to read every value; `Reason::from_str` still
-  returns one value, the first. Applications can read the Reason values the
-  remote party sent: `IncomingResponse::reasons()` on a final failure response
-  (`Event::CallFailedDetailed`), and the new `DiagnosticEvent::RemoteReason` for
-  an inbound BYE or CANCEL. (#524)
+  Decryption calls a key resolver that you supply, so you pick keys per tenant or per `kid` and handle rotation. It rejects oversized input before parsing it, and it rejects any tampering. Its error messages never include keys or plaintext. This first version supports one recipient per document, and default builds are unchanged. (#538)
+- `rvoip-vapi` can now recover provider calls.
+  `VapiAgentCall::external_reference` returns the Vapi call reference, which
+  is redacted unless you reveal it explicitly. `VapiAdapter::get_call` looks a
+  call up without creating one, and `VapiCallInfo::existing_call` rebuilds it
+  for `attach_existing_agent`. `VapiAdapter::terminate_call` ends an existing
+  call through Vapi's live control URL. Vapi does not support idempotent call
+  creation, so `VapiCallOptions::with_operation_key` makes creation fail with
+  `VapiError::IdempotencyUnsupported` before any request is sent.
+  `VapiAdapter::supports_idempotent_create()` reports `false`. (#539)
+- `rvoip-harness`: `mute` and `unmute` now work on an in-process AI
+  connection. They previously returned `NotImplemented`. `Receive` silences
+  the AI's output while the AI keeps hearing the caller. `Send` stops caller
+  audio reaching the AI, and nothing is replayed after unmute. `Both` does
+  both. Mute uses the same media fence as hold and resume, does not pause the
+  AI session, and stays in effect across hold and resume.
+  `InProcessAiMedia::is_output_muted` and `is_input_muted` report the current
+  state to providers. (#540)
+- Session vCons can now carry the `rvoip-conversation` extension (version 1). It lets a vCon from any channel (voice, chat, SMS, email or social) show which logical Conversation it belongs to, with no side database. The extension is named and versioned, and it does not use the reserved `group` field.
+
+  Build the link with `rvoip_core::vcon::VconConversationLink::derive` from a per-tenant `ConversationLinkKey`, then add it with `encode_snapshot_with_conversation_link` or `apply_to`. The extension holds opaque, tenant-keyed handles for the Conversation and the Session, plus optional content hashes of related vCons. It never exposes local ids, and equal ids in different tenants cannot be linked. It is part of the signed payload. It still works when vCons are exported partially, out of order, redacted or amended. (#541)
+- `Event::RecordingVconLinked` links each recording to its Session's finalized
+  vCon. It is emitted once per recording started under the Session, right after
+  that Session's `VconReady`, with the Session id, the Connections the recording
+  tapped, and the same vCon handle. Applications no longer need their own
+  Recording-to-Session index to correlate recordings with vCons. The cross-crate
+  event stream carries it as `rvoip_core.recording_vcon_linked`. (#544)
+- Inbound OPTIONS can now be answered `503 Service Unavailable`, with
+  `Retry-After`, while the application is not ready. `rvoip-sip-dialog` adds
+  `OptionsPolicy` and `OptionsReadiness` with `DialogConfig::with_options_policy`.
+  `rvoip-sip` adds `Config::with_options_policy`, the opt-in
+  `Config::with_options_unavailable_while_draining` (503 once a graceful
+  shutdown or adapter drain starts), and matching `EndpointBuilder` setters.
+  Without a policy, OPTIONS is answered `200 OK` exactly as before. (#547)
 
 ### Changed
 
-- Default-path changes that arrive with `rvoip-sip-policy`:
-
-  - TCP and TLS close a connection whose partially received SIP message is not
-    completed within 10 s of socket wait time. Change it with
-    `TcpFlowConfig::with_pending_read_timeout` or
-    `TlsFlowConfig::with_pending_read_timeout`.
-  - WebSocket connections close on an oversize message or a WebSocket protocol
-    error.
-  - The sip-core User-Agent parser accepts a comment between products, as in
-    `Product (comment) Product`.
-  - The proxy sends no further forked INVITE once the request is cancelled or a
-    branch returns a 2xx.
-  - Overload admission keeps a TLS decision cache (4,096 entries, 32 s) and
-    replays a cached 503 to a repeated request. Early marking stops above about
-    128 new TLS INVITEs per second.
-  - `ProxyCoordinator::new` returns an error instead of panicking when it cannot
-    start. (#526)
+- Dependency refresh for 0.5.5 with semver-compatible updates only, among
+  them hyper 1.13, tonic 0.14.9, hickory 0.26.4, redis 1.8.3 and
+  webauthn-rs 0.6.2. webauthn-rs 0.6.2 moves its crypto stack to
+  crypto-glue 0.2, which takes `rsa` 0.9 out of the dependency graph.
+  `rvoip-amazon-connect` now pins aws-sdk-connect 1.227.0 and
+  aws-smithy-types 1.9.5. web-transport, metrics and sansio stay on their
+  current major lines, so the public API is unchanged. (#534)
+- The workspace now requires serde_json 1.0.157 or later, which fixes
+  RUSTSEC-2026-0649 (`RawValue` deserialized from a `Map` skipped JSON
+  validation) and RUSTSEC-2026-0650 (deeply nested input could overflow the
+  stack when parsing a `Value`).
 
 ### Fixed
 
-- An answered outbound SIP call that the far end hangs up with a BYE now reaches
-  the Orchestrator as `Event::ConnectionEnded` with a normal end, whether or not
-  the call went through early media first. The BYE stops the call's media before
-  the session layer reports the end, and the adapter reported that media stop as
-  `ConnectionFailed` ("SIP media driver failed") instead, so an application
-  waiting for `ConnectionEnded` (for example to end a bridged peer leg) never saw
-  it. Inbound calls already reported a peer BYE this way. (#520)
-- TCP and TLS no longer count time spent waiting on the application against the
-  partial-frame deadline. A TLS receive backpressure pause longer than the
-  deadline (10 s by default) with part of the next message already buffered
-  used to close the connection; the pause now leaves the deadline untouched, and
-  the same holds for a slow caller of `TcpConnection::receive_frame`.
-
-  A `user_agent_product` rule in a JSON policy pack now screens only initial
-  INVITE, REGISTER and OPTIONS requests by default, so in-dialog BYE, ACK,
-  re-INVITE and CANCEL from a matching product still complete. Set the new
-  optional rule field `"initial_request_only": false` to screen every request.
-
-  An ingress policy configured for `0.0.0.0` or `[::]` now also applies to a
-  listener on a concrete address of the same family, port and transport, unless
-  an exact policy exists for that listener. A policy that matches no listener is
-  reported with a warning instead of being ignored silently. (#526)
-
-- `rvoip-webex-byova` WebSocket responses that advertise `INPUT_VOICE_DTMF`
-  now include `input_handling_config.dtmf_config`, with the same collection
-  settings as the gRPC transport: a 3 s inter-digit timeout, `#` to finish and
-  up to 32 digits. (#525)
-
-### Documentation
-
-- `PolicyEngine::reload`, `ReloadError::RevisionCapacity` and the
-  `rvoip-sip-policy` README explain when the live-revision bound is reached
-  (callers that keep a request snapshot, such as the proxy for up to 64 s, keep
-  its revision alive), that the error leaves the active pack serving, and how to
-  retry. (#526)
+- A local hangup now always reports the end reason "Local hangup" in
+  `CallEnded` and from `hangup_and_wait`. A peer that answered the BYE very
+  quickly (loopback, LAN) could make it read "Local BYE", the reason for a
+  BYE sent with `call.bye()`. (#531)
+- Outgoing `Reason` headers no longer carry control characters from
+  application text. Each run of CR, LF or another control character (HTAB
+  excepted) in the `text` parameter or the protocol token is written as one
+  space, so `SipReason::q850(16, Some("a\r\nb"))` goes out as
+  `Q.850 ;cause=16 ;text="a b"` instead of splitting the header line.
+  Values without control characters are unchanged. (#532)
+- Detaching an AI attachment, or ending its Connection, now closes the ASR
+  stream instead of aborting the attachment first. Teardown signals the
+  attachment, cancels any in-flight TTS playback through the provider, and waits
+  for `AsrStream::close` under a bounded timeout (default 5 seconds, set with
+  `Orchestrator::set_provider_teardown_timeout`) before releasing the admission
+  permit and emitting `AiDetached`. If the close fails or times out,
+  `Event::AiTeardownFailed` is emitted first. Transcriptions now close their ASR
+  stream the same way. (#542)
+- Per-tenant `max_concurrent_sessions` admission is now atomic, so concurrent
+  `start_session` calls can no longer exceed the limit. A Session holds its slot
+  from `Initiating` through `Ending` and returns it exactly once when it ends or
+  is removed. Lowering the limit no longer requires live Sessions to drain: new
+  starts wait until usage is under it. `Orchestrator::tenant_session_usage`
+  reports the configured limit, Sessions in use and slots available. (#543)
+- A received RFC 4733 DTMF digit no longer delays the audio after it by one
+  45 ms reorder hold on the inline receive path. The digit's sequence numbers
+  are consumed by the playout buffer instead of being treated as lost packets.
+  `InlineMediaSink` gains a provided `on_telephone_event` method; existing
+  implementations are unaffected. (#545)
 <!-- generated:changes:end -->
 
 <!-- generated:qualification:start -->
 ## Qualification record
 
-Candidate `e4be373c44359dd8853b4b3bdd7f2b4c046c09cc` passed `76` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/47619819960): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
+Candidate `e6df38b43e2d164ba7e1838a08a92f4bd1adcbce` passed `76` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/47766700106): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
 
-The `0.5.4` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
+The `0.5.5` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
 <!-- generated:qualification:end -->
