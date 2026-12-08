@@ -52,14 +52,14 @@ re-exports the codec surface. If you need the codecs in isolation:
 
 ```toml
 [dependencies]
-rvoip-codec-core = "0.5.4"
+rvoip-codec-core = "0.5.5"
 ```
 
 With AMR:
 
 ```toml
 [dependencies]
-rvoip-codec-core = { version = "0.5.4", features = ["amr"] }
+rvoip-codec-core = { version = "0.5.5", features = ["amr"] }
 ```
 
 ## License

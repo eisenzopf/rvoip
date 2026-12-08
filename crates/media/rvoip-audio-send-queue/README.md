@@ -33,7 +33,7 @@ for the higher-level operation.
 
 ```toml
 [dependencies]
-rvoip-audio-send-queue = "0.5.4"
+rvoip-audio-send-queue = "0.5.5"
 ```
 
 Licensed under the [MIT License](../../../LICENSE).

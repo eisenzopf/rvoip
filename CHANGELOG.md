@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.5 — 2026-12-08
+
 ### Added
 
 - Application-profile handlers can run concurrently on one connection with `UctpCoordinatorCaps::application_handler_concurrency`. The default of `1` keeps the existing inline behaviour, so a cancellation sent during a long handler waits for it. Above `1`, each handler runs on its own task, is bounded by that limit (a request arriving with every slot taken gets `429`), and is dropped when the connection closes. A panicking handler now receives a `500` error reply instead of leaving its request unanswered. (#506)
