@@ -87,6 +87,10 @@
   `rvoip-amazon-connect` now pins aws-sdk-connect 1.227.0 and
   aws-smithy-types 1.9.5. web-transport, metrics and sansio stay on their
   current major lines, so the public API is unchanged. (#534)
+- The workspace now requires serde_json 1.0.157 or later, which fixes
+  RUSTSEC-2026-0649 (`RawValue` deserialized from a `Map` skipped JSON
+  validation) and RUSTSEC-2026-0650 (deeply nested input could overflow the
+  stack when parsing a `Value`).
 
 ### Fixed
 
