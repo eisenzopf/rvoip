@@ -806,23 +806,13 @@ mod tests {
                 "[::1]:5071".parse().unwrap(),
             ])
         };
-        let v4 = system_fallback_targets(
-            dns_failure(),
-            lookup(),
-            &uri,
-            Some(AddressFamily::Ipv4),
-        )
-        .unwrap();
+        let v4 = system_fallback_targets(dns_failure(), lookup(), &uri, Some(AddressFamily::Ipv4))
+            .unwrap();
         assert_eq!(v4.len(), 1);
         assert_eq!(v4[0].addr.to_string(), "127.0.0.1:5071");
 
-        let v6 = system_fallback_targets(
-            dns_failure(),
-            lookup(),
-            &uri,
-            Some(AddressFamily::Ipv6),
-        )
-        .unwrap();
+        let v6 = system_fallback_targets(dns_failure(), lookup(), &uri, Some(AddressFamily::Ipv6))
+            .unwrap();
         assert_eq!(v6.len(), 1);
         assert_eq!(v6[0].addr.to_string(), "[::1]:5071");
     }
@@ -906,8 +896,10 @@ mod tests {
     #[tokio::test]
     async fn system_fallback_enabled_only_for_system_config_on_windows() {
         assert!(!empty_resolver().system_fallback_enabled());
-        assert!(!HickoryResolver::with_nameserver("127.0.0.1:25353".parse().unwrap())
-            .system_fallback_enabled());
+        assert!(
+            !HickoryResolver::with_nameserver("127.0.0.1:25353".parse().unwrap())
+                .system_fallback_enabled()
+        );
         let system = HickoryResolver::new_system_resilient(Duration::from_secs(2)).await;
         assert_eq!(system.system_fallback_enabled(), cfg!(windows));
     }
