@@ -544,8 +544,6 @@ impl DecodedPlayoutQueue {
         Some(frame)
     }
 
-    /// When the next frame is due, while any frame is queued. A delivery
-    /// owed to a live arrival is due as soon as that arrival was queued.
     /// Discard every queued frame, returning its PCM to the pool, and reset
     /// the pacing schedule, as for an empty queue. Overflow accounting and
     /// the pacing rule are kept.
@@ -558,6 +556,8 @@ impl DecodedPlayoutQueue {
         self.catch_up = 0;
     }
 
+    /// When the next frame is due, while any frame is queued. A delivery
+    /// owed to a live arrival is due as soon as that arrival was queued.
     fn next_deadline(&self) -> Option<Instant> {
         if self.pending.is_empty() {
             return None;
