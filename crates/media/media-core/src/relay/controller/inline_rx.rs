@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use rvoip_rtp_core::executor::{
     inline_decode_enabled, record_inline_fallback, InlineFallbackReason, InlineMediaSink,
@@ -236,7 +236,6 @@ pub(super) struct DialogInlineLease {
     /// deadline and locks only on a change.
     consumer_epoch: AtomicU64,
     demote: AtomicBool,
-    inline_stopped: AtomicBool,
     retired: AtomicBool,
     /// Set once, by a demoted sink, before any packet reaches the v1 handler.
     handoff: parking_lot::Mutex<Option<V1Handoff>>,
@@ -256,7 +255,6 @@ impl DialogInlineLease {
             codec_generation: AtomicU64::new(0),
             consumer_epoch: AtomicU64::new(0),
             demote: AtomicBool::new(false),
-            inline_stopped: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             handoff: parking_lot::Mutex::new(None),
             handoff_ready: AtomicBool::new(false),
@@ -364,16 +362,6 @@ impl DialogInlineLease {
         self.demote.load(Ordering::Acquire)
     }
 
-    fn mark_inline_stopped(&self) {
-        self.inline_stopped.store(true, Ordering::Release);
-    }
-
-    /// The inline sink observed a closed audio channel: the v1 handler must
-    /// leave its loop exactly as it would have on that delivery.
-    pub(super) fn inline_stopped(&self) -> bool {
-        self.inline_stopped.load(Ordering::Acquire)
-    }
-
     fn store_v1_handoff(&self, handoff: V1Handoff) {
         if self.retired.load(Ordering::Acquire) {
             return;
@@ -429,7 +417,6 @@ fn install_consumer(
         && state.consumer.is_none()
         && !lease.retired.load(Ordering::Acquire)
         && !lease.demote_requested()
-        && !lease.inline_stopped()
         && state
             .audio
             .as_ref()
@@ -542,7 +529,7 @@ pub(super) struct InlineAudioSink {
     rtp_count: u64,
     collect_audio_quality: bool,
     skip_audio_frame_delivery: bool,
-    /// The audio channel closed: v1 leaves its loop here.
+    /// Demoted: the v1 handler receives this dialog from here on.
     stopped: bool,
     fused: FusedView,
     /// Reused for the reorder buffer's released items (v1 builds a `Vec` per
@@ -713,7 +700,7 @@ impl InlineAudioSink {
             );
         }
         // A frame that is already due leaves on arrival.
-        if deliver_due_inline(
+        deliver_due_inline(
             arrived_at,
             &mut self.decoded_playout,
             &self.dialog_id,
@@ -722,9 +709,7 @@ impl InlineAudioSink {
             self.skip_audio_frame_delivery,
             &mut self.delivery,
             &mut self.fused,
-        ) {
-            self.stop();
-        }
+        );
     }
 
     /// One turn of the v1 handler's loop top.
@@ -744,7 +729,7 @@ impl InlineAudioSink {
                 None => self.playout_items.clear(),
             }
         }
-        if deliver_due_inline(
+        deliver_due_inline(
             now,
             &mut self.decoded_playout,
             &self.dialog_id,
@@ -753,9 +738,7 @@ impl InlineAudioSink {
             self.skip_audio_frame_delivery,
             &mut self.delivery,
             &mut self.fused,
-        ) {
-            self.stop();
-        }
+        );
     }
 
     /// The fused consumer's deadline, refreshed only after the lease's
@@ -805,17 +788,6 @@ impl InlineAudioSink {
         }
     }
 
-    fn stop(&mut self) {
-        self.stopped = true;
-        self.lease.mark_inline_stopped();
-        // v1 drops this state when its handler task returns.
-        self.rtp_playout = RtpPlayoutBuffer::new();
-        for frame in self.decoded_playout.pending.drain(..) {
-            pcm_pool::recycle_pcm_buffer(frame.samples);
-        }
-        self.decoded_playout = DecodedPlayoutQueue::new();
-    }
-
     /// Leave the inline path: paced frames go to the consumer now (the v1
     /// handler starts with an empty pacing queue), held RTP is handed back
     /// for republication, oldest first, and the source timeline goes to the
@@ -839,10 +811,12 @@ impl InlineAudioSink {
                     &mut self.delivery,
                     &mut self.fused,
                     now,
-                ) {
+                ) == FrameOutcome::ReceiveDisabled
+                {
                     break;
                 }
             }
+            self.decoded_playout.clear();
             self.decoded_playout = DecodedPlayoutQueue::new();
             self.rtp_playout.take_pending_in_order()
         };
@@ -1088,11 +1062,11 @@ fn deliver_due_inline(
     skip_audio_frame_delivery: bool,
     state: &mut RtpDeliveryState,
     fused: &mut FusedView,
-) -> bool {
+) {
     let Some(audio_frame) = decoded_playout.pop_due(now) else {
-        return false;
+        return;
     };
-    deliver_frame_inline(
+    if deliver_frame_inline(
         audio_frame,
         dialog_id,
         lease,
@@ -1101,7 +1075,22 @@ fn deliver_due_inline(
         state,
         fused,
         now,
-    )
+    ) == FrameOutcome::ReceiveDisabled
+    {
+        // As v1: discard everything queued, so frames queued before a hold
+        // do not play after resume.
+        decoded_playout.clear();
+    }
+}
+
+/// What [`deliver_frame_inline`] did with a frame.
+#[derive(Debug, PartialEq, Eq)]
+enum FrameOutcome {
+    /// Delivered, refused by a full channel, or not delivered for want of a
+    /// registered channel. Receiving continues either way.
+    Handled,
+    /// Receive is disabled by the media direction; the frame was dropped.
+    ReceiveDisabled,
 }
 
 /// Outcome of one delivery, fused or over the channel.
@@ -1111,8 +1100,6 @@ enum Delivered {
     Closed,
 }
 
-/// Returns true when the audio channel is closed (v1 leaves its loop).
-///
 /// With a fused consumer installed the frame goes to it, on the owner, in
 /// place of the channel's `try_send`; every gate before that point (media
 /// direction, quality diagnostics, the perf skip flag, a registered callback)
@@ -1128,7 +1115,7 @@ fn deliver_frame_inline(
     state: &mut RtpDeliveryState,
     fused: &mut FusedView,
     now: Instant,
-) -> bool {
+) -> FrameOutcome {
     let decoded_len = audio_frame.samples.len();
     let mut guard = lease.state.lock();
     if !guard.receive_enabled {
@@ -1138,7 +1125,7 @@ fn deliver_frame_inline(
             dialog_id
         );
         pcm_pool::recycle_pcm_buffer(audio_frame.samples);
-        return false;
+        return FrameOutcome::ReceiveDisabled;
     }
     if collect_audio_quality {
         diagnostics::record_audio_rx_decoded_frame();
@@ -1151,7 +1138,7 @@ fn deliver_frame_inline(
             decoded_len * std::mem::size_of::<i16>(),
         );
         pcm_pool::recycle_pcm_buffer(audio_frame.samples);
-        return false;
+        return FrameOutcome::Handled;
     }
     if guard.audio.is_none() {
         drop(guard);
@@ -1163,7 +1150,7 @@ fn deliver_frame_inline(
             state.logged_missing_audio_callback = true;
         }
         pcm_pool::recycle_pcm_buffer(audio_frame.samples);
-        return false;
+        return FrameOutcome::Handled;
     }
     state.decoded_audio_frame_count += 1;
     record_transient_allocation(
@@ -1197,6 +1184,12 @@ fn deliver_frame_inline(
                     }
                     Err(mpsc::error::TrySendError::Closed(refused)) => {
                         pcm_pool::recycle_pcm_buffer(refused.samples);
+                        // Retire only this channel: receiving continues, and
+                        // the next registration's resync installs its
+                        // replacement. A resync that reloads this closed
+                        // sender from the controller map before then is
+                        // retired again on its next frame.
+                        lease_state.audio = None;
                         Delivered::Closed
                     }
                 },
@@ -1237,23 +1230,21 @@ fn deliver_frame_inline(
                     dialog_id
                 );
             }
-            false
         }
         Delivered::Full => {
             warn!(
                 "Audio frame buffer full for dialog {} at frame #{}, dropping frame",
                 dialog_id, state.decoded_audio_frame_count
             );
-            false
         }
         Delivered::Closed => {
-            error!(
-                "❌ Audio frame channel closed for dialog {} at frame #{} - THIS IS THE 100-FRAME BUG!",
+            debug!(
+                "Audio frame channel closed for dialog {} at frame #{}; retired it and kept receiving",
                 dialog_id, state.decoded_audio_frame_count
             );
-            true
         }
     }
+    FrameOutcome::Handled
 }
 
 impl MediaSessionController {
@@ -2126,20 +2117,85 @@ mod tests {
         controller.cleanup_per_dialog_side_state(&dialog);
     }
 
+    /// Issue #553: a closed audio channel retires only that channel. The
+    /// sink keeps receiving, and a channel registered later gets frames.
     #[test]
-    fn closed_consumer_stops_the_sink_and_releases_the_v1_handler() {
+    fn closed_audio_channel_keeps_the_sink_receiving_for_a_replacement() {
         let dialog = DialogId::new("inline-closed");
         let (audio_tx, audio_rx) = mpsc::channel(16);
-        let lease = lease_with(&dialog, None, audio_tx);
-        let mut sink = InlineAudioSink::new(dialog, Arc::clone(&lease), false, false);
+        let maps = LeaseMaps::new(&dialog, None, audio_tx);
+        let mut sink = InlineAudioSink::new(dialog.clone(), Arc::clone(&maps.lease), false, false);
         drop(audio_rx);
-        let payload = [payload_byte(1); 160];
+        let start = Instant::now();
+        let mut payload = [0u8; 160];
+        for seq in 1..=2 {
+            payload.fill(payload_byte(seq));
+            assert!(matches!(
+                sink.on_packet(&inline_packet(seq, &payload), start),
+                InlineSinkVerdict::Continue
+            ));
+        }
+        let now = advance(&mut sink, start, start + Duration::from_millis(40));
+        assert!(
+            maps.lease.state.lock().audio.is_none(),
+            "closed channel retired"
+        );
+
+        let (audio_tx, mut audio_rx) = mpsc::channel(16);
+        maps.callbacks.insert(dialog, audio_tx);
+        maps.resync();
+        payload.fill(payload_byte(3));
         assert!(matches!(
-            sink.on_packet(&inline_packet(1, &payload), Instant::now()),
+            sink.on_packet(&inline_packet(3, &payload), now),
             InlineSinkVerdict::Continue
         ));
-        assert!(lease.inline_stopped());
-        assert_eq!(sink.next_deadline(Instant::now()), None);
+        advance(&mut sink, now, now + Duration::from_millis(40));
+        assert_eq!(
+            audio_rx.try_recv().expect("delivered").timestamp,
+            timestamp(3)
+        );
+    }
+
+    /// Issue #555: with receive disabled by the media direction the inline
+    /// sink discards its whole decoded queue, so frames queued before a hold
+    /// do not play after resume.
+    #[test]
+    fn receive_disabled_discards_the_whole_inline_queue() {
+        let dialog = DialogId::new("inline-hold-discards-queue");
+        let (audio_tx, mut audio_rx) = mpsc::channel(16);
+        let maps = LeaseMaps::new(&dialog, None, audio_tx);
+        let mut sink = InlineAudioSink::new(dialog.clone(), Arc::clone(&maps.lease), false, false);
+        let start = Instant::now();
+        // A paced batch: one frame due now, the rest 20 ms apart.
+        for timestamp in [0, 160, 320, 480] {
+            assert!(sink
+                .decoded_playout
+                .push(AudioFrame::new(vec![1; 160], 8_000, 1, timestamp), start));
+        }
+        assert!(matches!(
+            sink.on_deadline(start),
+            InlineSinkVerdict::Continue
+        ));
+        assert_eq!(audio_rx.try_recv().unwrap().timestamp, 0);
+
+        maps.directions
+            .insert(dialog.clone(), MediaDirection::Inactive);
+        maps.resync();
+        let held = start + Duration::from_millis(20);
+        assert!(matches!(
+            sink.on_deadline(held),
+            InlineSinkVerdict::Continue
+        ));
+        assert!(sink.decoded_playout.pending.is_empty());
+        assert_eq!(sink.next_deadline(held), None);
+
+        maps.directions.insert(dialog, MediaDirection::SendRecv);
+        maps.resync();
+        advance(&mut sink, held, held + Duration::from_millis(100));
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "no frame queued before the hold plays after resume"
+        );
     }
 
     #[test]
@@ -2314,6 +2370,74 @@ mod tests {
         assert_eq!(on_frames, off_frames);
         let timestamps: Vec<u32> = on_frames.iter().map(|(timestamp, _)| *timestamp).collect();
         assert_eq!(timestamps, inline_real_dialog_timestamps());
+    }
+
+    /// Issue #553 on a real dialog: the application drops its audio
+    /// receiver while media flows, then subscribes again. RTP reception
+    /// continues and the new channel gets the frames that follow.
+    async fn closed_channel_then_resubscribe(config: MediaExecutorConfig) -> Vec<u32> {
+        let controller = MediaSessionController::new();
+        let dialog = DialogId::new("closed-channel-resubscribe");
+        start_pcmu(&controller, &dialog, config).await;
+        let (audio_tx, mut audio_rx) = mpsc::channel(16);
+        controller
+            .set_audio_frame_callback(dialog.clone(), audio_tx)
+            .await
+            .unwrap();
+        let (peer, destination) = peer_to(&controller, &dialog).await;
+        let send = |seq: u16| {
+            send_rtp(
+                &peer,
+                destination,
+                Packet(seq).rtp().unwrap(),
+                vec![payload_byte(seq); 160],
+            )
+        };
+        send(1).await;
+        let first = tokio::time::timeout(Duration::from_secs(2), audio_rx.recv())
+            .await
+            .expect("first frame")
+            .expect("open channel");
+        assert_eq!(first.timestamp, timestamp(1));
+        drop(audio_rx);
+        for seq in 2_u16..=4 {
+            send(seq).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (audio_tx, mut audio_rx) = mpsc::channel(16);
+        controller
+            .set_audio_frame_callback(dialog.clone(), audio_tx)
+            .await
+            .unwrap();
+        for seq in 5_u16..=7 {
+            send(seq).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut timestamps = Vec::new();
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(500), audio_rx.recv()).await
+        {
+            timestamps.push(frame.timestamp);
+        }
+        controller.stop_media(&dialog).await.unwrap();
+        timestamps
+    }
+
+    #[tokio::test]
+    async fn a_closed_audio_channel_does_not_end_reception_on_v1_or_v2() {
+        let expected: Vec<u32> = (5..=7).map(timestamp).collect();
+        assert_eq!(
+            closed_channel_then_resubscribe(MediaExecutorConfig::v1()).await,
+            expected,
+            "v1"
+        );
+        assert_eq!(
+            closed_channel_then_resubscribe(MediaExecutorConfig::v2()).await,
+            expected,
+            "v2"
+        );
     }
 
     #[tokio::test]

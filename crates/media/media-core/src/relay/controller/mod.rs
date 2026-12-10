@@ -63,6 +63,10 @@ const RTP_MAX_CONCEALMENT_SECONDS: usize = 1;
 /// RTP timestamp differences at or beyond half the 32-bit space are backward
 /// steps, not elapsed time.
 const RTP_TIMESTAMP_HALF_RANGE: u32 = 1 << 31;
+/// A timestamp step more than this many times the learned frame step is a
+/// pause in sending (hold), not a new frame size, and is not learned. A
+/// packetization change from 10 ms to 60 ms frames is still within it.
+const RTP_MAX_LEARNED_STEP_RATIO: u32 = 6;
 
 /// Interleaved sample count for one concealment frame, or `None` when the
 /// frame would be empty or longer than [`RTP_MAX_CONCEALMENT_SECONDS`].
@@ -381,7 +385,20 @@ impl RtpPlayoutBuffer {
             let step = timestamp.wrapping_sub(previous);
             // A backward clock step on the same SSRC is not a frame size; a
             // concealment frame sized from it would be gigabytes of silence.
-            if step > 0 && step < RTP_TIMESTAMP_HALF_RANGE {
+            //
+            // A peer that pauses sending (on hold, for example) keeps its RTP
+            // clock running while its sequence number stands still, so the
+            // first packet after the pause steps the timestamp by the whole
+            // pause. That is not a frame size either: a concealment frame
+            // sized from it filled one lost 20 ms packet with up to the
+            // concealment cap of silence. Once a cadence is known, a step
+            // more than RTP_MAX_LEARNED_STEP_RATIO times it is ignored.
+            if step > 0
+                && step < RTP_TIMESTAMP_HALF_RANGE
+                && self.timestamp_step.is_none_or(|previous| {
+                    step <= previous.saturating_mul(RTP_MAX_LEARNED_STEP_RATIO)
+                })
+            {
                 self.timestamp_step = Some(step);
             }
         }
@@ -525,6 +542,18 @@ impl DecodedPlayoutQueue {
             self.catch_up = 0;
         }
         Some(frame)
+    }
+
+    /// Discard every queued frame, returning its PCM to the pool, and reset
+    /// the pacing schedule, as for an empty queue. Overflow accounting and
+    /// the pacing rule are kept.
+    fn clear(&mut self) {
+        for frame in self.pending.drain(..) {
+            crate::pcm_pool::recycle_pcm_buffer(frame.samples);
+        }
+        self.next_delivery_at = None;
+        self.last_push_at = None;
+        self.catch_up = 0;
     }
 
     /// When the next frame is due, while any frame is queued. A delivery
@@ -880,6 +909,46 @@ mod rtp_playout_tests {
                 ..
             }
         ));
+    }
+
+    /// Issue #555: a peer that stops sending for five seconds (hold) keeps
+    /// its RTP clock running, so the first packet after the pause steps the
+    /// timestamp by 40,000. That step is not the frame size: a packet lost
+    /// right after it is concealed with one 160-sample frame.
+    #[test]
+    fn a_pause_in_sending_is_not_learned_as_the_frame_step() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let at = |sequence: u16, timestamp: u32| {
+            let mut packet = packet(sequence);
+            packet.header.timestamp = timestamp;
+            packet
+        };
+        buffer.push(at(100, 16_000), start);
+        buffer.push(at(101, 16_160), start + Duration::from_millis(20));
+        buffer.push(at(102, 16_320), start + Duration::from_millis(40));
+        // Five seconds without packets, then sending resumes.
+        let resumed = start + Duration::from_millis(5_040);
+        buffer.push(at(103, 56_320), resumed);
+        assert_eq!(buffer.timestamp_step, Some(160));
+        // 104 is lost.
+        buffer.push(at(105, 56_640), resumed + Duration::from_millis(40));
+        let ready = buffer.tick(resumed + Duration::from_millis(86));
+        assert_eq!(ready.iter().map(sequence).collect::<Vec<_>>(), [104, 105]);
+        assert!(matches!(
+            &ready[0],
+            RtpPlayoutItem::Gap {
+                timestamp: 56_480,
+                samples_per_channel: 160,
+                ..
+            }
+        ));
+        // A packetization change within the ratio is still learned.
+        let mut buffer = RtpPlayoutBuffer::new();
+        buffer.push(at(1, 0), start);
+        buffer.push(at(2, 80), start);
+        buffer.push(at(3, 560), start);
+        assert_eq!(buffer.timestamp_step, Some(480), "10 ms to 60 ms frames");
     }
 
     #[test]
@@ -1381,6 +1450,98 @@ mod rtp_playout_tests {
         }
     }
 
+    /// Issue #555: frames queued before a hold must not play after resume.
+    /// With receive disabled by the media direction the whole queue is
+    /// discarded at once, not one frame per playout tick.
+    #[test]
+    fn receive_disabled_discards_the_whole_decoded_queue() {
+        let start = Instant::now();
+        let dialog_id = DialogId::new("hold-discards-queue");
+        let directions = DashMap::new();
+        let callbacks = DashMap::new();
+        let (audio_tx, mut audio_rx) = mpsc::channel(16);
+        callbacks.insert(dialog_id.clone(), audio_tx);
+        let mut state = RtpDeliveryState::default();
+        let mut playout = DecodedPlayoutQueue::new();
+        // A paced batch: one frame due now, the rest 20 ms apart.
+        for timestamp in [0, 160, 320, 480] {
+            assert!(playout.push(AudioFrame::new(vec![1; 160], 8_000, 1, timestamp), start));
+        }
+        let deliver =
+            |playout: &mut DecodedPlayoutQueue, state: &mut RtpDeliveryState, now: Instant| {
+                deliver_due_audio_frame(
+                    now,
+                    playout,
+                    &dialog_id,
+                    &directions,
+                    &callbacks,
+                    false,
+                    false,
+                    state,
+                )
+            };
+        deliver(&mut playout, &mut state, start);
+        assert_eq!(audio_rx.try_recv().unwrap().timestamp, 0);
+
+        directions.insert(dialog_id.clone(), MediaDirection::SendOnly);
+        deliver(&mut playout, &mut state, start + Duration::from_millis(20));
+        assert!(
+            playout.pending.is_empty(),
+            "hold discards every queued frame"
+        );
+        assert_eq!(playout.next_deadline(), None);
+        assert_eq!(playout.catch_up, 0);
+
+        directions.insert(dialog_id.clone(), MediaDirection::SendRecv);
+        for elapsed in [40, 60, 80, 100] {
+            deliver(
+                &mut playout,
+                &mut state,
+                start + Duration::from_millis(elapsed),
+            );
+        }
+        assert!(
+            audio_rx.try_recv().is_err(),
+            "no frame queued before the hold plays after resume"
+        );
+        // Pacing restarts from the first frame queued after resume.
+        let resumed = start + Duration::from_millis(120);
+        assert!(playout.push(AudioFrame::new(vec![1; 160], 8_000, 1, 9_600), resumed));
+        deliver(&mut playout, &mut state, resumed);
+        assert_eq!(audio_rx.try_recv().unwrap().timestamp, 9_600);
+    }
+
+    /// Issue #553: a closed audio channel is removed from the callback map
+    /// (the receive loop keeps running; see the real-dialog test in
+    /// `inline_rx`).
+    #[test]
+    fn a_closed_audio_channel_removes_only_itself() {
+        let start = Instant::now();
+        let dialog_id = DialogId::new("closed-channel-removed");
+        let directions = DashMap::new();
+        let callbacks = DashMap::new();
+        let (closed_tx, closed_rx) = mpsc::channel(16);
+        drop(closed_rx);
+        callbacks.insert(dialog_id.clone(), closed_tx);
+        let mut state = RtpDeliveryState::default();
+        let mut playout = DecodedPlayoutQueue::new();
+        assert!(playout.push(AudioFrame::new(vec![1; 160], 8_000, 1, 0), start));
+        deliver_due_audio_frame(
+            start,
+            &mut playout,
+            &dialog_id,
+            &directions,
+            &callbacks,
+            false,
+            false,
+            &mut state,
+        );
+        assert!(
+            !callbacks.contains_key(&dialog_id),
+            "closed channel removed"
+        );
+    }
+
     #[tokio::test]
     async fn decoded_playout_overflow_drops_frames_but_keeps_the_receive_loop_alive() {
         // A bridge that releases media buffered until commit, or any producer
@@ -1829,9 +1990,9 @@ fn deliver_due_audio_frame(
     collect_audio_quality: bool,
     skip_audio_frame_delivery: bool,
     state: &mut RtpDeliveryState,
-) -> bool {
+) {
     let Some(audio_frame) = decoded_playout.pop_due(now) else {
-        return false;
+        return;
     };
     let decoded_len = audio_frame.samples.len();
 
@@ -1849,7 +2010,12 @@ fn deliver_due_audio_frame(
             "Dropping received RTP audio for dialog {} due to media direction",
             dialog_id
         );
-        return false;
+        // Discard everything queued, not one frame per tick: draining at
+        // playout pace kept frames queued before a hold in the queue, and a
+        // short hold played them after resume.
+        crate::pcm_pool::recycle_pcm_buffer(audio_frame.samples);
+        decoded_playout.clear();
+        return;
     }
     if collect_audio_quality {
         diagnostics::record_audio_rx_decoded_frame();
@@ -1861,7 +2027,7 @@ fn deliver_due_audio_frame(
             "media_core.audio.rx.decoded_without_frame_delivery",
             decoded_len * std::mem::size_of::<i16>(),
         );
-        return false;
+        return;
     }
 
     let sender = audio_frame_callbacks
@@ -1901,12 +2067,18 @@ fn deliver_due_audio_frame(
                     dialog_id, state.decoded_audio_frame_count
                 );
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                error!(
-                        "❌ Audio frame channel closed for dialog {} at frame #{} - THIS IS THE 100-FRAME BUG!",
-                        dialog_id, state.decoded_audio_frame_count
-                    );
-                return true;
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(refused)) => {
+                // The application dropped this channel's receiver. Retire only
+                // that channel and keep receiving RTP, so a channel registered
+                // later (or concurrently, which `same_channel` keeps) gets the
+                // frames that follow.
+                crate::pcm_pool::recycle_pcm_buffer(refused.samples);
+                audio_frame_callbacks
+                    .remove_if(dialog_id, |_, current| current.same_channel(&sender));
+                debug!(
+                    "Audio frame channel closed for dialog {} at frame #{}; removed it and kept receiving",
+                    dialog_id, state.decoded_audio_frame_count
+                );
             }
         }
     } else if !state.logged_missing_audio_callback {
@@ -1916,7 +2088,6 @@ fn deliver_due_audio_frame(
         );
         state.logged_missing_audio_callback = true;
     }
-    false
 }
 
 /// The payload type RFC 4733 telephone-event is sent on by convention, and
@@ -3833,12 +4004,6 @@ impl MediaSessionController {
             let mut armed_deadline = None;
 
             'events: loop {
-                if inline_lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.inline_stopped())
-                {
-                    break 'events;
-                }
                 let now = Instant::now();
                 let items = rtp_playout.tick(now);
                 if !items.is_empty() {
@@ -3860,7 +4025,7 @@ impl MediaSessionController {
                         }
                     }
                 }
-                if deliver_due_audio_frame(
+                deliver_due_audio_frame(
                     now,
                     &mut decoded_playout,
                     &dialog_id,
@@ -3869,9 +4034,7 @@ impl MediaSessionController {
                     collect_audio_quality,
                     skip_audio_frame_delivery,
                     &mut delivery_state,
-                ) {
-                    break 'events;
-                }
+                );
                 let deadline = match (
                     rtp_playout.next_deadline(now),
                     decoded_playout.next_deadline(),
@@ -3893,12 +4056,6 @@ impl MediaSessionController {
                 };
                 if received.is_none() {
                     continue;
-                }
-                if inline_lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.inline_stopped())
-                {
-                    break 'events;
                 }
                 match received.expect("received event checked above") {
                     Ok(event) => {
@@ -4050,7 +4207,7 @@ impl MediaSessionController {
                                 // it is queued, so this keeps first-frame
                                 // latency at the pre-pacing sub-millisecond
                                 // level; later frames still pace on the tick.
-                                if deliver_due_audio_frame(
+                                deliver_due_audio_frame(
                                     arrived_at,
                                     &mut decoded_playout,
                                     &dialog_id,
@@ -4059,9 +4216,7 @@ impl MediaSessionController {
                                     collect_audio_quality,
                                     skip_audio_frame_delivery,
                                     &mut delivery_state,
-                                ) {
-                                    break 'events;
-                                }
+                                );
                             }
                             rtp_core::session::RtpSessionEvent::NewStreamDetected {
                                 ssrc, ..
