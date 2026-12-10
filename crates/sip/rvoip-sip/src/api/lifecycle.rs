@@ -275,12 +275,42 @@ enum ExactTerminalClaimState {
     },
 }
 
+/// Wake signal for a background pruner task.
+///
+/// The pruner holds only weak references to the tables it prunes and exits
+/// once they are gone, but it parks on this signal between deadlines. Dropping
+/// the last owner therefore wakes it one final time so it observes the dropped
+/// tables and ends instead of parking for the rest of the runtime's life.
+/// Owners declare this field after the tables so those are released first.
+#[derive(Debug, Default)]
+struct PrunerWake {
+    notify: Arc<Notify>,
+}
+
+impl PrunerWake {
+    fn notify_one(&self) {
+        self.notify.notify_one();
+    }
+
+    fn shared_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+}
+
+impl Drop for PrunerWake {
+    fn drop(&mut self) {
+        // A stored permit also covers a pruner that is mid-iteration and
+        // still holds upgraded table references at this moment.
+        self.notify.notify_one();
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 struct ExactTerminalClaims {
     slots: Arc<DashMap<ExactTerminalClaimKey, ExactTerminalClaimState>>,
     deadlines: Arc<Mutex<ExactTerminalClaimDeadlineQueue>>,
     pruner_started: Arc<AtomicBool>,
-    pruner_changed: Arc<Notify>,
+    pruner_changed: Arc<PrunerWake>,
 }
 
 impl ExactTerminalClaims {
@@ -361,7 +391,7 @@ impl ExactTerminalClaims {
 
         let slots = Arc::downgrade(&self.slots);
         let deadlines = Arc::downgrade(&self.deadlines);
-        let changed = Arc::clone(&self.pruner_changed);
+        let changed = self.pruner_changed.shared_notify();
         handle.spawn(async move {
             loop {
                 // Register the wake before reading the ordered queue. A
@@ -917,7 +947,7 @@ pub(crate) struct LifecycleIndex {
     exact_waiters: Arc<DashMap<ExactTerminalClaimKey, watch::Sender<u64>>>,
     exact_terminal_deadlines: Arc<Mutex<LifecycleDeadlineQueue<ExactTerminalClaimKey>>>,
     pruner_started: Arc<AtomicBool>,
-    pruner_changed: Arc<Notify>,
+    pruner_changed: Arc<PrunerWake>,
 }
 
 impl LifecycleIndex {
@@ -939,7 +969,7 @@ impl LifecycleIndex {
             exact_waiters: Arc::new(DashMap::with_capacity(initial_waiters)),
             exact_terminal_deadlines: Arc::new(Mutex::new(LifecycleDeadlineQueue::default())),
             pruner_started: Arc::new(AtomicBool::new(false)),
-            pruner_changed: Arc::new(Notify::new()),
+            pruner_changed: Arc::default(),
         }
     }
 
@@ -963,7 +993,7 @@ impl LifecycleIndex {
         let exact_entries = Arc::downgrade(&self.exact_entries);
         let exact_waiters = Arc::downgrade(&self.exact_waiters);
         let exact_terminal_deadlines = Arc::downgrade(&self.exact_terminal_deadlines);
-        let changed = Arc::clone(&self.pruner_changed);
+        let changed = self.pruner_changed.shared_notify();
         handle.spawn(async move {
             loop {
                 let notified = changed.notified();

@@ -1156,17 +1156,25 @@ impl TransportManager {
         transport: Arc<dyn Transport>,
         mut rx: mpsc::Receiver<TransportEvent>,
     ) {
+        // The task keeps only what it forwards with. Holding the transport
+        // (or this manager, which holds the transport) would keep the sender
+        // half of `rx` alive from inside the task, so `rx` could never close
+        // and the task would outlive the stack it belongs to.
+        let transport_name = format!("{:?}", transport);
+        drop(transport);
+        let dispatch_workers =
+            transport_event_dispatch_worker_count(self.config.transport_event_dispatch_workers);
+        let dispatch_queue_capacity = transport_event_dispatch_queue_capacity(
+            self.config.transport_event_dispatch_queue_capacity,
+            self.config.default_channel_capacity,
+        );
+        let event_tx = self.event_tx.clone();
+        let control_event_tx = self.control_event_tx.clone();
+        drop(self);
         tokio::spawn(async move {
-            let transport_name = format!("{:?}", transport);
-            let dispatch_workers =
-                transport_event_dispatch_worker_count(self.config.transport_event_dispatch_workers);
-            let dispatch_queue_capacity = transport_event_dispatch_queue_capacity(
-                self.config.transport_event_dispatch_queue_capacity,
-                self.config.default_channel_capacity,
-            );
             let dispatch_senders = if dispatch_workers > DEFAULT_TRANSPORT_EVENT_DISPATCH_WORKERS {
                 Some(start_transport_event_dispatch_workers(
-                    self.event_tx.clone(),
+                    event_tx.clone(),
                     dispatch_workers,
                     dispatch_queue_capacity,
                 ))
@@ -1185,14 +1193,14 @@ impl TransportManager {
                 mark_transport_manager_forwarded(&mut event, Instant::now());
 
                 if matches!(&event, TransportEvent::Error { .. }) {
-                    if !forward_diagnostic_event(&self.event_tx, event) {
+                    if !forward_diagnostic_event(&event_tx, event) {
                         break;
                     }
                     continue;
                 }
 
                 if rvoip_sip_transport::transport::is_control_event(&event) {
-                    if !forward_control_event(&self.control_event_tx, event).await {
+                    if !forward_control_event(&control_event_tx, event).await {
                         break;
                     }
                     continue;
@@ -1205,7 +1213,7 @@ impl TransportManager {
                 if let Some(dispatch_senders) = dispatch_senders.as_ref() {
                     dispatch_transport_event(event, dispatch_senders, &fallback_dispatch_worker)
                         .await;
-                } else if !forward_transport_event(&self.event_tx, event).await {
+                } else if !forward_transport_event(&event_tx, event).await {
                     break;
                 }
             }

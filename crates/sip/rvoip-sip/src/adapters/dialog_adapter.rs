@@ -1721,7 +1721,13 @@ pub struct DialogAdapter {
     /// transitively depends on this adapter — classic circular init. The
     /// `OnceLock` makes the initialization soundly observable by any task
     /// without requiring `&mut self`.
-    pub(crate) state_machine: Arc<std::sync::OnceLock<Arc<crate::state_machine::StateMachine>>>,
+    ///
+    /// Held weakly: the `StateMachine` owns an `Arc<DialogAdapter>`, so a
+    /// strong reference here would form a cycle that the `OnceLock` can never
+    /// break. The coordinator's helpers keep the state machine alive for the
+    /// coordinator's lifetime.
+    pub(crate) state_machine:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::state_machine::StateMachine>>>,
 
     /// RFC 3261 §8.1.2 outbound proxy URI, validated at construction. When
     /// `Some`, `send_invite_with_extra_headers` prepends a `Route:
@@ -1847,7 +1853,16 @@ impl DialogAdapter {
         &self,
         state_machine: Arc<crate::state_machine::StateMachine>,
     ) -> std::result::Result<(), Arc<crate::state_machine::StateMachine>> {
-        self.state_machine.set(state_machine)
+        self.state_machine
+            .set(Arc::downgrade(&state_machine))
+            .map_err(|_| state_machine)
+    }
+
+    /// Upgrade the installed state machine, if it is installed and alive.
+    pub(crate) fn installed_state_machine(
+        &self,
+    ) -> Option<Arc<crate::state_machine::StateMachine>> {
+        self.state_machine.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// Route a retained adapter compatibility facade through the same atomic
@@ -1859,7 +1874,7 @@ impl DialogAdapter {
         event: EventType,
         slot: crate::state_machine::executor::PendingOptionsSlot,
     ) -> Result<()> {
-        let state_machine = self.state_machine.get().cloned().ok_or_else(|| {
+        let state_machine = self.installed_state_machine().ok_or_else(|| {
             SessionError::InvalidTransition(
                 "SIP signaling state-machine authority is not installed".to_string(),
             )
@@ -1881,8 +1896,7 @@ impl DialogAdapter {
     /// completion or backpressure on the signaling caller.
     pub(crate) fn publish_api_event(&self, api_event: crate::api::events::Event) {
         if self
-            .state_machine
-            .get()
+            .installed_state_machine()
             .is_some_and(|state_machine| state_machine.publish_api_event(api_event.clone()))
         {
             return;
@@ -1899,7 +1913,7 @@ impl DialogAdapter {
         lifecycle_handle: &SessionRegistryHandle,
         api_event: crate::api::events::Event,
     ) {
-        if self.state_machine.get().is_some_and(|state_machine| {
+        if self.installed_state_machine().is_some_and(|state_machine| {
             state_machine.publish_api_event_exact(lifecycle_handle, api_event.clone())
         }) {
             return;
@@ -2046,7 +2060,7 @@ impl DialogAdapter {
         next_refresh_at: Option<Instant>,
     ) {
         let session_id = handle.session_id().clone();
-        let state_machine = self.state_machine.get().cloned();
+        let state_machine = self.installed_state_machine();
         let _admission = self
             .registration_refresh_admission
             .lock()

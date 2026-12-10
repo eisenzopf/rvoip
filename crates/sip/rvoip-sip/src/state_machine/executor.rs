@@ -2226,17 +2226,15 @@ impl StateMachine {
                         .complete_registration_post_commit(handle, effect);
                 }
                 actions::DeferredActionEffect::SessionRefreshTimer(effect) => {
-                    let state_machine = self
-                        .dialog_adapter
-                        .state_machine
-                        .get()
-                        .cloned()
-                        .ok_or_else(|| {
-                            crate::errors::SessionError::InternalError(
-                                "RFC 4028 timer requires initialized state-machine authority"
-                                    .to_string(),
-                            )
-                        })?;
+                    let state_machine =
+                        self.dialog_adapter
+                            .installed_state_machine()
+                            .ok_or_else(|| {
+                                crate::errors::SessionError::InternalError(
+                                    "RFC 4028 timer requires initialized state-machine authority"
+                                        .to_string(),
+                                )
+                            })?;
                     let authority = Arc::clone(self.store.authority());
                     let operation_key = handle.key().clone();
                     let retained_handle = handle.clone();

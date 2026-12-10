@@ -3592,6 +3592,9 @@ impl DialogManager {
         // Step 5: Report completion
         // Since we're in dialog-core, we emit DialogEvent::ShutdownComplete
         self.emit_dialog_event(DialogEvent::ShutdownComplete).await;
+        // The hub holds an `Arc` to this manager; release it so the manager,
+        // its transaction manager and the hub can all be freed.
+        self.event_hub.write().await.take();
 
         self.lifecycle
             .store(DialogManagerLifecycle::Stopped as u8, Ordering::Release);
