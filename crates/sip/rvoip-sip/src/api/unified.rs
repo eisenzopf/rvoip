@@ -10034,6 +10034,52 @@ fn default_session_event_dispatcher_workers() -> usize {
         .clamp(1, 16)
 }
 
+/// Weak handles returned by [`UnifiedCoordinator::shutdown_leak_probes`].
+#[cfg(test)]
+pub(crate) struct ShutdownLeakProbes {
+    pub(crate) state_machine: Weak<StateMachine>,
+    pub(crate) dialog_adapter: Weak<DialogAdapter>,
+    pub(crate) media_adapter: Weak<MediaAdapter>,
+    pub(crate) media_controller: Weak<rvoip_media_core::relay::controller::MediaSessionController>,
+    pub(crate) global_coordinator: Weak<GlobalEventCoordinator>,
+    pub(crate) dialog_api: Weak<rvoip_sip_dialog::UnifiedDialogApi>,
+    pub(crate) dialog_manager: Weak<rvoip_sip_dialog::UnifiedDialogManager>,
+    pub(crate) transaction_manager: Weak<rvoip_sip_dialog::transaction::TransactionManager>,
+}
+
+#[cfg(test)]
+impl ShutdownLeakProbes {
+    /// Names of the components that are still alive.
+    pub(crate) fn alive(&self) -> Vec<&'static str> {
+        let mut alive = Vec::new();
+        if self.state_machine.strong_count() > 0 {
+            alive.push("state_machine");
+        }
+        if self.dialog_adapter.strong_count() > 0 {
+            alive.push("dialog_adapter");
+        }
+        if self.media_adapter.strong_count() > 0 {
+            alive.push("media_adapter");
+        }
+        if self.media_controller.strong_count() > 0 {
+            alive.push("media_controller");
+        }
+        if self.global_coordinator.strong_count() > 0 {
+            alive.push("global_coordinator");
+        }
+        if self.dialog_api.strong_count() > 0 {
+            alive.push("dialog_api");
+        }
+        if self.dialog_manager.strong_count() > 0 {
+            alive.push("dialog_manager");
+        }
+        if self.transaction_manager.strong_count() > 0 {
+            alive.push("transaction_manager");
+        }
+        alive
+    }
+}
+
 /// Lower-level coordinator for SIP sessions, registrations, media, and events.
 ///
 /// `UnifiedCoordinator` is intentionally explicit: most methods take or return
@@ -12474,7 +12520,31 @@ impl UnifiedCoordinator {
         }
         self.pending_exact_responses.clear();
         self.app_event_publisher.shutdown().await;
+        // The media event hub and the media controller hold each other, and
+        // the event bus keeps every registered handler (and through them the
+        // adapters) alive. Release both so the SIP stack can be freed.
+        self.media_adapter.controller.clear_event_hub().await;
+        if let Err(error) = self.global_coordinator.shutdown().await {
+            tracing::warn!("Global event coordinator shutdown failed: {}", error);
+        }
         CoordinatorShutdownOutcome::Succeeded
+    }
+
+    /// Weak handles to the components a completed shutdown must free.
+    /// Test-only: lets regression tests prove no reference cycle survives.
+    #[cfg(test)]
+    pub(crate) fn shutdown_leak_probes(&self) -> ShutdownLeakProbes {
+        let dialog_manager = self.dialog_adapter.dialog_api.dialog_manager();
+        ShutdownLeakProbes {
+            state_machine: Arc::downgrade(&self.helpers.state_machine),
+            dialog_adapter: Arc::downgrade(&self.dialog_adapter),
+            media_adapter: Arc::downgrade(&self.media_adapter),
+            media_controller: Arc::downgrade(&self.media_adapter.controller),
+            global_coordinator: Arc::downgrade(&self.global_coordinator),
+            dialog_api: Arc::downgrade(&self.dialog_adapter.dialog_api),
+            dialog_manager: Arc::downgrade(dialog_manager),
+            transaction_manager: Arc::downgrade(dialog_manager.core().transaction_manager()),
+        }
     }
 
     async fn unregister_registered_sessions(&self, timeout: Duration) {

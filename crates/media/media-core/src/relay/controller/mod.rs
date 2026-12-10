@@ -2495,6 +2495,15 @@ impl MediaSessionController {
         *self.event_hub.write().await = Some(event_hub);
     }
 
+    /// Drop the event hub installed by [`set_event_hub`](Self::set_event_hub).
+    ///
+    /// The hub holds an `Arc` to this controller, so the owner calls this
+    /// during shutdown to break that reference cycle. Media events are no
+    /// longer published to the hub afterwards.
+    pub async fn clear_event_hub(&self) {
+        self.event_hub.write().await.take();
+    }
+
     /// Store session to media mapping
     pub fn store_session_mapping(&self, session_id: String, media_id: MediaSessionId) {
         let mut owners = self

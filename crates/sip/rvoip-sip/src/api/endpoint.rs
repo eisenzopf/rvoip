@@ -3142,6 +3142,54 @@ mod tests {
         );
     }
 
+    /// Regression for eisenzopf/rvoip#552: shutting an endpoint down must
+    /// free its SIP stack. Reference cycles between the dialog adapter and
+    /// state machine, the media controller and its event hub, the dialog
+    /// manager and its event hub, and the handlers retained by the event bus
+    /// previously kept every component below alive after shutdown. Background
+    /// tasks must also end, so endpoints created and shut down on one
+    /// long-lived runtime do not accumulate tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endpoint_shutdown_frees_the_sip_stack() {
+        let runtime = tokio::runtime::Handle::current();
+        let tasks_before = runtime.metrics().num_alive_tasks();
+        let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("reserve a local UDP port");
+        let endpoint = Endpoint::builder()
+            .account("probe")
+            .bind_addr(addr)
+            .build()
+            .await
+            .expect("endpoint builds");
+        let coordinator = Arc::downgrade(endpoint.peer.coordinator());
+        let probes = endpoint.peer.coordinator().shutdown_leak_probes();
+        assert!(probes.alive().len() == 8, "probes start alive");
+
+        let (control, events) = endpoint.split();
+        control.shutdown().await.expect("endpoint shuts down");
+        drop((control, events));
+
+        // Background tasks observe shutdown asynchronously (the transaction
+        // message loop wakes at least once a second), so allow a bounded
+        // settle period before declaring a leak.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let alive = probes.alive();
+            let tasks = runtime.metrics().num_alive_tasks();
+            if alive.is_empty() && coordinator.strong_count() == 0 && tasks <= tasks_before {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "components still alive after shutdown: {alive:?} (coordinator alive: {}); \
+                 runtime tasks {tasks}, before build {tasks_before}",
+                coordinator.strong_count() > 0
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     #[test]
     fn endpoint_account_debug_redacts_credentials_uris_and_enclosing_configs() {
         let sip_account = SipAccount::new(
