@@ -46,13 +46,35 @@ impl CancelBuilder {
 
     /// RFC 3326 `Reason:` header attached to the CANCEL. Stamped on
     /// the wire alongside any application-staged headers.
+    ///
+    /// This is a shorthand that always renders as
+    /// `SIP ;cause=200 ;text="…"`, with `reason` as the text. On a CANCEL,
+    /// `SIP ;cause=200` conventionally means the call was completed
+    /// elsewhere (RFC 3326). Use [`with_sip_reason`](Self::with_sip_reason)
+    /// for any other protocol or cause.
     pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
     }
 
+    /// Attach a structured RFC 3326 `Reason:` header (preserving
+    /// `protocol`/`cause`/`text` exactly — e.g. `Q.850 ;cause=16 ;text="…"`).
+    ///
+    /// Use this when the caller needs a non-SIP protocol token or a
+    /// numeric `cause` other than 200; [`with_reason`](Self::with_reason)
+    /// is a shorthand that always renders as `SIP ;cause=200 ;text="…"`.
+    pub fn with_sip_reason(mut self, reason: crate::api::handle::SipReason) -> Self {
+        let typed = rvoip_sip_core::types::headers::TypedHeader::Reason(
+            rvoip_sip_core::types::reason::Reason::new(reason.protocol, reason.cause, reason.text),
+        );
+        self.state.headers.push(typed);
+        self
+    }
+
     /// Send the CANCEL. RFC 3261 §9.1 — CANCEL targets the
-    /// most-recently-sent INVITE on the session. The `Reason` (if
+    /// most-recently-sent INVITE on the session. Accepted for an outgoing
+    /// call in `Initiating`, `Ringing` or `EarlyMedia`; from `Ringing` and
+    /// `EarlyMedia` the call moves to `Cancelling`, as a hangup does. The `Reason` (if
     /// any) and application-staged extras are appended to the
     /// generated CANCEL after the stack-managed slice per §5.2.
     pub async fn send(mut self) -> Result<()> {

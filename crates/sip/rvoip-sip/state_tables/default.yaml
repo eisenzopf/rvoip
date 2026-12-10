@@ -2373,6 +2373,27 @@ transitions:
       - type: "SendCANCELWithOptions"
     description: "Builder-staged CANCEL dispatch"
 
+  # A provisional response has arrived, so CANCEL is legal (RFC 3261 9.1).
+  # Same transition as HangupCall / CancelCall from these states, with the
+  # builder's staged options (Reason, extra headers) on the wire.
+  - role: "UAC"
+    state: "Ringing"
+    event:
+      type: "SendOutboundCancel"
+    next_state: "Cancelling"
+    actions:
+      - type: "SendCANCELWithOptions"
+    description: "Builder-staged CANCEL while ringing; wait for final INVITE response and terminal release"
+
+  - role: "UAC"
+    state: "EarlyMedia"
+    event:
+      type: "SendOutboundCancel"
+    next_state: "Cancelling"
+    actions:
+      - type: "SendCANCELWithOptions"
+    description: "Builder-staged CANCEL during early media; wait for final INVITE response and terminal release"
+
   - role: "UAC"
     state: "Active"
     event:

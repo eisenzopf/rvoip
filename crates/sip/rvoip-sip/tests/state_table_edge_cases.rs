@@ -215,3 +215,33 @@ fn test_embedded_and_file_have_same_transition_count() {
         "File and embedded state tables should have the same number of transitions"
     );
 }
+
+// ── CancelBuilder dispatch (issue #554) ─────────────────────────────────────
+
+#[test]
+fn test_send_outbound_cancel_after_provisional_matches_hangup() {
+    let table = load_default();
+    for state in [CallState::Ringing, CallState::EarlyMedia] {
+        let builder = table
+            .get(&StateKey {
+                role: Role::UAC,
+                state,
+                event: EventType::SendOutboundCancel,
+            })
+            .unwrap_or_else(|| panic!("SendOutboundCancel must be accepted in UAC {state:?}"));
+        let hangup = table
+            .get(&StateKey {
+                role: Role::UAC,
+                state,
+                event: EventType::HangupCall,
+            })
+            .unwrap_or_else(|| panic!("HangupCall must be accepted in UAC {state:?}"));
+        assert_eq!(builder.next_state, Some(CallState::Cancelling), "{state:?}");
+        assert_eq!(builder.next_state, hangup.next_state, "{state:?}");
+        assert_eq!(
+            format!("{:?}", builder.actions),
+            format!("{:?}", hangup.actions),
+            "{state:?}: builder CANCEL and hangup CANCEL run the same actions"
+        );
+    }
+}
