@@ -2023,6 +2023,29 @@ fn advance_tracked_auth_owner(
     session.pending_auth_method = Some(method.as_sip_method().to_string());
 }
 
+/// Error type returned by [`execute_action`].
+type ActionError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Boxes one [`execute_action`] arm so it is polled in its own stack frame.
+///
+/// The arm's future is created and moved to the heap inside this call, so
+/// unoptimized builds do not reserve a stack slot for it in the caller's frame.
+#[inline(never)]
+fn action_arm<C, F>(arm: C) -> std::pin::Pin<Box<F>>
+where
+    C: FnOnce() -> F,
+    F: std::future::Future<Output = Result<ActionOutcome, ActionError>>,
+{
+    Box::pin(arm())
+}
+
+/// Runs one state-table action against the session.
+///
+/// Every arm that awaits runs as its own boxed future ([`action_arm`]), so
+/// each arm is polled in a stack frame of its own. Inlined into one function, the arms' locals and temporaries all share a single poll
+/// frame. Unoptimized builds give each of those a separate stack slot, which
+/// made that frame about 1 MiB and left almost none of a 2 MiB tokio worker
+/// or test thread for the rest of the call chain.
 pub(crate) async fn execute_action(
     action: &Action,
     triggering_event: &EventType,
@@ -2031,7 +2054,7 @@ pub(crate) async fn execute_action(
     stage_claim: Option<&StageDispatchClaim>,
     mut inbound_response: Option<&mut InboundResponseStateInput>,
     invite_2xx_ack: Option<&Invite2xxAckStateInput>,
-) -> Result<ActionOutcome, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<ActionOutcome, ActionError> {
     let (dialog_adapter, media_adapter) = adapters;
     debug!("Executing action: {:?}", action);
 
@@ -2087,466 +2110,500 @@ pub(crate) async fn execute_action(
             }
         }
         Action::CreateMediaSession => {
-            info!(
-                "Action::CreateMediaSession for session {}",
-                session.session_id
-            );
-            #[cfg(feature = "perf-call-setup-diagnostics")]
-            let started = std::time::Instant::now();
-            // An inbound call answers the INVITE's offer when it carried one;
-            // every other new session makes the offer itself.
-            let remote_offer = if session.role == crate::state_table::Role::UAS {
-                session.remote_sdp.as_deref()
-            } else {
-                None
-            };
-            let media_id = media_adapter
-                .create_session_for_offer(&session.session_id, remote_offer)
-                .await?;
-            #[cfg(feature = "perf-call-setup-diagnostics")]
-            crate::call_setup_diag::record_stage(
-                &session.session_id,
-                "action.create_media_session",
-                started.elapsed(),
-            );
-            session.media_session_id = Some(media_id.clone());
-            info!("Created media session ID: {:?}", media_id);
+            return action_arm(|| async move {
+                info!(
+                    "Action::CreateMediaSession for session {}",
+                    session.session_id
+                );
+                #[cfg(feature = "perf-call-setup-diagnostics")]
+                let started = std::time::Instant::now();
+                // An inbound call answers the INVITE's offer when it carried one;
+                // every other new session makes the offer itself.
+                let remote_offer = if session.role == crate::state_table::Role::UAS {
+                    session.remote_sdp.as_deref()
+                } else {
+                    None
+                };
+                let media_id = media_adapter
+                    .create_session_for_offer(&session.session_id, remote_offer)
+                    .await?;
+                #[cfg(feature = "perf-call-setup-diagnostics")]
+                crate::call_setup_diag::record_stage(
+                    &session.session_id,
+                    "action.create_media_session",
+                    started.elapsed(),
+                );
+                session.media_session_id = Some(media_id.clone());
+                info!("Created media session ID: {:?}", media_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::GenerateLocalSDP => {
-            #[cfg(feature = "perf-call-setup-diagnostics")]
-            let started = std::time::Instant::now();
-            let guard = cleanup_diag::stage_guard(
-                CleanupStage::ActionGenerateLocalSdp,
-                &session.session_id.0,
-            );
-            // Skip generation if a caller-supplied SDP is already in place
-            // (e.g. `UnifiedCoordinator::accept_call_with_sdp` populated it
-            // before dispatching `AcceptCall`). This lets b2bua hand the
-            // outbound-leg answer SDP through to the inbound-leg 200 OK
-            // without us re-negotiating against the local media stack.
-            if session.sdp_negotiated && session.local_sdp.is_some() {
-                info!(
-                    "Action::GenerateLocalSDP for session {}: using pre-set SDP",
-                    session.session_id
+            return action_arm(|| async move {
+                #[cfg(feature = "perf-call-setup-diagnostics")]
+                let started = std::time::Instant::now();
+                let guard = cleanup_diag::stage_guard(
+                    CleanupStage::ActionGenerateLocalSdp,
+                    &session.session_id.0,
                 );
-            } else {
-                info!(
-                    "Action::GenerateLocalSDP for session {}",
-                    session.session_id
+                // Skip generation if a caller-supplied SDP is already in place
+                // (e.g. `UnifiedCoordinator::accept_call_with_sdp` populated it
+                // before dispatching `AcceptCall`). This lets b2bua hand the
+                // outbound-leg answer SDP through to the inbound-leg 200 OK
+                // without us re-negotiating against the local media stack.
+                if session.sdp_negotiated && session.local_sdp.is_some() {
+                    info!(
+                        "Action::GenerateLocalSDP for session {}: using pre-set SDP",
+                        session.session_id
+                    );
+                } else {
+                    info!(
+                        "Action::GenerateLocalSDP for session {}",
+                        session.session_id
+                    );
+                    let sdp = media_adapter.generate_local_sdp_lane_owned(session).await?;
+                    session.local_sdp = Some(sdp.clone());
+                    info!("Generated SDP with {} bytes", sdp.len());
+                }
+                // A fast 401/407 is delivered through the same exact-session lane,
+                // so it cannot run until this transition canonically publishes the
+                // lane-owned SDP below.
+                #[cfg(feature = "perf-call-setup-diagnostics")]
+                crate::call_setup_diag::record_stage(
+                    &session.session_id,
+                    "action.generate_local_sdp",
+                    started.elapsed(),
                 );
-                let sdp = media_adapter.generate_local_sdp_lane_owned(session).await?;
-                session.local_sdp = Some(sdp.clone());
-                info!("Generated SDP with {} bytes", sdp.len());
-            }
-            // A fast 401/407 is delivered through the same exact-session lane,
-            // so it cannot run until this transition canonically publishes the
-            // lane-owned SDP below.
-            #[cfg(feature = "perf-call-setup-diagnostics")]
-            crate::call_setup_diag::record_stage(
-                &session.session_id,
-                "action.generate_local_sdp",
-                started.elapsed(),
-            );
-            guard.finish_success();
+                guard.finish_success();
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendRejectResponse => {
-            let status = session.reject_status.unwrap_or(486);
-            info!(
-                "Action::SendRejectResponse for session {} with status {}",
-                session.session_id, status
-            );
-            if !(400..=699).contains(&status) {
-                return Err(zero_wire_exact_response_error(
-                    "initial INVITE rejection status is not 4xx, 5xx, or 6xx",
-                ));
-            }
-            let extras = session
-                .reject_response_extras
-                .clone()
-                .filter(|extras| !extras.is_empty());
-            let terminal = send_exact_initial_invite_final_response(
-                session,
-                dialog_adapter,
-                status,
-                None,
-                extras,
-            )
-            .await?;
-            consume_exact_initial_invite_response_authority(
-                session,
-                dialog_adapter,
-                &terminal,
-                false,
-            );
-            session.reject_response_extras.take();
-            if let Some(error) = terminal.terminal_error {
-                return Err(error);
-            }
+            return action_arm(|| async move {
+                let status = session.reject_status.unwrap_or(486);
+                info!(
+                    "Action::SendRejectResponse for session {} with status {}",
+                    session.session_id, status
+                );
+                if !(400..=699).contains(&status) {
+                    return Err(zero_wire_exact_response_error(
+                        "initial INVITE rejection status is not 4xx, 5xx, or 6xx",
+                    ));
+                }
+                let extras = session
+                    .reject_response_extras
+                    .clone()
+                    .filter(|extras| !extras.is_empty());
+                let terminal = send_exact_initial_invite_final_response(
+                    session,
+                    dialog_adapter,
+                    status,
+                    None,
+                    extras,
+                )
+                .await?;
+                consume_exact_initial_invite_response_authority(
+                    session,
+                    dialog_adapter,
+                    &terminal,
+                    false,
+                );
+                session.reject_response_extras.take();
+                if let Some(error) = terminal.terminal_error {
+                    return Err(error);
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendRedirectResponse => {
-            let status = session.redirect_response_status.unwrap_or(302);
-            let contacts = session.redirect_response_contacts.clone();
-            info!(
-                "Action::SendRedirectResponse for session {} with status {} and {} contact(s)",
-                session.session_id,
-                status,
-                contacts.len()
-            );
-            let extras = session
-                .reject_response_extras
-                .clone()
-                .filter(|extras| !extras.is_empty());
-            if !(300..=399).contains(&status) {
-                return Err(zero_wire_exact_response_error(
-                    "initial INVITE redirect status is not 3xx",
-                ));
-            }
-            let headers = exact_redirect_response_headers(&contacts, extras)?;
-            let terminal = send_exact_initial_invite_final_response(
-                session,
-                dialog_adapter,
-                status,
-                None,
-                Some(headers),
-            )
-            .await?;
-            consume_exact_initial_invite_response_authority(
-                session,
-                dialog_adapter,
-                &terminal,
-                false,
-            );
-            session.reject_response_extras.take();
-            if let Some(error) = terminal.terminal_error {
-                return Err(error);
-            }
+            return action_arm(|| async move {
+                let status = session.redirect_response_status.unwrap_or(302);
+                let contacts = session.redirect_response_contacts.clone();
+                info!(
+                    "Action::SendRedirectResponse for session {} with status {} and {} contact(s)",
+                    session.session_id,
+                    status,
+                    contacts.len()
+                );
+                let extras = session
+                    .reject_response_extras
+                    .clone()
+                    .filter(|extras| !extras.is_empty());
+                if !(300..=399).contains(&status) {
+                    return Err(zero_wire_exact_response_error(
+                        "initial INVITE redirect status is not 3xx",
+                    ));
+                }
+                let headers = exact_redirect_response_headers(&contacts, extras)?;
+                let terminal = send_exact_initial_invite_final_response(
+                    session,
+                    dialog_adapter,
+                    status,
+                    None,
+                    Some(headers),
+                )
+                .await?;
+                consume_exact_initial_invite_response_authority(
+                    session,
+                    dialog_adapter,
+                    &terminal,
+                    false,
+                );
+                session.reject_response_extras.take();
+                if let Some(error) = terminal.terminal_error {
+                    return Err(error);
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendSIPResponse(code, _reason) => {
-            let mut response_code = session.pending_response_status_override.unwrap_or(*code);
-            let extras = session
-                .reject_response_extras
-                .clone()
-                .filter(|extras| !extras.is_empty());
-            let guard = (response_code == 200).then(|| {
-                cleanup_diag::stage_guard(CleanupStage::ActionSend200Ok, &session.session_id.0)
-            });
-            let response_is_final = (200..=699).contains(&response_code);
-            let response_is_provisional = (100..=199).contains(&response_code);
-            if !response_is_final && !response_is_provisional {
-                return Err(zero_wire_exact_response_error(
-                    "YAML UAS response status is outside the SIP response range",
-                ));
-            }
-            let mut response_sdp = response_sdp_for_event(triggering_event, &session.local_sdp);
+            return action_arm(|| async move {
+                let mut response_code = session.pending_response_status_override.unwrap_or(*code);
+                let extras = session
+                    .reject_response_extras
+                    .clone()
+                    .filter(|extras| !extras.is_empty());
+                let guard = (response_code == 200).then(|| {
+                    cleanup_diag::stage_guard(CleanupStage::ActionSend200Ok, &session.session_id.0)
+                });
+                let response_is_final = (200..=699).contains(&response_code);
+                let response_is_provisional = (100..=199).contains(&response_code);
+                if !response_is_final && !response_is_provisional {
+                    return Err(zero_wire_exact_response_error(
+                        "YAML UAS response status is outside the SIP response range",
+                    ));
+                }
+                let mut response_sdp = response_sdp_for_event(triggering_event, &session.local_sdp);
 
-            let initial_invite_event = matches!(
-                triggering_event,
-                EventType::IncomingCall { .. } | EventType::IncomingCallAutoAccept { .. }
-            );
-            if initial_invite_event {
-                validate_initial_invite_event_response_authority(
-                    session,
-                    inbound_response.as_deref(),
-                )?;
-            }
-            // Event-local authority always wins. The retained initial-INVITE
-            // capability is consulted only for a later application event that
-            // has no inbound request attached (Accept/Reject/EarlyMedia).
-            let initial_invite_response = initial_invite_event
-                || (inbound_response.is_none()
-                    && session.pending_inbound_invite_transaction_id.is_some());
-            let mut prepared_media = None;
-            let mut media_preparation_error = None;
-            let response_commits_media = (response_is_final && (200..300).contains(&response_code))
-                || (response_is_provisional && response_sdp.is_some());
-            if response_commits_media && media_adapter.has_staged_media_negotiation(session) {
-                match media_adapter
-                    .prepare_staged_media_negotiation_lane_owned(session)
-                    .await
-                {
-                    Ok(prepared) => prepared_media = Some(prepared),
-                    Err(error) if response_is_final => {
-                        response_code = 488;
-                        response_sdp = None;
-                        media_preparation_error = Some(error);
+                let initial_invite_event = matches!(
+                    triggering_event,
+                    EventType::IncomingCall { .. } | EventType::IncomingCallAutoAccept { .. }
+                );
+                if initial_invite_event {
+                    validate_initial_invite_event_response_authority(
+                        session,
+                        inbound_response.as_deref(),
+                    )?;
+                }
+                // Event-local authority always wins. The retained initial-INVITE
+                // capability is consulted only for a later application event that
+                // has no inbound request attached (Accept/Reject/EarlyMedia).
+                let initial_invite_response = initial_invite_event
+                    || (inbound_response.is_none()
+                        && session.pending_inbound_invite_transaction_id.is_some());
+                let mut prepared_media = None;
+                let mut media_preparation_error = None;
+                let response_commits_media = (response_is_final && (200..300).contains(&response_code))
+                    || (response_is_provisional && response_sdp.is_some());
+                if response_commits_media && media_adapter.has_staged_media_negotiation(session) {
+                    match media_adapter
+                        .prepare_staged_media_negotiation_lane_owned(session)
+                        .await
+                    {
+                        Ok(prepared) => prepared_media = Some(prepared),
+                        Err(error) if response_is_final => {
+                            response_code = 488;
+                            response_sdp = None;
+                            media_preparation_error = Some(error);
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
                 }
-            }
-            let mut terminal_error = None;
-            let dispatch_result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
-                if response_is_final && initial_invite_response {
-                    let terminal = send_exact_initial_invite_final_response(
-                        session,
-                        dialog_adapter,
-                        response_code,
-                        response_sdp.clone(),
-                        extras,
-                    )
-                    .await?;
-                    consume_exact_initial_invite_response_authority(
-                        session,
-                        dialog_adapter,
-                        &terminal,
-                        response_code == 200,
+                let mut terminal_error = None;
+                let dispatch_result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
+                    if response_is_final && initial_invite_response {
+                        let terminal = send_exact_initial_invite_final_response(
+                            session,
+                            dialog_adapter,
+                            response_code,
+                            response_sdp.clone(),
+                            extras,
+                        )
+                        .await?;
+                        consume_exact_initial_invite_response_authority(
+                            session,
+                            dialog_adapter,
+                            &terminal,
+                            response_code == 200,
+                        );
+                        terminal_error = terminal.terminal_error;
+                    } else if response_is_final {
+                        let terminal = send_exact_inbound_final_response(
+                            &session.session_id,
+                            inbound_response.as_deref_mut(),
+                            dialog_adapter,
+                            response_code,
+                            response_sdp.clone(),
+                            extras,
+                        )
+                        .await?;
+                        terminal_error = terminal.terminal_error;
+                    } else if initial_invite_response {
+                        send_exact_initial_invite_provisional_response(
+                            session,
+                            dialog_adapter,
+                            response_code,
+                            response_sdp.clone(),
+                            extras,
+                        )
+                        .await?;
+                    } else {
+                        send_exact_inbound_provisional_response(
+                            &session.session_id,
+                            inbound_response.as_deref_mut(),
+                            dialog_adapter,
+                            response_code,
+                            response_sdp,
+                            extras,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = dispatch_result {
+                    if let Some(prepared) = prepared_media.take() {
+                        if let Err(rollback_error) = media_adapter
+                            .rollback_prepared_media_negotiation_lane_owned(session, prepared)
+                            .await
+                        {
+                            return Err(Box::new(ExactSipResponseActionError::new(
+                                exact_sip_response_failure_disposition(error.as_ref()).unwrap_or(
+                                    rvoip_sip_dialog::FinalResponseCompletionDisposition::ZeroWireRetryable,
+                                ),
+                                rollback_error,
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
+
+                // The event-local response input remains intact across every
+                // await. Consume it only after success or an explicitly terminal
+                // wire-unknown classification.
+                session.pending_response_status_override.take();
+                session.reject_response_extras.take();
+                // RFC 3261: Dialog is established when the UAS sends a 2xx final
+                // response to the initial INVITE.
+                if response_is_final && initial_invite_response && (200..300).contains(&response_code) {
+                    session.dialog_established = true;
+                    info!(
+                        "Dialog established (UAS sent {} final response) for session {}",
+                        response_code, session.session_id
                     );
-                    terminal_error = terminal.terminal_error;
-                } else if response_is_final {
-                    let terminal = send_exact_inbound_final_response(
-                        &session.session_id,
-                        inbound_response.as_deref_mut(),
-                        dialog_adapter,
-                        response_code,
-                        response_sdp.clone(),
-                        extras,
-                    )
-                    .await?;
-                    terminal_error = terminal.terminal_error;
-                } else if initial_invite_response {
-                    send_exact_initial_invite_provisional_response(
-                        session,
-                        dialog_adapter,
-                        response_code,
-                        response_sdp.clone(),
-                        extras,
-                    )
-                    .await?;
-                } else {
-                    send_exact_inbound_provisional_response(
-                        &session.session_id,
-                        inbound_response.as_deref_mut(),
-                        dialog_adapter,
-                        response_code,
-                        response_sdp,
-                        extras,
-                    )
-                    .await?;
                 }
-                Ok(())
-            }
-            .await;
-            if let Err(error) = dispatch_result {
+                let committed_disposition = terminal_error
+                    .as_ref()
+                    .and_then(|error| exact_sip_response_failure_disposition(error.as_ref()))
+                    .unwrap_or(
+                        rvoip_sip_dialog::FinalResponseCompletionDisposition::WrittenSuccessTerminal,
+                    );
                 if let Some(prepared) = prepared_media.take() {
-                    if let Err(rollback_error) = media_adapter
-                        .rollback_prepared_media_negotiation_lane_owned(session, prepared)
+                    if let Err(error) = media_adapter
+                        .finalize_prepared_media_negotiation_lane_owned(session, prepared)
                         .await
                     {
                         return Err(Box::new(ExactSipResponseActionError::new(
-                            exact_sip_response_failure_disposition(error.as_ref()).unwrap_or(
-                                rvoip_sip_dialog::FinalResponseCompletionDisposition::ZeroWireRetryable,
-                            ),
-                            rollback_error,
+                            committed_disposition,
+                            error,
                         )));
                     }
                 }
-                return Err(error);
-            }
-
-            // The event-local response input remains intact across every
-            // await. Consume it only after success or an explicitly terminal
-            // wire-unknown classification.
-            session.pending_response_status_override.take();
-            session.reject_response_extras.take();
-            // RFC 3261: Dialog is established when the UAS sends a 2xx final
-            // response to the initial INVITE.
-            if response_is_final && initial_invite_response && (200..300).contains(&response_code) {
-                session.dialog_established = true;
-                info!(
-                    "Dialog established (UAS sent {} final response) for session {}",
-                    response_code, session.session_id
-                );
-            }
-            let committed_disposition = terminal_error
-                .as_ref()
-                .and_then(|error| exact_sip_response_failure_disposition(error.as_ref()))
-                .unwrap_or(
-                    rvoip_sip_dialog::FinalResponseCompletionDisposition::WrittenSuccessTerminal,
-                );
-            if let Some(prepared) = prepared_media.take() {
-                if let Err(error) = media_adapter
-                    .finalize_prepared_media_negotiation_lane_owned(session, prepared)
-                    .await
-                {
+                if let Some(error) = media_preparation_error {
+                    media_adapter.discard_staged_media_negotiation_for_session(session);
+                    if initial_invite_response {
+                        let cleanup_result =
+                            release_lane_owned_resources(session, dialog_adapter, media_adapter).await;
+                        session.call_state =
+                            crate::types::CallState::Failed(crate::types::FailureReason::MediaError);
+                        if let Err(cleanup_error) = cleanup_result {
+                            return Err(Box::new(ExactSipResponseActionError::new(
+                                committed_disposition,
+                                crate::errors::SessionError::MediaError(format!(
+                                    "initial answer media preparation failed and cleanup was incomplete: {cleanup_error}"
+                                )),
+                            )));
+                        }
+                    }
                     return Err(Box::new(ExactSipResponseActionError::new(
                         committed_disposition,
                         error,
                     )));
                 }
-            }
-            if let Some(error) = media_preparation_error {
-                media_adapter.discard_staged_media_negotiation_for_session(session);
-                if initial_invite_response {
-                    let cleanup_result =
-                        release_lane_owned_resources(session, dialog_adapter, media_adapter).await;
-                    session.call_state =
-                        crate::types::CallState::Failed(crate::types::FailureReason::MediaError);
-                    if let Err(cleanup_error) = cleanup_result {
-                        return Err(Box::new(ExactSipResponseActionError::new(
-                            committed_disposition,
-                            crate::errors::SessionError::MediaError(format!(
-                                "initial answer media preparation failed and cleanup was incomplete: {cleanup_error}"
-                            )),
-                        )));
-                    }
+                if let Some(error) = terminal_error {
+                    return Err(error);
                 }
-                return Err(Box::new(ExactSipResponseActionError::new(
-                    committed_disposition,
-                    error,
-                )));
-            }
-            if let Some(error) = terminal_error {
-                return Err(error);
-            }
-            if let Some(success_guard) = guard {
-                success_guard.finish_success();
-            }
+                if let Some(success_guard) = guard {
+                    success_guard.finish_success();
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendINVITE => {
-            session.initial_invite_trying_received = false;
-            info!("Action::SendINVITE for session {}", session.session_id);
-            // Get session details for send_invite_with_details
-            let from = session
-                .local_uri
-                .clone()
-                .ok_or_else(|| "local_uri not set for session".to_string())?;
-            let to = session
-                .remote_uri
-                .clone()
-                .ok_or_else(|| "remote_uri not set for session".to_string())?;
-            info!(
-                "Sending INVITE: {:?}",
-                InviteEndpointDiagnostics::new(Some(&from), Some(&to), session.local_sdp.is_some())
-            );
+            return action_arm(|| async move {
+                session.initial_invite_trying_received = false;
+                info!("Action::SendINVITE for session {}", session.session_id);
+                // Get session details for send_invite_with_details
+                let from = session
+                    .local_uri
+                    .clone()
+                    .ok_or_else(|| "local_uri not set for session".to_string())?;
+                let to = session
+                    .remote_uri
+                    .clone()
+                    .ok_or_else(|| "remote_uri not set for session".to_string())?;
+                info!(
+                    "Sending INVITE: {:?}",
+                    InviteEndpointDiagnostics::new(
+                        Some(&from),
+                        Some(&to),
+                        session.local_sdp.is_some()
+                    )
+                );
 
-            // Build any extra typed headers that travel with the very first
-            // INVITE. The synthesized `P-Asserted-Identity` (RFC 3325 §9.1)
-            // is appended first when `SessionState.pai_uri` is set;
-            // caller-supplied headers from the `_with_headers` API variants
-            // follow. The outbound-proxy Route prepended inside
-            // `DialogAdapter::send_invite_with_extra_headers` runs after
-            // this, so a configured outbound proxy still ends up first on
-            // the wire.
-            let mut extras: Vec<rvoip_sip_core::types::TypedHeader> = Vec::new();
-            if let Some(pai) = session.pai_uri.as_ref() {
-                use rvoip_sip_core::types::{
-                    p_asserted_identity::PAssertedIdentity, uri::Uri, TypedHeader,
-                };
-                use std::str::FromStr;
-                match Uri::from_str(pai) {
-                    Ok(uri) => {
-                        extras.push(TypedHeader::PAssertedIdentity(PAssertedIdentity::with_uri(
-                            uri,
-                        )));
-                    }
-                    Err(_) => {
-                        // Reject upstream rather than silently dropping — the
-                        // app set a malformed PAI and would otherwise wonder
-                        // why the carrier rejects with 403.
-                        return Err(
-                            InviteOptionsMaterializationError::InvalidPAssertedIdentityUri {
-                                bytes: pai.len(),
-                            }
-                            .into(),
-                        );
+                // Build any extra typed headers that travel with the very first
+                // INVITE. The synthesized `P-Asserted-Identity` (RFC 3325 §9.1)
+                // is appended first when `SessionState.pai_uri` is set;
+                // caller-supplied headers from the `_with_headers` API variants
+                // follow. The outbound-proxy Route prepended inside
+                // `DialogAdapter::send_invite_with_extra_headers` runs after
+                // this, so a configured outbound proxy still ends up first on
+                // the wire.
+                let mut extras: Vec<rvoip_sip_core::types::TypedHeader> = Vec::new();
+                if let Some(pai) = session.pai_uri.as_ref() {
+                    use rvoip_sip_core::types::{
+                        p_asserted_identity::PAssertedIdentity, uri::Uri, TypedHeader,
+                    };
+                    use std::str::FromStr;
+                    match Uri::from_str(pai) {
+                        Ok(uri) => {
+                            extras.push(TypedHeader::PAssertedIdentity(
+                                PAssertedIdentity::with_uri(uri),
+                            ));
+                        }
+                        Err(_) => {
+                            // Reject upstream rather than silently dropping — the
+                            // app set a malformed PAI and would otherwise wonder
+                            // why the carrier rejects with 403.
+                            return Err(
+                                InviteOptionsMaterializationError::InvalidPAssertedIdentityUri {
+                                    bytes: pai.len(),
+                                }
+                                .into(),
+                            );
+                        }
                     }
                 }
-            }
-            if !session.extra_headers.is_empty() {
-                extras.extend(session.extra_headers.iter().cloned());
-            }
+                if !session.extra_headers.is_empty() {
+                    extras.extend(session.extra_headers.iter().cloned());
+                }
 
-            // This will create the real dialog in dialog-core.
-            // Route through `send_invite_with_extra_headers` whenever we have
-            // extras OR an outbound proxy is configured (E4 — that path
-            // injects the pre-loaded Route header at the adapter layer).
-            let use_extra_path = !extras.is_empty() || dialog_adapter.outbound_proxy_uri.is_some();
-            session.initial_invite_offer_sdp = session.local_sdp.clone();
-            if !use_extra_path {
-                dialog_adapter
-                    .send_invite_with_details(
-                        &session.session_id,
-                        &from,
-                        &to,
-                        session.local_sdp.clone(),
-                    )
-                    .await?;
-            } else {
-                dialog_adapter
-                    .send_invite_with_extra_headers(
-                        &session.session_id,
-                        &from,
-                        &to,
-                        session.local_sdp.clone(),
-                        extras,
-                    )
-                    .await?;
-            }
+                // This will create the real dialog in dialog-core.
+                // Route through `send_invite_with_extra_headers` whenever we have
+                // extras OR an outbound proxy is configured (E4 — that path
+                // injects the pre-loaded Route header at the adapter layer).
+                let use_extra_path =
+                    !extras.is_empty() || dialog_adapter.outbound_proxy_uri.is_some();
+                session.initial_invite_offer_sdp = session.local_sdp.clone();
+                if !use_extra_path {
+                    dialog_adapter
+                        .send_invite_with_details(
+                            &session.session_id,
+                            &from,
+                            &to,
+                            session.local_sdp.clone(),
+                        )
+                        .await?;
+                } else {
+                    dialog_adapter
+                        .send_invite_with_extra_headers(
+                            &session.session_id,
+                            &from,
+                            &to,
+                            session.local_sdp.clone(),
+                            extras,
+                        )
+                        .await?;
+                }
 
-            // Now get the real dialog ID that was created
-            if let Ok(dialog_id) = dialog_adapter.initial_invite_dialog_lane_owned(session) {
-                session.dialog_id = Some(dialog_id);
-                info!("INVITE sent successfully with dialog ID {:?}", dialog_id);
-            } else {
-                warn!("Failed to get dialog ID after sending INVITE");
-                info!("INVITE sent successfully");
-            }
+                // Now get the real dialog ID that was created
+                if let Ok(dialog_id) = dialog_adapter.initial_invite_dialog_lane_owned(session) {
+                    session.dialog_id = Some(dialog_id);
+                    info!("INVITE sent successfully with dialog ID {:?}", dialog_id);
+                } else {
+                    warn!("Failed to get dialog ID after sending INVITE");
+                    info!("INVITE sent successfully");
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::ClearPendingReinvite => {
-            match triggering_event {
-                EventType::Dialog4xxFailure(_)
-                | EventType::Dialog5xxFailure(_)
-                | EventType::Dialog6xxFailure(_)
-                | EventType::DialogTimeout => {
-                    rollback_reinvite_with_media(session, media_adapter);
-                }
-                EventType::MediaEvent(name)
-                    if name == crate::state_machine::executor::SESSION_REFRESH_TIMED_OUT_EVENT =>
-                {
-                    rollback_reinvite_with_media(session, media_adapter);
-                }
-                EventType::Dialog200OK => {
-                    if media_adapter.has_staged_media_negotiation(session) {
-                        if let Err(error) = media_adapter
-                            .commit_staged_media_negotiation_lane_owned(session)
-                            .await
-                        {
-                            rollback_reinvite_with_media(session, media_adapter);
-                            session.pending_reinvite = None;
-                            session.reinvite_retry_attempts = 0;
-                            return Err(error.into());
-                        }
+            return action_arm(|| async move {
+                match triggering_event {
+                    EventType::Dialog4xxFailure(_)
+                    | EventType::Dialog5xxFailure(_)
+                    | EventType::Dialog6xxFailure(_)
+                    | EventType::DialogTimeout => {
+                        rollback_reinvite_with_media(session, media_adapter);
                     }
-                    commit_reinvite_local_sdp(session);
-                }
-                _ => {
-                    if matches!(triggering_event, EventType::ReinviteReceived { .. }) {
-                        let superseded_transaction = session
-                            .pending_offer_answer
-                            .as_ref()
-                            .filter(|pending| pending.method == rvoip_sip_core::Method::Invite)
-                            .and_then(|pending| pending.transaction_id.clone());
-                        if let Some(transaction) = superseded_transaction {
-                            let handle = exact_request_tracker_handle(session)?;
-                            dialog_adapter.outbound_request_tracker.abort_matching(
-                                handle,
-                                TrackedInDialogMethod::Reinvite,
-                                &transaction,
-                            );
-                            session.clear_tracked_auth_if_transaction(&transaction.to_string());
-                        }
+                    EventType::MediaEvent(name)
+                        if name
+                            == crate::state_machine::executor::SESSION_REFRESH_TIMED_OUT_EVENT =>
+                    {
+                        rollback_reinvite_with_media(session, media_adapter);
                     }
-                    session.discard_offer_answer_rollback_image();
-                    session.stable_local_sdp_before_reinvite = None;
-                    media_adapter.discard_pending_srtp_offer_for_session(session);
-                    media_adapter.discard_staged_media_negotiation_for_session(session);
+                    EventType::Dialog200OK => {
+                        if media_adapter.has_staged_media_negotiation(session) {
+                            if let Err(error) = media_adapter
+                                .commit_staged_media_negotiation_lane_owned(session)
+                                .await
+                            {
+                                rollback_reinvite_with_media(session, media_adapter);
+                                session.pending_reinvite = None;
+                                session.reinvite_retry_attempts = 0;
+                                return Err(error.into());
+                            }
+                        }
+                        commit_reinvite_local_sdp(session);
+                    }
+                    _ => {
+                        if matches!(triggering_event, EventType::ReinviteReceived { .. }) {
+                            let superseded_transaction = session
+                                .pending_offer_answer
+                                .as_ref()
+                                .filter(|pending| pending.method == rvoip_sip_core::Method::Invite)
+                                .and_then(|pending| pending.transaction_id.clone());
+                            if let Some(transaction) = superseded_transaction {
+                                let handle = exact_request_tracker_handle(session)?;
+                                dialog_adapter.outbound_request_tracker.abort_matching(
+                                    handle,
+                                    TrackedInDialogMethod::Reinvite,
+                                    &transaction,
+                                );
+                                session.clear_tracked_auth_if_transaction(&transaction.to_string());
+                            }
+                        }
+                        session.discard_offer_answer_rollback_image();
+                        session.stable_local_sdp_before_reinvite = None;
+                        media_adapter.discard_pending_srtp_offer_for_session(session);
+                        media_adapter.discard_staged_media_negotiation_for_session(session);
+                    }
                 }
-            }
-            session.pending_reinvite = None;
-            session.reinvite_retry_attempts = 0;
-            debug!(
-                "Cleared pending_reinvite for session {} (glare resolved by peer)",
-                session.session_id
-            );
+                session.pending_reinvite = None;
+                session.reinvite_retry_attempts = 0;
+                debug!(
+                    "Cleared pending_reinvite for session {} (glare resolved by peer)",
+                    session.session_id
+                );
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::ScheduleReinviteRetry => {
             // RFC 3261 §14.1 — glare avoidance. The "owner" of the Call-ID
@@ -2603,123 +2660,137 @@ pub(crate) async fn execute_action(
             ));
         }
         Action::RetryWithContact => {
-            session.initial_invite_trying_received = false;
-            // RFC 3261 §8.1.3.4 / §19.1.5 — follow a 3xx redirect's Contact URI.
-            // The executor pre-process has already pushed the response's targets
-            // onto session.redirect_targets. Cap total follow-ups at 5 hops per
-            // RFC-recommended loop breaker so misconfigured redirect chains fail.
-            const MAX_REDIRECTS: u8 = 5;
-            if session.redirect_attempts >= MAX_REDIRECTS {
-                return Err(format!(
-                    "Exceeded max {} redirect hops for session {}",
-                    MAX_REDIRECTS, session.session_id
-                )
-                .into());
-            }
-            let next_target =
-                session.redirect_targets.first().cloned().ok_or_else(|| {
+            return action_arm(|| async move {
+                session.initial_invite_trying_received = false;
+                // RFC 3261 §8.1.3.4 / §19.1.5 — follow a 3xx redirect's Contact URI.
+                // The executor pre-process has already pushed the response's targets
+                // onto session.redirect_targets. Cap total follow-ups at 5 hops per
+                // RFC-recommended loop breaker so misconfigured redirect chains fail.
+                const MAX_REDIRECTS: u8 = 5;
+                if session.redirect_attempts >= MAX_REDIRECTS {
+                    return Err(format!(
+                        "Exceeded max {} redirect hops for session {}",
+                        MAX_REDIRECTS, session.session_id
+                    )
+                    .into());
+                }
+                let next_target = session.redirect_targets.first().cloned().ok_or_else(|| {
                     "RetryWithContact: no redirect targets on session".to_string()
                 })?;
-            session.redirect_targets.remove(0);
-            session.redirect_attempts += 1;
-            session.remote_uri = Some(next_target.clone());
+                session.redirect_targets.remove(0);
+                session.redirect_attempts += 1;
+                session.remote_uri = Some(next_target.clone());
 
-            // A redirect changes the origin protection target. Never replay
-            // an Authorization value (including caller-supplied precomputed
-            // Basic/Bearer/Digest material) to the new Contact. Proxy auth is
-            // also cleared and may be re-established by a fresh 407.
-            session.invite_authorization_credentials.clear();
-            session.invite_auth_retry_count = 0;
+                // A redirect changes the origin protection target. Never replay
+                // an Authorization value (including caller-supplied precomputed
+                // Basic/Bearer/Digest material) to the new Contact. Proxy auth is
+                // also cleared and may be re-established by a fresh 407.
+                session.invite_authorization_credentials.clear();
+                session.invite_auth_retry_count = 0;
 
-            // Reset readiness flags so the state machine treats this as a fresh
-            // call attempt (media session was already cleaned up by CleanupMedia
-            // earlier in this transition's action sequence).
-            session.dialog_established = false;
-            session.sdp_negotiated = false;
-            session.dialog_id = None;
+                // Reset readiness flags so the state machine treats this as a fresh
+                // call attempt (media session was already cleaned up by CleanupMedia
+                // earlier in this transition's action sequence).
+                session.dialog_established = false;
+                session.sdp_negotiated = false;
+                session.dialog_id = None;
 
-            let from = session
-                .local_uri
-                .clone()
-                .ok_or_else(|| "local_uri not set for redirect retry".to_string())?;
-            info!(
-                attempt = session.redirect_attempts,
-                max_attempts = MAX_REDIRECTS,
-                from_bytes = from.len(),
-                target_bytes = next_target.len(),
-                "Following 3xx redirect"
-            );
+                let from = session
+                    .local_uri
+                    .clone()
+                    .ok_or_else(|| "local_uri not set for redirect retry".to_string())?;
+                info!(
+                    attempt = session.redirect_attempts,
+                    max_attempts = MAX_REDIRECTS,
+                    from_bytes = from.len(),
+                    target_bytes = next_target.len(),
+                    "Following 3xx redirect"
+                );
 
-            let (invite_opts, apply_global_proxy, exact_offer_sdp) = if let Some(snapshot) =
-                session.pending_invite_options.as_ref()
-            {
-                let mut redirected = (**snapshot).clone();
-                redirected.to = next_target.clone();
-                redirected.precomputed_auth = None;
-                let sdp = authoritative_invite_sdp(Some(&redirected), session.local_sdp.as_deref());
-                let (options, suppress_global_proxy) = materialize_invite_options(
-                    &redirected,
-                    session.pai_uri.as_deref(),
-                    sdp.clone(),
-                )?;
-                session.pending_invite_options = Some(Arc::new(redirected));
-                (options, !suppress_global_proxy, sdp)
-            } else {
-                let sdp = session.local_sdp.clone();
-                (
-                    rvoip_sip_dialog::api::unified::InviteRequestOptions {
-                        from_uri: from,
-                        to_uri: next_target,
-                        sdp: sdp.clone(),
-                        ..Default::default()
-                    },
-                    true,
-                    sdp,
-                )
-            };
-            session.initial_invite_offer_sdp = exact_offer_sdp;
+                let (invite_opts, apply_global_proxy, exact_offer_sdp) = if let Some(snapshot) =
+                    session.pending_invite_options.as_ref()
+                {
+                    let mut redirected = (**snapshot).clone();
+                    redirected.to = next_target.clone();
+                    redirected.precomputed_auth = None;
+                    let sdp =
+                        authoritative_invite_sdp(Some(&redirected), session.local_sdp.as_deref());
+                    let (options, suppress_global_proxy) = materialize_invite_options(
+                        &redirected,
+                        session.pai_uri.as_deref(),
+                        sdp.clone(),
+                    )?;
+                    session.pending_invite_options = Some(Arc::new(redirected));
+                    (options, !suppress_global_proxy, sdp)
+                } else {
+                    let sdp = session.local_sdp.clone();
+                    (
+                        rvoip_sip_dialog::api::unified::InviteRequestOptions {
+                            from_uri: from,
+                            to_uri: next_target,
+                            sdp: sdp.clone(),
+                            ..Default::default()
+                        },
+                        true,
+                        sdp,
+                    )
+                };
+                session.initial_invite_offer_sdp = exact_offer_sdp;
 
-            dialog_adapter
-                .send_invite_with_options(&session.session_id, invite_opts, apply_global_proxy)
-                .await?;
-            if let Ok(dialog_id) = dialog_adapter.initial_invite_dialog_lane_owned(session) {
-                session.dialog_id = Some(dialog_id);
-            }
+                dialog_adapter
+                    .send_invite_with_options(&session.session_id, invite_opts, apply_global_proxy)
+                    .await?;
+                if let Ok(dialog_id) = dialog_adapter.initial_invite_dialog_lane_owned(session) {
+                    session.dialog_id = Some(dialog_id);
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendACK => {
-            let delayed_offer = initial_invite_used_delayed_offer(session, triggering_event);
-            let mut prepared_media = None;
-            let mut media_preparation_error = None;
-            let mut ack_negotiation_error = None;
-            if invite_2xx_ack.is_some() && media_adapter.has_staged_media_negotiation(session) {
-                match media_adapter
-                    .prepare_staged_media_negotiation_lane_owned(session)
-                    .await
-                {
-                    Ok(prepared) => prepared_media = Some(prepared),
-                    Err(error) => media_preparation_error = Some(error),
+            return action_arm(|| async move {
+                let delayed_offer = initial_invite_used_delayed_offer(session, triggering_event);
+                let mut prepared_media = None;
+                let mut media_preparation_error = None;
+                let mut ack_negotiation_error = None;
+                if invite_2xx_ack.is_some() && media_adapter.has_staged_media_negotiation(session) {
+                    match media_adapter
+                        .prepare_staged_media_negotiation_lane_owned(session)
+                        .await
+                    {
+                        Ok(prepared) => prepared_media = Some(prepared),
+                        Err(error) => media_preparation_error = Some(error),
+                    }
                 }
-            }
-            if let Some(ack) = invite_2xx_ack {
-                let ack_result = if delayed_offer {
-                    if let Some(answer) = session.local_sdp.as_deref() {
-                        dialog_adapter
-                            .send_delayed_offer_ack_exact(
-                                exact_request_tracker_handle(session)?,
-                                &ack.transaction_id,
-                                &ack.response,
-                                answer,
-                            )
-                            .await
+                if let Some(ack) = invite_2xx_ack {
+                    let ack_result = if delayed_offer {
+                        if let Some(answer) = session.local_sdp.as_deref() {
+                            dialog_adapter
+                                .send_delayed_offer_ack_exact(
+                                    exact_request_tracker_handle(session)?,
+                                    &ack.transaction_id,
+                                    &ack.response,
+                                    answer,
+                                )
+                                .await
+                        } else {
+                            ack_negotiation_error =
+                                Some(crate::errors::SessionError::SDPNegotiationFailed(
+                                    "delayed-offer ACK has no generated SDP answer".to_string(),
+                                ));
+                            // A 2xx INVITE response must still be ACKed even when
+                            // its offer cannot be answered. Stop retransmissions,
+                            // preserve stable negotiation state, and surface the
+                            // explicit failure after the write completes.
+                            dialog_adapter
+                                .send_invite_2xx_ack_exact(
+                                    exact_request_tracker_handle(session)?,
+                                    &ack.transaction_id,
+                                    &ack.response,
+                                )
+                                .await
+                        }
                     } else {
-                        ack_negotiation_error =
-                            Some(crate::errors::SessionError::SDPNegotiationFailed(
-                                "delayed-offer ACK has no generated SDP answer".to_string(),
-                            ));
-                        // A 2xx INVITE response must still be ACKed even when
-                        // its offer cannot be answered. Stop retransmissions,
-                        // preserve stable negotiation state, and surface the
-                        // explicit failure after the write completes.
                         dialog_adapter
                             .send_invite_2xx_ack_exact(
                                 exact_request_tracker_handle(session)?,
@@ -2727,103 +2798,102 @@ pub(crate) async fn execute_action(
                                 &ack.response,
                             )
                             .await
-                    }
-                } else {
-                    dialog_adapter
-                        .send_invite_2xx_ack_exact(
-                            exact_request_tracker_handle(session)?,
-                            &ack.transaction_id,
-                            &ack.response,
-                        )
-                        .await
-                };
-                if let Err(ack_error) = ack_result {
-                    if let Some(prepared) = prepared_media.take() {
-                        if let Err(rollback_error) = media_adapter
-                            .rollback_prepared_media_negotiation_lane_owned(session, prepared)
-                            .await
-                        {
-                            return Err(crate::errors::SessionError::MediaError(format!(
-                                "INVITE 2xx ACK write failed and prepared media rollback failed: {rollback_error}"
-                            ))
-                            .into());
+                    };
+                    if let Err(ack_error) = ack_result {
+                        if let Some(prepared) = prepared_media.take() {
+                            if let Err(rollback_error) = media_adapter
+                                .rollback_prepared_media_negotiation_lane_owned(session, prepared)
+                                .await
+                            {
+                                return Err(crate::errors::SessionError::MediaError(format!(
+                                    "INVITE 2xx ACK write failed and prepared media rollback failed: {rollback_error}"
+                                ))
+                                .into());
+                            }
                         }
+                        return Err(ack_error.into());
                     }
-                    return Err(ack_error.into());
                 }
-            }
-            if let Some(prepared) = prepared_media.take() {
-                media_adapter
-                    .finalize_prepared_media_negotiation_lane_owned(session, prepared)
-                    .await?;
-            } else if invite_2xx_ack.is_none()
-                && session.pending_offer_answer.is_none()
-                && media_adapter.has_staged_media_negotiation(session)
-            {
-                media_adapter
-                    .commit_staged_media_negotiation_lane_owned(session)
-                    .await?;
-            }
-            if let Some(error) = ack_negotiation_error {
-                media_adapter.discard_pending_srtp_offer_for_session(session);
-                media_adapter.discard_staged_media_negotiation_for_session(session);
-                return Err(error.into());
-            }
-            if let Some(error) = media_preparation_error {
-                media_adapter.discard_pending_srtp_offer_for_session(session);
-                media_adapter.discard_staged_media_negotiation_for_session(session);
-                return Err(error.into());
-            }
-            session.dialog_established = true;
-            info!(
-                delayed_offer,
-                "SendACK action completed for UAC session {}", session.session_id
-            );
+                if let Some(prepared) = prepared_media.take() {
+                    media_adapter
+                        .finalize_prepared_media_negotiation_lane_owned(session, prepared)
+                        .await?;
+                } else if invite_2xx_ack.is_none()
+                    && session.pending_offer_answer.is_none()
+                    && media_adapter.has_staged_media_negotiation(session)
+                {
+                    media_adapter
+                        .commit_staged_media_negotiation_lane_owned(session)
+                        .await?;
+                }
+                if let Some(error) = ack_negotiation_error {
+                    media_adapter.discard_pending_srtp_offer_for_session(session);
+                    media_adapter.discard_staged_media_negotiation_for_session(session);
+                    return Err(error.into());
+                }
+                if let Some(error) = media_preparation_error {
+                    media_adapter.discard_pending_srtp_offer_for_session(session);
+                    media_adapter.discard_staged_media_negotiation_for_session(session);
+                    return Err(error.into());
+                }
+                session.dialog_established = true;
+                info!(
+                    delayed_offer,
+                    "SendACK action completed for UAC session {}", session.session_id
+                );
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendBYE => {
-            // Materialize one immutable BYE snapshot before the first wire
-            // write. The state transition has already published Terminating,
-            // so a fast 401/407 can re-enter the state machine immediately;
-            // persist the snapshot first so that retry observes the exact
-            // headers/reason used by this generation.
-            let reason = session.pending_bye_reason.take();
-            let mut snapshot = if let Some(opts) = session.pending_bye_options.as_ref() {
-                (**opts).clone()
-            } else {
-                let materialized = Arc::new(rvoip_sip_dialog::api::unified::ByeRequestOptions {
-                    reason: None,
-                    extra_headers: dialog_adapter.auto_emit_extra_headers.clone(),
-                });
-                // Builder staging and this transition share the exact-session
-                // lane. A snapshot staged first was selected above; otherwise
-                // this transition owns and publishes the automatic snapshot.
-                session.pending_bye_options = Some(Arc::clone(&materialized));
-                (*materialized).clone()
-            };
-            // An automatic lifecycle reason is authoritative even when an
-            // application snapshot was already staged. Preserve every other
-            // immutable option, but materialize exactly one RFC 3326 Reason so
-            // timer expiry cannot silently inherit an unrelated cause=200.
-            if let Some((protocol, cause, text)) = reason {
-                snapshot.reason = None;
-                snapshot
-                    .extra_headers
-                    .retain(|header| !matches!(header, TypedHeader::Reason(_)));
-                snapshot.extra_headers.push(TypedHeader::Reason(
-                    rvoip_sip_core::types::reason::Reason::new(protocol, cause, text),
-                ));
-                session.pending_bye_options = Some(Arc::new(snapshot.clone()));
-            }
-            if let Err(error) = dialog_adapter
-                .send_bye_with_options_lane_owned(session, snapshot)
-                .await
-            {
-                // An immediate zero-wire failure has no exact final-response
-                // owner to release the retained builder slot.
-                session.pending_bye_options = None;
-                return Err(error.into());
-            }
-            // Retain through 401/407 and release with exact BYE finalization.
+            return action_arm(|| async move {
+                // Materialize one immutable BYE snapshot before the first wire
+                // write. The state transition has already published Terminating,
+                // so a fast 401/407 can re-enter the state machine immediately;
+                // persist the snapshot first so that retry observes the exact
+                // headers/reason used by this generation.
+                let reason = session.pending_bye_reason.take();
+                let mut snapshot = if let Some(opts) = session.pending_bye_options.as_ref() {
+                    (**opts).clone()
+                } else {
+                    let materialized =
+                        Arc::new(rvoip_sip_dialog::api::unified::ByeRequestOptions {
+                            reason: None,
+                            extra_headers: dialog_adapter.auto_emit_extra_headers.clone(),
+                        });
+                    // Builder staging and this transition share the exact-session
+                    // lane. A snapshot staged first was selected above; otherwise
+                    // this transition owns and publishes the automatic snapshot.
+                    session.pending_bye_options = Some(Arc::clone(&materialized));
+                    (*materialized).clone()
+                };
+                // An automatic lifecycle reason is authoritative even when an
+                // application snapshot was already staged. Preserve every other
+                // immutable option, but materialize exactly one RFC 3326 Reason so
+                // timer expiry cannot silently inherit an unrelated cause=200.
+                if let Some((protocol, cause, text)) = reason {
+                    snapshot.reason = None;
+                    snapshot
+                        .extra_headers
+                        .retain(|header| !matches!(header, TypedHeader::Reason(_)));
+                    snapshot.extra_headers.push(TypedHeader::Reason(
+                        rvoip_sip_core::types::reason::Reason::new(protocol, cause, text),
+                    ));
+                    session.pending_bye_options = Some(Arc::new(snapshot.clone()));
+                }
+                if let Err(error) = dialog_adapter
+                    .send_bye_with_options_lane_owned(session, snapshot)
+                    .await
+                {
+                    // An immediate zero-wire failure has no exact final-response
+                    // owner to release the retained builder slot.
+                    session.pending_bye_options = None;
+                    return Err(error.into());
+                }
+                // Retain through 401/407 and release with exact BYE finalization.
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         // Action::SendCANCEL deleted per SIP_API_DESIGN_2.md Phase 5 —
         // consolidated into Action::SendCANCELWithOptions which honors
@@ -2832,217 +2902,204 @@ pub(crate) async fn execute_action(
 
         // Call control actions
         Action::HoldCall => {
-            // Send re-INVITE with sendonly SDP. Record that this is a Hold so
-            // RFC 3261 §14.1 glare (491) retry can reissue the correct kind.
-            let hold_sdp = media_adapter
-                .create_hold_sdp_for_session_lane_owned(session)
-                .await
-                .map_err(|e| format!("create_hold_sdp failed: {}", e))?;
-            begin_reinvite_offer(session, hold_sdp.clone())?;
-            session.pending_reinvite = Some(crate::session_store::state::PendingReinvite::Hold);
-            if let Err(error) = send_tracked_reinvite_lane_owned(
-                session,
-                dialog_adapter,
-                ReInviteRequestOptions {
-                    sdp: Some(hold_sdp),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                rollback_reinvite_with_media(session, media_adapter);
-                session.pending_reinvite = None;
-                return Err(error.into());
-            }
-        }
-        Action::ResumeCall => {
-            // Send re-INVITE with sendrecv SDP.
-            let active_sdp = media_adapter
-                .create_active_sdp_for_session_lane_owned(session)
-                .await
-                .map_err(|e| format!("create_active_sdp failed: {}", e))?;
-            begin_reinvite_offer(session, active_sdp.clone())?;
-            session.pending_reinvite = Some(crate::session_store::state::PendingReinvite::Resume);
-            if let Err(error) = send_tracked_reinvite_lane_owned(
-                session,
-                dialog_adapter,
-                ReInviteRequestOptions {
-                    sdp: Some(active_sdp),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                rollback_reinvite_with_media(session, media_adapter);
-                session.pending_reinvite = None;
-                return Err(error.into());
-            }
-        }
-        Action::TransferCall(target) => {
-            session.transfer_target = Some(target.clone());
-            session.transfer_state = crate::session_store::state::TransferState::TransferInitiated;
-            dialog_adapter
-                .send_refer_with_options_lane_owned(
+            return action_arm(|| async move {
+                // Send re-INVITE with sendonly SDP. Record that this is a Hold so
+                // RFC 3261 §14.1 glare (491) retry can reissue the correct kind.
+                let hold_sdp = media_adapter
+                    .create_hold_sdp_for_session_lane_owned(session)
+                    .await
+                    .map_err(|e| format!("create_hold_sdp failed: {}", e))?;
+                begin_reinvite_offer(session, hold_sdp.clone())?;
+                session.pending_reinvite = Some(crate::session_store::state::PendingReinvite::Hold);
+                if let Err(error) = send_tracked_reinvite_lane_owned(
                     session,
-                    ReferRequestOptions {
-                        refer_to: target.clone(),
+                    dialog_adapter,
+                    ReInviteRequestOptions {
+                        sdp: Some(hold_sdp),
                         ..Default::default()
                     },
                 )
-                .await?;
-            info!(
-                session = %session.session_id.0,
-                target_present = !target.is_empty(),
-                target_bytes = target.len(),
-                "Sent REFER"
-            );
+                .await
+                {
+                    rollback_reinvite_with_media(session, media_adapter);
+                    session.pending_reinvite = None;
+                    return Err(error.into());
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+        Action::ResumeCall => {
+            return action_arm(|| async move {
+                // Send re-INVITE with sendrecv SDP.
+                let active_sdp = media_adapter
+                    .create_active_sdp_for_session_lane_owned(session)
+                    .await
+                    .map_err(|e| format!("create_active_sdp failed: {}", e))?;
+                begin_reinvite_offer(session, active_sdp.clone())?;
+                session.pending_reinvite =
+                    Some(crate::session_store::state::PendingReinvite::Resume);
+                if let Err(error) = send_tracked_reinvite_lane_owned(
+                    session,
+                    dialog_adapter,
+                    ReInviteRequestOptions {
+                        sdp: Some(active_sdp),
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    rollback_reinvite_with_media(session, media_adapter);
+                    session.pending_reinvite = None;
+                    return Err(error.into());
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+        Action::TransferCall(target) => {
+            return action_arm(|| async move {
+                session.transfer_target = Some(target.clone());
+                session.transfer_state =
+                    crate::session_store::state::TransferState::TransferInitiated;
+                dialog_adapter
+                    .send_refer_with_options_lane_owned(
+                        session,
+                        ReferRequestOptions {
+                            refer_to: target.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                info!(
+                    session = %session.session_id.0,
+                    target_present = !target.is_empty(),
+                    target_bytes = target.len(),
+                    "Sent REFER"
+                );
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::StartRecording => {
-            // Start recording the media session
-            media_adapter.start_recording(&session.session_id).await?;
+            return action_arm(|| async move {
+                // Start recording the media session
+                media_adapter.start_recording(&session.session_id).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::StopRecording => {
-            // Stop recording the media session
-            media_adapter.stop_recording(&session.session_id).await?;
+            return action_arm(|| async move {
+                // Stop recording the media session
+                media_adapter.stop_recording(&session.session_id).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // Media actions
         Action::StartMediaSession => {
-            // A received provisional answer (for example 183 early media) has
-            // no ACK boundary. Likewise, an offerless UAS completes the
-            // exchange when it receives the ACK answer. Commit either staged
-            // negotiation on this exact-session lane before exposing media as
-            // started. Ordinary final UAC answers have already crossed their
-            // wire boundary in SendACK, so this is a no-op for that path.
-            if media_adapter.has_staged_media_negotiation(session) {
-                media_adapter
-                    .commit_staged_media_negotiation_lane_owned(session)
-                    .await?;
-            }
-            media_adapter.start_session(&session.session_id).await?;
-            // Mark media as ready after successfully starting
-            session.media_session_ready = true;
-            info!(
-                "Media session started and marked as ready for session {}",
-                session.session_id
-            );
+            return action_arm(|| async move {
+                // A received provisional answer (for example 183 early media) has
+                // no ACK boundary. Likewise, an offerless UAS completes the
+                // exchange when it receives the ACK answer. Commit either staged
+                // negotiation on this exact-session lane before exposing media as
+                // started. Ordinary final UAC answers have already crossed their
+                // wire boundary in SendACK, so this is a no-op for that path.
+                if media_adapter.has_staged_media_negotiation(session) {
+                    media_adapter
+                        .commit_staged_media_negotiation_lane_owned(session)
+                        .await?;
+                }
+                media_adapter.start_session(&session.session_id).await?;
+                // Mark media as ready after successfully starting
+                session.media_session_ready = true;
+                info!(
+                    "Media session started and marked as ready for session {}",
+                    session.session_id
+                );
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SwitchToPassThroughOnActive => {
-            // On EarlyMedia → Active, make sure any app-installed
-            // ringback / announcement source gets replaced by PassThrough so
-            // bidirectional audio flows. For calls that never set a source
-            // the transmitter is already in PassThrough (established by
-            // `establish_media_flow`), so this is a benign no-op swap.
-            //
-            // Swallow errors — the transmitter may not be active yet on
-            // pre-negotiated-SDP flows (e.g. `accept_call_with_sdp`), and in
-            // that case there's nothing to switch. The normal PassThrough
-            // setup will happen when media flow is established later.
-            use crate::api::unified::AudioSource;
-            if let Err(e) = media_adapter
-                .set_audio_source(&session.session_id, AudioSource::PassThrough)
-                .await
-            {
-                debug!(
-                    "SwitchToPassThroughOnActive: no-op for session {} ({})",
-                    session.session_id, e
-                );
-            } else {
-                debug!(
-                    "SwitchToPassThroughOnActive: transmitter switched for session {}",
-                    session.session_id
-                );
-            }
+            return action_arm(|| async move {
+                // On EarlyMedia → Active, make sure any app-installed
+                // ringback / announcement source gets replaced by PassThrough so
+                // bidirectional audio flows. For calls that never set a source
+                // the transmitter is already in PassThrough (established by
+                // `establish_media_flow`), so this is a benign no-op swap.
+                //
+                // Swallow errors — the transmitter may not be active yet on
+                // pre-negotiated-SDP flows (e.g. `accept_call_with_sdp`), and in
+                // that case there's nothing to switch. The normal PassThrough
+                // setup will happen when media flow is established later.
+                use crate::api::unified::AudioSource;
+                if let Err(e) = media_adapter
+                    .set_audio_source(&session.session_id, AudioSource::PassThrough)
+                    .await
+                {
+                    debug!(
+                        "SwitchToPassThroughOnActive: no-op for session {} ({})",
+                        session.session_id, e
+                    );
+                } else {
+                    debug!(
+                        "SwitchToPassThroughOnActive: transmitter switched for session {}",
+                        session.session_id
+                    );
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::NegotiateSDPAsUAC => {
-            if matches!(triggering_event, EventType::Dialog200OK)
-                && session.media_session_ready
-                && session.sdp_negotiated
-                && session.pending_offer_answer.is_none()
-            {
-                info!(
-                    "Action::NegotiateSDPAsUAC for session {}: final response confirms committed early-media answer",
-                    session.session_id
-                );
-                return Ok(ActionOutcome::default());
-            }
-            if matches!(triggering_event, EventType::DialogACK) && session.sdp_negotiated {
-                info!(
-                    "Action::NegotiateSDPAsUAC for session {}: ordinary ACK has no new offer/answer",
-                    session.session_id
-                );
-                return Ok(ActionOutcome::default());
-            }
-            let remote_sdp = session.remote_sdp.clone().ok_or_else(|| {
-                crate::errors::SessionError::SDPNegotiationFailed(
-                    "received a successful offer/answer response without SDP".to_string(),
-                )
-            })?;
-            let delayed_offer = initial_invite_used_delayed_offer(session, triggering_event);
-            let negotiation = if delayed_offer {
-                media_adapter
-                    .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
-                    .await
-                    .map(|(answer, config)| (Some(answer), config))
-            } else {
-                media_adapter
-                    .negotiate_sdp_as_uac_lane_owned(session, &remote_sdp)
-                    .await
-                    .map(|config| (None, config))
-            };
-            let (local_answer, config) = match negotiation {
-                Ok(negotiated) => negotiated,
-                Err(error) => {
-                    if session.pending_offer_answer.is_some() {
-                        rollback_reinvite_with_media(session, media_adapter);
-                    }
-                    return Err(error);
+            return action_arm(|| async move {
+                if matches!(triggering_event, EventType::Dialog200OK)
+                    && session.media_session_ready
+                    && session.sdp_negotiated
+                    && session.pending_offer_answer.is_none()
+                {
+                    info!(
+                        "Action::NegotiateSDPAsUAC for session {}: final response confirms committed early-media answer",
+                        session.session_id
+                    );
+                    return Ok(ActionOutcome::default());
                 }
-            };
-
-            // Convert to session_store NegotiatedConfig
-            let session_config = crate::session_store::state::NegotiatedConfig {
-                local_addr: config.local_addr,
-                remote_addr: config.remote_addr,
-                codec: config.codec,
-                sample_rate: config.clock_rate,
-                channels: config.channels,
-                fmtp: config.negotiated_fmtp.clone(),
-            };
-            session.set_negotiated_config(session_config, config.payload_type);
-            session.local_media_direction = config.local_direction;
-            session.remote_media_direction = config.remote_direction;
-            session.sdp_negotiated = true;
-            if let Some(local_answer) = local_answer {
-                session.local_sdp = Some(local_answer);
-            }
-            info!("SDP negotiated as UAC for session {}", session.session_id);
-        }
-        Action::NegotiateSDPAsUAS => {
-            let guard = cleanup_diag::stage_guard(
-                CleanupStage::ActionNegotiateSdpUas,
-                &session.session_id.0,
-            );
-            if matches!(triggering_event, EventType::UpdateReceived { sdp: None }) {
-                info!(
-                    "Action::NegotiateSDPAsUAS for session {}: SDP-less UPDATE refresh",
-                    session.session_id
-                );
-                guard.finish_success();
-                return Ok(ActionOutcome::default());
-            }
-            // Skip negotiation when caller supplied the answer SDP ahead of
-            // time via `accept_call_with_sdp`. Same reasoning as
-            // `GenerateLocalSDP` above.
-            if session.sdp_negotiated && session.local_sdp.is_some() {
-                info!(
-                    "Action::NegotiateSDPAsUAS for session {}: using pre-set SDP",
-                    session.session_id
-                );
-            } else if let Some(remote_sdp) = session.remote_sdp.clone() {
-                let (local_sdp, config) = media_adapter
-                    .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
-                    .await?;
+                if matches!(triggering_event, EventType::DialogACK) && session.sdp_negotiated {
+                    info!(
+                        "Action::NegotiateSDPAsUAC for session {}: ordinary ACK has no new offer/answer",
+                        session.session_id
+                    );
+                    return Ok(ActionOutcome::default());
+                }
+                let remote_sdp = session.remote_sdp.clone().ok_or_else(|| {
+                    crate::errors::SessionError::SDPNegotiationFailed(
+                        "received a successful offer/answer response without SDP".to_string(),
+                    )
+                })?;
+                let delayed_offer = initial_invite_used_delayed_offer(session, triggering_event);
+                let negotiation = if delayed_offer {
+                    media_adapter
+                        .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
+                        .await
+                        .map(|(answer, config)| (Some(answer), config))
+                } else {
+                    media_adapter
+                        .negotiate_sdp_as_uac_lane_owned(session, &remote_sdp)
+                        .await
+                        .map(|config| (None, config))
+                };
+                let (local_answer, config) = match negotiation {
+                    Ok(negotiated) => negotiated,
+                    Err(error) => {
+                        if session.pending_offer_answer.is_some() {
+                            rollback_reinvite_with_media(session, media_adapter);
+                        }
+                        return Err(error);
+                    }
+                };
 
                 // Convert to session_store NegotiatedConfig
                 let session_config = crate::session_store::state::NegotiatedConfig {
@@ -3053,50 +3110,105 @@ pub(crate) async fn execute_action(
                     channels: config.channels,
                     fmtp: config.negotiated_fmtp.clone(),
                 };
-                session.local_sdp = Some(local_sdp);
                 session.set_negotiated_config(session_config, config.payload_type);
                 session.local_media_direction = config.local_direction;
                 session.remote_media_direction = config.remote_direction;
                 session.sdp_negotiated = true;
-                info!("SDP negotiated as UAS for session {}", session.session_id);
-            }
-            guard.finish_success();
+                if let Some(local_answer) = local_answer {
+                    session.local_sdp = Some(local_answer);
+                }
+                info!("SDP negotiated as UAC for session {}", session.session_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+        Action::NegotiateSDPAsUAS => {
+            return action_arm(|| async move {
+                let guard = cleanup_diag::stage_guard(
+                    CleanupStage::ActionNegotiateSdpUas,
+                    &session.session_id.0,
+                );
+                if matches!(triggering_event, EventType::UpdateReceived { sdp: None }) {
+                    info!(
+                        "Action::NegotiateSDPAsUAS for session {}: SDP-less UPDATE refresh",
+                        session.session_id
+                    );
+                    guard.finish_success();
+                    return Ok(ActionOutcome::default());
+                }
+                // Skip negotiation when caller supplied the answer SDP ahead of
+                // time via `accept_call_with_sdp`. Same reasoning as
+                // `GenerateLocalSDP` above.
+                if session.sdp_negotiated && session.local_sdp.is_some() {
+                    info!(
+                        "Action::NegotiateSDPAsUAS for session {}: using pre-set SDP",
+                        session.session_id
+                    );
+                } else if let Some(remote_sdp) = session.remote_sdp.clone() {
+                    let (local_sdp, config) = media_adapter
+                        .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
+                        .await?;
+
+                    // Convert to session_store NegotiatedConfig
+                    let session_config = crate::session_store::state::NegotiatedConfig {
+                        local_addr: config.local_addr,
+                        remote_addr: config.remote_addr,
+                        codec: config.codec,
+                        sample_rate: config.clock_rate,
+                        channels: config.channels,
+                        fmtp: config.negotiated_fmtp.clone(),
+                    };
+                    session.local_sdp = Some(local_sdp);
+                    session.set_negotiated_config(session_config, config.payload_type);
+                    session.local_media_direction = config.local_direction;
+                    session.remote_media_direction = config.remote_direction;
+                    session.sdp_negotiated = true;
+                    info!("SDP negotiated as UAS for session {}", session.session_id);
+                }
+                guard.finish_success();
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::PrepareEarlyMediaSDP => {
-            if let Some(sdp) = session.early_media_sdp.take() {
-                session.local_sdp = Some(sdp);
-                session.sdp_negotiated = true;
-                info!(
-                    "PrepareEarlyMediaSDP: using caller-supplied SDP for session {}",
-                    session.session_id
-                );
-            } else if let Some(remote_sdp) = session.remote_sdp.clone() {
-                let (local_sdp, config) = media_adapter
-                    .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
-                    .await?;
-                let session_config = crate::session_store::state::NegotiatedConfig {
-                    local_addr: config.local_addr,
-                    remote_addr: config.remote_addr,
-                    codec: config.codec,
-                    sample_rate: config.clock_rate,
-                    channels: config.channels,
-                    fmtp: config.negotiated_fmtp.clone(),
-                };
-                session.local_sdp = Some(local_sdp);
-                session.set_negotiated_config(session_config, config.payload_type);
-                session.local_media_direction = config.local_direction;
-                session.remote_media_direction = config.remote_direction;
-                session.sdp_negotiated = true;
-                info!(
-                    "PrepareEarlyMediaSDP: auto-negotiated SDP answer for session {}",
-                    session.session_id
-                );
-            } else {
-                return Err(format!(
-                    "PrepareEarlyMediaSDP: no caller-supplied SDP and no remote offer on record for session {}",
-                    session.session_id
-                ).into());
-            }
+            return action_arm(|| async move {
+                if let Some(sdp) = session.early_media_sdp.take() {
+                    session.local_sdp = Some(sdp);
+                    session.sdp_negotiated = true;
+                    info!(
+                        "PrepareEarlyMediaSDP: using caller-supplied SDP for session {}",
+                        session.session_id
+                    );
+                } else if let Some(remote_sdp) = session.remote_sdp.clone() {
+                    let (local_sdp, config) = media_adapter
+                        .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
+                        .await?;
+                    let session_config = crate::session_store::state::NegotiatedConfig {
+                        local_addr: config.local_addr,
+                        remote_addr: config.remote_addr,
+                        codec: config.codec,
+                        sample_rate: config.clock_rate,
+                        channels: config.channels,
+                        fmtp: config.negotiated_fmtp.clone(),
+                    };
+                    session.local_sdp = Some(local_sdp);
+                    session.set_negotiated_config(session_config, config.payload_type);
+                    session.local_media_direction = config.local_direction;
+                    session.remote_media_direction = config.remote_direction;
+                    session.sdp_negotiated = true;
+                    info!(
+                        "PrepareEarlyMediaSDP: auto-negotiated SDP answer for session {}",
+                        session.session_id
+                    );
+                } else {
+                    return Err(format!(
+                        "PrepareEarlyMediaSDP: no caller-supplied SDP and no remote offer on record for session {}",
+                        session.session_id
+                    ).into());
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // State updates
@@ -3150,144 +3262,184 @@ pub(crate) async fn execute_action(
 
         // Cleanup
         Action::StartDialogCleanup => {
-            let handle = exact_dialog_cleanup_handle(session)?;
-            dialog_adapter
-                .cleanup_session_exact_lane_owned(&handle)
-                .await?;
-            retire_lane_owned_dialog_identity(session);
-            debug!(
-                "Dialog cleanup completed for session {}",
-                session.session_id
-            );
+            return action_arm(|| async move {
+                let handle = exact_dialog_cleanup_handle(session)?;
+                dialog_adapter
+                    .cleanup_session_exact_lane_owned(&handle)
+                    .await?;
+                retire_lane_owned_dialog_identity(session);
+                debug!(
+                    "Dialog cleanup completed for session {}",
+                    session.session_id
+                );
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::StartMediaCleanup => {
-            cleanup_lane_owned_media(session, media_adapter).await?;
-            debug!("Media cleanup completed for session {}", session.session_id);
+            return action_arm(|| async move {
+                cleanup_lane_owned_media(session, media_adapter).await?;
+                debug!("Media cleanup completed for session {}", session.session_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // New actions for extended functionality
         Action::SendReINVITE => {
-            use crate::session_store::state::PendingReinvite;
-            use crate::types::CallState;
-            // Pick SDP direction from the *target* state — the executor commits
-            // `next_state` before running actions, so `session.call_state`
-            // reflects the state we're entering. Also record `pending_reinvite`
-            // so RFC 3261 §14.1 glare retry (`ScheduleReinviteRetry`) can
-            // reissue the correct kind.
-            let (hold_direction, kind) = match session.call_state {
-                CallState::HoldPending => (true, PendingReinvite::Hold),
-                CallState::Resuming => (false, PendingReinvite::Resume),
-                other => {
-                    // SendReINVITE fired from an unexpected state. Default to
-                    // "preserve current direction" (sendrecv) to avoid lying
-                    // on the wire, but log — this indicates a YAML bug.
-                    warn!(
-                        "SendReINVITE dispatched from state {:?} for session {} — no hold/resume intent inferred",
-                        other, session.session_id
-                    );
-                    (false, PendingReinvite::Resume)
-                }
-            };
+            return action_arm(|| async move {
+                use crate::session_store::state::PendingReinvite;
+                use crate::types::CallState;
+                // Pick SDP direction from the *target* state — the executor commits
+                // `next_state` before running actions, so `session.call_state`
+                // reflects the state we're entering. Also record `pending_reinvite`
+                // so RFC 3261 §14.1 glare retry (`ScheduleReinviteRetry`) can
+                // reissue the correct kind.
+                let (hold_direction, kind) = match session.call_state {
+                    CallState::HoldPending => (true, PendingReinvite::Hold),
+                    CallState::Resuming => (false, PendingReinvite::Resume),
+                    other => {
+                        // SendReINVITE fired from an unexpected state. Default to
+                        // "preserve current direction" (sendrecv) to avoid lying
+                        // on the wire, but log — this indicates a YAML bug.
+                        warn!(
+                            "SendReINVITE dispatched from state {:?} for session {} — no hold/resume intent inferred",
+                            other, session.session_id
+                        );
+                        (false, PendingReinvite::Resume)
+                    }
+                };
 
-            let sdp = if hold_direction {
-                media_adapter
-                    .create_hold_sdp_for_session_lane_owned(session)
-                    .await
-                    .map_err(|e| format!("create_hold_sdp failed: {}", e))?
-            } else {
-                media_adapter
-                    .create_active_sdp_for_session_lane_owned(session)
-                    .await
-                    .map_err(|e| format!("create_active_sdp failed: {}", e))?
-            };
-            begin_reinvite_offer(session, sdp.clone())?;
-            session.pending_reinvite = Some(kind);
-            // A 491/ReinviteGlare response is queued on the same exact-session
-            // lane. It observes this SDP and retry intent only after the
-            // executor's canonical transition publication.
-            debug!(
-                "Sending re-INVITE for session {} (hold={})",
-                session.session_id, hold_direction
-            );
-            if let Err(error) = send_tracked_reinvite_lane_owned(
-                session,
-                dialog_adapter,
-                ReInviteRequestOptions {
-                    sdp: Some(sdp),
-                    ..Default::default()
-                },
-            )
-            .await
-            {
-                rollback_reinvite_with_media(session, media_adapter);
-                session.pending_reinvite = None;
-                return Err(error.into());
-            }
+                let sdp = if hold_direction {
+                    media_adapter
+                        .create_hold_sdp_for_session_lane_owned(session)
+                        .await
+                        .map_err(|e| format!("create_hold_sdp failed: {}", e))?
+                } else {
+                    media_adapter
+                        .create_active_sdp_for_session_lane_owned(session)
+                        .await
+                        .map_err(|e| format!("create_active_sdp failed: {}", e))?
+                };
+                begin_reinvite_offer(session, sdp.clone())?;
+                session.pending_reinvite = Some(kind);
+                // A 491/ReinviteGlare response is queued on the same exact-session
+                // lane. It observes this SDP and retry intent only after the
+                // executor's canonical transition publication.
+                debug!(
+                    "Sending re-INVITE for session {} (hold={})",
+                    session.session_id, hold_direction
+                );
+                if let Err(error) = send_tracked_reinvite_lane_owned(
+                    session,
+                    dialog_adapter,
+                    ReInviteRequestOptions {
+                        sdp: Some(sdp),
+                        ..Default::default()
+                    },
+                )
+                .await
+                {
+                    rollback_reinvite_with_media(session, media_adapter);
+                    session.pending_reinvite = None;
+                    return Err(error.into());
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::PlayAudioFile(file) => {
-            debug!(
-                "Playing audio file {} for session {}",
-                file, session.session_id
-            );
-            media_adapter
-                .play_audio_file(&session.session_id, file)
-                .await?;
+            return action_arm(|| async move {
+                debug!(
+                    "Playing audio file {} for session {}",
+                    file, session.session_id
+                );
+                media_adapter
+                    .play_audio_file(&session.session_id, file)
+                    .await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::StartRecordingMedia => {
-            debug!("Starting recording for session {}", session.session_id);
-            let recording_path = media_adapter.start_recording(&session.session_id).await?;
-            info!("Recording started at: {}", recording_path);
+            return action_arm(|| async move {
+                debug!("Starting recording for session {}", session.session_id);
+                let recording_path = media_adapter.start_recording(&session.session_id).await?;
+                info!("Recording started at: {}", recording_path);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::StopRecordingMedia => {
-            debug!("Stopping recording for session {}", session.session_id);
-            media_adapter.stop_recording(&session.session_id).await?;
+            return action_arm(|| async move {
+                debug!("Stopping recording for session {}", session.session_id);
+                media_adapter.stop_recording(&session.session_id).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::CreateBridge(other_session) => {
-            debug!(
-                "Creating bridge between {} and {}",
-                session.session_id, other_session
-            );
-            media_adapter
-                .create_bridge(&session.session_id, other_session)
-                .await?;
-            // Update session state
-            session.bridged_to = Some(other_session.clone());
+            return action_arm(|| async move {
+                debug!(
+                    "Creating bridge between {} and {}",
+                    session.session_id, other_session
+                );
+                media_adapter
+                    .create_bridge(&session.session_id, other_session)
+                    .await?;
+                // Update session state
+                session.bridged_to = Some(other_session.clone());
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::DestroyBridge => {
-            debug!("Destroying bridge for session {}", session.session_id);
-            media_adapter.destroy_bridge(&session.session_id).await?;
-            session.bridged_to = None;
+            return action_arm(|| async move {
+                debug!("Destroying bridge for session {}", session.session_id);
+                media_adapter.destroy_bridge(&session.session_id).await?;
+                session.bridged_to = None;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // InitiateBlindTransfer and InitiateAttendedTransfer actions removed
 
         // Conference actions
         Action::CreateAudioMixer => {
-            debug!("Creating audio mixer for conference");
-            let mixer_id = media_adapter.create_audio_mixer().await?;
-            session.conference_mixer_id = Some(mixer_id);
+            return action_arm(|| async move {
+                debug!("Creating audio mixer for conference");
+                let mixer_id = media_adapter.create_audio_mixer().await?;
+                session.conference_mixer_id = Some(mixer_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::RedirectToMixer => {
-            debug!("Redirecting session {} to mixer", session.session_id);
-            let mixer_id = session.conference_mixer_id.clone().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "RedirectToMixer requires an owned mixer for session {}",
-                    session.session_id
-                ))
-            })?;
-            let media_id = session.media_session_id.clone().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "RedirectToMixer requires an owned media session for session {}",
-                    session.session_id
-                ))
-            })?;
-            media_adapter.redirect_to_mixer(media_id, mixer_id).await?;
+            return action_arm(|| async move {
+                debug!("Redirecting session {} to mixer", session.session_id);
+                let mixer_id = session.conference_mixer_id.clone().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "RedirectToMixer requires an owned mixer for session {}",
+                        session.session_id
+                    ))
+                })?;
+                let media_id = session.media_session_id.clone().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "RedirectToMixer requires an owned media session for session {}",
+                        session.session_id
+                    ))
+                })?;
+                media_adapter.redirect_to_mixer(media_id, mixer_id).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::ConnectToMixer => {
@@ -3307,76 +3459,92 @@ pub(crate) async fn execute_action(
         }
 
         Action::MuteToMixer => {
-            debug!("Muting session {} to mixer", session.session_id);
-            if session.conference_mixer_id.is_none() {
-                return Err(crate::errors::SessionError::InvalidTransition(format!(
-                    "MuteToMixer requires an owned mixer for session {}",
-                    session.session_id
-                ))
-                .into());
-            }
-            let media_id = session.media_session_id.clone().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "MuteToMixer requires an owned media session for session {}",
-                    session.session_id
-                ))
-            })?;
-            media_adapter.set_mute(media_id, true).await?;
+            return action_arm(|| async move {
+                debug!("Muting session {} to mixer", session.session_id);
+                if session.conference_mixer_id.is_none() {
+                    return Err(crate::errors::SessionError::InvalidTransition(format!(
+                        "MuteToMixer requires an owned mixer for session {}",
+                        session.session_id
+                    ))
+                    .into());
+                }
+                let media_id = session.media_session_id.clone().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "MuteToMixer requires an owned media session for session {}",
+                        session.session_id
+                    ))
+                })?;
+                media_adapter.set_mute(media_id, true).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::UnmuteToMixer => {
-            debug!("Unmuting session {} to mixer", session.session_id);
-            if session.conference_mixer_id.is_none() {
-                return Err(crate::errors::SessionError::InvalidTransition(format!(
-                    "UnmuteToMixer requires an owned mixer for session {}",
-                    session.session_id
-                ))
-                .into());
-            }
-            let media_id = session.media_session_id.clone().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "UnmuteToMixer requires an owned media session for session {}",
-                    session.session_id
-                ))
-            })?;
-            media_adapter.set_mute(media_id, false).await?;
+            return action_arm(|| async move {
+                debug!("Unmuting session {} to mixer", session.session_id);
+                if session.conference_mixer_id.is_none() {
+                    return Err(crate::errors::SessionError::InvalidTransition(format!(
+                        "UnmuteToMixer requires an owned mixer for session {}",
+                        session.session_id
+                    ))
+                    .into());
+                }
+                let media_id = session.media_session_id.clone().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "UnmuteToMixer requires an owned media session for session {}",
+                        session.session_id
+                    ))
+                })?;
+                media_adapter.set_mute(media_id, false).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::DestroyMixer => {
-            debug!("Destroying conference mixer");
-            let mixer_id = session.conference_mixer_id.clone().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "DestroyMixer requires an owned mixer for session {}",
-                    session.session_id
-                ))
-            })?;
-            media_adapter.destroy_mixer(mixer_id).await?;
-            session.conference_mixer_id = None;
+            return action_arm(|| async move {
+                debug!("Destroying conference mixer");
+                let mixer_id = session.conference_mixer_id.clone().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "DestroyMixer requires an owned mixer for session {}",
+                        session.session_id
+                    ))
+                })?;
+                media_adapter.destroy_mixer(mixer_id).await?;
+                session.conference_mixer_id = None;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // Media direction actions
         Action::UpdateMediaDirection { direction } => {
-            debug!("Updating media direction to {:?}", direction);
-            if let Some(media_id) = &session.media_session_id {
-                // Convert from state_table::types::MediaDirection to crate::types::MediaDirection
-                let media_direction = match direction {
-                    crate::state_table::types::MediaDirection::SendRecv => {
-                        crate::types::MediaDirection::SendRecv
-                    }
-                    crate::state_table::types::MediaDirection::SendOnly => {
-                        crate::types::MediaDirection::SendOnly
-                    }
-                    crate::state_table::types::MediaDirection::RecvOnly => {
-                        crate::types::MediaDirection::RecvOnly
-                    }
-                    crate::state_table::types::MediaDirection::Inactive => {
-                        crate::types::MediaDirection::Inactive
-                    }
-                };
-                media_adapter
-                    .set_media_direction(media_id.clone(), media_direction)
-                    .await?;
-            }
+            return action_arm(|| async move {
+                debug!("Updating media direction to {:?}", direction);
+                if let Some(media_id) = &session.media_session_id {
+                    // Convert from state_table::types::MediaDirection to crate::types::MediaDirection
+                    let media_direction = match direction {
+                        crate::state_table::types::MediaDirection::SendRecv => {
+                            crate::types::MediaDirection::SendRecv
+                        }
+                        crate::state_table::types::MediaDirection::SendOnly => {
+                            crate::types::MediaDirection::SendOnly
+                        }
+                        crate::state_table::types::MediaDirection::RecvOnly => {
+                            crate::types::MediaDirection::RecvOnly
+                        }
+                        crate::state_table::types::MediaDirection::Inactive => {
+                            crate::types::MediaDirection::Inactive
+                        }
+                    };
+                    media_adapter
+                        .set_media_direction(media_id.clone(), media_direction)
+                        .await?;
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // Additional call control
@@ -3393,50 +3561,66 @@ pub(crate) async fn execute_action(
         // DTMF is dispatched through `UnifiedCoordinator::send_dtmf` →
         // `MediaAdapter::send_dtmf_rfc4733` directly.
         Action::StartRecordingMixer => {
-            debug!("Starting recording of conference mixer");
-            let mixer_id = session.conference_mixer_id.as_ref().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "StartRecordingMixer requires an owned mixer for session {}",
-                    session.session_id
-                ))
-            })?;
-            let mixer_session_id = SessionId(format!("mixer-{}", mixer_id.as_str()));
-            media_adapter.start_recording(&mixer_session_id).await?;
+            return action_arm(|| async move {
+                debug!("Starting recording of conference mixer");
+                let mixer_id = session.conference_mixer_id.as_ref().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "StartRecordingMixer requires an owned mixer for session {}",
+                        session.session_id
+                    ))
+                })?;
+                let mixer_session_id = SessionId(format!("mixer-{}", mixer_id.as_str()));
+                media_adapter.start_recording(&mixer_session_id).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::StopRecordingMixer => {
-            debug!("Stopping recording of conference mixer");
-            let mixer_id = session.conference_mixer_id.as_ref().ok_or_else(|| {
-                crate::errors::SessionError::InvalidTransition(format!(
-                    "StopRecordingMixer requires an owned mixer for session {}",
-                    session.session_id
-                ))
-            })?;
-            let mixer_session_id = SessionId(format!("mixer-{}", mixer_id.as_str()));
-            media_adapter.stop_recording(&mixer_session_id).await?;
+            return action_arm(|| async move {
+                debug!("Stopping recording of conference mixer");
+                let mixer_id = session.conference_mixer_id.as_ref().ok_or_else(|| {
+                    crate::errors::SessionError::InvalidTransition(format!(
+                        "StopRecordingMixer requires an owned mixer for session {}",
+                        session.session_id
+                    ))
+                })?;
+                let mixer_session_id = SessionId(format!("mixer-{}", mixer_id.as_str()));
+                media_adapter.stop_recording(&mixer_session_id).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::ReleaseAllResources => {
-            debug!("Releasing all resources for session {}", session.session_id);
-            release_lane_owned_resources(session, dialog_adapter, media_adapter).await?;
+            return action_arm(|| async move {
+                debug!("Releasing all resources for session {}", session.session_id);
+                release_lane_owned_resources(session, dialog_adapter, media_adapter).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::StartEmergencyCleanup => {
-            error!(
-                "Starting emergency cleanup for session {}",
-                session.session_id
-            );
-            // Best-effort cleanup on error
-            if let Ok(handle) = exact_dialog_cleanup_handle(session) {
-                if dialog_adapter
-                    .cleanup_session_exact_lane_owned(&handle)
-                    .await
-                    .is_ok()
-                {
-                    retire_lane_owned_dialog_identity(session);
+            return action_arm(|| async move {
+                error!(
+                    "Starting emergency cleanup for session {}",
+                    session.session_id
+                );
+                // Best-effort cleanup on error
+                if let Ok(handle) = exact_dialog_cleanup_handle(session) {
+                    if dialog_adapter
+                        .cleanup_session_exact_lane_owned(&handle)
+                        .await
+                        .is_ok()
+                    {
+                        retire_lane_owned_dialog_identity(session);
+                    }
                 }
-            }
-            let _ = cleanup_lane_owned_media(session, media_adapter).await;
+                let _ = cleanup_lane_owned_media(session, media_adapter).await;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::AttemptMediaRecovery => {
@@ -3448,102 +3632,106 @@ pub(crate) async fn execute_action(
         }
 
         Action::Custom(action_name) => {
-            debug!(
-                "Custom action '{}' for session {}",
-                action_name, session.session_id
-            );
-            // Handle custom SIP actions
-            match action_name.as_str() {
-                "ArmSessionRefreshTimer" => {
-                    use crate::session_store::state::SessionRefreshPhase;
+            return action_arm(|| async move {
+                debug!(
+                    "Custom action '{}' for session {}",
+                    action_name, session.session_id
+                );
+                // Handle custom SIP actions
+                match action_name.as_str() {
+                    "ArmSessionRefreshTimer" => {
+                        use crate::session_store::state::SessionRefreshPhase;
 
-                    let Some((interval_secs, local_refresher)) =
-                        dialog_adapter.session_timer_settings_lane_owned(session)?
-                    else {
-                        next_session_refresh_generation(session);
-                        session.session_refresh_interval_secs = None;
-                        session.session_refresh_local_refresher = false;
+                        let Some((interval_secs, local_refresher)) =
+                            dialog_adapter.session_timer_settings_lane_owned(session)?
+                        else {
+                            next_session_refresh_generation(session);
+                            session.session_refresh_interval_secs = None;
+                            session.session_refresh_local_refresher = false;
+                            session.session_refresh_phase = SessionRefreshPhase::Idle;
+                            return Ok(ActionOutcome::default());
+                        };
+                        let generation = next_session_refresh_generation(session);
+                        session.session_refresh_interval_secs = Some(interval_secs);
+                        session.session_refresh_local_refresher = local_refresher;
                         session.session_refresh_phase = SessionRefreshPhase::Idle;
-                        return Ok(ActionOutcome::default());
-                    };
-                    let generation = next_session_refresh_generation(session);
-                    session.session_refresh_interval_secs = Some(interval_secs);
-                    session.session_refresh_local_refresher = local_refresher;
-                    session.session_refresh_phase = SessionRefreshPhase::Idle;
-                    // A new interval starts now (RFC 4028 §10); earlier
-                    // rejections and retries belonged to the old one.
-                    session.session_refresh_armed_at = Some(std::time::Instant::now());
-                    session.session_refresh_rejection = None;
-                    session.session_refresh_retries = 0;
-                    session.session_refresh_extra_attempt_used = false;
-                    let delay_secs = if local_refresher {
-                        session_refresh_due_secs(interval_secs)
-                    } else {
-                        session_peer_expiry_secs(interval_secs)
-                    };
-                    let kind = if local_refresher {
-                        SessionRefreshDeadlineKind::UpdateDue
-                    } else {
-                        SessionRefreshDeadlineKind::PeerExpired
-                    };
-                    return Ok(ActionOutcome::with_deferred_effect(
-                        DeferredActionEffect::SessionRefreshTimer(SessionRefreshTimerEffect {
-                            generation,
-                            delay: std::time::Duration::from_secs(u64::from(delay_secs)),
-                            kind,
-                        }),
-                    ));
-                }
-                "PrepareSessionRefreshUpdate" => {
-                    return Ok(prepare_session_refresh_update(session, dialog_adapter)?);
-                }
-                "PrepareSessionRefreshReinvite" => {
-                    return Ok(prepare_session_refresh_reinvite(session, dialog_adapter)?);
-                }
-                "HandleSessionRefreshRejection" => {
-                    return Ok(handle_session_refresh_rejection(
-                        session,
-                        dialog_adapter,
-                        media_adapter,
-                    )?);
-                }
-                "PrepareSessionRefreshExpiry" => {
-                    use crate::session_store::state::SessionRefreshPhase;
+                        // A new interval starts now (RFC 4028 §10); earlier
+                        // rejections and retries belonged to the old one.
+                        session.session_refresh_armed_at = Some(std::time::Instant::now());
+                        session.session_refresh_rejection = None;
+                        session.session_refresh_retries = 0;
+                        session.session_refresh_extra_attempt_used = false;
+                        let delay_secs = if local_refresher {
+                            session_refresh_due_secs(interval_secs)
+                        } else {
+                            session_peer_expiry_secs(interval_secs)
+                        };
+                        let kind = if local_refresher {
+                            SessionRefreshDeadlineKind::UpdateDue
+                        } else {
+                            SessionRefreshDeadlineKind::PeerExpired
+                        };
+                        return Ok(ActionOutcome::with_deferred_effect(
+                            DeferredActionEffect::SessionRefreshTimer(SessionRefreshTimerEffect {
+                                generation,
+                                delay: std::time::Duration::from_secs(u64::from(delay_secs)),
+                                kind,
+                            }),
+                        ));
+                    }
+                    "PrepareSessionRefreshUpdate" => {
+                        return Ok(prepare_session_refresh_update(session, dialog_adapter)?);
+                    }
+                    "PrepareSessionRefreshReinvite" => {
+                        return Ok(prepare_session_refresh_reinvite(session, dialog_adapter)?);
+                    }
+                    "HandleSessionRefreshRejection" => {
+                        return Ok(handle_session_refresh_rejection(
+                            session,
+                            dialog_adapter,
+                            media_adapter,
+                        )?);
+                    }
+                    "PrepareSessionRefreshExpiry" => {
+                        use crate::session_store::state::SessionRefreshPhase;
 
-                    next_session_refresh_generation(session);
-                    session.session_refresh_phase = SessionRefreshPhase::Idle;
-                    session.pending_bye_reason =
-                        Some(("SIP".to_string(), 408, Some("Session expired".to_string())));
-                }
-                "SuspendMedia" => {
-                    let direction = crate::types::MediaDirection::SendOnly;
-                    if let Some(media_id) = &session.media_session_id {
-                        media_adapter
-                            .set_media_direction(media_id.clone(), direction)
-                            .await?;
+                        next_session_refresh_generation(session);
+                        session.session_refresh_phase = SessionRefreshPhase::Idle;
+                        session.pending_bye_reason =
+                            Some(("SIP".to_string(), 408, Some("Session expired".to_string())));
                     }
-                    session.local_media_direction = direction;
-                }
-                "ResumeMedia" => {
-                    let direction = crate::types::MediaDirection::SendRecv;
-                    if let Some(media_id) = &session.media_session_id {
-                        media_adapter
-                            .set_media_direction(media_id.clone(), direction)
-                            .await?;
+                    "SuspendMedia" => {
+                        let direction = crate::types::MediaDirection::SendOnly;
+                        if let Some(media_id) = &session.media_session_id {
+                            media_adapter
+                                .set_media_direction(media_id.clone(), direction)
+                                .await?;
+                        }
+                        session.local_media_direction = direction;
                     }
-                    session.local_media_direction = direction;
+                    "ResumeMedia" => {
+                        let direction = crate::types::MediaDirection::SendRecv;
+                        if let Some(media_id) = &session.media_session_id {
+                            media_adapter
+                                .set_media_direction(media_id.clone(), direction)
+                                .await?;
+                        }
+                        session.local_media_direction = direction;
+                    }
+                    "CheckReadiness" => {
+                        return Ok(ActionOutcome::with_event(EventType::CheckConditions));
+                    }
+                    _ => {
+                        return Err(crate::errors::SessionError::InvalidTransition(format!(
+                            "unsupported custom state-machine action '{}' for session {}",
+                            action_name, session.session_id
+                        ))
+                        .into());
+                    }
                 }
-                "CheckReadiness" => {
-                    return Ok(ActionOutcome::with_event(EventType::CheckConditions));
-                }
-                _ => {
-                    return Err(crate::errors::SessionError::InvalidTransition(format!(
-                        "unsupported custom state-machine action '{}' for session {}",
-                        action_name, session.session_id
-                    ))
-                    .into());
-                }
-            }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::BridgeToMixer => {
@@ -3555,135 +3743,160 @@ pub(crate) async fn execute_action(
         }
 
         Action::RestoreDirectMedia => {
-            debug!("Restoring direct media for session {}", session.session_id);
-            // Alias for RestoreMediaFlow
-            if let Some(media_id) = &session.media_session_id {
-                use crate::types::MediaDirection;
-                let active_direction = MediaDirection::SendRecv;
-                media_adapter
-                    .set_media_direction(media_id.clone(), active_direction)
-                    .await?;
-            }
+            return action_arm(|| async move {
+                debug!("Restoring direct media for session {}", session.session_id);
+                // Alias for RestoreMediaFlow
+                if let Some(media_id) = &session.media_session_id {
+                    use crate::types::MediaDirection;
+                    let active_direction = MediaDirection::SendRecv;
+                    media_adapter
+                        .set_media_direction(media_id.clone(), active_direction)
+                        .await?;
+                }
 
-            // Send re-INVITE with sendrecv
-            let active_sdp = media_adapter
-                .create_active_sdp_for_session_lane_owned(session)
-                .await
-                .map_err(|e| format!("create_active_sdp failed: {}", e))?;
-            session.local_sdp = Some(active_sdp.clone());
-            dialog_adapter
-                .send_reinvite_with_options_lane_owned(
-                    session,
-                    ReInviteRequestOptions {
-                        sdp: Some(active_sdp),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            info!("Media flow restored for session {}", session.session_id);
+                // Send re-INVITE with sendrecv
+                let active_sdp = media_adapter
+                    .create_active_sdp_for_session_lane_owned(session)
+                    .await
+                    .map_err(|e| format!("create_active_sdp failed: {}", e))?;
+                session.local_sdp = Some(active_sdp.clone());
+                dialog_adapter
+                    .send_reinvite_with_options_lane_owned(
+                        session,
+                        ReInviteRequestOptions {
+                            sdp: Some(active_sdp),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                info!("Media flow restored for session {}", session.session_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::RestoreMediaFlow => {
-            debug!("Restoring media flow (unhold)");
-            if let Some(media_id) = &session.media_session_id {
-                use crate::types::MediaDirection;
-                let active_direction = MediaDirection::SendRecv;
-                media_adapter
-                    .set_media_direction(media_id.clone(), active_direction)
-                    .await?;
-            }
+            return action_arm(|| async move {
+                debug!("Restoring media flow (unhold)");
+                if let Some(media_id) = &session.media_session_id {
+                    use crate::types::MediaDirection;
+                    let active_direction = MediaDirection::SendRecv;
+                    media_adapter
+                        .set_media_direction(media_id.clone(), active_direction)
+                        .await?;
+                }
 
-            // Send re-INVITE with sendrecv
-            let active_sdp = media_adapter
-                .create_active_sdp_for_session_lane_owned(session)
-                .await
-                .map_err(|e| format!("create_active_sdp failed: {}", e))?;
-            session.local_sdp = Some(active_sdp.clone());
-            dialog_adapter
-                .send_reinvite_with_options_lane_owned(
-                    session,
-                    ReInviteRequestOptions {
-                        sdp: Some(active_sdp),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            info!("Media flow restored for session {}", session.session_id);
+                // Send re-INVITE with sendrecv
+                let active_sdp = media_adapter
+                    .create_active_sdp_for_session_lane_owned(session)
+                    .await
+                    .map_err(|e| format!("create_active_sdp failed: {}", e))?;
+                session.local_sdp = Some(active_sdp.clone());
+                dialog_adapter
+                    .send_reinvite_with_options_lane_owned(
+                        session,
+                        ReInviteRequestOptions {
+                            sdp: Some(active_sdp),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                info!("Media flow restored for session {}", session.session_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::HoldCurrentCall => {
-            debug!("Putting current call on hold for transfer");
+            return action_arm(|| async move {
+                debug!("Putting current call on hold for transfer");
 
-            // Update media direction to sendonly (we can hear them, they hear hold music/silence)
-            if let Some(media_id) = &session.media_session_id {
-                use crate::types::MediaDirection;
-                let hold_direction = MediaDirection::SendOnly;
-                media_adapter
-                    .set_media_direction(media_id.clone(), hold_direction)
+                // Update media direction to sendonly (we can hear them, they hear hold music/silence)
+                if let Some(media_id) = &session.media_session_id {
+                    use crate::types::MediaDirection;
+                    let hold_direction = MediaDirection::SendOnly;
+                    media_adapter
+                        .set_media_direction(media_id.clone(), hold_direction)
+                        .await?;
+                }
+
+                // Send re-INVITE with sendonly SDP
+                let hold_sdp = media_adapter
+                    .create_hold_sdp_for_session_lane_owned(session)
+                    .await
+                    .map_err(|e| format!("create_hold_sdp failed: {}", e))?;
+                session.local_sdp = Some(hold_sdp.clone());
+                dialog_adapter
+                    .send_reinvite_with_options_lane_owned(
+                        session,
+                        ReInviteRequestOptions {
+                            sdp: Some(hold_sdp),
+                            ..Default::default()
+                        },
+                    )
                     .await?;
-            }
 
-            // Send re-INVITE with sendonly SDP
-            let hold_sdp = media_adapter
-                .create_hold_sdp_for_session_lane_owned(session)
-                .await
-                .map_err(|e| format!("create_hold_sdp failed: {}", e))?;
-            session.local_sdp = Some(hold_sdp.clone());
-            dialog_adapter
-                .send_reinvite_with_options_lane_owned(
-                    session,
-                    ReInviteRequestOptions {
-                        sdp: Some(hold_sdp),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-
-            info!("Call {} put on hold", session.session_id);
+                info!("Call {} put on hold", session.session_id);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         Action::CleanupResources => {
-            debug!("Cleaning up resources for session {}", session.session_id);
-            release_lane_owned_resources(session, dialog_adapter, media_adapter).await?;
+            return action_arm(|| async move {
+                debug!("Cleaning up resources for session {}", session.session_id);
+                release_lane_owned_resources(session, dialog_adapter, media_adapter).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // Registration actions
         Action::SendREGISTER => {
-            info!("Action::SendREGISTER for session {}", session.session_id);
-            return execute_register_action(
-                session,
-                dialog_adapter,
-                triggering_event,
-                RegisterActionMode::Register,
-                stage_claim,
-            )
+            return action_arm(|| async move {
+                info!("Action::SendREGISTER for session {}", session.session_id);
+                return execute_register_action(
+                    session,
+                    dialog_adapter,
+                    triggering_event,
+                    RegisterActionMode::Register,
+                    stage_claim,
+                )
+                .await;
+            })
             .await;
         }
 
         Action::SendREGISTERWithAuth => {
-            info!(
-                "Action::SendREGISTERWithAuth for session {}",
-                session.session_id
-            );
-            return execute_register_action(
-                session,
-                dialog_adapter,
-                triggering_event,
-                RegisterActionMode::RegisterWithAuth,
-                stage_claim,
-            )
+            return action_arm(|| async move {
+                info!(
+                    "Action::SendREGISTERWithAuth for session {}",
+                    session.session_id
+                );
+                return execute_register_action(
+                    session,
+                    dialog_adapter,
+                    triggering_event,
+                    RegisterActionMode::RegisterWithAuth,
+                    stage_claim,
+                )
+                .await;
+            })
             .await;
         }
 
         Action::SendUnREGISTER => {
-            info!("Action::SendUnREGISTER for session {}", session.session_id);
-            return execute_register_action(
-                session,
-                dialog_adapter,
-                triggering_event,
-                RegisterActionMode::Unregister,
-                stage_claim,
-            )
+            return action_arm(|| async move {
+                info!("Action::SendUnREGISTER for session {}", session.session_id);
+                return execute_register_action(
+                    session,
+                    dialog_adapter,
+                    triggering_event,
+                    RegisterActionMode::Unregister,
+                    stage_claim,
+                )
+                .await;
+            })
             .await;
         }
 
@@ -3737,110 +3950,424 @@ pub(crate) async fn execute_action(
             }
         }
         Action::SendINVITEWithAuth => {
-            session.initial_invite_trying_received = false;
-            let observation = Box::pin(async {
-                // RFC 3261 §22.2 — compute an Authorization header and
-                // re-issue the INVITE on the same dialog (same Call-ID, bumped
-                // CSeq) via DialogAdapter::resend_invite_with_auth. Origin and
-                // proxy protection spaces are tracked independently so a 407 may
-                // be followed by a 401 while retaining both credentials.
+            return action_arm(|| async move {
+                session.initial_invite_trying_received = false;
+                let observation = Box::pin(async {
+                    // RFC 3261 §22.2 — compute an Authorization header and
+                    // re-issue the INVITE on the same dialog (same Call-ID, bumped
+                    // CSeq) via DialogAdapter::resend_invite_with_auth. Origin and
+                    // proxy protection spaces are tracked independently so a 407 may
+                    // be followed by a 401 while retaining both credentials.
+                    info!(
+                        "Action::SendINVITEWithAuth for session {}",
+                        session.session_id
+                    );
+                    let (status, challenge_raw) =
+                        session.pending_auth.clone().unwrap_or_else(|| {
+                            (401, session.auth_challenge_raw.clone().unwrap_or_default())
+                        });
+                    if challenge_raw.is_empty() {
+                        return Err(format!(
+                            "SendINVITEWithAuth: no auth challenge on session {}",
+                            session.session_id
+                        )
+                        .into());
+                    }
+                    let request_uri = session.remote_uri.clone().ok_or_else(|| {
+                        format!(
+                            "SendINVITEWithAuth: no remote_uri on session {}",
+                            session.session_id
+                        )
+                    })?;
+                    let invite_snapshot = session
+                        .pending_invite_options
+                        .as_ref()
+                        .map(|snapshot| (**snapshot).clone());
+
+                    use crate::session_store::state::{
+                        InviteAuthorizationCredential, InviteCredentialKind,
+                    };
+                    let credential_kind = if status == 407 {
+                        InviteCredentialKind::Proxy
+                    } else {
+                        InviteCredentialKind::Origin
+                    };
+                    let proxy_target = invite_proxy_protection_target(
+                        invite_snapshot.as_ref(),
+                        dialog_adapter,
+                        &request_uri,
+                    );
+                    let protection_target = if credential_kind == InviteCredentialKind::Proxy {
+                        proxy_target.clone()
+                    } else {
+                        request_uri.clone()
+                    };
+                    let auth = session
+                        .auth
+                        .clone()
+                        .or_else(|| session.credentials.clone().map(Into::into))
+                        .ok_or_else(|| {
+                            Box::new(crate::errors::SessionError::MissingCredentialsForInviteAuth)
+                                as Box<dyn std::error::Error + Send + Sync>
+                        })?;
+                    // The builder-supplied body snapshot is the wire authority. SDP
+                    // generation may also populate `session.local_sdp`, but an
+                    // auth-int retry must hash and retransmit the exact original bytes.
+                    let body_owned = session.initial_invite_offer_sdp.clone().or_else(|| {
+                        authoritative_invite_sdp(
+                            invite_snapshot.as_ref(),
+                            session.local_sdp.as_deref(),
+                        )
+                    });
+                    let body_bytes = body_owned.as_deref().map(|s| s.as_bytes());
+                    let transport_context =
+                        session.pending_auth_transport.clone().unwrap_or_else(|| {
+                            dialog_adapter.outbound_transport_context_for_uri(&request_uri)
+                        });
+
+                    // Select the challenge first. A response can advertise several
+                    // schemes and several Digest algorithms; session.auth_challenge is
+                    // only a legacy parse cache and may describe a different member of
+                    // that set. Protection-space, stale, and nonce-count bookkeeping
+                    // must follow the challenge actually selected by SipClientAuth.
+                    let preview_auth = auth
+                        .authorization_for_challenge_with_transport_context(
+                            &challenge_raw,
+                            "INVITE",
+                            &request_uri,
+                            1,
+                            body_bytes,
+                            &transport_context,
+                        )
+                        .map_err(redacted_invite_auth_error)?;
+                    let realm = selected_invite_auth_realm(&preview_auth);
+                    let challenge_nonce = preview_auth
+                        .digest_challenge
+                        .as_ref()
+                        .map(|challenge| challenge.nonce.clone());
+                    let existing_credential = invite_credential_slot_for_challenge(
+                        &session.invite_authorization_credentials,
+                        credential_kind,
+                        &protection_target,
+                        &realm,
+                        challenge_nonce.as_deref(),
+                        preview_auth.stale,
+                    )
+                    .map_err(|()| crate::errors::SessionError::InviteAuthRetryExhausted)?;
+
+                    // RFC 7616 §3.4.5 — increment the counter for the selected
+                    // (realm, nonce), not whichever challenge happened to be parsed
+                    // first by the state-machine cache.
+                    let nc_value = if let Some(challenge) = preview_auth.digest_challenge.as_ref() {
+                        let nc_key = (challenge.realm.clone(), challenge.nonce.clone());
+                        *session
+                            .digest_nc
+                            .entry(nc_key)
+                            .and_modify(|n| *n += 1)
+                            .or_insert(1)
+                    } else {
+                        1
+                    };
+                    let selected_auth = if preview_auth.digest_challenge.is_some() && nc_value != 1
+                    {
+                        auth.authorization_for_challenge_with_transport_context(
+                            &challenge_raw,
+                            "INVITE",
+                            &request_uri,
+                            nc_value,
+                            body_bytes,
+                            &transport_context,
+                        )
+                        .map_err(redacted_invite_auth_error)?
+                    } else {
+                        preview_auth
+                    };
+                    let auth_retry_observation = digest_auth_retry_observation(
+                        session.session_id.clone(),
+                        status,
+                        &selected_auth,
+                        body_bytes,
+                    );
+                    session.invite_auth_retry_count =
+                        session.invite_auth_retry_count.saturating_add(1);
+                    let header_value = selected_auth.value;
+
+                    let stale_refreshes = existing_credential
+                        .map(|index| {
+                            session.invite_authorization_credentials[index]
+                                .stale_refreshes
+                                .saturating_add(1)
+                        })
+                        .unwrap_or(0);
+                    let credential = InviteAuthorizationCredential {
+                        kind: credential_kind,
+                        protection_target,
+                        challenge_raw: challenge_raw.clone(),
+                        realm,
+                        nonce: challenge_nonce,
+                        stale_refreshes,
+                        value: header_value,
+                    };
+                    let fresh_credential = if let Some(index) = existing_credential {
+                        session.invite_authorization_credentials[index] = credential;
+                        index
+                    } else {
+                        session.invite_authorization_credentials.push(credential);
+                        session.invite_authorization_credentials.len() - 1
+                    };
+
+                    session.pending_auth.take();
+                    session.pending_auth_transport = None;
+                    let header_name = if status == 407 {
+                        "Proxy-Authorization"
+                    } else {
+                        "Authorization"
+                    };
+
+                    // SIP_API_DESIGN_2 §7.3 / Phase B — rebuild the FULL per-call
+                    // override set from the persisted INVITE stash so the authenticated
+                    // retry's wire form matches the initial INVITE. The snapshot
+                    // survives the auth-retry hop (the stash isn't consumed until the
+                    // final response), so we re-run the same `materialize_invite_options`
+                    // mapping rather than forwarding raw `extra_headers` alone — which
+                    // is what used to drop with_pai / with_subject / with_from_display /
+                    // with_contact_uri on the 401/407 retry that actually completes the
+                    // call. Transfer-leg / internal paths leave the stash empty.
+                    // Credentials retained from earlier challenges on this INVITE
+                    // (a proxy credential when an origin 401 follows a 407) are
+                    // re-signed with the next nonce count.
+                    let mut authorization_headers = retained_invite_authorization_headers(
+                        session,
+                        &request_uri,
+                        &proxy_target,
+                        &InviteResendAuthorization {
+                            auth: Some(&auth),
+                            request_uri: &request_uri,
+                            body: body_bytes,
+                            transport: &transport_context,
+                        },
+                        Some(fresh_credential),
+                    )?;
+
+                    let invite_opts =
+                        match invite_snapshot.as_ref() {
+                            Some(snapshot) => {
+                                if !session.invite_authorization_credentials.iter().any(
+                                    |credential| {
+                                        credential.kind == InviteCredentialKind::Origin
+                                            && credential.protection_target == request_uri
+                                    },
+                                ) && snapshot.to == request_uri
+                                {
+                                    if let Some(precomputed) = snapshot.precomputed_auth.clone() {
+                                        authorization_headers.push(
+                                        rvoip_sip_core::validation::validated_authorization_header(
+                                            rvoip_sip_core::types::HeaderName::Authorization,
+                                            precomputed,
+                                        )
+                                        .map_err(|_| {
+                                            crate::errors::SessionError::ProtocolError(
+                                                "precomputed INVITE authorization failed validation"
+                                                    .to_string(),
+                                            )
+                                        })?,
+                                    );
+                                    }
+                                }
+                                materialize_invite_options(
+                                    snapshot,
+                                    session.pai_uri.as_deref(),
+                                    body_owned.clone(),
+                                )?
+                                .0
+                            }
+                            None => rvoip_sip_dialog::api::unified::InviteRequestOptions {
+                                sdp: body_owned.clone(),
+                                ..Default::default()
+                            },
+                        };
+                    let apply_global_proxy = invite_snapshot.as_ref().is_none_or(|snapshot| {
+                        matches!(
+                            snapshot.outbound_proxy_override,
+                            crate::api::send::ProxyOverride::Default
+                        )
+                    });
+
+                    dialog_adapter
+                        .resend_invite_with_auth(
+                            &session.session_id,
+                            rvoip_sip_dialog::api::unified::InviteAuthRetryOptions {
+                                sdp: body_owned,
+                                authorization_headers,
+                                extra_headers: invite_opts.extra_headers,
+                                from_display: invite_opts.from_display,
+                                contact_uri: invite_opts.contact_uri,
+                                outbound_proxy_uri: invite_opts.outbound_proxy_uri,
+                                supported_100rel: invite_opts.supported_100rel,
+                                registered_flow_routes: invite_opts.registered_flow_routes,
+                            },
+                            apply_global_proxy,
+                            // RFC 4028 §7.4: a 422 earlier in this INVITE's
+                            // retry chain raised the floor; the authenticated
+                            // retry must keep it rather than revert to the
+                            // configured interval the peer already rejected.
+                            session.session_timer_min_se,
+                        )
+                        .await?;
+                    info!(
+                        "Auth-retry INVITE sent for session {} (retry #{}, header {})",
+                        session.session_id, session.invite_auth_retry_count, header_name
+                    );
+                    Ok::<Option<AuthRetryObservation>, Box<dyn std::error::Error + Send + Sync>>(
+                        auth_retry_observation,
+                    )
+                })
+                .await?;
+                if let Some(observation) = observation {
+                    return Ok(ActionOutcome::with_deferred_effect(
+                        DeferredActionEffect::AuthRetryObservation(observation),
+                    ));
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+
+        Action::SendRequestWithAuth => {
+            return action_arm(|| async move {
+                // SIP_API_DESIGN_2 R2 — auth-retry for non-INVITE/non-REGISTER
+                // methods. Reads `session.pending_auth_method` to discriminate
+                // which `pending_<method>_options` to re-issue (falls back to
+                // inspecting which stash is set when method is missing or
+                // empty), computes the selected auth scheme, and dispatches via
+                // the matching `DialogAdapter::send_<method>_with_auth`.
                 info!(
-                    "Action::SendINVITEWithAuth for session {}",
-                    session.session_id
+                    "Action::SendRequestWithAuth for session {} (method={})",
+                    session.session_id,
+                    session
+                        .pending_auth_method
+                        .as_deref()
+                        .map(safe_outbound_auth_method_label)
+                        .unwrap_or("unset")
                 );
-                let (status, challenge_raw) = session.pending_auth.clone().unwrap_or_else(|| {
-                    (401, session.auth_challenge_raw.clone().unwrap_or_default())
-                });
+                const CAP: u8 = 1;
+                // Resolve exact method ownership before evaluating the retry
+                // budget. INFO/REFER/NOTIFY/UPDATE carry an independent budget in
+                // their tracker entry; BYE and legacy OOB methods retain the
+                // compatibility session-level counter.
+                let method = resolve_auth_method(session);
+                let tracked_method = TrackedInDialogMethod::from_label(&method);
+                let challenged_transaction = if tracked_method.is_some() {
+                    let transaction_id = session.pending_auth_transaction_id.as_deref().ok_or_else(
+                        || {
+                            crate::errors::SessionError::InvalidTransition(format!(
+                                "SendRequestWithAuth({method}): exact challenged transaction is unavailable"
+                            ))
+                        },
+                    )?;
+                    Some(
+                        transaction_id
+                            .parse::<rvoip_sip_dialog::transaction::TransactionKey>()
+                            .map_err(|_| {
+                                crate::errors::SessionError::InvalidTransition(format!(
+                                    "SendRequestWithAuth({method}): challenged transaction is invalid"
+                                ))
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let (retry_count, tracked_last_nonce) =
+                    if let (Some(tracked_method), Some(transaction)) =
+                        (tracked_method, challenged_transaction.as_ref())
+                    {
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .auth_retry_state_for_transaction(
+                                exact_request_tracker_handle(session)?,
+                                tracked_method,
+                                transaction,
+                            )?
+                    } else {
+                        (session.request_auth_retry_count, None)
+                    };
+                let replaces_nonce = if tracked_method.is_some() {
+                    tracked_last_nonce.as_deref()
+                } else {
+                    session.auth_challenge_replaces_nonce.as_deref()
+                };
+                if !auth_retry_allowed(
+                    retry_count,
+                    CAP,
+                    session.auth_challenge.as_ref(),
+                    session.auth_challenge_stale,
+                    replaces_nonce,
+                ) {
+                    return Err(Box::new(
+                        crate::errors::SessionError::RequestAuthRetryExhausted {
+                            method: auth_method_for_error(&method),
+                        },
+                    ) as ActionError);
+                }
+                if tracked_method.is_none() {
+                    session.request_auth_retry_count += 1;
+                }
+
+                let (status, challenge_raw) = session
+                    .pending_auth
+                    .clone()
+                    .unwrap_or_else(|| (401, session.auth_challenge_raw.clone().unwrap_or_default()));
                 if challenge_raw.is_empty() {
                     return Err(format!(
-                        "SendINVITEWithAuth: no auth challenge on session {}",
+                        "SendRequestWithAuth: no auth challenge on session {}",
                         session.session_id
                     )
                     .into());
                 }
-                let request_uri = session.remote_uri.clone().ok_or_else(|| {
-                    format!(
-                        "SendINVITEWithAuth: no remote_uri on session {}",
-                        session.session_id
-                    )
-                })?;
-                let invite_snapshot = session
-                    .pending_invite_options
-                    .as_ref()
-                    .map(|snapshot| (**snapshot).clone());
-
-                use crate::session_store::state::{
-                    InviteAuthorizationCredential, InviteCredentialKind,
-                };
-                let credential_kind = if status == 407 {
-                    InviteCredentialKind::Proxy
-                } else {
-                    InviteCredentialKind::Origin
-                };
-                let proxy_target = invite_proxy_protection_target(
-                    invite_snapshot.as_ref(),
-                    dialog_adapter,
-                    &request_uri,
-                );
-                let protection_target = if credential_kind == InviteCredentialKind::Proxy {
-                    proxy_target.clone()
-                } else {
-                    request_uri.clone()
-                };
                 let auth = session
                     .auth
                     .clone()
                     .or_else(|| session.credentials.clone().map(Into::into))
                     .ok_or_else(|| {
-                        Box::new(crate::errors::SessionError::MissingCredentialsForInviteAuth)
-                            as Box<dyn std::error::Error + Send + Sync>
+                        Box::new(
+                            crate::errors::SessionError::MissingCredentialsForRequestAuth {
+                                method: auth_method_for_error(&method),
+                            },
+                        ) as Box<dyn std::error::Error + Send + Sync>
                     })?;
-                // The builder-supplied body snapshot is the wire authority. SDP
-                // generation may also populate `session.local_sdp`, but an
-                // auth-int retry must hash and retransmit the exact original bytes.
-                let body_owned = session.initial_invite_offer_sdp.clone().or_else(|| {
-                    authoritative_invite_sdp(invite_snapshot.as_ref(), session.local_sdp.as_deref())
+
+                session.pending_auth.take();
+                let header_name = if status == 407 {
+                    "Proxy-Authorization"
+                } else {
+                    "Authorization"
+                };
+
+                // Digest HA2 must use the exact challenged request URI. The typed
+                // dialog event supplies it for every tracked in-dialog request and
+                // BYE; never reconstruct those targets from mutable dialog/session
+                // metadata. OOB compatibility methods retain their target in the
+                // authoritative builder stash.
+                let request_uri = if tracked_method.is_some() || method == "BYE" {
+                    session.pending_auth_request_uri.clone().ok_or_else(|| {
+                        crate::errors::SessionError::InvalidTransition(format!(
+                            "SendRequestWithAuth({method}): exact challenged request URI is unavailable"
+                        ))
+                    })?
+                } else {
+                    resolve_auth_request_uri(session, &method).ok_or_else(|| {
+                        format!(
+                            "SendRequestWithAuth: no request_uri for method {} on session {}",
+                            method, session.session_id
+                        )
+                    })?
+                };
+
+                // RFC 7616 §3.4.5 — per-(realm, nonce) NC counter.
+                let digest_challenge_for_nc = session.auth_challenge.clone().or_else(|| {
+                    rvoip_auth_core::DigestAuthenticator::parse_challenge(&challenge_raw).ok()
                 });
-                let body_bytes = body_owned.as_deref().map(|s| s.as_bytes());
-                let transport_context =
-                    session.pending_auth_transport.clone().unwrap_or_else(|| {
-                        dialog_adapter.outbound_transport_context_for_uri(&request_uri)
-                    });
-
-                // Select the challenge first. A response can advertise several
-                // schemes and several Digest algorithms; session.auth_challenge is
-                // only a legacy parse cache and may describe a different member of
-                // that set. Protection-space, stale, and nonce-count bookkeeping
-                // must follow the challenge actually selected by SipClientAuth.
-                let preview_auth = auth
-                    .authorization_for_challenge_with_transport_context(
-                        &challenge_raw,
-                        "INVITE",
-                        &request_uri,
-                        1,
-                        body_bytes,
-                        &transport_context,
-                    )
-                    .map_err(redacted_invite_auth_error)?;
-                let realm = selected_invite_auth_realm(&preview_auth);
-                let challenge_nonce = preview_auth
-                    .digest_challenge
-                    .as_ref()
-                    .map(|challenge| challenge.nonce.clone());
-                let existing_credential = invite_credential_slot_for_challenge(
-                    &session.invite_authorization_credentials,
-                    credential_kind,
-                    &protection_target,
-                    &realm,
-                    challenge_nonce.as_deref(),
-                    preview_auth.stale,
-                )
-                .map_err(|()| crate::errors::SessionError::InviteAuthRetryExhausted)?;
-
-                // RFC 7616 §3.4.5 — increment the counter for the selected
-                // (realm, nonce), not whichever challenge happened to be parsed
-                // first by the state-machine cache.
-                let nc_value = if let Some(challenge) = preview_auth.digest_challenge.as_ref() {
+                let nc_value = if let Some(challenge) = digest_challenge_for_nc.as_ref() {
                     let nc_key = (challenge.realm.clone(), challenge.nonce.clone());
                     *session
                         .digest_nc
@@ -3850,124 +4377,438 @@ pub(crate) async fn execute_action(
                 } else {
                     1
                 };
-                let selected_auth = if preview_auth.digest_challenge.is_some() && nc_value != 1 {
-                    auth.authorization_for_challenge_with_transport_context(
+
+                // RFC 7616 auth-int signs the exact challenged entity body. For
+                // tracked in-dialog requests read immutable INFO/NOTIFY/UPDATE
+                // bytes from the exact transaction-owned snapshot; never rebuild
+                // them from mutable SessionState. Legacy OOB MESSAGE retains its
+                // authoritative body in its compatibility stash.
+                let body_bytes_owned: Option<bytes::Bytes> =
+                    if let (Some(tracked_method), Some(transaction)) =
+                        (tracked_method, challenged_transaction.as_ref())
+                    {
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .request_body_for_transaction(
+                                exact_request_tracker_handle(session)?,
+                                tracked_method,
+                                transaction,
+                            )?
+                    } else {
+                        match method.as_str() {
+                            "MESSAGE" => session
+                                .pending_message_options
+                                .as_ref()
+                                .map(|options| options.body.clone()),
+                            _ => None,
+                        }
+                    };
+                let body_bytes_ref = body_bytes_owned.as_deref();
+
+                let transport_context = session
+                    .pending_auth_transport
+                    .clone()
+                    .unwrap_or_else(|| dialog_adapter.outbound_transport_context_for_uri(&request_uri));
+                let selected_auth = auth
+                    .authorization_for_challenge_with_transport_context(
                         &challenge_raw,
-                        "INVITE",
+                        &method,
                         &request_uri,
                         nc_value,
-                        body_bytes,
+                        body_bytes_ref,
                         &transport_context,
                     )
-                    .map_err(redacted_invite_auth_error)?
-                } else {
-                    preview_auth
-                };
-                let auth_retry_observation = digest_auth_retry_observation(
-                    session.session_id.clone(),
-                    status,
-                    &selected_auth,
-                    body_bytes,
-                );
-                session.invite_auth_retry_count = session.invite_auth_retry_count.saturating_add(1);
+                    .map_err(|error| {
+                        crate::errors::redacted_outbound_auth_error(
+                            crate::errors::OutboundAuthOperation::Request,
+                            error,
+                        )
+                    })?;
                 let header_value = selected_auth.value;
-
-                let stale_refreshes = existing_credential
-                    .map(|index| {
-                        session.invite_authorization_credentials[index]
-                            .stale_refreshes
-                            .saturating_add(1)
-                    })
-                    .unwrap_or(0);
-                let credential = InviteAuthorizationCredential {
-                    kind: credential_kind,
-                    protection_target,
-                    challenge_raw: challenge_raw.clone(),
-                    realm,
-                    nonce: challenge_nonce,
-                    stale_refreshes,
-                    value: header_value,
-                };
-                let fresh_credential = if let Some(index) = existing_credential {
-                    session.invite_authorization_credentials[index] = credential;
-                    index
-                } else {
-                    session.invite_authorization_credentials.push(credential);
-                    session.invite_authorization_credentials.len() - 1
-                };
-
-                session.pending_auth.take();
+                let challenge_nonce = session
+                    .auth_challenge
+                    .as_ref()
+                    .map(|challenge| challenge.nonce.clone());
                 session.pending_auth_transport = None;
-                let header_name = if status == 407 {
-                    "Proxy-Authorization"
-                } else {
-                    "Authorization"
-                };
 
-                // SIP_API_DESIGN_2 §7.3 / Phase B — rebuild the FULL per-call
-                // override set from the persisted INVITE stash so the authenticated
-                // retry's wire form matches the initial INVITE. The snapshot
-                // survives the auth-retry hop (the stash isn't consumed until the
-                // final response), so we re-run the same `materialize_invite_options`
-                // mapping rather than forwarding raw `extra_headers` alone — which
-                // is what used to drop with_pai / with_subject / with_from_display /
-                // with_contact_uri on the 401/407 retry that actually completes the
-                // call. Transfer-leg / internal paths leave the stash empty.
-                // Credentials retained from earlier challenges on this INVITE
-                // (a proxy credential when an origin 401 follows a 407) are
-                // re-signed with the next nonce count.
+                // Dispatch per method. Each branch reads the matching
+                // `pending_<method>_options` stash so the application
+                // extras / typed parameters ride the retry.
+                match method.as_str() {
+                    "BYE" => {
+                        let opts = session
+                            .pending_bye_options
+                            .as_ref()
+                            .map(|a| (**a).clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "SendRequestWithAuth(BYE): no pending_bye_options for session {}",
+                                    session.session_id
+                                )
+                            })?;
+                        dialog_adapter
+                            .send_bye_with_auth_lane_owned(session, opts, header_name, header_value)
+                            .await?;
+                    }
+                    "REFER" => {
+                        let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
+                            crate::errors::SessionError::InvalidTransition(
+                                "SendRequestWithAuth(REFER): exact challenged transaction is unavailable"
+                                    .to_string(),
+                            )
+                        })?;
+                        let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
+                            exact_request_tracker_handle(session)?,
+                            TrackedInDialogMethod::Refer,
+                            challenged_transaction,
+                            challenge_nonce.clone(),
+                        )?;
+                        let TrackedInDialogOptions::Refer(options) = options else {
+                            return Err(
+                                "SendRequestWithAuth(REFER): tracker option type mismatch".into()
+                            );
+                        };
+                        let transaction_id = dialog_adapter
+                            .send_refer_with_auth_lane_owned(
+                                session,
+                                (*options).clone(),
+                                header_name,
+                                header_value,
+                            )
+                            .await?;
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .activate(lease, transaction_id.clone())?;
+                        advance_tracked_auth_owner(
+                            session,
+                            TrackedInDialogMethod::Refer,
+                            &transaction_id,
+                            &request_uri,
+                        );
+                    }
+                    "NOTIFY" => {
+                        let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
+                            crate::errors::SessionError::InvalidTransition(
+                                "SendRequestWithAuth(NOTIFY): exact challenged transaction is unavailable"
+                                    .to_string(),
+                            )
+                        })?;
+                        let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
+                            exact_request_tracker_handle(session)?,
+                            TrackedInDialogMethod::Notify,
+                            challenged_transaction,
+                            challenge_nonce.clone(),
+                        )?;
+                        let TrackedInDialogOptions::Notify(options) = options else {
+                            return Err(
+                                "SendRequestWithAuth(NOTIFY): tracker option type mismatch".into()
+                            );
+                        };
+                        let transaction_id = dialog_adapter
+                            .send_notify_with_auth_lane_owned(
+                                session,
+                                (*options).clone(),
+                                header_name,
+                                header_value,
+                            )
+                            .await?;
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .activate(lease, transaction_id.clone())?;
+                        advance_tracked_auth_owner(
+                            session,
+                            TrackedInDialogMethod::Notify,
+                            &transaction_id,
+                            &request_uri,
+                        );
+                    }
+                    "INFO" => {
+                        let challenged_transaction =
+                            challenged_transaction.as_ref().ok_or_else(|| {
+                                crate::errors::SessionError::InvalidTransition(
+                                "SendRequestWithAuth(INFO): exact challenged transaction is unavailable"
+                                    .to_string(),
+                            )
+                            })?;
+                        let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
+                            exact_request_tracker_handle(session)?,
+                            TrackedInDialogMethod::Info,
+                            challenged_transaction,
+                            challenge_nonce.clone(),
+                        )?;
+                        let TrackedInDialogOptions::Info(options) = options else {
+                            return Err(
+                                "SendRequestWithAuth(INFO): tracker option type mismatch".into()
+                            );
+                        };
+                        let transaction_id = dialog_adapter
+                            .send_info_with_auth_lane_owned(
+                                session,
+                                (*options).clone(),
+                                header_name,
+                                header_value,
+                            )
+                            .await?;
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .activate(lease, transaction_id.clone())?;
+                        advance_tracked_auth_owner(
+                            session,
+                            TrackedInDialogMethod::Info,
+                            &transaction_id,
+                            &request_uri,
+                        );
+                    }
+                    "UPDATE" => {
+                        let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
+                            crate::errors::SessionError::InvalidTransition(
+                                "SendRequestWithAuth(UPDATE): exact challenged transaction is unavailable"
+                                    .to_string(),
+                            )
+                        })?;
+                        let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
+                            exact_request_tracker_handle(session)?,
+                            TrackedInDialogMethod::Update,
+                            challenged_transaction,
+                            challenge_nonce,
+                        )?;
+                        let TrackedInDialogOptions::Update(options) = options else {
+                            return Err(
+                                "SendRequestWithAuth(UPDATE): tracker option type mismatch".into()
+                            );
+                        };
+                        let transaction_id = dialog_adapter
+                            .send_update_with_auth_lane_owned(
+                                session,
+                                (*options).clone(),
+                                header_name,
+                                header_value,
+                            )
+                            .await?;
+                        // Rebind before activation can flush a response that raced
+                        // the authenticated transport write.
+                        session.bind_offer_answer_transaction(transaction_id.clone())?;
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .activate(lease, transaction_id.clone())?;
+                        advance_tracked_auth_owner(
+                            session,
+                            TrackedInDialogMethod::Update,
+                            &transaction_id,
+                            &request_uri,
+                        );
+                    }
+                    "INVITE" => {
+                        let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
+                            crate::errors::SessionError::InvalidTransition(
+                                "SendRequestWithAuth(INVITE): exact challenged re-INVITE transaction is unavailable"
+                                    .to_string(),
+                            )
+                        })?;
+                        let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
+                            exact_request_tracker_handle(session)?,
+                            TrackedInDialogMethod::Reinvite,
+                            challenged_transaction,
+                            challenge_nonce,
+                        )?;
+                        let TrackedInDialogOptions::Reinvite(options) = options else {
+                            return Err(
+                                "SendRequestWithAuth(INVITE): tracker option type mismatch".into()
+                            );
+                        };
+                        let transaction_id = dialog_adapter
+                            .send_reinvite_with_auth_lane_owned(
+                                session,
+                                (*options).clone(),
+                                header_name,
+                                header_value,
+                            )
+                            .await?;
+                        // Rebind before activation can flush a response that raced
+                        // the authenticated transport write.
+                        session.bind_offer_answer_transaction(transaction_id.clone())?;
+                        dialog_adapter
+                            .outbound_request_tracker
+                            .activate(lease, transaction_id.clone())?;
+                        advance_tracked_auth_owner(
+                            session,
+                            TrackedInDialogMethod::Reinvite,
+                            &transaction_id,
+                            &request_uri,
+                        );
+                    }
+                    "MESSAGE" => {
+                        let opts = session
+                            .pending_message_options
+                            .as_ref()
+                            .map(|a| (**a).clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "SendRequestWithAuth(MESSAGE): no pending_message_options for session {}",
+                                    session.session_id
+                                )
+                            })?;
+                        let _resp = dialog_adapter
+                            .send_message_oob_with_auth(opts, header_name, header_value)
+                            .await?;
+                    }
+                    "OPTIONS" => {
+                        let opts = session
+                            .pending_options_options
+                            .as_ref()
+                            .map(|a| (**a).clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "SendRequestWithAuth(OPTIONS): no pending_options_options for session {}",
+                                    session.session_id
+                                )
+                            })?;
+                        let _resp = dialog_adapter
+                            .send_options_oob_with_auth(opts, header_name, header_value)
+                            .await?;
+                    }
+                    "SUBSCRIBE" => {
+                        let opts_arc =
+                            session.pending_subscribe_options.as_ref().ok_or_else(|| {
+                                format!(
+                                    "SendRequestWithAuth(SUBSCRIBE): no pending_subscribe_options for session {}",
+                                    session.session_id
+                                )
+                            })?;
+                        let target = session.remote_uri.clone().ok_or_else(|| {
+                            format!(
+                                "SendRequestWithAuth(SUBSCRIBE): no remote_uri on session {}",
+                                session.session_id
+                            )
+                        })?;
+                        let opts = (**opts_arc).clone();
+                        let _resp = dialog_adapter
+                            .send_subscribe_oob_with_auth(&target, opts, header_name, header_value)
+                            .await?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "SendRequestWithAuth: unsupported method {} for session {}",
+                            other, session.session_id
+                        )
+                        .into());
+                    }
+                }
+
+                info!(
+                    "Auth-retry {} sent for session {} (retry #{}, header {})",
+                    method,
+                    session.session_id,
+                    retry_count.saturating_add(1),
+                    header_name
+                );
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+
+        Action::SendINVITEWithBumpedSessionExpires => {
+            return action_arm(|| async move {
+                session.initial_invite_trying_received = false;
+                Box::pin(async {
+                // RFC 4028 §6 — on 422 Session Interval Too Small the UAS's
+                // `Min-SE` header dictates the required floor. Bump the retry
+                // counter, enforce the 2-attempt cap, and re-issue the INVITE
+                // with the peer's Min-SE as both our Session-Expires and Min-SE.
+                // Mirrors the 423 REGISTER retry at
+                // `adapters/dialog_adapter.rs:756-800` but goes through the state
+                // machine (INVITE interacts with call state in ways REGISTER
+                // doesn't). Errors out when the cap is exceeded so the failure
+                // path surfaces a clean `CallFailed(422)` to the app.
+                const CAP: u8 = 2;
+                if session.session_timer_retry_count >= CAP {
+                    return Err(format!(
+                        "422 session-timer retry cap ({}) exceeded for session {}",
+                        CAP, session.session_id
+                    )
+                    .into());
+                }
+
+                let min_se = session.session_timer_min_se.ok_or_else(|| {
+                    format!(
+                        "SendINVITEWithBumpedSessionExpires: no Min-SE cached on session {}",
+                        session.session_id
+                    )
+                })?;
+
+                session.session_timer_retry_count += 1;
+                info!(
+                    "🔄 422 Session Interval Too Small — retrying INVITE for session {} with Session-Expires={}s / Min-SE={}s (attempt {}/{})",
+                    session.session_id, min_se, min_se, session.session_timer_retry_count, CAP
+                );
+
+                let request_uri = session.remote_uri.clone().ok_or_else(|| {
+                    format!(
+                        "SendINVITEWithBumpedSessionExpires: no remote_uri on session {}",
+                        session.session_id
+                    )
+                })?;
+                let snapshot = session
+                    .pending_invite_options
+                    .as_ref()
+                    .map(|snapshot| (**snapshot).clone());
+                let body = session.initial_invite_offer_sdp.clone().or_else(|| {
+                    authoritative_invite_sdp(snapshot.as_ref(), session.local_sdp.as_deref())
+                });
+                let proxy_target =
+                    invite_proxy_protection_target(snapshot.as_ref(), dialog_adapter, &request_uri);
+                // The 422 retry is a new request under the same nonces: every
+                // retained Digest credential is re-signed with the next count.
+                let resend_auth = session
+                    .auth
+                    .clone()
+                    .or_else(|| session.credentials.clone().map(Into::into));
+                let transport_context = dialog_adapter.outbound_transport_context_for_uri(&request_uri);
                 let mut authorization_headers = retained_invite_authorization_headers(
                     session,
                     &request_uri,
                     &proxy_target,
                     &InviteResendAuthorization {
-                        auth: Some(&auth),
+                        auth: resend_auth.as_ref(),
                         request_uri: &request_uri,
-                        body: body_bytes,
+                        body: body.as_deref().map(str::as_bytes),
                         transport: &transport_context,
                     },
-                    Some(fresh_credential),
+                    None,
                 )?;
-
-                let invite_opts = match invite_snapshot.as_ref() {
-                    Some(snapshot) => {
-                        if !session
-                            .invite_authorization_credentials
-                            .iter()
-                            .any(|credential| {
-                                credential.kind == InviteCredentialKind::Origin
-                                    && credential.protection_target == request_uri
-                            })
-                            && snapshot.to == request_uri
-                        {
-                            if let Some(precomputed) = snapshot.precomputed_auth.clone() {
-                                authorization_headers.push(
-                                    rvoip_sip_core::validation::validated_authorization_header(
-                                        rvoip_sip_core::types::HeaderName::Authorization,
-                                        precomputed,
+                let invite_opts = if let Some(snapshot) = snapshot.as_ref() {
+                    if !session
+                        .invite_authorization_credentials
+                        .iter()
+                        .any(|credential| {
+                            credential.kind == crate::session_store::state::InviteCredentialKind::Origin
+                                && credential.protection_target == request_uri
+                        })
+                        && snapshot.to == request_uri
+                    {
+                        if let Some(precomputed) = snapshot.precomputed_auth.clone() {
+                            authorization_headers.push(
+                                rvoip_sip_core::validation::validated_authorization_header(
+                                    HeaderName::Authorization,
+                                    precomputed,
+                                )
+                                .map_err(|_| {
+                                    crate::errors::SessionError::ProtocolError(
+                                        "precomputed INVITE authorization failed validation"
+                                            .to_string(),
                                     )
-                                    .map_err(|_| {
-                                        crate::errors::SessionError::ProtocolError(
-                                            "precomputed INVITE authorization failed validation"
-                                                .to_string(),
-                                        )
-                                    })?,
-                                );
-                            }
+                                })?,
+                            );
                         }
-                        materialize_invite_options(
-                            snapshot,
-                            session.pai_uri.as_deref(),
-                            body_owned.clone(),
-                        )?
-                        .0
                     }
-                    None => rvoip_sip_dialog::api::unified::InviteRequestOptions {
-                        sdp: body_owned.clone(),
+                    materialize_invite_options(snapshot, session.pai_uri.as_deref(), body.clone())?.0
+                } else {
+                    rvoip_sip_dialog::api::unified::InviteRequestOptions {
+                        sdp: body.clone(),
                         ..Default::default()
-                    },
+                    }
                 };
-                let apply_global_proxy = invite_snapshot.as_ref().is_none_or(|snapshot| {
+                let apply_global_proxy = snapshot.as_ref().is_none_or(|snapshot| {
                     matches!(
                         snapshot.outbound_proxy_override,
                         crate::api::send::ProxyOverride::Default
@@ -3975,10 +4816,10 @@ pub(crate) async fn execute_action(
                 });
 
                 dialog_adapter
-                    .resend_invite_with_auth(
+                    .resend_invite_with_session_timer_override(
                         &session.session_id,
                         rvoip_sip_dialog::api::unified::InviteAuthRetryOptions {
-                            sdp: body_owned,
+                            sdp: body,
                             authorization_headers,
                             extra_headers: invite_opts.extra_headers,
                             from_display: invite_opts.from_display,
@@ -3988,627 +4829,16 @@ pub(crate) async fn execute_action(
                             registered_flow_routes: invite_opts.registered_flow_routes,
                         },
                         apply_global_proxy,
-                        // RFC 4028 §7.4: a 422 earlier in this INVITE's
-                        // retry chain raised the floor; the authenticated
-                        // retry must keep it rather than revert to the
-                        // configured interval the peer already rejected.
-                        session.session_timer_min_se,
+                        min_se,
+                        min_se,
                     )
                     .await?;
-                info!(
-                    "Auth-retry INVITE sent for session {} (retry #{}, header {})",
-                    session.session_id, session.invite_auth_retry_count, header_name
-                );
-                Ok::<Option<AuthRetryObservation>, Box<dyn std::error::Error + Send + Sync>>(
-                    auth_retry_observation,
-                )
-            })
-            .await?;
-            if let Some(observation) = observation {
-                return Ok(ActionOutcome::with_deferred_effect(
-                    DeferredActionEffect::AuthRetryObservation(observation),
-                ));
-            }
-        }
-
-        Action::SendRequestWithAuth => {
-            // SIP_API_DESIGN_2 R2 — auth-retry for non-INVITE/non-REGISTER
-            // methods. Reads `session.pending_auth_method` to discriminate
-            // which `pending_<method>_options` to re-issue (falls back to
-            // inspecting which stash is set when method is missing or
-            // empty), computes the selected auth scheme, and dispatches via
-            // the matching `DialogAdapter::send_<method>_with_auth`.
-            info!(
-                "Action::SendRequestWithAuth for session {} (method={})",
-                session.session_id,
-                session
-                    .pending_auth_method
-                    .as_deref()
-                    .map(safe_outbound_auth_method_label)
-                    .unwrap_or("unset")
-            );
-            const CAP: u8 = 1;
-            // Resolve exact method ownership before evaluating the retry
-            // budget. INFO/REFER/NOTIFY/UPDATE carry an independent budget in
-            // their tracker entry; BYE and legacy OOB methods retain the
-            // compatibility session-level counter.
-            let method = resolve_auth_method(session);
-            let tracked_method = TrackedInDialogMethod::from_label(&method);
-            let challenged_transaction = if tracked_method.is_some() {
-                let transaction_id = session.pending_auth_transaction_id.as_deref().ok_or_else(
-                    || {
-                        crate::errors::SessionError::InvalidTransition(format!(
-                            "SendRequestWithAuth({method}): exact challenged transaction is unavailable"
-                        ))
-                    },
-                )?;
-                Some(
-                    transaction_id
-                        .parse::<rvoip_sip_dialog::transaction::TransactionKey>()
-                        .map_err(|_| {
-                            crate::errors::SessionError::InvalidTransition(format!(
-                                "SendRequestWithAuth({method}): challenged transaction is invalid"
-                            ))
-                        })?,
-                )
-            } else {
-                None
-            };
-            let (retry_count, tracked_last_nonce) =
-                if let (Some(tracked_method), Some(transaction)) =
-                    (tracked_method, challenged_transaction.as_ref())
-                {
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .auth_retry_state_for_transaction(
-                            exact_request_tracker_handle(session)?,
-                            tracked_method,
-                            transaction,
-                        )?
-                } else {
-                    (session.request_auth_retry_count, None)
-                };
-            let replaces_nonce = if tracked_method.is_some() {
-                tracked_last_nonce.as_deref()
-            } else {
-                session.auth_challenge_replaces_nonce.as_deref()
-            };
-            if !auth_retry_allowed(
-                retry_count,
-                CAP,
-                session.auth_challenge.as_ref(),
-                session.auth_challenge_stale,
-                replaces_nonce,
-            ) {
-                return Err(Box::new(
-                    crate::errors::SessionError::RequestAuthRetryExhausted {
-                        method: auth_method_for_error(&method),
-                    },
-                ));
-            }
-            if tracked_method.is_none() {
-                session.request_auth_retry_count += 1;
-            }
-
-            let (status, challenge_raw) = session
-                .pending_auth
-                .clone()
-                .unwrap_or_else(|| (401, session.auth_challenge_raw.clone().unwrap_or_default()));
-            if challenge_raw.is_empty() {
-                return Err(format!(
-                    "SendRequestWithAuth: no auth challenge on session {}",
-                    session.session_id
-                )
-                .into());
-            }
-            let auth = session
-                .auth
-                .clone()
-                .or_else(|| session.credentials.clone().map(Into::into))
-                .ok_or_else(|| {
-                    Box::new(
-                        crate::errors::SessionError::MissingCredentialsForRequestAuth {
-                            method: auth_method_for_error(&method),
-                        },
-                    ) as Box<dyn std::error::Error + Send + Sync>
-                })?;
-
-            session.pending_auth.take();
-            let header_name = if status == 407 {
-                "Proxy-Authorization"
-            } else {
-                "Authorization"
-            };
-
-            // Digest HA2 must use the exact challenged request URI. The typed
-            // dialog event supplies it for every tracked in-dialog request and
-            // BYE; never reconstruct those targets from mutable dialog/session
-            // metadata. OOB compatibility methods retain their target in the
-            // authoritative builder stash.
-            let request_uri = if tracked_method.is_some() || method == "BYE" {
-                session.pending_auth_request_uri.clone().ok_or_else(|| {
-                    crate::errors::SessionError::InvalidTransition(format!(
-                        "SendRequestWithAuth({method}): exact challenged request URI is unavailable"
-                    ))
-                })?
-            } else {
-                resolve_auth_request_uri(session, &method).ok_or_else(|| {
-                    format!(
-                        "SendRequestWithAuth: no request_uri for method {} on session {}",
-                        method, session.session_id
-                    )
-                })?
-            };
-
-            // RFC 7616 §3.4.5 — per-(realm, nonce) NC counter.
-            let digest_challenge_for_nc = session.auth_challenge.clone().or_else(|| {
-                rvoip_auth_core::DigestAuthenticator::parse_challenge(&challenge_raw).ok()
-            });
-            let nc_value = if let Some(challenge) = digest_challenge_for_nc.as_ref() {
-                let nc_key = (challenge.realm.clone(), challenge.nonce.clone());
-                *session
-                    .digest_nc
-                    .entry(nc_key)
-                    .and_modify(|n| *n += 1)
-                    .or_insert(1)
-            } else {
-                1
-            };
-
-            // RFC 7616 auth-int signs the exact challenged entity body. For
-            // tracked in-dialog requests read immutable INFO/NOTIFY/UPDATE
-            // bytes from the exact transaction-owned snapshot; never rebuild
-            // them from mutable SessionState. Legacy OOB MESSAGE retains its
-            // authoritative body in its compatibility stash.
-            let body_bytes_owned: Option<bytes::Bytes> =
-                if let (Some(tracked_method), Some(transaction)) =
-                    (tracked_method, challenged_transaction.as_ref())
-                {
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .request_body_for_transaction(
-                            exact_request_tracker_handle(session)?,
-                            tracked_method,
-                            transaction,
-                        )?
-                } else {
-                    match method.as_str() {
-                        "MESSAGE" => session
-                            .pending_message_options
-                            .as_ref()
-                            .map(|options| options.body.clone()),
-                        _ => None,
-                    }
-                };
-            let body_bytes_ref = body_bytes_owned.as_deref();
-
-            let transport_context = session
-                .pending_auth_transport
-                .clone()
-                .unwrap_or_else(|| dialog_adapter.outbound_transport_context_for_uri(&request_uri));
-            let selected_auth = auth
-                .authorization_for_challenge_with_transport_context(
-                    &challenge_raw,
-                    &method,
-                    &request_uri,
-                    nc_value,
-                    body_bytes_ref,
-                    &transport_context,
-                )
-                .map_err(|error| {
-                    crate::errors::redacted_outbound_auth_error(
-                        crate::errors::OutboundAuthOperation::Request,
-                        error,
-                    )
-                })?;
-            let header_value = selected_auth.value;
-            let challenge_nonce = session
-                .auth_challenge
-                .as_ref()
-                .map(|challenge| challenge.nonce.clone());
-            session.pending_auth_transport = None;
-
-            // Dispatch per method. Each branch reads the matching
-            // `pending_<method>_options` stash so the application
-            // extras / typed parameters ride the retry.
-            match method.as_str() {
-                "BYE" => {
-                    let opts = session
-                        .pending_bye_options
-                        .as_ref()
-                        .map(|a| (**a).clone())
-                        .ok_or_else(|| {
-                            format!(
-                                "SendRequestWithAuth(BYE): no pending_bye_options for session {}",
-                                session.session_id
-                            )
-                        })?;
-                    dialog_adapter
-                        .send_bye_with_auth_lane_owned(session, opts, header_name, header_value)
-                        .await?;
-                }
-                "REFER" => {
-                    let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
-                        crate::errors::SessionError::InvalidTransition(
-                            "SendRequestWithAuth(REFER): exact challenged transaction is unavailable"
-                                .to_string(),
-                        )
-                    })?;
-                    let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
-                        exact_request_tracker_handle(session)?,
-                        TrackedInDialogMethod::Refer,
-                        challenged_transaction,
-                        challenge_nonce.clone(),
-                    )?;
-                    let TrackedInDialogOptions::Refer(options) = options else {
-                        return Err(
-                            "SendRequestWithAuth(REFER): tracker option type mismatch".into()
-                        );
-                    };
-                    let transaction_id = dialog_adapter
-                        .send_refer_with_auth_lane_owned(
-                            session,
-                            (*options).clone(),
-                            header_name,
-                            header_value,
-                        )
-                        .await?;
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .activate(lease, transaction_id.clone())?;
-                    advance_tracked_auth_owner(
-                        session,
-                        TrackedInDialogMethod::Refer,
-                        &transaction_id,
-                        &request_uri,
-                    );
-                }
-                "NOTIFY" => {
-                    let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
-                        crate::errors::SessionError::InvalidTransition(
-                            "SendRequestWithAuth(NOTIFY): exact challenged transaction is unavailable"
-                                .to_string(),
-                        )
-                    })?;
-                    let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
-                        exact_request_tracker_handle(session)?,
-                        TrackedInDialogMethod::Notify,
-                        challenged_transaction,
-                        challenge_nonce.clone(),
-                    )?;
-                    let TrackedInDialogOptions::Notify(options) = options else {
-                        return Err(
-                            "SendRequestWithAuth(NOTIFY): tracker option type mismatch".into()
-                        );
-                    };
-                    let transaction_id = dialog_adapter
-                        .send_notify_with_auth_lane_owned(
-                            session,
-                            (*options).clone(),
-                            header_name,
-                            header_value,
-                        )
-                        .await?;
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .activate(lease, transaction_id.clone())?;
-                    advance_tracked_auth_owner(
-                        session,
-                        TrackedInDialogMethod::Notify,
-                        &transaction_id,
-                        &request_uri,
-                    );
-                }
-                "INFO" => {
-                    let challenged_transaction =
-                        challenged_transaction.as_ref().ok_or_else(|| {
-                            crate::errors::SessionError::InvalidTransition(
-                            "SendRequestWithAuth(INFO): exact challenged transaction is unavailable"
-                                .to_string(),
-                        )
-                        })?;
-                    let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
-                        exact_request_tracker_handle(session)?,
-                        TrackedInDialogMethod::Info,
-                        challenged_transaction,
-                        challenge_nonce.clone(),
-                    )?;
-                    let TrackedInDialogOptions::Info(options) = options else {
-                        return Err(
-                            "SendRequestWithAuth(INFO): tracker option type mismatch".into()
-                        );
-                    };
-                    let transaction_id = dialog_adapter
-                        .send_info_with_auth_lane_owned(
-                            session,
-                            (*options).clone(),
-                            header_name,
-                            header_value,
-                        )
-                        .await?;
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .activate(lease, transaction_id.clone())?;
-                    advance_tracked_auth_owner(
-                        session,
-                        TrackedInDialogMethod::Info,
-                        &transaction_id,
-                        &request_uri,
-                    );
-                }
-                "UPDATE" => {
-                    let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
-                        crate::errors::SessionError::InvalidTransition(
-                            "SendRequestWithAuth(UPDATE): exact challenged transaction is unavailable"
-                                .to_string(),
-                        )
-                    })?;
-                    let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
-                        exact_request_tracker_handle(session)?,
-                        TrackedInDialogMethod::Update,
-                        challenged_transaction,
-                        challenge_nonce,
-                    )?;
-                    let TrackedInDialogOptions::Update(options) = options else {
-                        return Err(
-                            "SendRequestWithAuth(UPDATE): tracker option type mismatch".into()
-                        );
-                    };
-                    let transaction_id = dialog_adapter
-                        .send_update_with_auth_lane_owned(
-                            session,
-                            (*options).clone(),
-                            header_name,
-                            header_value,
-                        )
-                        .await?;
-                    // Rebind before activation can flush a response that raced
-                    // the authenticated transport write.
-                    session.bind_offer_answer_transaction(transaction_id.clone())?;
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .activate(lease, transaction_id.clone())?;
-                    advance_tracked_auth_owner(
-                        session,
-                        TrackedInDialogMethod::Update,
-                        &transaction_id,
-                        &request_uri,
-                    );
-                }
-                "INVITE" => {
-                    let challenged_transaction = challenged_transaction.as_ref().ok_or_else(|| {
-                        crate::errors::SessionError::InvalidTransition(
-                            "SendRequestWithAuth(INVITE): exact challenged re-INVITE transaction is unavailable"
-                                .to_string(),
-                        )
-                    })?;
-                    let (lease, options) = dialog_adapter.outbound_request_tracker.prepare_retry(
-                        exact_request_tracker_handle(session)?,
-                        TrackedInDialogMethod::Reinvite,
-                        challenged_transaction,
-                        challenge_nonce,
-                    )?;
-                    let TrackedInDialogOptions::Reinvite(options) = options else {
-                        return Err(
-                            "SendRequestWithAuth(INVITE): tracker option type mismatch".into()
-                        );
-                    };
-                    let transaction_id = dialog_adapter
-                        .send_reinvite_with_auth_lane_owned(
-                            session,
-                            (*options).clone(),
-                            header_name,
-                            header_value,
-                        )
-                        .await?;
-                    // Rebind before activation can flush a response that raced
-                    // the authenticated transport write.
-                    session.bind_offer_answer_transaction(transaction_id.clone())?;
-                    dialog_adapter
-                        .outbound_request_tracker
-                        .activate(lease, transaction_id.clone())?;
-                    advance_tracked_auth_owner(
-                        session,
-                        TrackedInDialogMethod::Reinvite,
-                        &transaction_id,
-                        &request_uri,
-                    );
-                }
-                "MESSAGE" => {
-                    let opts = session
-                        .pending_message_options
-                        .as_ref()
-                        .map(|a| (**a).clone())
-                        .ok_or_else(|| {
-                            format!(
-                                "SendRequestWithAuth(MESSAGE): no pending_message_options for session {}",
-                                session.session_id
-                            )
-                        })?;
-                    let _resp = dialog_adapter
-                        .send_message_oob_with_auth(opts, header_name, header_value)
-                        .await?;
-                }
-                "OPTIONS" => {
-                    let opts = session
-                        .pending_options_options
-                        .as_ref()
-                        .map(|a| (**a).clone())
-                        .ok_or_else(|| {
-                            format!(
-                                "SendRequestWithAuth(OPTIONS): no pending_options_options for session {}",
-                                session.session_id
-                            )
-                        })?;
-                    let _resp = dialog_adapter
-                        .send_options_oob_with_auth(opts, header_name, header_value)
-                        .await?;
-                }
-                "SUBSCRIBE" => {
-                    let opts_arc =
-                        session.pending_subscribe_options.as_ref().ok_or_else(|| {
-                            format!(
-                                "SendRequestWithAuth(SUBSCRIBE): no pending_subscribe_options for session {}",
-                                session.session_id
-                            )
-                        })?;
-                    let target = session.remote_uri.clone().ok_or_else(|| {
-                        format!(
-                            "SendRequestWithAuth(SUBSCRIBE): no remote_uri on session {}",
-                            session.session_id
-                        )
-                    })?;
-                    let opts = (**opts_arc).clone();
-                    let _resp = dialog_adapter
-                        .send_subscribe_oob_with_auth(&target, opts, header_name, header_value)
-                        .await?;
-                }
-                other => {
-                    return Err(format!(
-                        "SendRequestWithAuth: unsupported method {} for session {}",
-                        other, session.session_id
-                    )
-                    .into());
-                }
-            }
-
-            info!(
-                "Auth-retry {} sent for session {} (retry #{}, header {})",
-                method,
-                session.session_id,
-                retry_count.saturating_add(1),
-                header_name
-            );
-        }
-
-        Action::SendINVITEWithBumpedSessionExpires => {
-            session.initial_invite_trying_received = false;
-            Box::pin(async {
-            // RFC 4028 §6 — on 422 Session Interval Too Small the UAS's
-            // `Min-SE` header dictates the required floor. Bump the retry
-            // counter, enforce the 2-attempt cap, and re-issue the INVITE
-            // with the peer's Min-SE as both our Session-Expires and Min-SE.
-            // Mirrors the 423 REGISTER retry at
-            // `adapters/dialog_adapter.rs:756-800` but goes through the state
-            // machine (INVITE interacts with call state in ways REGISTER
-            // doesn't). Errors out when the cap is exceeded so the failure
-            // path surfaces a clean `CallFailed(422)` to the app.
-            const CAP: u8 = 2;
-            if session.session_timer_retry_count >= CAP {
-                return Err(format!(
-                    "422 session-timer retry cap ({}) exceeded for session {}",
-                    CAP, session.session_id
-                )
-                .into());
-            }
-
-            let min_se = session.session_timer_min_se.ok_or_else(|| {
-                format!(
-                    "SendINVITEWithBumpedSessionExpires: no Min-SE cached on session {}",
-                    session.session_id
-                )
-            })?;
-
-            session.session_timer_retry_count += 1;
-            info!(
-                "🔄 422 Session Interval Too Small — retrying INVITE for session {} with Session-Expires={}s / Min-SE={}s (attempt {}/{})",
-                session.session_id, min_se, min_se, session.session_timer_retry_count, CAP
-            );
-
-            let request_uri = session.remote_uri.clone().ok_or_else(|| {
-                format!(
-                    "SendINVITEWithBumpedSessionExpires: no remote_uri on session {}",
-                    session.session_id
-                )
-            })?;
-            let snapshot = session
-                .pending_invite_options
-                .as_ref()
-                .map(|snapshot| (**snapshot).clone());
-            let body = session.initial_invite_offer_sdp.clone().or_else(|| {
-                authoritative_invite_sdp(snapshot.as_ref(), session.local_sdp.as_deref())
-            });
-            let proxy_target =
-                invite_proxy_protection_target(snapshot.as_ref(), dialog_adapter, &request_uri);
-            // The 422 retry is a new request under the same nonces: every
-            // retained Digest credential is re-signed with the next count.
-            let resend_auth = session
-                .auth
-                .clone()
-                .or_else(|| session.credentials.clone().map(Into::into));
-            let transport_context = dialog_adapter.outbound_transport_context_for_uri(&request_uri);
-            let mut authorization_headers = retained_invite_authorization_headers(
-                session,
-                &request_uri,
-                &proxy_target,
-                &InviteResendAuthorization {
-                    auth: resend_auth.as_ref(),
-                    request_uri: &request_uri,
-                    body: body.as_deref().map(str::as_bytes),
-                    transport: &transport_context,
-                },
-                None,
-            )?;
-            let invite_opts = if let Some(snapshot) = snapshot.as_ref() {
-                if !session
-                    .invite_authorization_credentials
-                    .iter()
-                    .any(|credential| {
-                        credential.kind == crate::session_store::state::InviteCredentialKind::Origin
-                            && credential.protection_target == request_uri
-                    })
-                    && snapshot.to == request_uri
-                {
-                    if let Some(precomputed) = snapshot.precomputed_auth.clone() {
-                        authorization_headers.push(
-                            rvoip_sip_core::validation::validated_authorization_header(
-                                HeaderName::Authorization,
-                                precomputed,
-                            )
-                            .map_err(|_| {
-                                crate::errors::SessionError::ProtocolError(
-                                    "precomputed INVITE authorization failed validation"
-                                        .to_string(),
-                                )
-                            })?,
-                        );
-                    }
-                }
-                materialize_invite_options(snapshot, session.pai_uri.as_deref(), body.clone())?.0
-            } else {
-                rvoip_sip_dialog::api::unified::InviteRequestOptions {
-                    sdp: body.clone(),
-                    ..Default::default()
-                }
-            };
-            let apply_global_proxy = snapshot.as_ref().is_none_or(|snapshot| {
-                matches!(
-                    snapshot.outbound_proxy_override,
-                    crate::api::send::ProxyOverride::Default
-                )
-            });
-
-            dialog_adapter
-                .resend_invite_with_session_timer_override(
-                    &session.session_id,
-                    rvoip_sip_dialog::api::unified::InviteAuthRetryOptions {
-                        sdp: body,
-                        authorization_headers,
-                        extra_headers: invite_opts.extra_headers,
-                        from_display: invite_opts.from_display,
-                        contact_uri: invite_opts.contact_uri,
-                        outbound_proxy_uri: invite_opts.outbound_proxy_uri,
-                        supported_100rel: invite_opts.supported_100rel,
-                        registered_flow_routes: invite_opts.registered_flow_routes,
-                    },
-                    apply_global_proxy,
-                    min_se,
-                    min_se,
-                )
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                })
                 .await?;
-            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+                Ok(ActionOutcome::default())
             })
-            .await?;
+            .await;
         }
         Action::ProcessRegistrationResponse => {
             debug!(
@@ -4621,29 +4851,33 @@ pub(crate) async fn execute_action(
 
         // Subscription actions
         Action::SendSUBSCRIBE => {
-            info!("Action::SendSUBSCRIBE for session {}", session.session_id);
-            let from_uri = session
-                .local_uri
-                .as_deref()
-                .ok_or_else(|| "local_uri not set for subscription".to_string())?;
-            let to_uri = session
-                .remote_uri
-                .as_deref()
-                .ok_or_else(|| "to_uri not set for subscription".to_string())?;
-            let event_package = "presence"; // Default to presence, could be stored in session
-            let expires = 3600; // Default 1 hour subscription
-            if let Some(follow_up) = dialog_adapter
-                .send_subscribe(
-                    &session.session_id,
-                    from_uri,
-                    to_uri,
-                    event_package,
-                    expires,
-                )
-                .await?
-            {
-                return Ok(ActionOutcome::with_event(follow_up));
-            }
+            return action_arm(|| async move {
+                info!("Action::SendSUBSCRIBE for session {}", session.session_id);
+                let from_uri = session
+                    .local_uri
+                    .as_deref()
+                    .ok_or_else(|| "local_uri not set for subscription".to_string())?;
+                let to_uri = session
+                    .remote_uri
+                    .as_deref()
+                    .ok_or_else(|| "to_uri not set for subscription".to_string())?;
+                let event_package = "presence"; // Default to presence, could be stored in session
+                let expires = 3600; // Default 1 hour subscription
+                if let Some(follow_up) = dialog_adapter
+                    .send_subscribe(
+                        &session.session_id,
+                        from_uri,
+                        to_uri,
+                        event_package,
+                        expires,
+                    )
+                    .await?
+                {
+                    return Ok(ActionOutcome::with_event(follow_up));
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::ProcessNOTIFY => {
             debug!("Processing NOTIFY for session {}", session.session_id);
@@ -4659,27 +4893,31 @@ pub(crate) async fn execute_action(
 
         // Message actions
         Action::SendMESSAGE => {
-            info!("Action::SendMESSAGE for session {}", session.session_id);
-            let from_uri = session
-                .local_uri
-                .clone()
-                .ok_or_else(|| "local_uri not set for message".to_string())?;
-            let to_uri = session
-                .remote_uri
-                .clone()
-                .ok_or_else(|| "to_uri not set for message".to_string())?;
-            // Get message body from session (could be stored in a specific field)
-            let body = session
-                .local_sdp
-                .clone()
-                .unwrap_or_else(|| "Test message".to_string());
-            let in_dialog = session.dialog_id.is_some(); // Send in-dialog if we have a dialog
-            if let Some(follow_up) = dialog_adapter
-                .send_message_lane_owned(session, &from_uri, &to_uri, body, in_dialog)
-                .await?
-            {
-                return Ok(ActionOutcome::with_event(follow_up));
-            }
+            return action_arm(|| async move {
+                info!("Action::SendMESSAGE for session {}", session.session_id);
+                let from_uri = session
+                    .local_uri
+                    .clone()
+                    .ok_or_else(|| "local_uri not set for message".to_string())?;
+                let to_uri = session
+                    .remote_uri
+                    .clone()
+                    .ok_or_else(|| "to_uri not set for message".to_string())?;
+                // Get message body from session (could be stored in a specific field)
+                let body = session
+                    .local_sdp
+                    .clone()
+                    .unwrap_or_else(|| "Test message".to_string());
+                let in_dialog = session.dialog_id.is_some(); // Send in-dialog if we have a dialog
+                if let Some(follow_up) = dialog_adapter
+                    .send_message_lane_owned(session, &from_uri, &to_uri, body, in_dialog)
+                    .await?
+                {
+                    return Ok(ActionOutcome::with_event(follow_up));
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::ProcessMESSAGE => {
             debug!("Processing MESSAGE for session {}", session.session_id);
@@ -4689,57 +4927,69 @@ pub(crate) async fn execute_action(
 
         // Generic cleanup actions
         Action::CleanupDialog => {
-            debug!("Cleaning up dialog for session {}", session.session_id);
-            if session.dialog_id.is_some() {
-                let handle = exact_dialog_cleanup_handle(session)?;
-                cleanup_dialog_on_fresh_task(Arc::clone(dialog_adapter), handle).await?;
-            }
-            // Cleanup and the replacement INVITE execute in the same exact
-            // session lane. Retire the lane-owned identity immediately after
-            // lower cleanup succeeds so a redirect cannot try to publish its
-            // new dialog while the working snapshot still names the old one.
-            // The executor remains the only publisher of this mutation.
-            retire_lane_owned_dialog_identity(session);
+            return action_arm(|| async move {
+                debug!("Cleaning up dialog for session {}", session.session_id);
+                if session.dialog_id.is_some() {
+                    let handle = exact_dialog_cleanup_handle(session)?;
+                    cleanup_dialog_on_fresh_task(Arc::clone(dialog_adapter), handle).await?;
+                }
+                // Cleanup and the replacement INVITE execute in the same exact
+                // session lane. Retire the lane-owned identity immediately after
+                // lower cleanup succeeds so a redirect cannot try to publish its
+                // new dialog while the working snapshot still names the old one.
+                // The executor remains the only publisher of this mutation.
+                retire_lane_owned_dialog_identity(session);
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::CleanupMedia => {
-            // NEXT_STEPS B.1 diag — promoted from debug! to info! so the
-            // perf_listener log shows whether this action fires at all.
-            // If the listener prints `cleaned_total=0` but this line is
-            // present in the log we know the action ran but
-            // cleanup_session bailed; if both are absent the BYE event
-            // never matched the {Active, DialogBYE} row.
-            info!(
-                "Action::CleanupMedia firing for session {} (media_session_id={:?})",
-                session.session_id, session.media_session_id
-            );
-            // Always run cleanup — the adapter is idempotent and
-            // media-core may still have state even when our `media_session_id`
-            // field looks empty (e.g. a previous cleanup cleared the field
-            // but stop_media hasn't landed yet).
-            cleanup_lane_owned_media(session, media_adapter).await?;
+            return action_arm(|| async move {
+                // NEXT_STEPS B.1 diag — promoted from debug! to info! so the
+                // perf_listener log shows whether this action fires at all.
+                // If the listener prints `cleaned_total=0` but this line is
+                // present in the log we know the action ran but
+                // cleanup_session bailed; if both are absent the BYE event
+                // never matched the {Active, DialogBYE} row.
+                info!(
+                    "Action::CleanupMedia firing for session {} (media_session_id={:?})",
+                    session.session_id, session.media_session_id
+                );
+                // Always run cleanup — the adapter is idempotent and
+                // media-core may still have state even when our `media_session_id`
+                // field looks empty (e.g. a previous cleanup cleared the field
+                // but stop_media hasn't landed yet).
+                cleanup_lane_owned_media(session, media_adapter).await?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // ===== REFER Response Action =====
         Action::SendReferAccepted => {
-            debug!("Sending 202 Accepted for REFER request");
+            return action_arm(|| async move {
+                debug!("Sending 202 Accepted for REFER request");
 
-            let transaction_id = session
-                .refer_transaction_id
-                .clone()
-                .ok_or_else(|| "REFER acceptance has no pending transaction".to_string())?;
-            let terminal = send_exact_refer_final_response(
-                &session.session_id,
-                &transaction_id,
-                dialog_adapter,
-                202,
-            )
-            .await?;
-            if session.refer_transaction_id.as_deref() == Some(transaction_id.as_str()) {
-                session.refer_transaction_id = None;
-            }
-            if let Some(error) = terminal.terminal_error {
-                return Err(error);
-            }
+                let transaction_id = session
+                    .refer_transaction_id
+                    .clone()
+                    .ok_or_else(|| "REFER acceptance has no pending transaction".to_string())?;
+                let terminal = send_exact_refer_final_response(
+                    &session.session_id,
+                    &transaction_id,
+                    dialog_adapter,
+                    202,
+                )
+                .await?;
+                if session.refer_transaction_id.as_deref() == Some(transaction_id.as_str()) {
+                    session.refer_transaction_id = None;
+                }
+                if let Some(error) = terminal.terminal_error {
+                    return Err(error);
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // ===== RFC 3515 §2.4.5 Transfer-Progress NOTIFYs =====
@@ -4902,467 +5152,525 @@ pub(crate) async fn execute_action(
         // ──────────────────────────────────────────────────────────────
         // SIP_API_DESIGN_2 §7.3 — R2: exact snapshot ownership transfer.
         Action::SendBYEWithOptions => {
-            let Some(PendingOptionsSlot::Bye(options)) = claim_builder_request_staging(
-                session,
-                PendingOptionsSlotKind::Bye,
-                BuilderStageLifetime::RetainedForRetry,
-                stage_claim,
-            )?
-            else {
-                return Err(format!(
-                    "SendBYEWithOptions: no pending_bye_options for session {}",
-                    session.session_id
-                )
-                .into());
-            };
-            let snapshot = (*options).clone();
-            if let Err(error) = dialog_adapter
-                .send_bye_with_options_lane_owned(session, snapshot)
-                .await
-            {
-                // No exact transaction exists to drive terminal cleanup when
-                // dispatch itself fails. Release the builder slot immediately.
-                PendingOptionsSlot::Bye(options).clear_if_exact(session);
-                return Err(error.into());
-            }
-            // Keep the immutable options until the exact BYE final-response
-            // owner releases the session. A 401/407 retry must reproduce the
-            // same application extras before adding stack-owned auth.
-        }
-        Action::SendCANCELWithOptions => {
-            // Phase 5 — single CANCEL action: stash wins; otherwise fall
-            // back to `Config.auto_emit_extra_headers` (operators stamp
-            // tenant/trace headers on every CANCEL); else legacy fast
-            // path. Consolidated from the deleted `Action::SendCANCEL`.
-            if stage_claim.is_some() || session.pending_cancel_options.is_some() {
-                let Some(PendingOptionsSlot::Cancel(options)) = claim_builder_request_staging(
+            return action_arm(|| async move {
+                let Some(PendingOptionsSlot::Bye(options)) = claim_builder_request_staging(
                     session,
-                    PendingOptionsSlotKind::Cancel,
-                    BuilderStageLifetime::ConsumeBeforeWire,
+                    PendingOptionsSlotKind::Bye,
+                    BuilderStageLifetime::RetainedForRetry,
                     stage_claim,
                 )?
                 else {
-                    return Err(crate::errors::SessionError::InvalidTransition(
-                        "SendCANCELWithOptions requires exact staged options".to_string(),
+                    return Err(format!(
+                        "SendBYEWithOptions: no pending_bye_options for session {}",
+                        session.session_id
                     )
                     .into());
                 };
-                dialog_adapter
-                    .send_cancel_with_options_lane_owned(session, (*options).clone())
-                    .await?;
-            } else {
-                let auto_extras = dialog_adapter.auto_emit_extra_headers.clone();
-                if auto_extras.is_empty() {
-                    dialog_adapter
-                        .send_cancel_with_options_lane_owned(
-                            session,
-                            rvoip_sip_dialog::api::unified::CancelRequestOptions::default(),
+                let snapshot = (*options).clone();
+                if let Err(error) = dialog_adapter
+                    .send_bye_with_options_lane_owned(session, snapshot)
+                    .await
+                {
+                    // No exact transaction exists to drive terminal cleanup when
+                    // dispatch itself fails. Release the builder slot immediately.
+                    PendingOptionsSlot::Bye(options).clear_if_exact(session);
+                    return Err(error.into());
+                }
+                // Keep the immutable options until the exact BYE final-response
+                // owner releases the session. A 401/407 retry must reproduce the
+                // same application extras before adding stack-owned auth.
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+        Action::SendCANCELWithOptions => {
+            return action_arm(|| async move {
+                // Phase 5 — single CANCEL action: stash wins; otherwise fall
+                // back to `Config.auto_emit_extra_headers` (operators stamp
+                // tenant/trace headers on every CANCEL); else legacy fast
+                // path. Consolidated from the deleted `Action::SendCANCEL`.
+                if stage_claim.is_some() || session.pending_cancel_options.is_some() {
+                    let Some(PendingOptionsSlot::Cancel(options)) = claim_builder_request_staging(
+                        session,
+                        PendingOptionsSlotKind::Cancel,
+                        BuilderStageLifetime::ConsumeBeforeWire,
+                        stage_claim,
+                    )?
+                    else {
+                        return Err(crate::errors::SessionError::InvalidTransition(
+                            "SendCANCELWithOptions requires exact staged options".to_string(),
                         )
-                        .await?;
-                } else {
-                    let opts = rvoip_sip_dialog::api::unified::CancelRequestOptions {
-                        reason: None,
-                        extra_headers: auto_extras,
+                        .into());
                     };
                     dialog_adapter
-                        .send_cancel_with_options_lane_owned(session, opts)
+                        .send_cancel_with_options_lane_owned(session, (*options).clone())
                         .await?;
+                } else {
+                    let auto_extras = dialog_adapter.auto_emit_extra_headers.clone();
+                    if auto_extras.is_empty() {
+                        dialog_adapter
+                            .send_cancel_with_options_lane_owned(
+                                session,
+                                rvoip_sip_dialog::api::unified::CancelRequestOptions::default(),
+                            )
+                            .await?;
+                    } else {
+                        let opts = rvoip_sip_dialog::api::unified::CancelRequestOptions {
+                            reason: None,
+                            extra_headers: auto_extras,
+                        };
+                        dialog_adapter
+                            .send_cancel_with_options_lane_owned(session, opts)
+                            .await?;
+                    }
                 }
-            }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendREFERWithOptions => {
-            let TrackedInDialogOptions::Refer(options) =
-                claim_tracked_request_staging(session, TrackedInDialogMethod::Refer, stage_claim)?
-            else {
-                return Err(crate::errors::SessionError::InvalidTransition(
-                    "SendREFERWithOptions claimed the wrong method".to_string(),
-                )
-                .into());
-            };
-            let lease = dialog_adapter.outbound_request_tracker.prepare(
-                exact_request_tracker_handle(session)?,
-                TrackedInDialogOptions::Refer(Arc::clone(&options)),
-            )?;
-            let transaction_id = dialog_adapter
-                .send_refer_with_options_lane_owned(session, (*options).clone())
-                .await?;
-            dialog_adapter
-                .outbound_request_tracker
-                .activate(lease, transaction_id)?;
-        }
-        Action::SendNOTIFYWithOptions => {
-            // Phase 5 — single NOTIFY action: stash wins; otherwise
-            // consult `Config.auto_emit_extra_headers` so operator
-            // headers ride every stack-emitted NOTIFY. Consolidated from
-            // the deleted `Action::SendNOTIFY`.
-            if stage_claim.is_some() || session.pending_notify_options.is_some() {
-                let TrackedInDialogOptions::Notify(options) = claim_tracked_request_staging(
+            return action_arm(|| async move {
+                let TrackedInDialogOptions::Refer(options) = claim_tracked_request_staging(
                     session,
-                    TrackedInDialogMethod::Notify,
+                    TrackedInDialogMethod::Refer,
                     stage_claim,
                 )?
                 else {
                     return Err(crate::errors::SessionError::InvalidTransition(
-                        "SendNOTIFYWithOptions claimed the wrong method".to_string(),
+                        "SendREFERWithOptions claimed the wrong method".to_string(),
                     )
                     .into());
                 };
                 let lease = dialog_adapter.outbound_request_tracker.prepare(
                     exact_request_tracker_handle(session)?,
-                    TrackedInDialogOptions::Notify(Arc::clone(&options)),
+                    TrackedInDialogOptions::Refer(Arc::clone(&options)),
                 )?;
                 let transaction_id = dialog_adapter
-                    .send_notify_with_options_lane_owned(session, (*options).clone())
+                    .send_refer_with_options_lane_owned(session, (*options).clone())
                     .await?;
                 dialog_adapter
                     .outbound_request_tracker
                     .activate(lease, transaction_id)?;
-            } else if matches!(triggering_event, EventType::SendOutboundNotify) {
-                return Err(crate::errors::SessionError::InvalidTransition(
-                    "SendNOTIFYWithOptions requires exact staged options".to_string(),
-                )
-                .into());
-            } else {
-                let auto_extras = dialog_adapter.auto_emit_extra_headers.clone();
-                let event_package = "presence";
-                let body = session.local_sdp.clone();
-                if auto_extras.is_empty() {
-                    let _ = dialog_adapter
-                        .send_notify_with_options_lane_owned(
-                            session,
-                            rvoip_sip_dialog::api::unified::NotifyRequestOptions {
-                                event: event_package.to_string(),
-                                subscription_state: String::new(),
-                                content_type: None,
-                                body: body.map(bytes::Bytes::from),
-                                subscription_id: None,
-                                extra_headers: Vec::new(),
-                            },
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+        Action::SendNOTIFYWithOptions => {
+            return action_arm(|| async move {
+                // Phase 5 — single NOTIFY action: stash wins; otherwise
+                // consult `Config.auto_emit_extra_headers` so operator
+                // headers ride every stack-emitted NOTIFY. Consolidated from
+                // the deleted `Action::SendNOTIFY`.
+                if stage_claim.is_some() || session.pending_notify_options.is_some() {
+                    let TrackedInDialogOptions::Notify(options) = claim_tracked_request_staging(
+                        session,
+                        TrackedInDialogMethod::Notify,
+                        stage_claim,
+                    )?
+                    else {
+                        return Err(crate::errors::SessionError::InvalidTransition(
+                            "SendNOTIFYWithOptions claimed the wrong method".to_string(),
                         )
-                        .await?;
-                } else {
-                    let opts = rvoip_sip_dialog::api::unified::NotifyRequestOptions {
-                        event: event_package.to_string(),
-                        subscription_state: String::new(),
-                        content_type: None,
-                        body: body.map(bytes::Bytes::from),
-                        subscription_id: None,
-                        extra_headers: auto_extras,
+                        .into());
                     };
-                    let _ = dialog_adapter
-                        .send_notify_with_options_lane_owned(session, opts)
+                    let lease = dialog_adapter.outbound_request_tracker.prepare(
+                        exact_request_tracker_handle(session)?,
+                        TrackedInDialogOptions::Notify(Arc::clone(&options)),
+                    )?;
+                    let transaction_id = dialog_adapter
+                        .send_notify_with_options_lane_owned(session, (*options).clone())
                         .await?;
+                    dialog_adapter
+                        .outbound_request_tracker
+                        .activate(lease, transaction_id)?;
+                } else if matches!(triggering_event, EventType::SendOutboundNotify) {
+                    return Err(crate::errors::SessionError::InvalidTransition(
+                        "SendNOTIFYWithOptions requires exact staged options".to_string(),
+                    )
+                    .into());
+                } else {
+                    let auto_extras = dialog_adapter.auto_emit_extra_headers.clone();
+                    let event_package = "presence";
+                    let body = session.local_sdp.clone();
+                    if auto_extras.is_empty() {
+                        let _ = dialog_adapter
+                            .send_notify_with_options_lane_owned(
+                                session,
+                                rvoip_sip_dialog::api::unified::NotifyRequestOptions {
+                                    event: event_package.to_string(),
+                                    subscription_state: String::new(),
+                                    content_type: None,
+                                    body: body.map(bytes::Bytes::from),
+                                    subscription_id: None,
+                                    extra_headers: Vec::new(),
+                                },
+                            )
+                            .await?;
+                    } else {
+                        let opts = rvoip_sip_dialog::api::unified::NotifyRequestOptions {
+                            event: event_package.to_string(),
+                            subscription_state: String::new(),
+                            content_type: None,
+                            body: body.map(bytes::Bytes::from),
+                            subscription_id: None,
+                            extra_headers: auto_extras,
+                        };
+                        let _ = dialog_adapter
+                            .send_notify_with_options_lane_owned(session, opts)
+                            .await?;
+                    }
                 }
-            }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendINFOWithOptions => {
-            let TrackedInDialogOptions::Info(options) =
-                claim_tracked_request_staging(session, TrackedInDialogMethod::Info, stage_claim)?
-            else {
-                return Err(crate::errors::SessionError::InvalidTransition(
-                    "SendINFOWithOptions claimed the wrong method".to_string(),
-                )
-                .into());
-            };
-            let lease = dialog_adapter.outbound_request_tracker.prepare(
-                exact_request_tracker_handle(session)?,
-                TrackedInDialogOptions::Info(Arc::clone(&options)),
-            )?;
-            let transaction_id = dialog_adapter
-                .send_info_with_options_lane_owned(session, (*options).clone())
-                .await?;
-            dialog_adapter
-                .outbound_request_tracker
-                .activate(lease, transaction_id)?;
+            return action_arm(|| async move {
+                let TrackedInDialogOptions::Info(options) = claim_tracked_request_staging(
+                    session,
+                    TrackedInDialogMethod::Info,
+                    stage_claim,
+                )?
+                else {
+                    return Err(crate::errors::SessionError::InvalidTransition(
+                        "SendINFOWithOptions claimed the wrong method".to_string(),
+                    )
+                    .into());
+                };
+                let lease = dialog_adapter.outbound_request_tracker.prepare(
+                    exact_request_tracker_handle(session)?,
+                    TrackedInDialogOptions::Info(Arc::clone(&options)),
+                )?;
+                let transaction_id = dialog_adapter
+                    .send_info_with_options_lane_owned(session, (*options).clone())
+                    .await?;
+                dialog_adapter
+                    .outbound_request_tracker
+                    .activate(lease, transaction_id)?;
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendUPDATEWithOptions => {
-            let TrackedInDialogOptions::Update(options) =
-                claim_tracked_request_staging(session, TrackedInDialogMethod::Update, stage_claim)?
-            else {
-                return Err(crate::errors::SessionError::InvalidTransition(
-                    "SendUPDATEWithOptions claimed the wrong method".to_string(),
-                )
-                .into());
-            };
-            let snapshot = (*options).clone();
-            let local_offer = match snapshot.sdp.as_ref() {
-                Some(sdp) if sdp.trim().is_empty() => {
+            return action_arm(|| async move {
+                let TrackedInDialogOptions::Update(options) = claim_tracked_request_staging(
+                    session,
+                    TrackedInDialogMethod::Update,
+                    stage_claim,
+                )?
+                else {
                     return Err(crate::errors::SessionError::InvalidTransition(
-                        "an SDP-bearing UPDATE requires a non-empty local offer".to_string(),
+                        "SendUPDATEWithOptions claimed the wrong method".to_string(),
+                    )
+                    .into());
+                };
+                let snapshot = (*options).clone();
+                let local_offer = match snapshot.sdp.as_ref() {
+                    Some(sdp) if sdp.trim().is_empty() => {
+                        return Err(crate::errors::SessionError::InvalidTransition(
+                            "an SDP-bearing UPDATE requires a non-empty local offer".to_string(),
+                        )
+                        .into());
+                    }
+                    Some(sdp) => Some(sdp.clone()),
+                    None => None,
+                };
+                if let Some(local_offer) = local_offer.as_ref() {
+                    media_adapter.validate_local_sdp_offer(local_offer)?;
+                    session
+                        .begin_offer_answer(rvoip_sip_core::Method::Update, local_offer.clone())?;
+                    stage_reinvite_local_sdp(session, local_offer.clone());
+                }
+                let lease = match dialog_adapter.outbound_request_tracker.prepare(
+                    exact_request_tracker_handle(session)?,
+                    TrackedInDialogOptions::Update(Arc::clone(&options)),
+                ) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        rollback_reinvite_with_media(session, media_adapter);
+                        return Err(error.into());
+                    }
+                };
+                let transaction_id = match dialog_adapter
+                    .send_update_with_options_lane_owned(session, snapshot)
+                    .await
+                {
+                    Ok(transaction_id) => transaction_id,
+                    Err(_) if options.session_timer_refresh => {
+                        rollback_reinvite_with_media(session, media_adapter);
+                        return Ok(session_refresh_immediate_effect(
+                            session,
+                            SessionRefreshDeadlineKind::UpdateSendFailed,
+                        ));
+                    }
+                    Err(error) => {
+                        rollback_reinvite_with_media(session, media_adapter);
+                        return Err(error.into());
+                    }
+                };
+                if let Err(error) = session.bind_offer_answer_transaction(transaction_id.clone()) {
+                    rollback_reinvite_with_media(session, media_adapter);
+                    return Err(error.into());
+                }
+                if let Err(error) = dialog_adapter
+                    .outbound_request_tracker
+                    .activate(lease, transaction_id)
+                {
+                    rollback_reinvite_with_media(session, media_adapter);
+                    return Err(error.into());
+                }
+                if options.session_timer_refresh {
+                    return Ok(session_refresh_transaction_deadline_effect(
+                        session,
+                        dialog_adapter
+                            .non_invite_transaction_timeout()
+                            .saturating_add(std::time::Duration::from_secs(2)),
+                        SessionRefreshDeadlineKind::UpdateTimedOut,
+                    ));
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
+        }
+        Action::SendReINVITEWithOptions => {
+            return action_arm(|| async move {
+                let TrackedInDialogOptions::Reinvite(options) = claim_tracked_request_staging(
+                    session,
+                    TrackedInDialogMethod::Reinvite,
+                    stage_claim,
+                )?
+                else {
+                    return Err(crate::errors::SessionError::InvalidTransition(
+                        "SendReINVITEWithOptions claimed the wrong method".to_string(),
+                    )
+                    .into());
+                };
+                let snapshot = (*options).clone();
+                let local_offer = snapshot.sdp.clone().filter(|sdp| !sdp.trim().is_empty());
+                if local_offer.is_none() && !snapshot.session_timer_refresh {
+                    return Err(crate::errors::SessionError::InvalidTransition(
+                        "offerless in-dialog re-INVITE is unsupported; supply an SDP offer"
+                            .to_string(),
                     )
                     .into());
                 }
-                Some(sdp) => Some(sdp.clone()),
-                None => None,
-            };
-            if let Some(local_offer) = local_offer.as_ref() {
-                media_adapter.validate_local_sdp_offer(local_offer)?;
-                session.begin_offer_answer(rvoip_sip_core::Method::Update, local_offer.clone())?;
-                stage_reinvite_local_sdp(session, local_offer.clone());
-            }
-            let lease = match dialog_adapter.outbound_request_tracker.prepare(
-                exact_request_tracker_handle(session)?,
-                TrackedInDialogOptions::Update(Arc::clone(&options)),
-            ) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    rollback_reinvite_with_media(session, media_adapter);
-                    return Err(error.into());
+                if let Some(local_offer) = local_offer.as_ref() {
+                    media_adapter.validate_local_sdp_offer(local_offer)?;
+                    begin_reinvite_offer(session, local_offer.clone())?;
                 }
-            };
-            let transaction_id = match dialog_adapter
-                .send_update_with_options_lane_owned(session, snapshot)
-                .await
-            {
-                Ok(transaction_id) => transaction_id,
-                Err(_) if options.session_timer_refresh => {
-                    rollback_reinvite_with_media(session, media_adapter);
-                    return Ok(session_refresh_immediate_effect(
-                        session,
-                        SessionRefreshDeadlineKind::UpdateSendFailed,
-                    ));
+                let lease = match dialog_adapter.outbound_request_tracker.prepare(
+                    exact_request_tracker_handle(session)?,
+                    TrackedInDialogOptions::Reinvite(Arc::clone(&options)),
+                ) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        rollback_reinvite_with_media(session, media_adapter);
+                        return Err(error.into());
+                    }
+                };
+                // RFC 3261 §14.1 — track the in-flight builder-API
+                // re-INVITE so `HasPendingReinvite` fires the UAS-side glare path.
+                if let Some(local_offer) = local_offer {
+                    session.pending_reinvite = Some(
+                        crate::session_store::state::PendingReinvite::SdpUpdate(local_offer),
+                    );
                 }
-                Err(error) => {
-                    rollback_reinvite_with_media(session, media_adapter);
-                    return Err(error.into());
-                }
-            };
-            if let Err(error) = session.bind_offer_answer_transaction(transaction_id.clone()) {
-                rollback_reinvite_with_media(session, media_adapter);
-                return Err(error.into());
-            }
-            if let Err(error) = dialog_adapter
-                .outbound_request_tracker
-                .activate(lease, transaction_id)
-            {
-                rollback_reinvite_with_media(session, media_adapter);
-                return Err(error.into());
-            }
-            if options.session_timer_refresh {
-                return Ok(session_refresh_transaction_deadline_effect(
-                    session,
-                    dialog_adapter
-                        .non_invite_transaction_timeout()
-                        .saturating_add(std::time::Duration::from_secs(2)),
-                    SessionRefreshDeadlineKind::UpdateTimedOut,
-                ));
-            }
-        }
-        Action::SendReINVITEWithOptions => {
-            let TrackedInDialogOptions::Reinvite(options) = claim_tracked_request_staging(
-                session,
-                TrackedInDialogMethod::Reinvite,
-                stage_claim,
-            )?
-            else {
-                return Err(crate::errors::SessionError::InvalidTransition(
-                    "SendReINVITEWithOptions claimed the wrong method".to_string(),
-                )
-                .into());
-            };
-            let snapshot = (*options).clone();
-            let local_offer = snapshot.sdp.clone().filter(|sdp| !sdp.trim().is_empty());
-            if local_offer.is_none() && !snapshot.session_timer_refresh {
-                return Err(crate::errors::SessionError::InvalidTransition(
-                    "offerless in-dialog re-INVITE is unsupported; supply an SDP offer".to_string(),
-                )
-                .into());
-            }
-            if let Some(local_offer) = local_offer.as_ref() {
-                media_adapter.validate_local_sdp_offer(local_offer)?;
-                begin_reinvite_offer(session, local_offer.clone())?;
-            }
-            let lease = match dialog_adapter.outbound_request_tracker.prepare(
-                exact_request_tracker_handle(session)?,
-                TrackedInDialogOptions::Reinvite(Arc::clone(&options)),
-            ) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    rollback_reinvite_with_media(session, media_adapter);
-                    return Err(error.into());
-                }
-            };
-            // RFC 3261 §14.1 — track the in-flight builder-API
-            // re-INVITE so `HasPendingReinvite` fires the UAS-side glare path.
-            if let Some(local_offer) = local_offer {
-                session.pending_reinvite = Some(
-                    crate::session_store::state::PendingReinvite::SdpUpdate(local_offer),
-                );
-            }
-            let transaction_id = match dialog_adapter
-                .send_reinvite_with_options_lane_owned(session, snapshot)
-                .await
-            {
-                Ok(transaction_id) => transaction_id,
-                Err(_) if options.session_timer_refresh => {
-                    rollback_reinvite_with_media(session, media_adapter);
-                    session.pending_reinvite = None;
-                    return Ok(session_refresh_immediate_effect(
-                        session,
-                        SessionRefreshDeadlineKind::ReinviteSendFailed,
-                    ));
-                }
-                Err(error) => {
+                let transaction_id = match dialog_adapter
+                    .send_reinvite_with_options_lane_owned(session, snapshot)
+                    .await
+                {
+                    Ok(transaction_id) => transaction_id,
+                    Err(_) if options.session_timer_refresh => {
+                        rollback_reinvite_with_media(session, media_adapter);
+                        session.pending_reinvite = None;
+                        return Ok(session_refresh_immediate_effect(
+                            session,
+                            SessionRefreshDeadlineKind::ReinviteSendFailed,
+                        ));
+                    }
+                    Err(error) => {
+                        rollback_reinvite_with_media(session, media_adapter);
+                        session.pending_reinvite = None;
+                        return Err(error.into());
+                    }
+                };
+                if let Err(error) = session.bind_offer_answer_transaction(transaction_id.clone()) {
                     rollback_reinvite_with_media(session, media_adapter);
                     session.pending_reinvite = None;
                     return Err(error.into());
                 }
-            };
-            if let Err(error) = session.bind_offer_answer_transaction(transaction_id.clone()) {
-                rollback_reinvite_with_media(session, media_adapter);
-                session.pending_reinvite = None;
-                return Err(error.into());
-            }
-            if let Err(error) = dialog_adapter
-                .outbound_request_tracker
-                .activate(lease, transaction_id)
-            {
-                rollback_reinvite_with_media(session, media_adapter);
-                session.pending_reinvite = None;
-                return Err(error.into());
-            }
-            if options.session_timer_refresh {
-                return Ok(session_refresh_transaction_deadline_effect(
-                    session,
-                    dialog_adapter
-                        .non_invite_transaction_timeout()
-                        .saturating_add(std::time::Duration::from_secs(2)),
-                    SessionRefreshDeadlineKind::ReinviteTimedOut,
-                ));
-            }
+                if let Err(error) = dialog_adapter
+                    .outbound_request_tracker
+                    .activate(lease, transaction_id)
+                {
+                    rollback_reinvite_with_media(session, media_adapter);
+                    session.pending_reinvite = None;
+                    return Err(error.into());
+                }
+                if options.session_timer_refresh {
+                    return Ok(session_refresh_transaction_deadline_effect(
+                        session,
+                        dialog_adapter
+                            .non_invite_transaction_timeout()
+                            .saturating_add(std::time::Duration::from_secs(2)),
+                        SessionRefreshDeadlineKind::ReinviteTimedOut,
+                    ));
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendMESSAGEWithOptions => {
-            if let Some(PendingOptionsSlot::Message(options)) = claim_builder_request_staging(
-                session,
-                PendingOptionsSlotKind::Message,
-                BuilderStageLifetime::ConsumeBeforeWire,
-                stage_claim,
-            )? {
-                dialog_adapter
-                    .send_message_oob_with_options((*options).clone())
-                    .await?;
-            }
+            return action_arm(|| async move {
+                if let Some(PendingOptionsSlot::Message(options)) = claim_builder_request_staging(
+                    session,
+                    PendingOptionsSlotKind::Message,
+                    BuilderStageLifetime::ConsumeBeforeWire,
+                    stage_claim,
+                )? {
+                    dialog_adapter
+                        .send_message_oob_with_options((*options).clone())
+                        .await?;
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendOPTIONSWithOptions => {
-            if let Some(PendingOptionsSlot::Options(options)) = claim_builder_request_staging(
-                session,
-                PendingOptionsSlotKind::Options,
-                BuilderStageLifetime::ConsumeBeforeWire,
-                stage_claim,
-            )? {
-                dialog_adapter
-                    .send_options_oob_with_options((*options).clone())
-                    .await?;
-            }
+            return action_arm(|| async move {
+                if let Some(PendingOptionsSlot::Options(options)) = claim_builder_request_staging(
+                    session,
+                    PendingOptionsSlotKind::Options,
+                    BuilderStageLifetime::ConsumeBeforeWire,
+                    stage_claim,
+                )? {
+                    dialog_adapter
+                        .send_options_oob_with_options((*options).clone())
+                        .await?;
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendSUBSCRIBEWithOptions => {
-            if let Some(PendingOptionsSlot::Subscribe(options)) = claim_builder_request_staging(
-                session,
-                PendingOptionsSlotKind::Subscribe,
-                BuilderStageLifetime::ConsumeBeforeWire,
-                stage_claim,
-            )? {
-                // Out-of-dialog SUBSCRIBE uses the target as the
-                // request URI; falls back to the session's remote
-                // URI for in-dialog refresh.
-                let target = session.remote_uri.clone().unwrap_or_default();
-                dialog_adapter
-                    .send_subscribe_oob_with_options(&target, (*options).clone())
-                    .await?;
-            }
+            return action_arm(|| async move {
+                if let Some(PendingOptionsSlot::Subscribe(options)) = claim_builder_request_staging(
+                    session,
+                    PendingOptionsSlotKind::Subscribe,
+                    BuilderStageLifetime::ConsumeBeforeWire,
+                    stage_claim,
+                )? {
+                    // Out-of-dialog SUBSCRIBE uses the target as the
+                    // request URI; falls back to the session's remote
+                    // URI for in-dialog refresh.
+                    let target = session.remote_uri.clone().unwrap_or_default();
+                    dialog_adapter
+                        .send_subscribe_oob_with_options(&target, (*options).clone())
+                        .await?;
+                }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
         Action::SendREGISTERWithOptions => {
-            // Canonical REGISTER lifecycle action. A builder snapshot is used
-            // when present; initial registration, automatic refresh, and
-            // unregister synthesize the same options type from lane-owned
-            // state. Compatibility action variants above delegate to this
-            // exact implementation as well.
-            return execute_register_action(
-                session,
-                dialog_adapter,
-                triggering_event,
-                if matches!(triggering_event, EventType::StartUnregistration) {
-                    RegisterActionMode::Unregister
-                } else {
-                    RegisterActionMode::Register
-                },
-                stage_claim,
-            )
+            return action_arm(|| async move {
+                // Canonical REGISTER lifecycle action. A builder snapshot is used
+                // when present; initial registration, automatic refresh, and
+                // unregister synthesize the same options type from lane-owned
+                // state. Compatibility action variants above delegate to this
+                // exact implementation as well.
+                return execute_register_action(
+                    session,
+                    dialog_adapter,
+                    triggering_event,
+                    if matches!(triggering_event, EventType::StartUnregistration) {
+                        RegisterActionMode::Unregister
+                    } else {
+                        RegisterActionMode::Register
+                    },
+                    stage_claim,
+                )
+                .await;
+            })
             .await;
         }
         Action::SendINVITEWithOptions => {
-            session.initial_invite_trying_received = false;
-            // INVITE uses `.clone()` (not `.take()`) so the snapshot
-            // persists through the 401/407 auth-retry hop —
-            // `Action::SendINVITEWithAuth` reads from the same stash to
-            // preserve application extras on the retry. The slot is
-            // cleared on final response by
-            // `Action::ClearPendingINVITEOptions` emitted from the
-            // Initiating → Active (Dialog200OK) and Initiating → Failed
-            // (Dialog4xx/5xx/6xx/Timeout) transitions in YAML, and
-            // backstopped by the executor's `Terminated` sweep.
-            if let Some(PendingOptionsSlot::Invite(options)) = claim_builder_request_staging(
-                session,
-                PendingOptionsSlotKind::Invite,
-                BuilderStageLifetime::RetainedForRetry,
-                stage_claim,
-            )? {
-                let snapshot = (*options).clone();
-                // SDP precedence: builder-supplied `snapshot.sdp` wins;
-                // otherwise fall back to `session.local_sdp` populated by the
-                // preceding `GenerateLocalSDP` action.
-                let sdp_for_wire =
-                    authoritative_invite_sdp(Some(&snapshot), session.local_sdp.as_deref());
-                session.initial_invite_offer_sdp = sdp_for_wire.clone();
+            return action_arm(|| async move {
+                session.initial_invite_trying_received = false;
+                // INVITE uses `.clone()` (not `.take()`) so the snapshot
+                // persists through the 401/407 auth-retry hop —
+                // `Action::SendINVITEWithAuth` reads from the same stash to
+                // preserve application extras on the retry. The slot is
+                // cleared on final response by
+                // `Action::ClearPendingINVITEOptions` emitted from the
+                // Initiating → Active (Dialog200OK) and Initiating → Failed
+                // (Dialog4xx/5xx/6xx/Timeout) transitions in YAML, and
+                // backstopped by the executor's `Terminated` sweep.
+                if let Some(PendingOptionsSlot::Invite(options)) = claim_builder_request_staging(
+                    session,
+                    PendingOptionsSlotKind::Invite,
+                    BuilderStageLifetime::RetainedForRetry,
+                    stage_claim,
+                )? {
+                    let snapshot = (*options).clone();
+                    // SDP precedence: builder-supplied `snapshot.sdp` wins;
+                    // otherwise fall back to `session.local_sdp` populated by the
+                    // preceding `GenerateLocalSDP` action.
+                    let sdp_for_wire =
+                        authoritative_invite_sdp(Some(&snapshot), session.local_sdp.as_deref());
+                    session.initial_invite_offer_sdp = sdp_for_wire.clone();
 
-                // `with_topology_hiding(true)` is a no-op on the fresh-INVITE
-                // build path (Via/Contact are stamped from scratch); the flag
-                // is plumbed for proxy-style forward paths only.
-                if snapshot.topology_hiding {
+                    // `with_topology_hiding(true)` is a no-op on the fresh-INVITE
+                    // build path (Via/Contact are stamped from scratch); the flag
+                    // is plumbed for proxy-style forward paths only.
+                    if snapshot.topology_hiding {
+                        debug!(
+                            "topology_hiding requested for session {} — fresh INVITE path stamps a clean Via/Contact by construction (no-op)",
+                            session.session_id
+                        );
+                    }
+
+                    // SIP_API_DESIGN_2 Phase B — map the staged snapshot to a
+                    // structured `InviteRequestOptions`. Per-call From display /
+                    // Contact / pre-computed Authorization travel as typed fields;
+                    // PAI / Route / Subject ride `extra_headers`. The very same
+                    // mapping feeds `SendINVITEWithAuth`, so the authenticated
+                    // retry carries identical overrides.
+                    let (invite_opts, suppress_global_proxy) = materialize_invite_options(
+                        &snapshot,
+                        session.pai_uri.as_deref(),
+                        sdp_for_wire,
+                    )?;
+
+                    #[cfg(feature = "perf-call-setup-diagnostics")]
+                    let started = std::time::Instant::now();
+                    dialog_adapter
+                        .send_invite_with_options(
+                            &session.session_id,
+                            invite_opts,
+                            !suppress_global_proxy,
+                        )
+                        .await?;
+                    session.dialog_id = Some(dialog_adapter.initial_invite_dialog_lane_owned(session)?);
+                    #[cfg(feature = "perf-call-setup-diagnostics")]
+                    crate::call_setup_diag::record_stage(
+                        &session.session_id,
+                        "action.send_invite_with_options",
+                        started.elapsed(),
+                    );
                     debug!(
-                        "topology_hiding requested for session {} — fresh INVITE path stamps a clean Via/Contact by construction (no-op)",
-                        session.session_id
+                        "SendINVITEWithOptions dispatched for session {}: {:?}",
+                        session.session_id,
+                        InviteEndpointDiagnostics::new(
+                            snapshot.from.as_deref(),
+                            Some(&snapshot.to),
+                            snapshot.sdp.is_some()
+                        )
                     );
                 }
-
-                // SIP_API_DESIGN_2 Phase B — map the staged snapshot to a
-                // structured `InviteRequestOptions`. Per-call From display /
-                // Contact / pre-computed Authorization travel as typed fields;
-                // PAI / Route / Subject ride `extra_headers`. The very same
-                // mapping feeds `SendINVITEWithAuth`, so the authenticated
-                // retry carries identical overrides.
-                let (invite_opts, suppress_global_proxy) = materialize_invite_options(
-                    &snapshot,
-                    session.pai_uri.as_deref(),
-                    sdp_for_wire,
-                )?;
-
-                #[cfg(feature = "perf-call-setup-diagnostics")]
-                let started = std::time::Instant::now();
-                dialog_adapter
-                    .send_invite_with_options(
-                        &session.session_id,
-                        invite_opts,
-                        !suppress_global_proxy,
-                    )
-                    .await?;
-                session.dialog_id = Some(dialog_adapter.initial_invite_dialog_lane_owned(session)?);
-                #[cfg(feature = "perf-call-setup-diagnostics")]
-                crate::call_setup_diag::record_stage(
-                    &session.session_id,
-                    "action.send_invite_with_options",
-                    started.elapsed(),
-                );
-                debug!(
-                    "SendINVITEWithOptions dispatched for session {}: {:?}",
-                    session.session_id,
-                    InviteEndpointDiagnostics::new(
-                        snapshot.from.as_deref(),
-                        Some(&snapshot.to),
-                        snapshot.sdp.is_some()
-                    )
-                );
-            }
+                Ok(ActionOutcome::default())
+            })
+            .await;
         }
 
         // ──────────────────────────────────────────────────────────────
