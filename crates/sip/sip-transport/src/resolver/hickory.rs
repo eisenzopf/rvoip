@@ -41,6 +41,11 @@ pub struct HickoryResolver {
     /// When set, host lookups query only this family's records (A or
     /// AAAA); see [`HickoryResolver::with_address_family`].
     address_family: Option<AddressFamily>,
+    /// Built from the host's DNS configuration ([`HickoryResolver::new_system`]
+    /// or [`HickoryResolver::new_system_resilient`]). Only such resolvers may
+    /// fall back to the operating-system resolver; see
+    /// [`HickoryResolver::system_fallback_enabled`].
+    from_system_config: bool,
 }
 
 impl std::fmt::Debug for HickoryResolver {
@@ -65,6 +70,7 @@ impl HickoryResolver {
         Ok(Self {
             inner: Arc::new(inner),
             address_family: None,
+            from_system_config: true,
         })
     }
 
@@ -114,6 +120,7 @@ impl HickoryResolver {
         Self {
             inner: Arc::new(inner),
             address_family: None,
+            from_system_config: true,
         }
     }
 
@@ -126,6 +133,7 @@ impl HickoryResolver {
         Self {
             inner: Arc::new(inner),
             address_family: None,
+            from_system_config: false,
         }
     }
 
@@ -150,6 +158,7 @@ impl HickoryResolver {
         Self {
             inner: Arc::new(inner),
             address_family: None,
+            from_system_config: false,
         }
     }
 
@@ -171,6 +180,47 @@ impl HickoryResolver {
     /// The address family host lookups are restricted to, if any.
     pub fn address_family(&self) -> Option<AddressFamily> {
         self.address_family
+    }
+
+    /// Whether a failed domain lookup falls back to the operating-system
+    /// resolver (`tokio::net::lookup_host`).
+    ///
+    /// Only on Windows, and only for resolvers built from the system DNS
+    /// configuration. Hickory queries the adapters' DNS servers directly, so
+    /// name resolution that only the Windows DNS client applies (hosts file,
+    /// NRPT / VPN split-DNS rules, suffix search) is otherwise missed.
+    /// Resolvers built from an explicit configuration ([`with_resolver`],
+    /// [`with_nameserver`], [`from_tokio`]) never fall back.
+    ///
+    /// [`with_resolver`]: Self::with_resolver
+    /// [`with_nameserver`]: Self::with_nameserver
+    /// [`from_tokio`]: Self::from_tokio
+    fn system_fallback_enabled(&self) -> bool {
+        cfg!(windows) && self.from_system_config
+    }
+
+    /// Apply the operating-system resolver fallback to an RFC 3263 result
+    /// when `enabled` and the ladder failed with [`ResolverError::Dns`],
+    /// [`ResolverError::NoCandidates`] or produced no targets. Any other
+    /// result is returned unchanged.
+    async fn with_system_fallback(
+        &self,
+        domain: &str,
+        uri: &Uri,
+        result: Result<Vec<ResolvedTarget>, ResolverError>,
+        enabled: bool,
+    ) -> Result<Vec<ResolvedTarget>, ResolverError> {
+        if !enabled || !needs_system_fallback(&result) {
+            return result;
+        }
+        let port = uri
+            .port
+            .filter(|port| *port > 0)
+            .unwrap_or_else(|| default_port_for_scheme(uri.scheme()));
+        let lookup = tokio::net::lookup_host((domain, port))
+            .await
+            .map(|addrs| addrs.collect::<Vec<_>>());
+        system_fallback_targets(result, lookup, uri, self.address_family)
     }
 
     async fn lookup_ip(&self, host: &str) -> Result<Vec<(IpAddr, Option<Instant>)>, ResolverError> {
@@ -489,7 +539,10 @@ impl Resolver for HickoryResolver {
                 }
                 let authority = crate::transport::TransportAuthority::dns(domain.clone())
                     .map_err(|_| ResolverError::NoCandidates)?;
-                let mut targets = self.resolve_domain(domain, uri).await?;
+                let result = self.resolve_domain(domain, uri).await;
+                let mut targets = self
+                    .with_system_fallback(domain, uri, result, self.system_fallback_enabled())
+                    .await?;
                 for target in &mut targets {
                     target.authority = Some(authority.clone());
                 }
@@ -556,6 +609,55 @@ fn net_error_class(error: &NetError) -> &'static str {
 
 fn is_no_records_error(e: &NetError) -> bool {
     matches!(e, NetError::Dns(DnsError::NoRecordsFound(_)))
+}
+
+/// Whether an RFC 3263 result should be retried through the
+/// operating-system resolver: a DNS failure, an empty ladder, or no targets.
+fn needs_system_fallback(result: &Result<Vec<ResolvedTarget>, ResolverError>) -> bool {
+    match result {
+        Ok(targets) => targets.is_empty(),
+        Err(ResolverError::Dns(_) | ResolverError::NoCandidates) => true,
+        Err(ResolverError::Forbidden(_) | ResolverError::InvalidHost(_)) => false,
+    }
+}
+
+/// Build targets from an operating-system lookup of `(domain, port)`.
+///
+/// Each address keeps the port it was looked up with (the URI port or the
+/// scheme default) and the transport [`select_transport_for_uri`] picks for
+/// `uri`; addresses outside `address_family` are dropped. When the lookup
+/// fails or leaves nothing, the original RFC 3263 result is returned (an
+/// empty target list becomes [`ResolverError::NoCandidates`]).
+fn system_fallback_targets(
+    original: Result<Vec<ResolvedTarget>, ResolverError>,
+    lookup: std::io::Result<Vec<SocketAddr>>,
+    uri: &Uri,
+    address_family: Option<AddressFamily>,
+) -> Result<Vec<ResolvedTarget>, ResolverError> {
+    let transport = select_transport_for_uri(uri);
+    let mut targets: Vec<ResolvedTarget> = Vec::new();
+    if let Ok(addrs) = lookup {
+        for addr in addrs {
+            if address_family.is_some_and(|family| !family.contains(addr.ip())) {
+                continue;
+            }
+            if targets.iter().any(|target| target.addr == addr) {
+                continue;
+            }
+            targets.push(ResolvedTarget::immediate(addr, transport));
+        }
+    }
+    if !targets.is_empty() {
+        debug!(
+            candidates = targets.len(),
+            "RFC 3263 lookup failed; using the operating-system resolver"
+        );
+        return Ok(targets);
+    }
+    match original {
+        Ok(original) if original.is_empty() => Err(ResolverError::NoCandidates),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -672,5 +774,141 @@ mod tests {
         let uri = Uri::new(Scheme::Sip, Host::domain("600"));
         let err = resolver.resolve(&uri).await.unwrap_err();
         assert!(matches!(err, ResolverError::InvalidHost(_)));
+    }
+
+    // ── Operating-system resolver fallback (Windows) ───────────────────────
+
+    fn dns_failure() -> Result<Vec<ResolvedTarget>, ResolverError> {
+        Err(ResolverError::Dns("timeout".to_string()))
+    }
+
+    #[test]
+    fn system_fallback_keeps_uri_port_and_secure_transport() {
+        let uri = Uri::from_str("sips:localhost:5071").unwrap();
+        let lookup = Ok(vec![
+            "127.0.0.1:5071".parse().unwrap(),
+            "[::1]:5071".parse().unwrap(),
+            "127.0.0.1:5071".parse().unwrap(),
+        ]);
+        let targets = system_fallback_targets(dns_failure(), lookup, &uri, None).unwrap();
+        let addrs: Vec<String> = targets.iter().map(|t| t.addr.to_string()).collect();
+        assert_eq!(addrs, ["127.0.0.1:5071", "[::1]:5071"]);
+        assert!(targets.iter().all(|t| t.transport == TransportType::Tls));
+        assert!(targets.iter().all(|t| t.expires.is_none()));
+    }
+
+    #[test]
+    fn system_fallback_respects_address_family() {
+        let uri = Uri::from_str("sips:localhost:5071").unwrap();
+        let lookup = || {
+            Ok(vec![
+                "127.0.0.1:5071".parse().unwrap(),
+                "[::1]:5071".parse().unwrap(),
+            ])
+        };
+        let v4 = system_fallback_targets(
+            dns_failure(),
+            lookup(),
+            &uri,
+            Some(AddressFamily::Ipv4),
+        )
+        .unwrap();
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v4[0].addr.to_string(), "127.0.0.1:5071");
+
+        let v6 = system_fallback_targets(
+            dns_failure(),
+            lookup(),
+            &uri,
+            Some(AddressFamily::Ipv6),
+        )
+        .unwrap();
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v6[0].addr.to_string(), "[::1]:5071");
+    }
+
+    #[test]
+    fn system_fallback_without_addresses_returns_original_result() {
+        let uri = Uri::from_str("sip:pbx.example").unwrap();
+        let failed = system_fallback_targets(
+            dns_failure(),
+            Err(std::io::Error::other("lookup failed")),
+            &uri,
+            None,
+        );
+        assert!(matches!(failed, Err(ResolverError::Dns(_))));
+
+        let empty = system_fallback_targets(Ok(Vec::new()), Ok(Vec::new()), &uri, None);
+        assert!(matches!(empty, Err(ResolverError::NoCandidates)));
+
+        // Only addresses of another family: nothing usable either.
+        let wrong_family = system_fallback_targets(
+            Err(ResolverError::NoCandidates),
+            Ok(vec!["[::1]:5060".parse().unwrap()]),
+            &uri,
+            Some(AddressFamily::Ipv4),
+        );
+        assert!(matches!(wrong_family, Err(ResolverError::NoCandidates)));
+    }
+
+    #[test]
+    fn system_fallback_only_for_lookup_failures() {
+        assert!(needs_system_fallback(&dns_failure()));
+        assert!(needs_system_fallback(&Err(ResolverError::NoCandidates)));
+        assert!(needs_system_fallback(&Ok(Vec::new())));
+        assert!(!needs_system_fallback(&Err(ResolverError::Forbidden(
+            "sips: scheme cannot use transport=udp"
+        ))));
+        assert!(!needs_system_fallback(&Err(ResolverError::InvalidHost(
+            "request URI has no host".to_string()
+        ))));
+        let found = vec![ResolvedTarget::immediate(
+            "192.0.2.1:5060".parse().unwrap(),
+            TransportType::Udp,
+        )];
+        assert!(!needs_system_fallback(&Ok(found)));
+    }
+
+    #[tokio::test]
+    async fn system_fallback_uses_os_resolver_with_uri_port_and_transport() {
+        let resolver = empty_resolver();
+        let uri = Uri::from_str("sips:localhost:5071").unwrap();
+        let targets = resolver
+            .with_system_fallback("localhost", &uri, dns_failure(), true)
+            .await
+            .expect("the OS resolver resolves localhost");
+        assert!(!targets.is_empty());
+        for target in &targets {
+            assert!(target.addr.ip().is_loopback(), "{}", target.addr);
+            assert_eq!(target.addr.port(), 5071);
+            assert_eq!(target.transport, TransportType::Tls);
+        }
+
+        // Scheme default port when the URI has none.
+        let uri = Uri::from_str("sips:localhost").unwrap();
+        let targets = resolver
+            .with_system_fallback("localhost", &uri, Err(ResolverError::NoCandidates), true)
+            .await
+            .expect("the OS resolver resolves localhost");
+        assert!(targets.iter().all(|t| t.addr.port() == 5061));
+    }
+
+    #[tokio::test]
+    async fn system_fallback_disabled_returns_original_result() {
+        let resolver = empty_resolver();
+        let uri = Uri::from_str("sips:localhost:5071").unwrap();
+        let result = resolver
+            .with_system_fallback("localhost", &uri, dns_failure(), false)
+            .await;
+        assert!(matches!(result, Err(ResolverError::Dns(_))));
+    }
+
+    #[tokio::test]
+    async fn system_fallback_enabled_only_for_system_config_on_windows() {
+        assert!(!empty_resolver().system_fallback_enabled());
+        assert!(!HickoryResolver::with_nameserver("127.0.0.1:25353".parse().unwrap())
+            .system_fallback_enabled());
+        let system = HickoryResolver::new_system_resilient(Duration::from_secs(2)).await;
+        assert_eq!(system.system_fallback_enabled(), cfg!(windows));
     }
 }
