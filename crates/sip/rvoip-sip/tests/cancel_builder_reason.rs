@@ -111,7 +111,12 @@ fn cancel_with_sip_reason_from_ringing_sends_exact_reason() {
             .await
             .expect("UAS never saw the CANCEL");
         let reasons = reason_lines(&cancel.raw);
-        assert_eq!(reasons.len(), 1, "one Reason header; wire =\n{}", cancel.raw);
+        assert_eq!(
+            reasons.len(),
+            1,
+            "one Reason header; wire =\n{}",
+            cancel.raw
+        );
         let reason = &reasons[0];
         assert!(reason.contains("Q.850"), "protocol kept: {reason}");
         assert!(reason.contains("cause=16"), "cause kept: {reason}");
@@ -146,7 +151,12 @@ fn cancel_with_reason_from_ringing_keeps_sip_cause_200() {
             .await
             .expect("UAS never saw the CANCEL");
         let reasons = reason_lines(&cancel.raw);
-        assert_eq!(reasons.len(), 1, "one Reason header; wire =\n{}", cancel.raw);
+        assert_eq!(
+            reasons.len(),
+            1,
+            "one Reason header; wire =\n{}",
+            cancel.raw
+        );
         let reason = &reasons[0];
         assert!(reason.contains("SIP"), "SIP protocol: {reason}");
         assert!(reason.contains("cause=200"), "SIP cause 200: {reason}");
