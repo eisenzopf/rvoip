@@ -19,7 +19,8 @@ depends on, and roughly when it is expected.
   - **later**: wanted, additive, no release picked yet.
   - **needs design**: the contract must be agreed before code is written.
 
-"Gap" checklists describe the state of `main` at the time of writing (0.5.4).
+"Gap" checklists describe the state of `main` at the time of writing: 0.5.4,
+or 0.5.5 for the items that note it.
 
 ## Contents
 
@@ -44,8 +45,7 @@ do what a hosted Vapi agent does, with the same events and controls.
 **Exists:** the `rvoip-harness` crate with `InProcessAiAdapter`, attach/detach,
 hold/resume fences, and the Vapi adapter in `rvoip-vapi`.
 
-**Gap:** the items below in this section. Harness mute and clean AI provider
-teardown are tracked separately as issues and are not part of this item.
+**Gap:** the items below in this section.
 
 **Depends on:** stateful dialog sessions, AI terminal lifecycle, AI participant
 provenance, AI input events.
@@ -91,6 +91,78 @@ they can fall back to another provider or a human.
 
 **Target:** 0.6 (breaking) for the shared outcome type; the Vapi slice can land
 earlier if it is additive.
+
+### AI attachment modes: observer, pause and queryable state (was #97)
+
+**Goal:** a supervisor can quiet, pause or demote an AI agent to a silent
+observer during a human handoff, without detaching it and losing its state.
+
+**Exists (0.5.5):** Harness `mute` and `unmute` on an in-process AI Connection.
+`Receive` silences the AI's output, `Send` stops caller audio reaching it, and
+`Both` does both. Mute uses the hold/resume media fence, survives hold and
+resume, and providers can read `is_output_muted` and `is_input_muted`.
+
+**Gap:**
+- [ ] Observer mode: whether ASR stays on, and gating of autonomous tool
+      requests, composed with the handoff `RemainAsObserver` disposition.
+- [ ] A paused mode that stops input and output but keeps the dialog session.
+- [ ] `operation_id` idempotency and a queryable attachment state.
+- [ ] Typed muted and unmuted AI events.
+- [ ] Cancel in-flight TTS and observe its outcome before mute acknowledges;
+      today muted output is discarded at the fence.
+- [ ] Drain agent frames already queued before mute.
+
+**Depends on:** stateful Harness dialog sessions; AI terminal and failure
+lifecycle.
+
+**Target:** 0.6 (breaking). The typed events and lifecycle states need
+exhaustive enums to change.
+
+### Graceful AI provider teardown on shutdown (was #104)
+
+**Goal:** every AI provider stream is closed cleanly, within a bound, however
+its attachment ends.
+
+**Exists (0.5.5):** explicit detach and Connection end signal the attachment,
+cancel TTS playback, and await `AsrStream::close` under a bounded timeout
+(`Orchestrator::set_provider_teardown_timeout`, default 5 seconds), aborting
+only on timeout. A failed or slow close emits `Event::AiTeardownFailed`.
+Transcriptions close their ASR stream the same way.
+
+**Gap:**
+- [ ] Hook Orchestrator-wide graceful shutdown, once an Orchestrator shutdown
+      entry point exists.
+- [ ] Dedicated tests for the route-failure and conversation-close paths, which
+      already share the teardown code.
+- [ ] Decide whether the AI terminal lifecycle supersedes `AiTeardownFailed`.
+
+**Depends on:** AI terminal and failure lifecycle; an Orchestrator shutdown
+entry point (see bounded Session shutdown).
+
+**Target:** later.
+
+### Exactly-once Vapi call creation (was #103)
+
+**Goal:** a crash after Vapi accepts a call, but before the application records
+it, never leads to a second paid call.
+
+**Exists (0.5.5):** `VapiAgentCall::external_reference` (redacted unless
+revealed), `VapiAdapter::get_call`, `attach_existing_agent` with
+`VapiCallInfo::existing_call`, and `VapiAdapter::terminate_call`. Vapi has no
+idempotent create, so `VapiCallOptions::with_operation_key` fails with
+`IdempotencyUnsupported` before any request is sent.
+
+**Gap:**
+- [ ] Exactly-once creation. It needs a provider primitive (create
+      idempotency, or lookup by a caller key). A host-side reconcile by
+      assistant and creation window is possible but heuristic.
+- [ ] Portable accepted / failed / uncertain receipt contracts across
+      providers, with a fault-injection test matrix.
+
+**Depends on:** Vapi adding a create idempotency or caller-key lookup;
+durable orchestration contracts for the receipts.
+
+**Target:** needs design.
 
 ### Distinct AI Participant and media provenance (was #98)
 
@@ -211,6 +283,50 @@ reported.
 
 **Target:** 0.6 (breaking) if new events need exhaustive enums to change;
 otherwise later.
+
+### Complete recording-to-vCon provenance (was #87)
+
+**Goal:** every recording can be tied to its finalized vCon and to who was
+recorded, without an application-side index, across redaction and device moves.
+
+**Exists (0.5.5):** `Event::RecordingVconLinked` is emitted once per recording,
+right after its Session's `VconReady`, with the Session id, the tapped
+Connections and the same vCon handle. The cross-crate stream carries it as
+`rvoip_core.recording_vcon_linked`.
+
+**Gap:**
+- [ ] Participant-level provenance on the link.
+- [ ] Multi-file recording sets and device moves.
+- [ ] Redaction lineage: a `VconRedacted` replacement re-emits or updates links.
+- [ ] Fill `RecordingComplete.vcon_ref` itself (breaking, or the vCon must be
+      finalized before the recording completes).
+- [ ] Finalize the vCon, and so emit links, when a Session ends automatically
+      as its last Connection leaves.
+
+**Depends on:** loss-observable recording and vCon; bounded Session shutdown
+(for the automatic-end case).
+
+**Target:** later; 0.6 (breaking) for `RecordingComplete.vcon_ref`.
+
+### Quota reporting and process drain (was #111)
+
+**Goal:** applications can see configured, in-use and available capacity for
+every tenant quota, and a process drain returns every quota slot.
+
+**Exists (0.5.5):** per-tenant Session admission is atomic. A Session holds
+its slot from `Initiating` through `Ending` and returns it exactly once, and
+`Orchestrator::tenant_session_usage` reports it. Recording and AI quota resizes
+track configured capacity separately from available permits (0.4.0).
+
+**Gap:**
+- [ ] A public configured / in-use / available report for recording and AI
+      quotas.
+- [ ] An explicit process-drain contract, once an Orchestrator shutdown entry
+      point exists.
+
+**Depends on:** bounded Session shutdown.
+
+**Target:** later.
 
 ### Bounded Session shutdown that ends transport Connections (was #269)
 
@@ -581,12 +697,17 @@ trees; the Harness test-reference feature is the closest shared piece.
 | Harness AI runtime | #205 | AI runtime | 0.6 (breaking) |
 | Stateful Harness dialog sessions | #81 | AI runtime | 0.6 (breaking) |
 | AI terminal and failure lifecycle | #82 | AI runtime | 0.6 (breaking) |
+| AI attachment modes and observer | #97 | AI runtime | 0.6 (breaking) |
+| Graceful AI provider teardown on shutdown | #104 | AI runtime | later |
+| Exactly-once Vapi call creation | #103 | AI runtime | needs design |
 | AI Participant and provenance | #98 | AI runtime | later |
 | AI input events, including DTMF | #101 | AI runtime | 0.6 (breaking) |
 | Attributed speech, transcript and tool-intent events | #270 | AI runtime | needs design |
 | Same-participant Connection replacement | #79 | Session lifecycle | later |
 | Different-participant handoff | #92 | Session lifecycle | later |
 | Loss-observable recording and vCon | #99 | Session lifecycle | later / 0.6 |
+| Recording-to-vCon provenance | #87 | Session lifecycle | later / 0.6 |
+| Quota reporting and process drain | #111 | Session lifecycle | later |
 | Bounded Session shutdown | #269 | Session lifecycle | needs design |
 | UCTP reconnect and grace | #83 | UCTP | later |
 | UCTP call control and attended transfer | #84 | UCTP | later |
