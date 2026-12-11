@@ -8,7 +8,6 @@ use rvoip_core::adapter::EndReason;
 use rvoip_core::commands::AttachmentRef;
 use rvoip_core::events::Event;
 use rvoip_core::participant::{ParticipantKind, ParticipantRole};
-use rvoip_core::VconBuilderHandle;
 use std::collections::HashMap;
 use std::time::Duration;
 
