@@ -13,6 +13,11 @@ use tokio::time::timeout;
 
 const UNRESOLVABLE_HOST: &str = "registrar-dispatch-reason.invalid";
 
+fn test_password() -> &'static str {
+    static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASSWORD.get_or_init(|| format!("pw-{:016x}", rand::random::<u64>()))
+}
+
 #[tokio::test]
 async fn unresolvable_registrar_reports_destination_unresolved() {
     let (coordinator, _port) =
@@ -24,7 +29,9 @@ async fn unresolvable_registrar_reports_destination_unresolved() {
     let registrar = format!("sip:{UNRESOLVABLE_HOST}");
     let error = timeout(
         Duration::from_secs(30),
-        coordinator.register(registrar, "alice", "secret").send(),
+        coordinator
+            .register(registrar, "alice", test_password())
+            .send(),
     )
     .await
     .expect("REGISTER to an unresolvable registrar did not fail in time")
