@@ -31,7 +31,8 @@ or 0.5.5 for the items that note it.
 5. [Durable orchestration and app runtime](#5-durable-orchestration-and-app-runtime)
 6. [Identity, auth and enterprise extensions](#6-identity-auth-and-enterprise-extensions)
 7. [Tooling](#7-tooling)
-8. [Summary table](#summary-table)
+8. [SIP endpoint for test and lab tools](#8-sip-endpoint-for-test-and-lab-tools)
+9. [Summary table](#summary-table)
 
 ---
 
@@ -690,6 +691,80 @@ trees; the Harness test-reference feature is the closest shared piece.
 
 ---
 
+## 8. SIP endpoint for test and lab tools
+
+### Typed SIP failure outcomes on `Endpoint` (was #368)
+
+**Goal:** a SIP test tool can read why a call or request failed (the final
+status, its reason, or the dispatch stage that failed) from the returned
+error, without turning off redaction of addresses and headers.
+
+**Exists (0.5.6):** `EndpointBuilder::trace_passthrough_for_development` turns
+on a verbatim SIP trace for lab use. The final status of a rejected call is
+available from the `CallFailedDetailed` event. Typed REGISTER dispatch reasons
+are planned for a 0.5.x patch (#567).
+
+**Gap:**
+- [ ] Typed rejection outcomes on `SessionError`, for example a call rejected
+      with its status and reason, instead of redacted `Other` text.
+- [ ] Typed dispatch reasons for every request, not only REGISTER, carried
+      from sip-dialog without parsing message text.
+- [ ] Mark `SessionError` and sip-dialog's `ApiError` `#[non_exhaustive]` so
+      later outcomes can be added without a breaking release.
+
+**Depends on:** nothing.
+
+**Target:** 0.6 (breaking). New variants on today's exhaustive error enums
+are breaking changes.
+
+### Per-packet RTP receive tap and send interceptor (was #369)
+
+**Goal:** a test tool can see every RTP and RTCP packet of a call as it
+arrives, and drop, delay, reorder or duplicate packets it sends, to measure
+and deliberately degrade calls.
+
+**Exists:** decoded-frame audio (`send_audio`, `subscribe_to_audio`),
+aggregate `media_quality()`, and `rtp_diagnostics(true)` log lines.
+
+**Gap:**
+- [ ] An opt-in receive tap per call: arrival time, SSRC, sequence number,
+      timestamp, payload type, marker and length, with the raw bytes optional
+      (before and after SRTP).
+- [ ] An opt-in send-side hook between packetisation and the socket, after
+      sequence numbers are assigned, that can drop, delay, reorder or
+      duplicate a packet.
+- [ ] Bounded queues and back-pressure, so a slow tap never stalls media, and
+      no cost when the hooks are off.
+
+**Depends on:** nothing.
+
+**Target:** needs design.
+
+### Outbound SIP over WebSocket on `Endpoint` (was #370)
+
+**Goal:** an `Endpoint` can register and place calls through a PBX's SIP
+WebSocket listener, as browser softphones do (RFC 7118).
+
+**Exists:** WebSocket connections in the transport crate on the server side,
+and `send_raw_bytes`.
+
+**Gap:**
+- [ ] `EndpointTransport` options for `ws://` and `wss://` outbound
+      connections with the `sip` subprotocol.
+- [ ] Keep the connection, with keep-alives, for registration and dialogs.
+- [ ] Contact and Via per RFC 7118, and TLS verification as for `Tls`.
+- [ ] Interop tests against Asterisk, FreeSWITCH and Kamailio WebSocket
+      listeners.
+
+Media stays plain RTP or SRTP; DTLS-SRTP and ICE are a separate question.
+
+**Depends on:** nothing. Adding `EndpointTransport` variants is breaking
+unless the enum becomes `#[non_exhaustive]` first.
+
+**Target:** 0.6 (breaking).
+
+---
+
 ## Summary table
 
 | Item | Was | Theme | Target |
@@ -728,3 +803,6 @@ trees; the Harness test-reference feature is the closest shared piece.
 | Production identity storage | #94 | Identity and auth | later |
 | Trusted-network auth and Bearer parsing | #118 | Identity and auth | 0.6 (breaking) |
 | `rvoip-testkit` | #116 | Tooling | later |
+| Typed SIP failure outcomes on `Endpoint` | #368 | SIP endpoint | 0.6 (breaking) |
+| Per-packet RTP tap and send interceptor | #369 | SIP endpoint | needs design |
+| Outbound SIP over WebSocket | #370 | SIP endpoint | 0.6 (breaking) |
