@@ -772,3 +772,22 @@ async fn live_connect_audio_before_ready_and_internal_parts_are_tolerated() {
     assert_eq!(recv(&mut early_socket).await["error"]["code"], -32600);
     assert!(early.next_input().await.is_none());
 }
+
+#[tokio::test]
+async fn live_connect_events_with_an_internal_part_are_accepted() {
+    let (adapter, mut call, mut socket) = start(true).await;
+    let mut interruption = request(
+        Some("INTERRUPTION"),
+        json!({"data":{"interruption":{"type":"USER_AUDIO_INPUT"}},"mediaType":"application/json"}),
+    );
+    interruption["params"]["message"]["parts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"data":{"connectInternalData":true,"originRequestId":"origin-ut-1"},"mediaType":"application/json"}));
+    send(&mut socket, interruption).await;
+    assert!(matches!(
+        call.next_input().await,
+        Some(InputEvent::Interrupted(InterruptionType::UserAudioInput))
+    ));
+    assert!(adapter.is_connection_live(call.connection_id()));
+}

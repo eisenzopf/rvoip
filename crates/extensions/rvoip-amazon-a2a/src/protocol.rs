@@ -137,6 +137,19 @@ pub(crate) struct Part {
     pub data: Option<Value>,
     pub media_type: Option<String>,
 }
+impl Part {
+    /// Connect's own bookkeeping part, `{"connectInternalData": true, ...}`.
+    pub(crate) fn is_connect_internal(&self) -> bool {
+        self.raw.is_none()
+            && self.text.is_none()
+            && self
+                .data
+                .as_ref()
+                .and_then(|data| data.get("connectInternalData"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+}
 impl Request {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         let request: Self = serde_json::from_str(text).map_err(|_| A2aError::Protocol)?;
@@ -161,10 +174,18 @@ impl Request {
             .and_then(Value::as_str)
     }
     pub(crate) fn data<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<T> {
-        if self.params.message.parts.len() != 1 {
+        // Live Connect may add its own `connectInternalData` part next to
+        // the event's data part; only the event's part counts.
+        let mut parts = self
+            .params
+            .message
+            .parts
+            .iter()
+            .filter(|part| !part.is_connect_internal());
+        let (Some(part), None) = (parts.next(), parts.next()) else {
             return Err(A2aError::Protocol);
-        }
-        let value = self.params.message.parts[0]
+        };
+        let value = part
             .data
             .as_ref()
             .and_then(|v| v.get(key))

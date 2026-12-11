@@ -487,17 +487,6 @@ where
     }
 }
 
-fn is_connect_internal(part: &Part) -> bool {
-    part.raw.is_none()
-        && part.text.is_none()
-        && part
-            .data
-            .as_ref()
-            .and_then(|data| data.get("connectInternalData"))
-            .and_then(Value::as_bool)
-            == Some(true)
-}
-
 fn is_audio_part(part: &Part) -> bool {
     part.raw.is_some()
         && part.text.is_none()
@@ -592,7 +581,7 @@ fn receive(
                 .message
                 .parts
                 .into_iter()
-                .filter(|part| !is_connect_internal(part))
+                .filter(|part| !part.is_connect_internal())
                 .collect();
             if !session.ready {
                 // Live Connect starts streaming caller audio as soon as it
