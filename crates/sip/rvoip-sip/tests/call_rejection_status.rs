@@ -116,15 +116,17 @@ async fn coordinator_session_wait_reports_the_rejection_status() {
         .expect("callee incoming call");
     incoming.reject(486, &reason).await.expect("callee rejects");
 
-    let error = timeout(
+    let outcome = timeout(
         STEP_TIMEOUT,
         caller
             .session(&call_id)
             .wait_for_answered(Some(STEP_TIMEOUT)),
     )
     .await
-    .expect("wait_for_answered timed out")
-    .expect_err("a 486 rejection must not answer");
+    .expect("wait_for_answered timed out");
+    let Err(error) = outcome else {
+        panic!("a 486 rejection must not answer");
+    };
 
     let rejection = error.call_rejection().expect("486 is readable");
     assert_eq!(rejection.status, 486);
