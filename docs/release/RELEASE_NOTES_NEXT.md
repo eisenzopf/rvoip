@@ -1,7 +1,11 @@
 # rvoip 0.5.7 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+0.5.7 is a small patch release. An application can now read the current
+state of an unanswered incoming call, and a REGISTER that cannot be sent
+reports why, for example a registrar host that does not resolve. It also
+takes semver-compatible dependency updates. The API is unchanged apart from
+additions.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +13,16 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- **Incoming call state.** `EndpointIncomingCall::state()` tells whether the
+  caller of an unanswered call is still ringing or has cancelled, reading the
+  exact session that delivered the offer.
+- **REGISTER failure reasons.** `SessionError::register_dispatch_reason()`
+  returns a typed `RegisterDispatchReason`, such as `DestinationUnresolved`,
+  while the error text stays redacted.
+- **Example.** The `sip_client` example can offer wideband G.711 with
+  `--codecs` and runs its audio at the negotiated rate.
+- **Dependencies.** Semver-compatible updates, including hyper, http,
+  aws-lc-rs and redis.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +63,13 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+Every change is additive; existing code compiles and runs unchanged. One
+default behaviour changes:
+
+- A REGISTER that cannot be dispatched now returns `SessionError::DialogError`
+  carrying its dispatch reason, instead of `SessionError::InternalError`. Code
+  that matched `InternalError` for registration failures should read
+  `register_dispatch_reason()` instead.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
