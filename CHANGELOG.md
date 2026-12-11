@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.6 — 2026-12-11
+
 ### Fixed
 
 - Executing a session state-machine action no longer needs about 1 MiB of

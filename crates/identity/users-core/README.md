@@ -50,10 +50,10 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rvoip-users-core = "0.5.5"
+rvoip-users-core = "0.5.6"
 
 # If you want to use the REST API client examples
-rvoip-users-core = { version = "0.5.5", features = ["client"] }
+rvoip-users-core = { version = "0.5.6", features = ["client"] }
 ```
 
 Cargo features (all off by default):
