@@ -702,3 +702,73 @@ async fn live_init_resolves_contact_instance_and_rejects_cross_instance_binding(
         }
     }
 }
+
+/// Live Connect (2026-12) streams caller audio right after the
+/// INIT_SESSION_RESPONSE, before CHANNEL_STATE READY, and tags each audio
+/// message with a `connectInternalData` data part.
+fn live_connect_audio(pcm: &[u8]) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    json!({"jsonrpc":"2.0","id":"audio-1","method":"SendMessage","params":{"message":{
+    "extensions":[EXTENSION],"role":"ROLE_USER","messageId":"msg-audio","contextId":"ctx-1",
+    "parts":[
+        {"raw":STANDARD.encode(pcm),"mediaType":"audio/lpcm"},
+        {"data":{"connectInternalData":true,"originRequestId":"origin-ut-0"},"mediaType":"application/json"}
+    ]}}})
+}
+
+#[tokio::test]
+async fn live_connect_audio_before_ready_and_internal_parts_are_tolerated() {
+    let adapter = AmazonA2aAdapter::new(config()).unwrap();
+    let mut events = adapter.subscribe_events();
+    let (mut call, mut socket) = handshake(adapter.clone(), true).await;
+    assert!(matches!(
+        events.recv().await,
+        Some(AdapterEvent::InboundConnection { .. })
+    ));
+    adapter.accept(call.connection_id().clone()).await.unwrap();
+    assert_eq!(recv(&mut socket).await["id"], "request-1");
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    // Early audio is dropped without an error reply or a close.
+    send(&mut socket, live_connect_audio(&[7u8; 640])).await;
+    send(
+        &mut socket,
+        request(
+            Some("CHANNEL_STATE"),
+            json!({"data":{"channelState":{"state":"READY"}}}),
+        ),
+    )
+    .await;
+    assert!(matches!(call.next_input().await, Some(InputEvent::Ready)));
+    assert!(adapter.is_connection_live(call.connection_id()));
+    let stream = adapter
+        .streams(call.connection_id().clone())
+        .await
+        .unwrap()
+        .remove(0);
+    let mut audio = stream.try_frames_in().unwrap();
+
+    // After READY the audio part is delivered and the internal part ignored.
+    let pcm = vec![1u8; 640];
+    send(&mut socket, live_connect_audio(&pcm)).await;
+    assert_eq!(audio.recv().await.unwrap().payload.as_ref(), pcm);
+    assert!(audio.try_recv().is_err());
+
+    // Anything but audio before READY is still a state error.
+    let (_adapter, mut early, mut early_socket) = {
+        let adapter = AmazonA2aAdapter::new(config()).unwrap();
+        let mut events = adapter.subscribe_events();
+        let (call, mut socket) = handshake(adapter.clone(), true).await;
+        events.recv().await;
+        adapter.accept(call.connection_id().clone()).await.unwrap();
+        recv(&mut socket).await;
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        (adapter, call, socket)
+    };
+    send(
+        &mut early_socket,
+        request(None, json!({"text":"hello","mediaType":"text/plain"})),
+    )
+    .await;
+    assert_eq!(recv(&mut early_socket).await["error"]["code"], -32600);
+    assert!(early.next_input().await.is_none());
+}

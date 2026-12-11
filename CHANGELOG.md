@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- `rvoip-amazon-a2a` accepts the audio messages live Amazon Connect sends.
+  Connect streams caller audio as soon as it has the `INIT_SESSION_RESPONSE`,
+  before `CHANNEL_STATE READY`; that audio is now dropped instead of being
+  answered with `INVALID_REQUEST` and closing the session. Data parts marked
+  `connectInternalData`, which Connect adds to every audio message, are
+  ignored. Anything else before READY is still a state error.
+
 ## 0.5.7 — 2026-12-11
 
 ### Added
