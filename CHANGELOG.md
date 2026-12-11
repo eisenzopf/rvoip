@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.8 — 2026-12-11
+
 ### Added
 
 - `rvoip-vapi`: a supervised Vapi call that fails now ends as

@@ -1,4 +1,4 @@
-# rvoip 0.5.7 Release Notes
+# rvoip 0.5.8 Release Notes
 
 <!-- hand-written:summary:start -->
 RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
@@ -26,10 +26,10 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.5.7.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.5.8.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The 0.5.0 benchmark reports remain historical evidence for their recorded
-commits and environments; they are not a new performance measurement of 0.5.7.
+commits and environments; they are not a new performance measurement of 0.5.8.
 General-user 10,000 CPS full-media capability remains outside this release's
 claims.
 
