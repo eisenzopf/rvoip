@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Added
+
+- `EndpointIncomingCall::state()` and `IncomingCall::state()` return the current
+  `CallState` of the session that delivered an unanswered offer. Use it to tell
+  whether the caller is still ringing or has cancelled. The state is read
+  through that exact session. Once the session is retired, the methods return
+  `None`, even if a later call reuses its Call-ID. Reported by Nick6489. (#572)
+
+### Fixed
+
+- A REGISTER that cannot be dispatched now reports why.
+  `SessionError::register_dispatch_reason()` returns a `RegisterDispatchReason`:
+  `DestinationUnresolved`, `RequestBuildFailed`, `TransactionCreateFailed`,
+  `SendFailed`, `Timeout` or `Other`. For example, a registrar host that does not
+  resolve gives `DestinationUnresolved`. The registration API returns the error
+  as it is, no longer wrapped in `InternalError`. The error text stays redacted.
+  sip-dialog adds `UnifiedDialogApi::send_register_classified`, which returns the
+  matching typed `RegisterDispatchKind`. Reported by Nick6489. (#572)
+
 ## 0.5.6 — 2026-12-11
 
 ### Fixed
