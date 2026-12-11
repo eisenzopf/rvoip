@@ -22,7 +22,7 @@ pub mod types;
 pub use adapter::{
     VapiAdapter, VapiTransportHandle, ADAPTER_EVENT_CAPACITY, VAPI_CALL_REFERENCE_KIND,
 };
-pub use agent::{VapiAgentCall, VapiAgentOutcome};
+pub use agent::{VapiAgentCall, VapiAgentFailure, VapiAgentOutcome};
 pub use config::{VapiApiKey, VapiConfig};
 pub use error::{Result, VapiError};
 pub use events::{VapiEvent, VapiEventEnvelope, VapiOrderedEvent};

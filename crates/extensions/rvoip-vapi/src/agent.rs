@@ -19,13 +19,64 @@ use crate::error::Result;
 use crate::events::VapiEvent;
 use crate::types::{VapiCallInfo, VapiCallOptions, VapiExistingCall, VapiPeerFailurePolicy};
 
+/// How a supervised caller/Vapi pair ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum VapiAgentOutcome {
+    /// The caller leg ended first; the Vapi leg was torn down after it.
     CallerEnded,
+    /// A committed peer handoff moved the caller to another peer.
     HandedOff,
+    /// The Vapi leg ended normally (the assistant or the application ended
+    /// the call, or the provider closed the call cleanly).
     AgentEnded,
+    /// The core event stream closed before either leg ended.
     EventStreamClosed,
+    /// The Vapi leg failed: the provider connection broke, or the leg was
+    /// ended with a failure or timeout. Use this to fall back to another
+    /// provider or a human. The reason is a fixed category and never carries
+    /// provider text, URLs or credentials.
+    AgentFailed(VapiAgentFailure),
+}
+
+/// Why a Vapi leg failed. A fixed, redacted category.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[non_exhaustive]
+pub enum VapiAgentFailure {
+    /// The provider connection failed: a WebSocket read, write or heartbeat
+    /// failure, an abnormal close, or a media limit that ended the session.
+    ConnectionFailed,
+    /// The leg was ended with [`EndReason::Failed`].
+    Failed,
+    /// The leg was ended with [`EndReason::Timeout`].
+    Timeout,
+}
+
+impl VapiAgentFailure {
+    /// A stable, redacted label for logs and metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectionFailed => "connection_failed",
+            Self::Failed => "failed",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
+impl fmt::Display for VapiAgentFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl VapiAgentOutcome {
+    /// The failure category when the Vapi leg failed, otherwise `None`.
+    pub fn failure(self) -> Option<VapiAgentFailure> {
+        match self {
+            Self::AgentFailed(failure) => Some(failure),
+            _ => None,
+        }
+    }
 }
 
 /// A bridged caller/Vapi pair.
@@ -439,6 +490,8 @@ async fn supervise_pair(
                     let _ = adapter.end(vapi.clone(), EndReason::BridgeTorn).await;
                     return VapiAgentOutcome::CallerEnded;
                 }
+                // After a lag the terminal event is lost, so a failure cannot
+                // be told from a normal end; report the leg as ended.
                 if !adapter.is_connection_live(vapi) {
                     let _ = orchestrator.unbridge_connections(bridge.clone()).await;
                     if peer_policy == VapiPeerFailurePolicy::EndCaller {
@@ -477,13 +530,25 @@ async fn supervise_pair(
                 return VapiAgentOutcome::HandedOff;
             }
         }
-        let terminal_connection = match event {
-            Event::ConnectionEnded { connection_id, .. }
-            | Event::ConnectionFailed { connection_id, .. } => Some(connection_id),
-            _ => None,
-        };
-        let Some(terminal_connection) = terminal_connection else {
-            continue;
+        // The failure category is derived from the event's kind and end
+        // reason only; provider detail text is never carried into the outcome.
+        let (terminal_connection, failure) = match event {
+            Event::ConnectionEnded {
+                connection_id,
+                reason,
+                ..
+            } => {
+                let failure = match reason {
+                    EndReason::Failed { .. } => Some(VapiAgentFailure::Failed),
+                    EndReason::Timeout => Some(VapiAgentFailure::Timeout),
+                    _ => None,
+                };
+                (connection_id, failure)
+            }
+            Event::ConnectionFailed { connection_id, .. } => {
+                (connection_id, Some(VapiAgentFailure::ConnectionFailed))
+            }
+            _ => continue,
         };
         if terminal_connection == *caller {
             let _ = orchestrator.unbridge_connections(bridge.clone()).await;
@@ -499,7 +564,10 @@ async fn supervise_pair(
                     .end_connection(caller.clone(), EndReason::BridgeTorn)
                     .await;
             }
-            return VapiAgentOutcome::AgentEnded;
+            return match failure {
+                Some(failure) => VapiAgentOutcome::AgentFailed(failure),
+                None => VapiAgentOutcome::AgentEnded,
+            };
         }
     }
 }

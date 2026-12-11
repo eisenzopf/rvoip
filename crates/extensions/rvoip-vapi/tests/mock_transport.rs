@@ -34,9 +34,9 @@ use rvoip_core::stream::{
     MediaFrame, MediaReceiverReservation, MediaStream, QualitySnapshot, StreamKind,
 };
 use rvoip_vapi::{
-    VapiAdapter, VapiAgentOutcome, VapiApiKey, VapiAssistant, VapiAudioFormat, VapiCallOptions,
-    VapiConfig, VapiError, VapiEvent, VapiExistingCall, VapiMediaDelivery, VapiOperationKey,
-    VAPI_CALL_REFERENCE_KIND,
+    VapiAdapter, VapiAgentFailure, VapiAgentOutcome, VapiApiKey, VapiAssistant, VapiAudioFormat,
+    VapiCallOptions, VapiConfig, VapiError, VapiEvent, VapiExistingCall, VapiMediaDelivery,
+    VapiOperationKey, VAPI_CALL_REFERENCE_KIND,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -80,6 +80,8 @@ enum Observed {
 enum Injected {
     Binary(Vec<u8>),
     Text(String),
+    /// Send a close frame with this code and stop the socket.
+    Close(u16),
 }
 
 async fn create_call(
@@ -175,6 +177,15 @@ async fn mock_websocket(mut socket: WebSocket, state: MockState) {
                 let message = match injected {
                     Ok(Injected::Binary(payload)) => AxumWsMessage::Binary(payload.into()),
                     Ok(Injected::Text(text)) => AxumWsMessage::Text(text.into()),
+                    Ok(Injected::Close(code)) => {
+                        let _ = socket
+                            .send(AxumWsMessage::Close(Some(AxumCloseFrame {
+                                code,
+                                reason: "".into(),
+                            })))
+                            .await;
+                        return;
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
@@ -2221,4 +2232,117 @@ fn paced_delivery_remains_the_default() {
     let config = VapiConfig::new(VapiApiKey::new("mock-api-key").expect("mock key"));
     assert!(config.ordered_media_stall_timeout > Duration::ZERO);
     assert_eq!(config.ordered_inbound_buffer_bytes, 256 * 1024);
+}
+
+/// A per-process random API key, so no literal credential appears in tests.
+fn random_test_api_key() -> VapiApiKey {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default(),
+    );
+    VapiApiKey::new(format!("test-{:016x}", hasher.finish())).expect("random test key")
+}
+
+/// Attach a Vapi agent to a fresh caller over an interactive mock socket.
+async fn attach_interactive_agent() -> (
+    MockState,
+    tokio::task::JoinHandle<()>,
+    Arc<Orchestrator>,
+    rvoip_vapi::VapiAgentCall,
+) {
+    let (api_base, state, _observed, server) =
+        start_mock_with_behavior(Duration::ZERO, SocketBehavior::Interactive, Vec::new()).await;
+    let mut config = VapiConfig::new(random_test_api_key())
+        .with_api_base(api_base)
+        .with_loopback_test_transport();
+    config.heartbeat_interval = Duration::from_secs(60);
+    config.graceful_shutdown_timeout = Duration::from_millis(100);
+    let adapter = VapiAdapter::new(config).expect("adapter");
+    let (orchestrator, caller) = setup_caller().await;
+    let call = adapter
+        .attach_agent(
+            &orchestrator,
+            caller,
+            VapiCallOptions::new(VapiAssistant::saved("assistant-mock")),
+        )
+        .await
+        .expect("attach Vapi agent");
+    (state, server, orchestrator, call)
+}
+
+async fn agent_outcome(call: &rvoip_vapi::VapiAgentCall) -> VapiAgentOutcome {
+    tokio::time::timeout(Duration::from_secs(3), call.wait_shared())
+        .await
+        .expect("paired teardown timeout")
+}
+
+/// A provider that closes the call cleanly ends the pair as `AgentEnded`.
+#[tokio::test]
+async fn provider_normal_close_is_agent_ended() {
+    let (state, server, _orchestrator, call) = attach_interactive_agent().await;
+    state
+        .injected
+        .send(Injected::Close(1000))
+        .expect("inject normal close");
+    let outcome = agent_outcome(&call).await;
+    assert_eq!(outcome, VapiAgentOutcome::AgentEnded);
+    assert_eq!(outcome.failure(), None);
+    server.abort();
+}
+
+/// An abnormal provider close is a connection failure, reported distinctly
+/// from a normal end and with a fixed, redacted reason.
+#[tokio::test]
+async fn provider_abnormal_close_is_agent_failed() {
+    let (state, server, _orchestrator, call) = attach_interactive_agent().await;
+    state
+        .injected
+        .send(Injected::Close(1011))
+        .expect("inject abnormal close");
+    let outcome = agent_outcome(&call).await;
+    assert_eq!(
+        outcome,
+        VapiAgentOutcome::AgentFailed(VapiAgentFailure::ConnectionFailed)
+    );
+    assert_eq!(outcome.failure(), Some(VapiAgentFailure::ConnectionFailed));
+    let rendered = format!("{outcome:?} {}", VapiAgentFailure::ConnectionFailed);
+    assert_eq!(
+        rendered, "AgentFailed(ConnectionFailed) connection_failed",
+        "the outcome carries only the fixed category"
+    );
+    server.abort();
+}
+
+/// Ending the Vapi leg with a failure or timeout reason reports `AgentFailed`
+/// without carrying the reason's detail text; a normal end stays `AgentEnded`.
+#[tokio::test]
+async fn local_end_reason_maps_to_agent_outcome() {
+    for (reason, expected) in [
+        (EndReason::Normal, VapiAgentOutcome::AgentEnded),
+        (
+            EndReason::Failed {
+                detail: "private provider detail".into(),
+            },
+            VapiAgentOutcome::AgentFailed(VapiAgentFailure::Failed),
+        ),
+        (
+            EndReason::Timeout,
+            VapiAgentOutcome::AgentFailed(VapiAgentFailure::Timeout),
+        ),
+    ] {
+        let (_state, server, orchestrator, call) = attach_interactive_agent().await;
+        orchestrator
+            .end_connection(call.vapi_connection_id().clone(), reason)
+            .await
+            .expect("end Vapi leg");
+        let outcome = agent_outcome(&call).await;
+        assert_eq!(outcome, expected);
+        assert!(!format!("{outcome:?}").contains("private"));
+        server.abort();
+    }
 }

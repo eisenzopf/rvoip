@@ -80,10 +80,13 @@ failure, connection failure, timeout) in the same way for every provider, so
 they can fall back to another provider or a human.
 
 **Exists:** core emits `AiAttached` and `AiDetached`. The Vapi adapter reports
-`AgentEnded`, and folds connection failures into it.
+`AgentEnded` for a normal end and, since 0.5.8, a distinct
+`VapiAgentOutcome::AgentFailed` with a fixed, redacted `VapiAgentFailure`
+(connection failed, failed, timeout) when the provider connection fails or the
+leg is ended with a failure or timeout (0.5.8).
 
 **Gap:**
-- [ ] First slice: a distinct `VapiAgentOutcome::AgentFailed`.
+- [x] First slice: a distinct `VapiAgentOutcome::AgentFailed`.
 - [ ] A provider-neutral terminal outcome on AI detach (ended, failed, timed out,
       cancelled), with a redacted reason.
 - [ ] Harness and Vapi both report through it.
@@ -129,12 +132,15 @@ its attachment ends.
 cancel TTS playback, and await `AsrStream::close` under a bounded timeout
 (`Orchestrator::set_provider_teardown_timeout`, default 5 seconds), aborting
 only on timeout. A failed or slow close emits `Event::AiTeardownFailed`.
-Transcriptions close their ASR stream the same way.
+Transcriptions close their ASR stream the same way. The route-failure and
+conversation-close paths have dedicated tests, and ending a Session (including
+`close_conversation(.., true)`) now tears down the AI attachments on its
+Connections, which it previously left running (0.5.8).
 
 **Gap:**
 - [ ] Hook Orchestrator-wide graceful shutdown, once an Orchestrator shutdown
       entry point exists.
-- [ ] Dedicated tests for the route-failure and conversation-close paths, which
+- [x] Dedicated tests for the route-failure and conversation-close paths, which
       already share the teardown code.
 - [ ] Decide whether the AI terminal lifecycle supersedes `AiTeardownFailed`.
 

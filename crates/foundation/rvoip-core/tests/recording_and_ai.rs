@@ -38,7 +38,8 @@ struct OneStreamAdapter {
 
 struct TestStream {
     id: StreamId,
-    inbound_tx: mpsc::Sender<MediaFrame>,
+    /// Taken by [`TestStream::close_inbound`] to end the source.
+    inbound_tx: Mutex<Option<mpsc::Sender<MediaFrame>>>,
     inbound_rx: Mutex<Option<mpsc::Receiver<MediaFrame>>>,
     outbound_tx: mpsc::Sender<MediaFrame>,
 
@@ -88,6 +89,22 @@ impl MediaStream for TestStream {
     }
 }
 
+impl TestStream {
+    fn inbound(&self) -> mpsc::Sender<MediaFrame> {
+        self.inbound_tx
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("inbound source already closed")
+    }
+
+    /// Drop the stream's own inbound sender. Once no other sender is held,
+    /// the media graph sees the source end and terminates its routes.
+    fn close_inbound(&self) {
+        self.inbound_tx.lock().unwrap().take();
+    }
+}
+
 impl OneStreamAdapter {
     fn new() -> (Arc<Self>, mpsc::Sender<AdapterEvent>, Arc<TestStream>) {
         let (tx, rx) = mpsc::channel(16);
@@ -95,7 +112,7 @@ impl OneStreamAdapter {
         let (out_tx, out_rx) = mpsc::channel::<MediaFrame>(64);
         let stream = Arc::new(TestStream {
             id: StreamId::new(),
-            inbound_tx: in_tx,
+            inbound_tx: Mutex::new(Some(in_tx)),
             inbound_rx: Mutex::new(Some(in_rx)),
             outbound_tx: out_tx,
             outbound_rx: Mutex::new(Some(out_rx)),
@@ -276,7 +293,7 @@ async fn recording_collects_frames_and_stop_produces_artifact() {
     // Push two frames in.
     for i in 0..2 {
         stream
-            .inbound_tx
+            .inbound()
             .send(MediaFrame {
                 stream_id: stream.id.clone(),
                 kind: StreamKind::Audio,
@@ -1023,6 +1040,7 @@ struct AiFixture {
     orch: Arc<Orchestrator>,
     tx: mpsc::Sender<AdapterEvent>,
     connid: ConnectionId,
+    stream: Arc<TestStream>,
     probe: Arc<TeardownProbe>,
 }
 
@@ -1055,12 +1073,18 @@ async fn ai_fixture(
         }),
     );
     // Keep inbound audio flowing so the push path has frames to block on.
-    let inbound = stream.inbound_tx.clone();
+    // The feeder holds only a weak sender, so `close_inbound` still ends the
+    // source.
+    let inbound = stream.inbound().downgrade();
     tokio::spawn(async move {
         loop {
-            if inbound.send(playback_test_frame()).await.is_err() {
+            let Some(sender) = inbound.upgrade() else {
+                break;
+            };
+            if sender.send(playback_test_frame()).await.is_err() {
                 break;
             }
+            drop(sender);
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     });
@@ -1068,6 +1092,7 @@ async fn ai_fixture(
         orch,
         tx,
         connid,
+        stream,
         probe,
     }
 }
@@ -1169,6 +1194,165 @@ async fn ai_teardown_closes_each_opened_stream_once_wherever_providers_block() {
                     "{path:?}: in-flight TTS playback is cancelled through the provider"
                 );
             }
+        }
+    }
+}
+
+/// Teardown paths that do not go through `detach` or the Connection's own end
+/// event: the attachment's media route failing, and its Conversation closing.
+#[derive(Clone, Copy, Debug)]
+enum OwnerLossPath {
+    /// The Connection's inbound source closes, so the AI tap route reaches
+    /// `MediaGraphRouteTerminalReason::SourceClosed`.
+    RouteFailure,
+    /// `close_conversation(.., force = true)` ends the Session under the AI.
+    ConversationClose,
+}
+
+async fn lose_ai_owner(fx: &AiFixture, path: OwnerLossPath) {
+    match path {
+        OwnerLossPath::RouteFailure => fx.stream.close_inbound(),
+        OwnerLossPath::ConversationClose => {
+            let session_id = fx
+                .orch
+                .session_of(&fx.connid)
+                .expect("AI connection session");
+            let conversation_id = fx
+                .orch
+                .session(&session_id)
+                .expect("session handle")
+                .read()
+                .expect("session lock")
+                .conversation_id
+                .clone();
+            let started = tokio::time::Instant::now();
+            fx.orch
+                .close_conversation(conversation_id, true)
+                .await
+                .expect("force-close conversation");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "closing the conversation does not wait on the provider"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_failure_and_conversation_close_tear_down_ai_providers() {
+    for block in [BlockAt::Push, BlockAt::Next, BlockAt::Dialog, BlockAt::Tts] {
+        for path in [
+            OwnerLossPath::RouteFailure,
+            OwnerLossPath::ConversationClose,
+        ] {
+            let fx = ai_fixture(block, CloseMode::Ok, None).await;
+            let config = HashMap::from([
+                ("asr".to_string(), "blocking".to_string()),
+                ("dialog".to_string(), "blocking".to_string()),
+                ("tts".to_string(), "blocking".to_string()),
+            ]);
+            let aid = fx
+                .orch
+                .attach_ai(fx.connid.clone(), "blocking", config)
+                .await
+                .unwrap();
+            let probe = fx.probe.clone();
+            wait_until(&format!("{block:?} to block"), || {
+                TeardownProbe::get(&probe.blocked) > 0
+            })
+            .await;
+
+            let mut events = fx.orch.subscribe_events();
+            lose_ai_owner(&fx, path).await;
+            let seen = teardown_events(&mut events, &aid).await;
+            assert_eq!(
+                seen.len(),
+                1,
+                "{block:?}/{path:?}: clean teardown emits only AiDetached: {seen:?}"
+            );
+            assert_eq!(TeardownProbe::get(&fx.probe.opened), 1);
+            assert_eq!(
+                TeardownProbe::get(&fx.probe.closed),
+                1,
+                "{block:?}/{path:?}: every opened ASR stream is closed exactly once"
+            );
+            if block == BlockAt::Tts {
+                assert_eq!(
+                    TeardownProbe::get(&fx.probe.tts_cancelled),
+                    1,
+                    "{path:?}: in-flight TTS playback is cancelled through the provider"
+                );
+            }
+            // Nothing reports or closes the attachment a second time.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            while let Ok(event) = events.try_recv() {
+                assert!(
+                    !matches!(&event, Event::AiDetached { attachment_id, .. } if attachment_id == &aid),
+                    "{block:?}/{path:?}: AiDetached reported twice"
+                );
+            }
+            assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn route_failure_and_conversation_close_report_slow_or_failed_provider_close() {
+    for (close, expected) in [
+        (
+            CloseMode::Hang,
+            rvoip_core::ProviderTeardownFailure::TimedOut,
+        ),
+        (
+            CloseMode::Fail,
+            rvoip_core::ProviderTeardownFailure::CloseFailed,
+        ),
+    ] {
+        for path in [
+            OwnerLossPath::RouteFailure,
+            OwnerLossPath::ConversationClose,
+        ] {
+            let fx = ai_fixture(BlockAt::Next, close, None).await;
+            fx.orch
+                .set_provider_teardown_timeout(Duration::from_millis(200));
+            let config = HashMap::from([
+                ("asr".to_string(), "blocking".to_string()),
+                ("dialog".to_string(), "blocking".to_string()),
+                ("tts".to_string(), "blocking".to_string()),
+            ]);
+            let aid = fx
+                .orch
+                .attach_ai(fx.connid.clone(), "blocking", config)
+                .await
+                .unwrap();
+            let probe = fx.probe.clone();
+            wait_until("ASR next to block", || {
+                TeardownProbe::get(&probe.blocked) > 0
+            })
+            .await;
+
+            let mut events = fx.orch.subscribe_events();
+            let started = tokio::time::Instant::now();
+            lose_ai_owner(&fx, path).await;
+            let seen = teardown_events(&mut events, &aid).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{close:?}/{path:?}: teardown stays bounded"
+            );
+            assert_eq!(seen.len(), 2, "{close:?}/{path:?}: {seen:?}");
+            assert!(
+                matches!(&seen[0], Event::AiTeardownFailed { reason, .. } if *reason == expected),
+                "{close:?}/{path:?}: {seen:?}"
+            );
+            assert!(
+                matches!(&seen[1], Event::AiDetached { .. }),
+                "{close:?}/{path:?}: AiDetached follows the failure: {seen:?}"
+            );
+            assert_eq!(
+                TeardownProbe::get(&fx.probe.closed),
+                1,
+                "{close:?}/{path:?}: close is attempted exactly once"
+            );
         }
     }
 }
