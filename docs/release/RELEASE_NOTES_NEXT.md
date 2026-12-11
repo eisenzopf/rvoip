@@ -1,7 +1,7 @@
 # rvoip 0.5.8 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+0.5.8 is a patch release. `rvoip-amazon-a2a` now works with live Amazon Connect audio. A supervised Vapi call that fails now reports why, and a rejected outgoing call reports its final SIP status. Ending a Session now also stops the AI providers attached to it.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +9,11 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- `rvoip-amazon-a2a` accepts the audio that live Amazon Connect streams before `CHANNEL_STATE READY`, and the `connectInternalData` parts Connect adds. Before this, live voice sessions closed on the caller's first words. (#578)
+- `rvoip-vapi`: a supervised Vapi call that fails ends as `VapiAgentOutcome::AgentFailed` with a fixed failure category, so an application can fall back to another provider or a human. (#574)
+- Ending a Session now tears down its AI attachments, so TTS and ASR providers no longer keep running after the call. (#574)
+- A rejected outgoing call reports its final SIP status through `SessionError::call_rejection()`. (#575)
+- Tenant quota usage reporting for recording and AI: `Orchestrator::tenant_recording_usage`, `tenant_ai_usage` and `tenant_quota_usage`. (#576)
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +54,12 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+The public API stays source-compatible with 0.5.7 for code that matches enums with a wildcard arm. These defaults change:
+
+- A failing supervised Vapi call ends as `VapiAgentOutcome::AgentFailed` instead of `AgentEnded`. Code that matched `AgentEnded` to catch every Vapi-side end should also match `AgentFailed`. (#574)
+- Ending a Session, including through `close_conversation(.., true)`, tears down the AI attachments on its Connections. (#574)
+- `Orchestrator::attach_ai` adds the AI to the Session as its own Participant (kind `Ai`, role `Agent`), so a Session's vCon lists it as a separate party. (#576)
+- `rvoip-amazon-a2a` drops caller audio that arrives before `CHANNEL_STATE READY` instead of closing the session. (#578)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
