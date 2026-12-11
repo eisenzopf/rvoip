@@ -172,16 +172,21 @@ durable orchestration contracts for the receipts.
 vCons and authorization see who spoke, and which agent and version it was.
 
 **Exists:** mostly done. AI attachments through the current attach path join as
-their own Participant with media provenance.
+their own Participant with media provenance. The legacy `attach_ai` path joins
+an AI Participant to the Session too, leaves it on detach, and reports it
+through `Orchestrator::ai_attachment_participant`; a human plus AI call yields a
+two-Party vCon (0.5.8).
 
 **Gap:**
-- [ ] `AiAttached` carries the Participant id and agent version.
-- [ ] The legacy `attach_ai` path joins a Participant too.
-- [ ] A test that a human plus AI call yields a two-Party vCon.
+- [ ] `AiAttached` carries the Participant id and agent version. This waits for
+      0.6: `Event::AiAttached` is an exhaustive variant, so adding fields is a
+      breaking change.
+- [x] The legacy `attach_ai` path joins a Participant too.
+- [x] A test that a human plus AI call yields a two-Party vCon.
 
 **Depends on:** nothing.
 
-**Target:** later (additive where the event types allow it; otherwise 0.6).
+**Target:** 0.6 (breaking), for the `AiAttached` fields.
 
 ### Provider-neutral AI input events, including DTMF (was #101)
 
@@ -319,9 +324,12 @@ every tenant quota, and a process drain returns every quota slot.
 its slot from `Initiating` through `Ending` and returns it exactly once, and
 `Orchestrator::tenant_session_usage` reports it. Recording and AI quota resizes
 track configured capacity separately from available permits (0.4.0).
+`Orchestrator::tenant_recording_usage`, `tenant_ai_usage` and
+`tenant_quota_usage` report configured, in-use and available capacity for the
+recording and AI quotas (0.5.8).
 
 **Gap:**
-- [ ] A public configured / in-use / available report for recording and AI
+- [x] A public configured / in-use / available report for recording and AI
       quotas.
 - [ ] An explicit process-drain contract, once an Orchestrator shutdown entry
       point exists.
@@ -893,7 +901,7 @@ stable specification and independent test evidence exist.
 | AI attachment modes and observer | #97 | AI runtime | 0.6 (breaking) |
 | Graceful AI provider teardown on shutdown | #104 | AI runtime | later |
 | Exactly-once Vapi call creation | #103 | AI runtime | needs design |
-| AI Participant and provenance | #98 | AI runtime | later |
+| AI Participant and provenance | #98 | AI runtime | 0.6 (breaking) |
 | AI input events, including DTMF | #101 | AI runtime | 0.6 (breaking) |
 | Attributed speech, transcript and tool-intent events | #270 | AI runtime | needs design |
 | Same-participant Connection replacement | #79 | Session lifecycle | later |

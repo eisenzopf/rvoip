@@ -50,6 +50,33 @@ pub struct TenantSessionUsage {
     pub available: Option<usize>,
 }
 
+/// One tenant quota's capacity, from `Orchestrator::tenant_recording_usage`
+/// and `Orchestrator::tenant_ai_usage`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QuotaUsage {
+    /// The configured limit; `None` means unlimited.
+    pub configured: Option<usize>,
+    /// Slots in use. With a limit, the slots held against it, including an
+    /// attachment whose teardown is still finishing. Without one, the live
+    /// attachments attributed to the tenant.
+    pub in_use: usize,
+    /// Slots that can still be taken; `None` when unlimited.
+    pub available: Option<usize>,
+}
+
+/// Every quota of one tenant, from `Orchestrator::tenant_quota_usage`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TenantQuotaUsage {
+    /// `max_concurrent_sessions`.
+    pub sessions: TenantSessionUsage,
+    /// `max_concurrent_recordings`.
+    pub recordings: QuotaUsage,
+    /// `max_concurrent_ai_sessions`.
+    pub ai_sessions: QuotaUsage,
+}
+
 /// Orchestrator configuration.
 ///
 /// Phase-2 admission semaphore default per `PERFORMANCE_PLAN.md`:
