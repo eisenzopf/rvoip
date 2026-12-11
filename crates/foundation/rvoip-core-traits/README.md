@@ -35,7 +35,7 @@ implementing your own adapter and want only the trait surface:
 
 ```toml
 [dependencies]
-rvoip-core-traits = "0.5.6"
+rvoip-core-traits = "0.5.7"
 ```
 
 ## License

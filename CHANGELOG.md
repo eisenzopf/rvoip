@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.7 — 2026-12-11
+
 ### Added
 
 - `EndpointIncomingCall::state()` and `IncomingCall::state()` return the current
