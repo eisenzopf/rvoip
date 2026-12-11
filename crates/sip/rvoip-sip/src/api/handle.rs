@@ -19,7 +19,7 @@ use crate::api::dialog_package::{DialogInfo, DialogPackageState};
 use crate::api::events::{Event, MediaSecurityState, TransferTargetEvidence};
 use crate::api::lifecycle::{CallLifecycleSnapshot, CallTerminalInfo};
 use crate::api::unified::UnifiedCoordinator;
-use crate::errors::{Result, SessionError};
+use crate::errors::{call_failed_before, CallWaitContext, Result, SessionError};
 use crate::session_lifecycle::SessionOperationKind;
 use crate::session_registry::SessionRegistryHandle;
 use crate::state_table::types::SessionId;
@@ -1587,7 +1587,7 @@ impl SessionHandle {
                 if let Some(media) = snapshot.media.clone() {
                     return Ok(Some(media));
                 }
-                if let Some(err) = terminal_error(snapshot, "media was negotiated") {
+                if let Some(err) = terminal_error(snapshot, CallWaitContext::MediaNegotiated) {
                     return Err(err);
                 }
                 Ok(None)
@@ -1650,7 +1650,7 @@ impl SessionHandle {
                 if let Some(security) = snapshot.media_security.clone() {
                     return Ok(Some(security));
                 }
-                if let Some(err) = terminal_error(snapshot, "media security was negotiated") {
+                if let Some(err) = terminal_error(snapshot, CallWaitContext::MediaSecurityNegotiated) {
                     return Err(err);
                 }
                 Ok(None)
@@ -1784,7 +1784,7 @@ impl SessionHandle {
                         "call answered before matching provisional progress".to_string(),
                     ));
                 }
-                if let Some(err) = terminal_error(snapshot, "matching provisional progress") {
+                if let Some(err) = terminal_error(snapshot, CallWaitContext::MatchingProvisionalProgress) {
                     return Err(err);
                 }
                 Ok(None)
@@ -1815,7 +1815,7 @@ impl SessionHandle {
                 if snapshot.answered.is_some() {
                     return Ok(Some(self.clone()));
                 }
-                if let Some(err) = terminal_error(snapshot, "answer") {
+                if let Some(err) = terminal_error(snapshot, CallWaitContext::Answer) {
                     return Err(err);
                 }
                 if snapshot.state.is_some_and(|state| state.is_final()) {
@@ -2013,7 +2013,11 @@ fn terminal_reason(snapshot: &CallLifecycleSnapshot) -> Option<String> {
     snapshot.terminal.as_ref().map(|terminal| terminal.reason())
 }
 
-fn terminal_error(snapshot: &CallLifecycleSnapshot, context: &str) -> Option<SessionError> {
+fn terminal_error(
+    snapshot: &CallLifecycleSnapshot,
+    wait: CallWaitContext,
+) -> Option<SessionError> {
+    let context = wait.as_str();
     match snapshot.terminal.as_ref()? {
         CallTerminalInfo::Ended { reason } => Some(SessionError::Other(format!(
             "call ended before {context}: {reason}"
@@ -2021,9 +2025,7 @@ fn terminal_error(snapshot: &CallLifecycleSnapshot, context: &str) -> Option<Ses
         CallTerminalInfo::Failed {
             status_code,
             reason,
-        } => Some(SessionError::Other(format!(
-            "call failed before {context}: {status_code} {reason}"
-        ))),
+        } => Some(call_failed_before(wait, *status_code, reason)),
         CallTerminalInfo::Cancelled => Some(SessionError::Other(format!(
             "call cancelled before {context}"
         ))),
