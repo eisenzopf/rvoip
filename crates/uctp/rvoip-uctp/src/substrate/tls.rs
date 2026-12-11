@@ -109,11 +109,11 @@ pub fn dangerous_no_verify() -> rustls::ClientConfig {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ED25519,
-            ]
+            // Advertise everything the provider can verify, so servers with
+            // P-384 or RSA-PSS keys still negotiate a scheme.
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
         }
     }
 
