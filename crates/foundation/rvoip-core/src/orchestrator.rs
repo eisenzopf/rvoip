@@ -2069,6 +2069,9 @@ pub(crate) struct AiAttachmentHandle {
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Set by the attachment task when `AsrStream::close` returns an error.
     pub close_failed: Arc<AtomicBool>,
+    /// The Session and the AI Participant this attachment joined to it. The
+    /// Participant leaves the Session when the attachment is removed.
+    pub participant: Option<(SessionId, ParticipantId)>,
 }
 
 /// Removes the route even when a worker is aborted before its first poll.
@@ -5438,10 +5441,31 @@ impl Orchestrator {
         );
     }
 
+    /// Take an AI attachment's Participant out of its Session. The Session
+    /// may already be gone, which leaves nothing to do.
+    fn leave_ai_participant(&self, participant: Option<(SessionId, ParticipantId)>) {
+        if let Some((session_id, participant_id)) = participant {
+            let _ = self.leave_session_now(session_id, participant_id);
+        }
+    }
+
+    /// The Participant an `attach_ai` attachment joined to its Session, while
+    /// the attachment is live. `None` for an unknown attachment, or one whose
+    /// Connection was not bound to a Session when it attached.
+    pub fn ai_attachment_participant(
+        &self,
+        attachment_id: &crate::ids::AiAttachmentId,
+    ) -> Option<ParticipantId> {
+        self.ai_attachments
+            .get(attachment_id)
+            .and_then(|handle| handle.value().participant.as_ref().map(|(_, p)| p.clone()))
+    }
+
     fn remove_ai_owner(&self, id: &crate::ids::AiAttachmentId) -> bool {
         let Some((_, mut handle)) = self.ai_attachments.remove(id) else {
             return false;
         };
+        self.leave_ai_participant(handle.participant.take());
         // Signal rather than abort, so the task still cancels TTS and closes
         // its ASR stream; the teardown finishes on a spawned task because this
         // path runs from synchronous Connection cleanup.
@@ -6412,6 +6436,123 @@ impl Orchestrator {
         }
     }
 
+    /// Recording capacity for a tenant: the configured
+    /// `max_concurrent_recordings`, how many recordings hold a slot now, and
+    /// how many more can start. Without a limit, `in_use` counts the live
+    /// recordings attributed to the tenant.
+    pub fn tenant_recording_usage(&self, tenant: &TenantId) -> crate::config::QuotaUsage {
+        self.quota_usage(
+            tenant,
+            &self.recording_sems,
+            |quotas| quotas.max_concurrent_recordings,
+            || {
+                self.recordings
+                    .iter()
+                    .filter(|entry| {
+                        entry
+                            .value()
+                            .connection_ids
+                            .iter()
+                            .any(|conn| self.tenant_of_connection(conn).as_ref() == Some(tenant))
+                    })
+                    .count()
+            },
+        )
+    }
+
+    /// AI capacity for a tenant: the configured `max_concurrent_ai_sessions`,
+    /// how many AI attachments hold a slot now, and how many more can start.
+    /// A slot stays in use until the attachment's provider teardown finishes.
+    /// Without a limit, `in_use` counts the live AI attachments attributed to
+    /// the tenant.
+    pub fn tenant_ai_usage(&self, tenant: &TenantId) -> crate::config::QuotaUsage {
+        self.quota_usage(
+            tenant,
+            &self.ai_sems,
+            |quotas| quotas.max_concurrent_ai_sessions,
+            || {
+                self.ai_attachments
+                    .iter()
+                    .filter(|entry| {
+                        self.tenant_of_connection(&entry.value().connection_id)
+                            .as_ref()
+                            == Some(tenant)
+                    })
+                    .count()
+            },
+        )
+    }
+
+    /// Every quota of a tenant: Sessions, recordings and AI attachments.
+    pub fn tenant_quota_usage(&self, tenant: &TenantId) -> crate::config::TenantQuotaUsage {
+        crate::config::TenantQuotaUsage {
+            sessions: self.tenant_session_usage(tenant),
+            recordings: self.tenant_recording_usage(tenant),
+            ai_sessions: self.tenant_ai_usage(tenant),
+        }
+    }
+
+    fn quota_usage(
+        &self,
+        tenant: &TenantId,
+        semaphores: &DashMap<TenantId, Arc<Semaphore>>,
+        limit: impl Fn(&crate::config::TenantQuotas) -> Option<usize>,
+        count_unlimited: impl FnOnce() -> usize,
+    ) -> crate::config::QuotaUsage {
+        let limited = {
+            // Read the limit and its permits together, so a concurrent resize
+            // cannot pair one limit with the other's permits.
+            let _update = self
+                .tenant_quota_update_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.tenant_quotas
+                .get(tenant)
+                .and_then(|quotas| limit(quotas.value()))
+                .map(|configured| {
+                    let available = semaphores
+                        .get(tenant)
+                        .map(|sem| sem.available_permits())
+                        .unwrap_or(configured);
+                    (configured, available)
+                })
+        };
+        match limited {
+            Some((configured, available)) => crate::config::QuotaUsage {
+                configured: Some(configured),
+                in_use: configured.saturating_sub(available),
+                available: Some(available.min(configured)),
+            },
+            None => crate::config::QuotaUsage {
+                configured: None,
+                in_use: count_unlimited(),
+                available: None,
+            },
+        }
+    }
+
+    /// The tenant of the Conversation a Connection's Session belongs to.
+    fn tenant_of_connection(&self, connection_id: &ConnectionId) -> Option<TenantId> {
+        let session_id = self.session_of(connection_id)?;
+        let conversation_id = self
+            .sessions
+            .get(&session_id)?
+            .value()
+            .read()
+            .expect("sess lock poisoned")
+            .conversation_id
+            .clone();
+        let tenant_id = self
+            .conversations
+            .get(&conversation_id)?
+            .value()
+            .read()
+            .expect("conv lock poisoned")
+            .tenant_id
+            .clone();
+        Some(tenant_id)
+    }
+
     /// Close a Conversation. `force=false` rejects with `InvalidState`
     /// when any Session under the Conversation is still active;
     /// `force=true` first ends those Sessions (best-effort), then
@@ -6840,6 +6981,18 @@ impl Orchestrator {
         kind: ParticipantKind,
         role: ParticipantRole,
     ) -> Result<()> {
+        self.join_session_now(session_id, participant_id, kind, role)
+    }
+
+    /// The body of [`Self::join_session`]. It never awaits, so callers that
+    /// hold non-`Send` guards can join a Participant synchronously.
+    fn join_session_now(
+        &self,
+        session_id: SessionId,
+        participant_id: ParticipantId,
+        kind: ParticipantKind,
+        role: ParticipantRole,
+    ) -> Result<()> {
         let sess_arc = self
             .sessions
             .get(&session_id)
@@ -6916,6 +7069,16 @@ impl Orchestrator {
     /// the Participant isn't in is a no-op (still emits the event so
     /// downstream consumers see the intent).
     pub async fn leave_session(
+        &self,
+        session_id: SessionId,
+        participant_id: ParticipantId,
+    ) -> Result<()> {
+        self.leave_session_now(session_id, participant_id)
+    }
+
+    /// The body of [`Self::leave_session`]. It never awaits, so synchronous
+    /// teardown paths can use it.
+    fn leave_session_now(
         &self,
         session_id: SessionId,
         participant_id: ParticipantId,
@@ -11504,6 +11667,30 @@ impl Orchestrator {
                 return Err(error);
             }
         };
+        // The AI joins the Connection's Session as its own Participant, so
+        // the Session, its Conversation and its vCon see a distinct AI party.
+        let participant = match self.session_of(&connection_id) {
+            Some(session_id) => {
+                let participant_id = ParticipantId::new();
+                if let Err(error) = self.join_session_now(
+                    session_id.clone(),
+                    participant_id.clone(),
+                    ParticipantKind::Ai,
+                    ParticipantRole::Agent,
+                ) {
+                    drop(lifecycle_guards);
+                    // Lifecycle guards are not Send, so finish teardown off-task.
+                    tokio::spawn(
+                        media
+                            .begin_cooperative_stop()
+                            .finish(self.provider_teardown_timeout()),
+                    );
+                    return Err(error);
+                }
+                Some((session_id, participant_id))
+            }
+            None => None,
+        };
         self.ai_attachments.insert(
             aid.clone(),
             AiAttachmentHandle {
@@ -11513,6 +11700,7 @@ impl Orchestrator {
                 speak_cancel,
                 _permit: ai_permit,
                 close_failed,
+                participant,
             },
         );
         self.emit(Event::AiAttached {
@@ -11663,6 +11851,7 @@ impl Orchestrator {
         match attachment {
             AttachmentRef::Ai(id) => {
                 if let Some((_, mut handle)) = self.ai_attachments.remove(&id) {
+                    self.leave_ai_participant(handle.participant.take());
                     let stop = handle.media.begin_cooperative_stop();
                     let permit = handle._permit.take();
                     let close_failed = Arc::clone(&handle.close_failed);
