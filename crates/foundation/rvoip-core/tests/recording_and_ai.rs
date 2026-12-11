@@ -1213,7 +1213,10 @@ async fn lose_ai_owner(fx: &AiFixture, path: OwnerLossPath) {
     match path {
         OwnerLossPath::RouteFailure => fx.stream.close_inbound(),
         OwnerLossPath::ConversationClose => {
-            let session_id = fx.orch.session_of(&fx.connid).expect("AI connection session");
+            let session_id = fx
+                .orch
+                .session_of(&fx.connid)
+                .expect("AI connection session");
             let conversation_id = fx
                 .orch
                 .session(&session_id)
@@ -1238,7 +1241,10 @@ async fn lose_ai_owner(fx: &AiFixture, path: OwnerLossPath) {
 #[tokio::test]
 async fn route_failure_and_conversation_close_tear_down_ai_providers() {
     for block in [BlockAt::Push, BlockAt::Next, BlockAt::Dialog, BlockAt::Tts] {
-        for path in [OwnerLossPath::RouteFailure, OwnerLossPath::ConversationClose] {
+        for path in [
+            OwnerLossPath::RouteFailure,
+            OwnerLossPath::ConversationClose,
+        ] {
             let fx = ai_fixture(block, CloseMode::Ok, None).await;
             let config = HashMap::from([
                 ("asr".to_string(), "blocking".to_string()),
@@ -1302,7 +1308,10 @@ async fn route_failure_and_conversation_close_report_slow_or_failed_provider_clo
             rvoip_core::ProviderTeardownFailure::CloseFailed,
         ),
     ] {
-        for path in [OwnerLossPath::RouteFailure, OwnerLossPath::ConversationClose] {
+        for path in [
+            OwnerLossPath::RouteFailure,
+            OwnerLossPath::ConversationClose,
+        ] {
             let fx = ai_fixture(BlockAt::Next, close, None).await;
             fx.orch
                 .set_provider_teardown_timeout(Duration::from_millis(200));

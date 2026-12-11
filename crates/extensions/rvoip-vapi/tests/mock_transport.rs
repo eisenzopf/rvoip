@@ -34,9 +34,9 @@ use rvoip_core::stream::{
     MediaFrame, MediaReceiverReservation, MediaStream, QualitySnapshot, StreamKind,
 };
 use rvoip_vapi::{
-    VapiAdapter, VapiAgentFailure, VapiAgentOutcome, VapiApiKey, VapiAssistant, VapiAudioFormat, VapiCallOptions,
-    VapiConfig, VapiError, VapiEvent, VapiExistingCall, VapiMediaDelivery, VapiOperationKey,
-    VAPI_CALL_REFERENCE_KIND,
+    VapiAdapter, VapiAgentFailure, VapiAgentOutcome, VapiApiKey, VapiAssistant, VapiAudioFormat,
+    VapiCallOptions, VapiConfig, VapiError, VapiEvent, VapiExistingCall, VapiMediaDelivery,
+    VapiOperationKey, VAPI_CALL_REFERENCE_KIND,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -2312,8 +2312,7 @@ async fn provider_abnormal_close_is_agent_failed() {
     assert_eq!(outcome.failure(), Some(VapiAgentFailure::ConnectionFailed));
     let rendered = format!("{outcome:?} {}", VapiAgentFailure::ConnectionFailed);
     assert_eq!(
-        rendered,
-        "AgentFailed(ConnectionFailed) connection_failed",
+        rendered, "AgentFailed(ConnectionFailed) connection_failed",
         "the outcome carries only the fixed category"
     );
     server.abort();
