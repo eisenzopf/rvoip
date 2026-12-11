@@ -357,7 +357,7 @@ Disable default features and enable only what you need:
 
 ```toml
 [dependencies]
-rvoip-sip-dialog = { version = "0.5.6", default-features = false, features = ["recovery"] }
+rvoip-sip-dialog = { version = "0.5.7", default-features = false, features = ["recovery"] }
 ```
 
 ## Examples

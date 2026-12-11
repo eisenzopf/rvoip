@@ -7,10 +7,10 @@
 
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
-[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.5.6)](https://crates.io/crates/rvoip/0.5.6)
-[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.5.6)](https://crates.io/crates/rvoip-sip/0.5.6)
-[![Facade API](https://img.shields.io/docsrs/rvoip/0.5.6?label=Facade%20API)](https://docs.rs/rvoip/0.5.6/rvoip/)
-[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.5.6?label=SIP%20API)](https://docs.rs/rvoip-sip/0.5.6/rvoip_sip/)
+[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.5.7)](https://crates.io/crates/rvoip/0.5.7)
+[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.5.7)](https://crates.io/crates/rvoip-sip/0.5.7)
+[![Facade API](https://img.shields.io/docsrs/rvoip/0.5.7?label=Facade%20API)](https://docs.rs/rvoip/0.5.7/rvoip/)
+[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.5.7?label=SIP%20API)](https://docs.rs/rvoip-sip/0.5.7/rvoip_sip/)
 
 [**Five-minute start**](#five-minute-start) · [**For carriers**](docs/CARRIERS.md) · [**Which crate?**](#you-need-one-crate) · [**Pick a path**](#pick-your-path) · [**How it fits together**](#how-it-fits-together) · [**What ships**](#what-ships-today) · [**Interop evidence**](#sip-interoperability-and-release-evidence) · [**Changes**](CHANGELOG.md) · [**Upgrading from 0.3**](docs/MIGRATING_0.4.md)
 
@@ -71,7 +71,7 @@ Full method and per-trial data: [RFC 7501/7502 benchmark report](crates/sip/rvoi
 
 ```toml
 [dependencies]
-rvoip-sip = "0.5.6"
+rvoip-sip = "0.5.7"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -251,7 +251,7 @@ and Opus behind Cargo features. The full surface is documented in the
 runs SIP, WebRTC, and UCTP listeners on the shared `Orchestrator`:
 
 ```toml
-rvoip = { version = "0.5.6", features = ["app"] }
+rvoip = { version = "0.5.7", features = ["app"] }
 ```
 
 ```rust,no_run
@@ -443,7 +443,7 @@ RTP-over-QUIC has shipped.
 
 ## Extensions
 
-All 14 extension crates ship at `0.5.6`. They stay optional so protocol
+All 14 extension crates ship at `0.5.7`. They stay optional so protocol
 crates depend on provider contracts, never on a deployment backend.
 
 | Group | Extensions | Available capability |
@@ -459,10 +459,10 @@ identity surface; `vapi` and `sip-stir-shaken` are their own facade features;
 everything else is a direct dependency.
 
 ```toml
-rvoip = { version = "0.5.6", features = ["sip", "vapi", "sip-stir-shaken"] }
-rvoip-keycloak = "0.5.6"
-rvoip-redis = "0.5.6"
-rvoip-audit = "0.5.6"
+rvoip = { version = "0.5.7", features = ["sip", "vapi", "sip-stir-shaken"] }
+rvoip-keycloak = "0.5.7"
+rvoip-redis = "0.5.7"
+rvoip-audit = "0.5.7"
 ```
 
 The contracts they implement live in
@@ -529,10 +529,10 @@ report if a required peer is missing, skipped, ambiguous, unpinned, or failing.
 | **Kamailio** | RFC 3261 transaction-stateful proxy interoperability | Digest-pinned peer, both hop orders, UDP/TCP/TLS, packet assertions, verified TLS evidence, and post-retention cleanup |
 | **OpenSIPS** | RFC 3261 transaction-stateful proxy interoperability | Digest-pinned peer, both hop orders, UDP/TCP/TLS, packet assertions, verified TLS evidence, and post-retention cleanup |
 
-The 0.5.6 release uses the shorter patch profile: regular unit, integration,
+The 0.5.7 release uses the shorter patch profile: regular unit, integration,
 regression, example, and doc tests, including TURN/ICE checks. Benchmarks and
 extended external interoperability were not rerun. See the
-[0.5.6 release notes](docs/release/RELEASE_NOTES_NEXT.md) and the
+[0.5.7 release notes](docs/release/RELEASE_NOTES_NEXT.md) and the
 [release's qualification attachments](https://github.com/eisenzopf/rvoip/releases/tag/v0.5.1)
 for exact commands, results, and scope.
 
@@ -603,6 +603,6 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.5.6/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.5.6/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
+**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.5.7/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.5.7/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
 
 </div>

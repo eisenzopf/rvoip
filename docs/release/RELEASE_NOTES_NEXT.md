@@ -1,11 +1,11 @@
-# rvoip 0.5.6 Release Notes
+# rvoip 0.5.7 Release Notes
 
 <!-- hand-written:summary:start -->
-0.5.6 is a bug-fix release. Shutting down an `Endpoint` or
-`UnifiedCoordinator` now frees its SIP stack, closing one audio channel no
-longer stops a call's RTP reception, and a call can be cancelled while it is
-ringing. It also adds an OS-resolver fallback on Windows and updates `p521`
-for RUSTSEC-2026-0662. The API is unchanged apart from additions.
+0.5.7 is a small patch release. An application can now read the current
+state of an unanswered incoming call, and a REGISTER that cannot be sent
+reports why, for example a registrar host that does not resolve. It also
+takes semver-compatible dependency updates. The API is unchanged apart from
+additions.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -13,18 +13,16 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- **Shutdown.** Shutting down an `Endpoint` or `UnifiedCoordinator` frees
-  its SIP stack and stops its background tasks, so repeated create/shutdown
-  cycles no longer leak memory.
-- **Audio reception.** Closing a call's decoded-audio channel no longer ends
-  RTP reception for that call; a channel registered later keeps receiving.
-- **Hold.** Audio queued before a hold no longer plays after resume, and a
-  packet lost right after resume is concealed with one frame.
-- **CANCEL.** `CancelBuilder::send()` works in `Ringing` and `EarlyMedia`,
-  and `CancelBuilder::with_sip_reason` sets an exact `Reason` header.
-- **Windows DNS.** Resolvers built from the system configuration fall back to
-  the OS resolver when RFC 3263 lookup fails.
-- **Security.** `p521` is updated to 0.14.1 (RUSTSEC-2026-0662).
+- **Incoming call state.** `EndpointIncomingCall::state()` tells whether the
+  caller of an unanswered call is still ringing or has cancelled, reading the
+  exact session that delivered the offer.
+- **REGISTER failure reasons.** `SessionError::register_dispatch_reason()`
+  returns a typed `RegisterDispatchReason`, such as `DestinationUnresolved`,
+  while the error text stays redacted.
+- **Example.** The `sip_client` example can offer wideband G.711 with
+  `--codecs` and runs its audio at the negotiated rate.
+- **Dependencies.** Semver-compatible updates, including hyper, http,
+  aws-lc-rs and redis.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -41,10 +39,10 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.5.6.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.5.7.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The 0.5.0 benchmark reports remain historical evidence for their recorded
-commits and environments; they are not a new performance measurement of 0.5.6.
+commits and environments; they are not a new performance measurement of 0.5.7.
 General-user 10,000 CPS full-media capability remains outside this release's
 claims.
 
@@ -65,17 +63,13 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-Every change is additive or a fix; existing code compiles and runs
-unchanged. A few default behaviours change:
+Every change is additive; existing code compiles and runs unchanged. One
+default behaviour changes:
 
-- `CancelBuilder::send()` on an outgoing call in `Ringing` or `EarlyMedia`
-  now sends a CANCEL instead of returning an error.
-- On Windows, a `HickoryResolver` built with `new_system` or
-  `new_system_resilient` falls back to the OS resolver when RFC 3263
-  resolution fails. Other platforms and explicitly configured resolvers are
-  unchanged.
-- Decoded audio frames still queued when receive is disabled (for example on
-  hold) are discarded instead of played after resume.
+- A REGISTER that cannot be dispatched now returns `SessionError::DialogError`
+  carrying its dispatch reason, instead of `SessionError::InternalError`. Code
+  that matched `InternalError` for registration failures should read
+  `register_dispatch_reason()` instead.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
@@ -84,54 +78,30 @@ migrations in the historical 0.5.0 changelog.
 <!-- generated:changes:start -->
 ## Changes in this release
 
+### Added
+
+- `EndpointIncomingCall::state()` and `IncomingCall::state()` return the current
+  `CallState` of the session that delivered an unanswered offer. Use it to tell
+  whether the caller is still ringing or has cancelled. The state is read
+  through that exact session. Once the session is retired, the methods return
+  `None`, even if a later call reuses its Call-ID. Reported by Nick6489. (#572)
+
 ### Fixed
 
-- Executing a session state-machine action no longer needs about 1 MiB of
-  stack in unoptimized builds. Debug builds could overflow a 2 MiB tokio
-  worker or test thread on a TLS call path; each action now runs in its own
-  small stack frame. (#549)
-- Closing a call's decoded-audio channel no longer ends RTP reception for that
-  call on either media executor. Only the closed channel is retired, and a
-  channel registered later receives the frames that follow (#553, reported by
-  Nick6489).
-
-  On hold, the first RTP packet after a pause in sending is no longer learned
-  as the frame size, so a packet lost right after resume is concealed with one
-  frame instead of up to a second of filler. Decoded frames queued before a
-  hold are discarded when receive is disabled, so they no longer play after
-  resume (#555, reported by Nick6489). (#560)
-- `CancelBuilder::send()` is accepted once an outgoing call is `Ringing` or
-  `EarlyMedia`, not only in `Initiating`; the CANCEL follows the same
-  transition as a hangup from those states. `CancelBuilder::with_sip_reason`
-  attaches an exact `Reason` header (for example `Q.850;cause=16`), and
-  `with_reason` is documented as rendering `SIP;cause=200`, which on a CANCEL
-  means the call was completed elsewhere. Reported by Nick6489. (#561)
-- On Windows, `HickoryResolver` built from the system DNS configuration falls
-  back to the operating-system resolver when RFC 3263 resolution of a domain
-  fails, so names that only the Windows DNS client resolves (hosts file,
-  split-DNS rules, suffix search) can be reached. The fallback keeps the URI
-  port or scheme default, the URI's transport and the resolver's address
-  family. Other platforms and resolvers built from an explicit configuration
-  are unchanged. Reported by Nick6489. (#562)
-- Shutting down an `Endpoint` or `UnifiedCoordinator` now frees its SIP stack.
-  Four reference cycles had kept the dialog and media adapters, the media
-  controller, the dialog and transaction managers and the event bus alive after
-  shutdown, so each create/shutdown cycle leaked memory sized by the
-  transaction manager's retention tables. Three background tasks per
-  coordinator also outlived shutdown on a long-lived runtime; they now exit.
-  `MediaSessionController::clear_event_hub` is new and releases the
-  controller's event hub. Reported by Nick6489. (#563)
-
-### Security
-
-- The `p521` dependency is updated to 0.14.1, which addresses RUSTSEC-2026-0662.
-  Applications that build rvoip get the fixed version with no code changes. (#558)
+- A REGISTER that cannot be dispatched now reports why.
+  `SessionError::register_dispatch_reason()` returns a `RegisterDispatchReason`:
+  `DestinationUnresolved`, `RequestBuildFailed`, `TransactionCreateFailed`,
+  `SendFailed`, `Timeout` or `Other`. For example, a registrar host that does not
+  resolve gives `DestinationUnresolved`. The registration API returns the error
+  as it is, no longer wrapped in `InternalError`. The error text stays redacted.
+  sip-dialog adds `UnifiedDialogApi::send_register_classified`, which returns the
+  matching typed `RegisterDispatchKind`. Reported by Nick6489. (#572)
 <!-- generated:changes:end -->
 
 <!-- generated:qualification:start -->
 ## Qualification record
 
-Candidate `251a15210da947254bb8aba629913d45ce3f1e6a` passed `76` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/48694838247): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
+Candidate `def2c8b14ef1efd969fb98e45ae4665497406e9a` passed `76` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/48757799051): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
 
-The `0.5.6` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
+The `0.5.7` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
 <!-- generated:qualification:end -->
