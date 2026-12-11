@@ -476,7 +476,7 @@ impl IncomingCall {
             .store
             .get_session_snapshot_exact(handle)
             .ok()?;
-        Some(snapshot.state().call_state.clone())
+        Some(snapshot.state().call_state)
     }
 
     /// Send a reliable 183 Session Progress with early-media SDP (RFC 3262).
