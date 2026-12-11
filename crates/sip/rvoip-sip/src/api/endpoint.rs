@@ -978,6 +978,17 @@ impl EndpointIncomingCall {
         self.incoming.sdp.as_deref()
     }
 
+    /// Read the current state of the SIP session that delivered this exact
+    /// offer, e.g. to stop a call-waiting tone once the caller hangs up.
+    ///
+    /// Returns `None` once that session is retired, even if a later call
+    /// reuses the same identifier. A cancelled offer may report a final
+    /// state ([`CallState::is_final`](crate::types::CallState::is_final))
+    /// before it reports `None`. See [`IncomingCall::state`].
+    pub fn state(&self) -> Option<crate::types::CallState> {
+        self.incoming.state()
+    }
+
     /// Answer the incoming call.
     pub async fn answer(self) -> Result<EndpointCall> {
         let handle = self.incoming.accept().await?;

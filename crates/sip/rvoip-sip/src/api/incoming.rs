@@ -455,6 +455,30 @@ impl IncomingCall {
         self.accept_builder().with_sdp(sdp).send().await
     }
 
+    /// Read the current state of the SIP session that delivered this exact
+    /// offer, e.g. to tell whether the caller is still ringing or has
+    /// already cancelled.
+    ///
+    /// The lookup goes through the lifecycle captured when the INVITE
+    /// arrived, never through the [`CallId`] alone. It returns `None` once
+    /// that session is retired (after a CANCEL completes, the call is
+    /// rejected, or the session is torn down), even if a later call reuses
+    /// the same identifier, and for calls synthesized without a lifecycle.
+    /// A caller's CANCEL may first show as
+    /// [`CallState::Cancelled`] or another final state before the session is
+    /// retired; treat any [`CallState::is_final`] state like `None`.
+    pub fn state(&self) -> Option<CallState> {
+        let handle = self.lifecycle_handle.as_ref()?;
+        let snapshot = self
+            .coordinator
+            .helpers
+            .state_machine
+            .store
+            .get_session_snapshot_exact(handle)
+            .ok()?;
+        Some(snapshot.state().call_state)
+    }
+
     /// Send a reliable 183 Session Progress with early-media SDP (RFC 3262).
     ///
     /// Does NOT consume the call — you still need to call [`accept()`] or
@@ -3031,6 +3055,110 @@ mod tests {
         );
 
         guard.abandon();
+        coordinator.shutdown();
+    }
+
+    #[tokio::test]
+    async fn incoming_state_reads_only_its_exact_lifetime() {
+        let coordinator = UnifiedCoordinator::new(Config::local("incoming-state-test", 35986))
+            .await
+            .expect("coordinator starts");
+        let call_id = CallId::from("incoming-state-reuse");
+        coordinator
+            .helpers
+            .create_session(
+                call_id.clone(),
+                "sip:callee@example.test".to_string(),
+                "sip:caller@example.test".to_string(),
+                crate::state_table::types::Role::UAS,
+            )
+            .await
+            .expect("create generation A");
+        let store = Arc::clone(&coordinator.helpers.state_machine.store);
+        let generation_a = store
+            .lifecycle_handle(&call_id)
+            .expect("generation A exact handle");
+        store
+            .update_session_exact_with(&generation_a, None, |session| {
+                session.call_state = CallState::Ringing;
+            })
+            .expect("mark generation A ringing");
+
+        let offer_a = IncomingCall::new_exact(
+            call_id.clone(),
+            "sip:caller@example.test".to_string(),
+            "sip:callee@example.test".to_string(),
+            None,
+            Arc::clone(&coordinator),
+            generation_a.clone(),
+        );
+        assert_eq!(offer_a.state(), Some(CallState::Ringing));
+
+        store
+            .update_session_exact_with(&generation_a, None, |session| {
+                session.call_state = CallState::Cancelled;
+            })
+            .expect("mark generation A cancelled");
+        assert_eq!(offer_a.state(), Some(CallState::Cancelled));
+
+        store
+            .remove_session_exact(&generation_a)
+            .await
+            .expect("retire generation A");
+        assert_eq!(offer_a.state(), None, "a retired offer has no state");
+
+        assert!(
+            store.authority().elapse_reuse_horizon_for_test(&call_id),
+            "expire anti-reuse horizon"
+        );
+        coordinator
+            .helpers
+            .create_session(
+                call_id.clone(),
+                "sip:replacement@example.test".to_string(),
+                "sip:caller@example.test".to_string(),
+                crate::state_table::types::Role::UAS,
+            )
+            .await
+            .expect("create generation B");
+        let generation_b = store
+            .lifecycle_handle(&call_id)
+            .expect("generation B exact handle");
+        assert_ne!(generation_a, generation_b);
+        store
+            .update_session_exact_with(&generation_b, None, |session| {
+                session.call_state = CallState::Ringing;
+            })
+            .expect("mark generation B ringing");
+
+        assert_eq!(
+            offer_a.state(),
+            None,
+            "the retired offer must not report the session that reused its id"
+        );
+        let offer_b = IncomingCall::new_exact(
+            call_id.clone(),
+            "sip:caller@example.test".to_string(),
+            "sip:callee@example.test".to_string(),
+            None,
+            Arc::clone(&coordinator),
+            generation_b,
+        );
+        assert_eq!(offer_b.state(), Some(CallState::Ringing));
+
+        let synthesized = IncomingCall::new_captured(
+            call_id.clone(),
+            "sip:caller@example.test".to_string(),
+            "sip:callee@example.test".to_string(),
+            None,
+            Arc::clone(&coordinator),
+            None,
+        );
+        assert_eq!(synthesized.state(), None);
+
+        drop(offer_a);
+        offer_b.reject(486, "Busy Here");
+        synthesized.reject(486, "Busy Here");
         coordinator.shutdown();
     }
 

@@ -153,7 +153,7 @@ pub use api::unified::{
     InitialInviteDispatchCompletion, InitialInviteDispatchError, InitialInviteOwner,
     InitialInviteWireOutcome, InstalledInitialInvite, PlannedInitialInvite,
 };
-pub use api::{ApiError, ApiResult, DialogStats};
+pub use api::{ApiError, ApiResult, DialogStats, RegisterDispatchError, RegisterDispatchKind};
 pub use api::{DialogClient, DialogServer, UnifiedDialogApi};
 
 // Re-export for convenience

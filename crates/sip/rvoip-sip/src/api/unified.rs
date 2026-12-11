@@ -133,6 +133,29 @@ struct AbortOutboundDispatchTaskOnDrop {
     armed: bool,
 }
 
+/// Map a state-machine error from a REGISTER flow to the public error.
+///
+/// REGISTER dispatch failures (which carry a
+/// [`RegisterDispatchReason`](crate::errors::RegisterDispatchReason)) and
+/// REGISTER authentication failures are already typed and redacted, so they
+/// reach the caller unchanged instead of being flattened into
+/// `InternalError`.
+fn registration_trigger_error(
+    context: &'static str,
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> SessionError {
+    match error.downcast::<SessionError>() {
+        Ok(error)
+            if error.register_dispatch_reason().is_some()
+                || matches!(*error, SessionError::RegisterAuthConstructionFailed) =>
+        {
+            *error
+        }
+        Ok(error) => SessionError::InternalError(format!("{context}: {error}")),
+        Err(error) => SessionError::InternalError(format!("{context}: {error}")),
+    }
+}
+
 #[cfg(test)]
 mod guarded_outbound_dispatch_tests {
     use super::{
@@ -16005,7 +16028,7 @@ impl UnifiedCoordinator {
         task.join()
             .await
             .map_err(|_| SessionError::InternalError(OUTBOUND_DISPATCH_JOIN_FAILURE.to_string()))?
-            .map_err(|e| SessionError::InternalError(format!("registration refresh dispatch: {e}")))
+            .map_err(|e| registration_trigger_error("registration refresh dispatch", e))
     }
 
     pub(crate) async fn dispatch_outbound_invite_with_options(
@@ -16270,9 +16293,7 @@ impl UnifiedCoordinator {
                 ),
             )
             .await
-            .map_err(|e| {
-                SessionError::InternalError(format!("Failed to trigger registration: {}", e))
-            })?;
+            .map_err(|e| registration_trigger_error("Failed to trigger registration", e))?;
 
         Ok(RegistrationHandle { session_id })
     }
@@ -16303,9 +16324,7 @@ impl UnifiedCoordinator {
                 crate::state_table::types::EventType::StartUnregistration,
             )
             .await
-            .map_err(|e| {
-                SessionError::InternalError(format!("Failed to trigger unregistration: {}", e))
-            })?;
+            .map_err(|e| registration_trigger_error("Failed to trigger unregistration", e))?;
         if result.transition.is_none() {
             return Err(SessionError::InvalidTransition(format!(
                 "Cannot unregister session {} from state {:?}",
@@ -16350,9 +16369,7 @@ impl UnifiedCoordinator {
                 crate::state_table::types::EventType::RefreshRegistration,
             )
             .await
-            .map_err(|e| {
-                SessionError::InternalError(format!("Failed to trigger refresh: {}", e))
-            })?;
+            .map_err(|e| registration_trigger_error("Failed to trigger refresh", e))?;
         Ok(())
     }
 
