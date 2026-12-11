@@ -315,6 +315,7 @@ pub(crate) enum CallWaitContext {
 }
 
 impl CallWaitContext {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 4] = [
         Self::Answer,
         Self::MatchingProvisionalProgress,
