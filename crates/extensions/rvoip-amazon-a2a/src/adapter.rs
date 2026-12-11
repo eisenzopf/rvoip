@@ -173,7 +173,10 @@ pub struct AmazonA2aAdapter {
 impl AmazonA2aAdapter {
     pub fn new(config: AmazonA2aConfig) -> Result<Arc<Self>> {
         config.validate()?;
-        let (events, rx) = mpsc::channel(config.queue_capacity);
+        // Lifecycle events (inbound, connected, terminal) are shared by every
+        // connection on the adapter, so size the queue for a burst of
+        // setups at the connection limit, not for one connection's media.
+        let (events, rx) = mpsc::channel(event_capacity(&config));
         Ok(Arc::new(Self {
             slots: Arc::new(Semaphore::new(config.max_connections)),
             config: Arc::new(config),
@@ -309,4 +312,13 @@ impl ConnectionAdapter for AmazonA2aAdapter {
             "A2A authenticates the WebSocket upgrade",
         ))
     }
+}
+
+/// Each connection sends at most a few lifecycle events (inbound, connected,
+/// one terminal), so this holds them all for every slot even if the host is
+/// briefly slow to drain the queue.
+fn event_capacity(config: &AmazonA2aConfig) -> usize {
+    config
+        .queue_capacity
+        .max(config.max_connections.saturating_mul(4))
 }

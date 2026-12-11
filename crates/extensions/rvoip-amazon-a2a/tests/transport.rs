@@ -791,3 +791,40 @@ async fn live_connect_events_with_an_internal_part_are_accepted() {
     ));
     assert!(adapter.is_connection_live(call.connection_id()));
 }
+
+#[tokio::test]
+async fn a_burst_of_setups_up_to_the_connection_limit_is_not_refused() {
+    // More simultaneous setups than queue_capacity, with the host not yet
+    // draining lifecycle events: each must still be admitted.
+    let mut cfg = config();
+    cfg.max_connections = 150;
+    let adapter = AmazonA2aAdapter::new(cfg).unwrap();
+    let events = adapter.subscribe_events();
+    let mut tasks = Vec::new();
+    let mut sockets = Vec::new();
+    for n in 0..150 {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let accepting = adapter.clone();
+        tasks.push(tokio::spawn(async move {
+            accepting.accept_websocket(server, binding()).await
+        }));
+        let mut upgrade = "ws://localhost/a2a".into_client_request().unwrap();
+        upgrade
+            .headers_mut()
+            .insert("authorization", format!("Bearer {KEY}").parse().unwrap());
+        upgrade
+            .headers_mut()
+            .insert("a2a-extensions", EXTENSION.parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::client_async(upgrade, client)
+            .await
+            .unwrap();
+        let mut init = init(true);
+        init["params"]["message"]["contextId"] = json!(format!("ctx-{n}"));
+        send(&mut socket, init).await;
+        sockets.push(socket);
+    }
+    for task in tasks {
+        assert!(task.await.unwrap().is_ok());
+    }
+    drop(events);
+}
