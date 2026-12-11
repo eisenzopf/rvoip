@@ -1,7 +1,11 @@
 # rvoip 0.5.6 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+0.5.6 is a bug-fix release. Shutting down an `Endpoint` or
+`UnifiedCoordinator` now frees its SIP stack, closing one audio channel no
+longer stops a call's RTP reception, and a call can be cancelled while it is
+ringing. It also adds an OS-resolver fallback on Windows and updates `p521`
+for RUSTSEC-2026-0662. The API is unchanged apart from additions.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +13,18 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- **Shutdown.** Shutting down an `Endpoint` or `UnifiedCoordinator` frees
+  its SIP stack and stops its background tasks, so repeated create/shutdown
+  cycles no longer leak memory.
+- **Audio reception.** Closing a call's decoded-audio channel no longer ends
+  RTP reception for that call; a channel registered later keeps receiving.
+- **Hold.** Audio queued before a hold no longer plays after resume, and a
+  packet lost right after resume is concealed with one frame.
+- **CANCEL.** `CancelBuilder::send()` works in `Ringing` and `EarlyMedia`,
+  and `CancelBuilder::with_sip_reason` sets an exact `Reason` header.
+- **Windows DNS.** Resolvers built from the system configuration fall back to
+  the OS resolver when RFC 3263 lookup fails.
+- **Security.** `p521` is updated to 0.14.1 (RUSTSEC-2026-0662).
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +65,17 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+Every change is additive or a fix; existing code compiles and runs
+unchanged. A few default behaviours change:
+
+- `CancelBuilder::send()` on an outgoing call in `Ringing` or `EarlyMedia`
+  now sends a CANCEL instead of returning an error.
+- On Windows, a `HickoryResolver` built with `new_system` or
+  `new_system_resilient` falls back to the OS resolver when RFC 3263
+  resolution fails. Other platforms and explicitly configured resolvers are
+  unchanged.
+- Decoded audio frames still queued when receive is disabled (for example on
+  hold) are discarded instead of played after resume.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
