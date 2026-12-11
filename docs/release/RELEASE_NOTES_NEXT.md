@@ -131,5 +131,7 @@ migrations in the historical 0.5.0 changelog.
 <!-- generated:qualification:start -->
 ## Qualification record
 
-**Pending.** RELEASE-NOTES-TODO: Prepare release PR was not given the candidate's qualification run. Fill this record from that run: the candidate commit, its profile, the number of gates it passed and a link to the run.
+Candidate `251a15210da947254bb8aba629913d45ce3f1e6a` passed `76` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/48694838247): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
+
+The `0.5.6` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
 <!-- generated:qualification:end -->
