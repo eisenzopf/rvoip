@@ -30,6 +30,12 @@ updates:
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "jsonschema"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider`,
+      # which the workspace names explicitly in every rustls config, and
+      # deprecation warnings are denied. Moving past it means choosing a new
+      # crypto provider, which is its own change.
+      - dependency-name: "rustls"
+        versions: [">= 0.23.48"]
       # Exact pins in crates/webrtc/rvoip-amazon-connect/Cargo.toml: newer
       # generated AWS SDK releases need a newer Rust than the workspace's
       # 1.95.0 toolchain. Move them deliberately, with the toolchain.
