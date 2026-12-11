@@ -710,12 +710,15 @@ error, without turning off redaction of addresses and headers.
 
 **Exists (0.5.6):** `EndpointBuilder::trace_passthrough_for_development` turns
 on a verbatim SIP trace for lab use. The final status of a rejected call is
-available from the `CallFailedDetailed` event. Typed REGISTER dispatch reasons
-are planned for a 0.5.x patch (#567).
+available from the `CallFailedDetailed` event, and from 0.5.8 also from the
+returned error: `SessionError::call_rejection()` gives a `CallRejection` with the
+status code and its standard reason phrase, keeping the error text redacted.
+Typed REGISTER dispatch reasons are planned for a 0.5.x patch (#567).
 
 **Gap:**
-- [ ] Typed rejection outcomes on `SessionError`, for example a call rejected
-      with its status and reason, instead of redacted `Other` text.
+- [ ] Typed rejection variants on `SessionError`, for example a call rejected
+      with its status, instead of redacted `Other` text read through
+      `call_rejection()`.
 - [ ] Typed dispatch reasons for every request, not only REGISTER, carried
       from sip-dialog without parsing message text.
 - [ ] Mark `SessionError` and sip-dialog's `ApiError` `#[non_exhaustive]` so

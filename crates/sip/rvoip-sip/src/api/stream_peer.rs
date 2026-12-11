@@ -1274,10 +1274,7 @@ impl StreamPeer {
                     reason,
                     status_code,
                 } if &failed_id == call_id => {
-                    return Err(SessionError::Other(format!(
-                        "Call failed with {}: {}",
-                        status_code, reason
-                    )));
+                    return Err(crate::errors::stream_call_failed(status_code, &reason));
                 }
                 _ => {}
             }
@@ -1317,10 +1314,7 @@ impl StreamPeer {
                     reason,
                     status_code,
                 }) if &failed_id == call_id => {
-                    return Err(SessionError::Other(format!(
-                        "Call failed with {}: {}",
-                        status_code, reason
-                    )));
+                    return Err(crate::errors::stream_call_failed(status_code, &reason));
                 }
                 Some(Event::CallCancelled { call_id: id }) if &id == call_id => {
                     return Err(SessionError::Other(
