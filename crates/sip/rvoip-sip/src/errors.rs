@@ -120,6 +120,97 @@ impl fmt::Display for SdesNegotiationDiagnostic {
     }
 }
 
+/// Why a REGISTER could not be dispatched to the registrar.
+///
+/// Read it from a failed registration with
+/// [`SessionError::register_dispatch_reason`]. Each reason names a fixed
+/// stage of the REGISTER send and carries no addresses, URIs or header
+/// values, so it is safe to show to a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RegisterDispatchReason {
+    /// The registrar (or outbound proxy) host did not resolve to an address.
+    /// Check the configured server address.
+    DestinationUnresolved,
+    /// The REGISTER request could not be built from the configured URIs,
+    /// options or headers.
+    RequestBuildFailed,
+    /// The client transaction for the REGISTER could not be created.
+    TransactionCreateFailed,
+    /// The transport did not send the REGISTER.
+    SendFailed,
+    /// No final response arrived before the REGISTER transaction timed out.
+    Timeout,
+    /// Any other failure while dispatching the REGISTER.
+    Other,
+}
+
+impl RegisterDispatchReason {
+    const ALL: [Self; 6] = [
+        Self::DestinationUnresolved,
+        Self::RequestBuildFailed,
+        Self::TransactionCreateFailed,
+        Self::SendFailed,
+        Self::Timeout,
+        Self::Other,
+    ];
+
+    /// Stable lower-case label for logs and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationUnresolved => "destination-unresolved",
+            Self::RequestBuildFailed => "request-build-failed",
+            Self::TransactionCreateFailed => "transaction-create-failed",
+            Self::SendFailed => "send-failed",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) fn from_dialog_kind(kind: rvoip_sip_dialog::RegisterDispatchKind) -> Self {
+        use rvoip_sip_dialog::RegisterDispatchKind as Kind;
+        match kind {
+            Kind::DestinationUnresolved => Self::DestinationUnresolved,
+            Kind::RequestBuildFailed => Self::RequestBuildFailed,
+            Kind::TransactionCreateFailed => Self::TransactionCreateFailed,
+            Kind::SendFailed => Self::SendFailed,
+            Kind::Timeout => Self::Timeout,
+            _ => Self::Other,
+        }
+    }
+
+    /// The fixed, redaction-safe text of the [`SessionError::DialogError`]
+    /// that carries this reason. [`SessionError::register_dispatch_reason`]
+    /// reads it back by exact match; nothing else writes these strings.
+    const fn dialog_error_text(self) -> &'static str {
+        match self {
+            Self::DestinationUnresolved => {
+                "send REGISTER failed (class=dialog-dispatch, reason=destination-unresolved)"
+            }
+            Self::RequestBuildFailed => {
+                "send REGISTER failed (class=dialog-dispatch, reason=request-build-failed)"
+            }
+            Self::TransactionCreateFailed => {
+                "send REGISTER failed (class=dialog-dispatch, reason=transaction-create-failed)"
+            }
+            Self::SendFailed => "send REGISTER failed (class=dialog-dispatch, reason=send-failed)",
+            Self::Timeout => "send REGISTER failed (class=dialog-dispatch, reason=timeout)",
+            Self::Other => "send REGISTER failed (class=dialog-dispatch, reason=other)",
+        }
+    }
+
+    /// The `SessionError` the dialog adapter returns for this reason.
+    pub(crate) fn into_session_error(self) -> SessionError {
+        SessionError::DialogError(self.dialog_error_text().to_string())
+    }
+}
+
+impl fmt::Display for RegisterDispatchReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// Convenience alias for `Result<T, SessionError>` used across the crate's API.
 pub type Result<T> = std::result::Result<T, SessionError>;
 
@@ -616,6 +707,24 @@ impl SessionError {
             || matches!(self, SessionError::Other(msg) if msg.starts_with("Session not found"))
             || matches!(self, SessionError::Other(msg) if msg.starts_with("Session ") && msg.ends_with(" not found"))
     }
+
+    /// Why a REGISTER could not be dispatched, when this error is a REGISTER
+    /// dispatch failure.
+    ///
+    /// Returned by registration calls such as
+    /// [`UnifiedCoordinator::register`](crate::api::unified::UnifiedCoordinator::register)
+    /// when the REGISTER never reached a final response: for example
+    /// [`RegisterDispatchReason::DestinationUnresolved`] when the registrar
+    /// host does not resolve. `None` for every other error, including a
+    /// registrar's error response.
+    pub fn register_dispatch_reason(&self) -> Option<RegisterDispatchReason> {
+        let SessionError::DialogError(text) = self else {
+            return None;
+        };
+        RegisterDispatchReason::ALL
+            .into_iter()
+            .find(|reason| reason.dialog_error_text() == text)
+    }
 }
 
 impl From<Box<dyn std::error::Error>> for SessionError {
@@ -984,5 +1093,69 @@ mod erased_error_boundary_tests {
             as Box<dyn std::error::Error + Send + Sync>)
             .into();
         assert!(matches!(error, SessionError::SessionNotFound(ref id) if id == "call-1"));
+    }
+}
+
+#[cfg(test)]
+mod register_dispatch_reason_tests {
+    use super::{RegisterDispatchReason, SessionError};
+    use rvoip_sip_dialog::RegisterDispatchKind;
+
+    #[test]
+    fn every_reason_round_trips_through_its_session_error() {
+        for reason in RegisterDispatchReason::ALL {
+            let error = reason.into_session_error();
+            assert_eq!(error.register_dispatch_reason(), Some(reason));
+            assert!(error
+                .to_string()
+                .starts_with("Dialog error: redacted(bytes="));
+        }
+    }
+
+    #[test]
+    fn unrelated_errors_carry_no_dispatch_reason() {
+        for error in [
+            SessionError::DialogError("send REGISTER failed (class=dialog-dispatch)".into()),
+            SessionError::DialogError(
+                "send REGISTER failed (class=dialog-dispatch, reason=unknown)".into(),
+            ),
+            SessionError::InternalError(
+                "send REGISTER failed (class=dialog-dispatch, reason=timeout)".into(),
+            ),
+            SessionError::RegistrationFailed("403".into()),
+            SessionError::RegisterAuthConstructionFailed,
+        ] {
+            assert_eq!(error.register_dispatch_reason(), None, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn dialog_kinds_map_to_matching_reasons() {
+        for (kind, reason) in [
+            (
+                RegisterDispatchKind::DestinationUnresolved,
+                RegisterDispatchReason::DestinationUnresolved,
+            ),
+            (
+                RegisterDispatchKind::RequestBuildFailed,
+                RegisterDispatchReason::RequestBuildFailed,
+            ),
+            (
+                RegisterDispatchKind::TransactionCreateFailed,
+                RegisterDispatchReason::TransactionCreateFailed,
+            ),
+            (
+                RegisterDispatchKind::SendFailed,
+                RegisterDispatchReason::SendFailed,
+            ),
+            (
+                RegisterDispatchKind::Timeout,
+                RegisterDispatchReason::Timeout,
+            ),
+            (RegisterDispatchKind::Other, RegisterDispatchReason::Other),
+        ] {
+            assert_eq!(RegisterDispatchReason::from_dialog_kind(kind), reason);
+            assert_eq!(kind.as_str(), reason.as_str());
+        }
     }
 }

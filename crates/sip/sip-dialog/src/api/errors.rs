@@ -393,6 +393,116 @@ impl From<http::uri::InvalidUri> for ApiError {
     }
 }
 
+/// Why a REGISTER could not be dispatched or completed by
+/// [`UnifiedDialogApi::send_register_classified`](crate::api::unified::UnifiedDialogApi::send_register_classified).
+///
+/// Each kind names a fixed stage of the REGISTER send. None carries
+/// addresses, URIs or header values, so it is safe to show to a user or to
+/// record in metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RegisterDispatchKind {
+    /// The registrar (or outbound proxy) host did not resolve to an address.
+    DestinationUnresolved,
+    /// The REGISTER request could not be built from the configured URIs,
+    /// options or headers.
+    RequestBuildFailed,
+    /// The client transaction for the REGISTER could not be created.
+    TransactionCreateFailed,
+    /// The transport did not send the REGISTER.
+    SendFailed,
+    /// No final response arrived before the transaction timed out.
+    Timeout,
+    /// Any other failure of the REGISTER send.
+    Other,
+}
+
+impl RegisterDispatchKind {
+    /// Stable lower-case label for logs and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationUnresolved => "destination-unresolved",
+            Self::RequestBuildFailed => "request-build-failed",
+            Self::TransactionCreateFailed => "transaction-create-failed",
+            Self::SendFailed => "send-failed",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for RegisterDispatchKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A REGISTER send failure with its typed [`RegisterDispatchKind`].
+///
+/// Converts into the same [`ApiError`] that
+/// [`UnifiedDialogApi::send_register_with_options_and_route`](crate::api::unified::UnifiedDialogApi::send_register_with_options_and_route)
+/// returns.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct RegisterDispatchError {
+    kind: RegisterDispatchKind,
+    error: ApiError,
+}
+
+impl RegisterDispatchError {
+    pub(crate) fn new(kind: RegisterDispatchKind, error: ApiError) -> Self {
+        Self { kind, error }
+    }
+
+    /// The stage at which the REGISTER failed.
+    pub fn kind(&self) -> RegisterDispatchKind {
+        self.kind
+    }
+
+    /// The categorized API error for this failure.
+    pub fn api_error(&self) -> &ApiError {
+        &self.error
+    }
+
+    /// Discard the kind and keep the categorized API error.
+    pub fn into_api_error(self) -> ApiError {
+        self.error
+    }
+}
+
+impl fmt::Display for RegisterDispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "REGISTER dispatch failed (reason={}, class={})",
+            self.kind,
+            self.error.diagnostic_class()
+        )
+    }
+}
+
+impl fmt::Debug for RegisterDispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RegisterDispatchError")
+            .field("kind", &self.kind)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl std::error::Error for RegisterDispatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<RegisterDispatchError> for ApiError {
+    fn from(error: RegisterDispatchError) -> Self {
+        error.error
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

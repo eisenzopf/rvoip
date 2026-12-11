@@ -150,7 +150,7 @@ use rvoip_sip_core::{Method, Request, Response, StatusCode};
 
 use super::{
     common::{CallHandle, DialogHandle},
-    ApiError, ApiResult, DialogStats,
+    ApiError, ApiResult, DialogStats, RegisterDispatchError, RegisterDispatchKind,
 };
 use crate::config::DialogManagerConfig;
 use crate::diagnostics::safe_log::method_class;
@@ -2662,6 +2662,23 @@ impl UnifiedDialogApi {
         &self,
         options: RegisterRequestOptions,
     ) -> ApiResult<(Response, rvoip_sip_transport::TransportRoute)> {
+        self.send_register_classified(options)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// Send REGISTER like
+    /// [`send_register_with_options_and_route`](Self::send_register_with_options_and_route),
+    /// and on failure report the stage that failed as a typed
+    /// [`RegisterDispatchKind`]. The error converts into the same
+    /// [`ApiError`] the untyped method returns.
+    pub async fn send_register_classified(
+        &self,
+        options: RegisterRequestOptions,
+    ) -> Result<(Response, rvoip_sip_transport::TransportRoute), RegisterDispatchError> {
+        use RegisterDispatchKind as Kind;
+        let fail = |kind: Kind, error: ApiError| RegisterDispatchError::new(kind, error);
+
         use crate::transaction::client::builders::RegisterBuilder;
         use rvoip_sip_core::types::header::HeaderName;
 
@@ -2673,15 +2690,21 @@ impl UnifiedDialogApi {
         // registration triple under the refresh banner.
         if options.refresh {
             if options.call_id.is_none() {
-                return Err(ApiError::protocol(
-                    "RegisterRequestOptions { refresh: true } requires call_id to be \
-                     set (RFC 3261 §10.2.4 — refresh REGISTER reuses the original Call-ID)",
+                return Err(fail(
+                    Kind::RequestBuildFailed,
+                    ApiError::protocol(
+                        "RegisterRequestOptions { refresh: true } requires call_id to be \
+                         set (RFC 3261 §10.2.4 — refresh REGISTER reuses the original Call-ID)",
+                    ),
                 ));
             }
             if options.cseq.is_none() {
-                return Err(ApiError::protocol(
-                    "RegisterRequestOptions { refresh: true } requires cseq to be set \
-                     (the caller is responsible for bumping the original registration's CSeq)",
+                return Err(fail(
+                    Kind::RequestBuildFailed,
+                    ApiError::protocol(
+                        "RegisterRequestOptions { refresh: true } requires cseq to be set \
+                         (the caller is responsible for bumping the original registration's CSeq)",
+                    ),
                 ));
             }
         }
@@ -2701,7 +2724,12 @@ impl UnifiedDialogApi {
         let registrar = options
             .registrar_uri
             .parse::<rvoip_sip_core::Uri>()
-            .map_err(|_error| ApiError::protocol("Invalid REGISTER registrar URI"))?;
+            .map_err(|_error| {
+                fail(
+                    Kind::RequestBuildFailed,
+                    ApiError::protocol("Invalid REGISTER registrar URI"),
+                )
+            })?;
         let destination_uri = options.outbound_proxy_uri.as_ref().unwrap_or(&registrar);
         let local_addr = self.manager.core().local_address_for_uri(destination_uri);
 
@@ -2719,8 +2747,13 @@ impl UnifiedDialogApi {
         }
 
         if let Some(params) = &options.outbound_contact {
-            let contact = build_outbound_contact(&options.contact_uri, params)
-                .map_err(|_error| ApiError::protocol("Invalid outbound Contact URI"))?;
+            let contact =
+                build_outbound_contact(&options.contact_uri, params).map_err(|_error| {
+                    fail(
+                        Kind::RequestBuildFailed,
+                        ApiError::protocol("Invalid outbound Contact URI"),
+                    )
+                })?;
             builder = builder.contact_header(contact);
         }
 
@@ -2735,7 +2768,10 @@ impl UnifiedDialogApi {
                 auth,
             )
             .map_err(|_| {
-                ApiError::protocol("REGISTER Authorization failed wire-safety validation")
+                fail(
+                    Kind::RequestBuildFailed,
+                    ApiError::protocol("REGISTER Authorization failed wire-safety validation"),
+                )
             })?;
             builder = builder.header(authorization);
             debug!("Added Authorization header to REGISTER");
@@ -2747,7 +2783,12 @@ impl UnifiedDialogApi {
                 auth,
             )
             .map_err(|_| {
-                ApiError::protocol("REGISTER Proxy-Authorization failed wire-safety validation")
+                fail(
+                    Kind::RequestBuildFailed,
+                    ApiError::protocol(
+                        "REGISTER Proxy-Authorization failed wire-safety validation",
+                    ),
+                )
             })?;
             builder = builder.header(authorization);
             debug!("Added Proxy-Authorization header to REGISTER");
@@ -2760,26 +2801,35 @@ impl UnifiedDialogApi {
             builder = builder.header(hdr.clone());
         }
 
-        let request = builder
-            .build()
-            .map_err(|_error| ApiError::protocol("Failed to build REGISTER request"))?;
+        let request = builder.build().map_err(|_error| {
+            fail(
+                Kind::RequestBuildFailed,
+                ApiError::protocol("Failed to build REGISTER request"),
+            )
+        })?;
 
         let destination = self
             .manager
             .inner_manager()
             .resolve_uri_to_socketaddr(destination_uri)
             .await
-            .ok_or_else(|| ApiError::protocol("Failed to resolve REGISTER destination URI"))?;
+            .ok_or_else(|| {
+                fail(
+                    Kind::DestinationUnresolved,
+                    ApiError::protocol("Failed to resolve REGISTER destination URI"),
+                )
+            })?;
 
         debug!("Sending REGISTER to {}", destination);
 
         let (response, route) = self
-            .send_non_dialog_request_with_route(
+            .send_non_dialog_request_classified(
                 request,
                 destination,
                 std::time::Duration::from_secs(32),
             )
-            .await?;
+            .await
+            .map_err(|(kind, error)| fail(kind, error))?;
 
         debug!("Received REGISTER response: {}", response.status_code());
         Ok((response, route))
@@ -3575,6 +3625,22 @@ impl UnifiedDialogApi {
         destination: SocketAddr,
         timeout: std::time::Duration,
     ) -> ApiResult<(Response, rvoip_sip_transport::TransportRoute)> {
+        self.send_non_dialog_request_classified(request, destination, timeout)
+            .await
+            .map_err(|(_kind, error)| error)
+    }
+
+    /// The non-dialog send behind
+    /// [`send_non_dialog_request_with_route`](Self::send_non_dialog_request_with_route),
+    /// reporting which stage failed alongside the categorized error.
+    async fn send_non_dialog_request_classified(
+        &self,
+        request: Request,
+        destination: SocketAddr,
+        timeout: std::time::Duration,
+    ) -> Result<(Response, rvoip_sip_transport::TransportRoute), (RegisterDispatchKind, ApiError)>
+    {
+        use RegisterDispatchKind as Kind;
         debug!(
             "Sending non-dialog {} request to {}",
             method_class(&request.method()),
@@ -3593,8 +3659,11 @@ impl UnifiedDialogApi {
         // Create a non-dialog transaction directly with the transaction manager
         let transaction_id = match request.method() {
             Method::Invite => {
-                return Err(ApiError::protocol(
-                    "INVITE requests must use dialog context. Use make_call() instead.",
+                return Err((
+                    Kind::Other,
+                    ApiError::protocol(
+                        "INVITE requests must use dialog context. Use make_call() instead.",
+                    ),
                 ));
             }
             _ => {
@@ -3604,7 +3673,12 @@ impl UnifiedDialogApi {
                     .transaction_manager()
                     .create_non_invite_client_transaction(request, destination)
                     .await
-                    .map_err(|_error| ApiError::internal("Failed to create transaction"))?
+                    .map_err(|_error| {
+                        (
+                            Kind::TransactionCreateFailed,
+                            ApiError::internal("Failed to create transaction"),
+                        )
+                    })?
             }
         };
 
@@ -3614,14 +3688,24 @@ impl UnifiedDialogApi {
             .transaction_manager()
             .send_request(&transaction_id)
             .await
-            .map_err(|_error| ApiError::internal("Failed to send request"))?;
+            .map_err(|_error| {
+                (
+                    Kind::SendFailed,
+                    ApiError::internal("Failed to send request"),
+                )
+            })?;
         let route = self
             .manager
             .core()
             .transaction_manager()
             .transaction_route(&transaction_id)
             .await
-            .ok_or_else(|| ApiError::internal("Sent transaction did not retain its route"))?;
+            .ok_or_else(|| {
+                (
+                    Kind::Other,
+                    ApiError::internal("Sent transaction did not retain its route"),
+                )
+            })?;
         self.manager.core().record_outbound_transport_context(
             &transaction_id,
             request_key,
@@ -3636,8 +3720,18 @@ impl UnifiedDialogApi {
             .transaction_manager()
             .wait_for_final_response(&transaction_id, timeout)
             .await
-            .map_err(|_error| ApiError::internal("Failed to wait for response"))?
-            .ok_or_else(|| ApiError::network(format!("Request timed out after {:?}", timeout)))?;
+            .map_err(|_error| {
+                (
+                    Kind::Other,
+                    ApiError::internal("Failed to wait for response"),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    Kind::Timeout,
+                    ApiError::network(format!("Request timed out after {:?}", timeout)),
+                )
+            })?;
 
         debug!(
             "Received response {} for non-dialog request",

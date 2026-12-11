@@ -667,8 +667,8 @@ pub use api::lifecycle::NegotiatedMedia;
 
 // Errors
 pub use errors::{
-    Result, SdesBase64Padding, SdesNegotiationDiagnostic, SdesNegotiationFailureClass,
-    SdesNegotiationStage, SessionError,
+    RegisterDispatchReason, Result, SdesBase64Padding, SdesNegotiationDiagnostic,
+    SdesNegotiationFailureClass, SdesNegotiationStage, SessionError,
 };
 
 // State / identity types

@@ -4715,10 +4715,15 @@ impl DialogAdapter {
             opts.extra_headers,
             default_proxy,
         )?;
+        // Keep the dialog layer's fixed stage as a typed reason; its message
+        // text may name addresses and headers, so it never crosses here.
         self.dialog_api
-            .send_register_with_options_and_route(opts)
+            .send_register_classified(opts)
             .await
-            .map_err(|error| redacted_dialog_operation_error("send REGISTER", error))
+            .map_err(|error| {
+                crate::errors::RegisterDispatchReason::from_dialog_kind(error.kind())
+                    .into_session_error()
+            })
     }
 
     /// Preserve the adapter options signature while routing CANCEL through
@@ -5442,8 +5447,7 @@ impl DialogAdapter {
         // carries `+sip.instance` + `reg-id` + `;ob`.
         let (response, register_route) = self
             .send_register_with_options_and_route(options.clone())
-            .await
-            .map_err(|error| redacted_dialog_operation_error("send REGISTER", error))?;
+            .await?;
 
         tracing::info!(
             "REGISTER response received: {} for session {}",
