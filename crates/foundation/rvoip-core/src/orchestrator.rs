@@ -5468,6 +5468,20 @@ impl Orchestrator {
         true
     }
 
+    /// Tear down every AI attachment on `conn` through the bounded provider
+    /// teardown.
+    fn remove_ai_owners_for_connection(&self, conn: &ConnectionId) {
+        let ai_ids: Vec<_> = self
+            .ai_attachments
+            .iter()
+            .filter(|entry| &entry.value().connection_id == conn)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for attachment_id in ai_ids {
+            self.remove_ai_owner(&attachment_id);
+        }
+    }
+
     fn remove_listener_owner(&self, id: &crate::ids::ListenerId) -> bool {
         let removed = self.listener_tasks.remove(id).is_some();
         self.listener_channels.remove(id);
@@ -5582,15 +5596,7 @@ impl Orchestrator {
             self.remove_transcription_owner(&transcription_id);
         }
 
-        let ai_ids: Vec<_> = self
-            .ai_attachments
-            .iter()
-            .filter(|entry| &entry.value().connection_id == conn)
-            .map(|entry| entry.key().clone())
-            .collect();
-        for attachment_id in ai_ids {
-            self.remove_ai_owner(&attachment_id);
-        }
+        self.remove_ai_owners_for_connection(conn);
 
         let listener_ids: Vec<_> = self
             .listener_tasks
@@ -6677,8 +6683,9 @@ impl Orchestrator {
     }
 
     /// End a Session. Transitions state to `Ended`, drops multi-party
-    /// subscriptions, clears the reverse Connection→Session index, and
-    /// emits `Event::SessionEnded`. Idempotent: ending an already-
+    /// subscriptions, clears the reverse Connection→Session index, tears
+    /// down AI attachments on the Session's Connections (bounded provider
+    /// teardown, as on detach), and emits `Event::SessionEnded`. Idempotent: ending an already-
     /// Ended or Failed Session returns `Ok(())`.
     #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
     pub async fn end_session(&self, session_id: SessionId, reason: EndReason) -> Result<()> {
@@ -6714,8 +6721,18 @@ impl Orchestrator {
         for connection_id in members {
             // A concurrent detach and rebind may already have given the
             // connection another owner; never remove that binding.
-            self.sessions_by_connection
-                .remove_if(&connection_id, |_, owner| owner == &session_id);
+            let unbound = self
+                .sessions_by_connection
+                .remove_if(&connection_id, |_, owner| owner == &session_id)
+                .is_some();
+            // AI providers attached to this Session's Connections end with
+            // the Session: cancel TTS and close ASR under the bounded
+            // provider teardown, reporting `AiTeardownFailed`/`AiDetached`.
+            // A Connection that already moved to another Session keeps its
+            // attachments.
+            if unbound {
+                self.remove_ai_owners_for_connection(&connection_id);
+            }
         }
 
         // Recordings started under this Session; linked to its vCon below.

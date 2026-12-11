@@ -132,7 +132,9 @@ cancel TTS playback, and await `AsrStream::close` under a bounded timeout
 (`Orchestrator::set_provider_teardown_timeout`, default 5 seconds), aborting
 only on timeout. A failed or slow close emits `Event::AiTeardownFailed`.
 Transcriptions close their ASR stream the same way. The route-failure and
-conversation-close paths have dedicated tests (0.5.8).
+conversation-close paths have dedicated tests, and ending a Session (including
+`close_conversation(.., true)`) now tears down the AI attachments on its
+Connections, which it previously left running (0.5.8).
 
 **Gap:**
 - [ ] Hook Orchestrator-wide graceful shutdown, once an Orchestrator shutdown
