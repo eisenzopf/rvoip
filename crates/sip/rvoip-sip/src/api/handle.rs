@@ -1650,7 +1650,9 @@ impl SessionHandle {
                 if let Some(security) = snapshot.media_security.clone() {
                     return Ok(Some(security));
                 }
-                if let Some(err) = terminal_error(snapshot, CallWaitContext::MediaSecurityNegotiated) {
+                if let Some(err) =
+                    terminal_error(snapshot, CallWaitContext::MediaSecurityNegotiated)
+                {
                     return Err(err);
                 }
                 Ok(None)
@@ -1784,7 +1786,9 @@ impl SessionHandle {
                         "call answered before matching provisional progress".to_string(),
                     ));
                 }
-                if let Some(err) = terminal_error(snapshot, CallWaitContext::MatchingProvisionalProgress) {
+                if let Some(err) =
+                    terminal_error(snapshot, CallWaitContext::MatchingProvisionalProgress)
+                {
                     return Err(err);
                 }
                 Ok(None)
@@ -2013,10 +2017,7 @@ fn terminal_reason(snapshot: &CallLifecycleSnapshot) -> Option<String> {
     snapshot.terminal.as_ref().map(|terminal| terminal.reason())
 }
 
-fn terminal_error(
-    snapshot: &CallLifecycleSnapshot,
-    wait: CallWaitContext,
-) -> Option<SessionError> {
+fn terminal_error(snapshot: &CallLifecycleSnapshot, wait: CallWaitContext) -> Option<SessionError> {
     let context = wait.as_str();
     match snapshot.terminal.as_ref()? {
         CallTerminalInfo::Ended { reason } => Some(SessionError::Other(format!(

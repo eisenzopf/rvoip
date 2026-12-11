@@ -265,9 +265,7 @@ impl CallRejection {
     /// type's prefixes: exactly three ASCII digits, then `separator`.
     fn parse_status(rest: &str, separator: &str) -> Option<Self> {
         let digits = rest.get(..3)?;
-        if !digits.bytes().all(|byte| byte.is_ascii_digit())
-            || !rest[3..].starts_with(separator)
-        {
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) || !rest[3..].starts_with(separator) {
             return None;
         }
         Self::from_status(digits.parse().ok()?)
@@ -848,6 +846,7 @@ impl SessionError {
         RegisterDispatchReason::ALL
             .into_iter()
             .find(|reason| reason.dialog_error_text() == text)
+    }
 
     /// The final SIP response that rejected an outgoing call, when this error
     /// reports one.
@@ -1346,7 +1345,9 @@ mod call_rejection_tests {
                 ] {
                     assert!(!text.contains(&reason), "peer text leaked: {text}");
                 }
-                assert!(error.to_string().starts_with("Other error: redacted(bytes="));
+                assert!(error
+                    .to_string()
+                    .starts_with("Other error: redacted(bytes="));
             }
         }
     }

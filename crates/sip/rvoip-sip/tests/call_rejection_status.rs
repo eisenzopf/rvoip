@@ -62,7 +62,10 @@ async fn endpoint_call_and_wait_reports_the_rejection_status() {
         (499, custom.clone(), None),
     ] {
         let (outcome, rejected) = tokio::join!(
-            timeout(STEP_TIMEOUT, caller.call_and_wait(&target, Some(STEP_TIMEOUT))),
+            timeout(
+                STEP_TIMEOUT,
+                caller.call_and_wait(&target, Some(STEP_TIMEOUT))
+            ),
             async {
                 let incoming = timeout(STEP_TIMEOUT, callee.wait_for_incoming())
                     .await
@@ -115,7 +118,9 @@ async fn coordinator_session_wait_reports_the_rejection_status() {
 
     let error = timeout(
         STEP_TIMEOUT,
-        caller.session(&call_id).wait_for_answered(Some(STEP_TIMEOUT)),
+        caller
+            .session(&call_id)
+            .wait_for_answered(Some(STEP_TIMEOUT)),
     )
     .await
     .expect("wait_for_answered timed out")
