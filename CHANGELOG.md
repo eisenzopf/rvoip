@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### Fixed
+
+- Executing a session state-machine action no longer needs about 1 MiB of
+  stack in unoptimized builds. Debug builds could overflow a 2 MiB tokio
+  worker or test thread on a TLS call path; each action now runs in its own
+  small stack frame. (#549)
+
+- Closing a call's decoded-audio channel no longer ends RTP reception for that
+  call on either media executor. Only the closed channel is retired, and a
+  channel registered later receives the frames that follow (#553, reported by
+  Nick6489).
+
+  On hold, the first RTP packet after a pause in sending is no longer learned
+  as the frame size, so a packet lost right after resume is concealed with one
+  frame instead of up to a second of filler. Decoded frames queued before a
+  hold are discarded when receive is disabled, so they no longer play after
+  resume (#555, reported by Nick6489). (#560)
+
+- `CancelBuilder::send()` is accepted once an outgoing call is `Ringing` or
+  `EarlyMedia`, not only in `Initiating`; the CANCEL follows the same
+  transition as a hangup from those states. `CancelBuilder::with_sip_reason`
+  attaches an exact `Reason` header (for example `Q.850;cause=16`), and
+  `with_reason` is documented as rendering `SIP;cause=200`, which on a CANCEL
+  means the call was completed elsewhere. Reported by Nick6489. (#561)
+
+- On Windows, `HickoryResolver` built from the system DNS configuration falls
+  back to the operating-system resolver when RFC 3263 resolution of a domain
+  fails, so names that only the Windows DNS client resolves (hosts file,
+  split-DNS rules, suffix search) can be reached. The fallback keeps the URI
+  port or scheme default, the URI's transport and the resolver's address
+  family. Other platforms and resolvers built from an explicit configuration
+  are unchanged. Reported by Nick6489. (#562)
+
+- Shutting down an `Endpoint` or `UnifiedCoordinator` now frees its SIP stack.
+  Four reference cycles had kept the dialog and media adapters, the media
+  controller, the dialog and transaction managers and the event bus alive after
+  shutdown, so each create/shutdown cycle leaked memory sized by the
+  transaction manager's retention tables. Three background tasks per
+  coordinator also outlived shutdown on a long-lived runtime; they now exit.
+  `MediaSessionController::clear_event_hub` is new and releases the
+  controller's event hub. Reported by Nick6489. (#563)
+
+### Security
+
+- The `p521` dependency is updated to 0.14.1, which addresses RUSTSEC-2026-0662.
+  Applications that build rvoip get the fixed version with no code changes. (#558)
+
 ## 0.5.5 — 2026-12-08
 
 ### Added
