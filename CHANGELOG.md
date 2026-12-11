@@ -9,7 +9,8 @@
   before `CHANNEL_STATE READY`; that audio is now dropped instead of being
   answered with `INVALID_REQUEST` and closing the session. Data parts marked
   `connectInternalData`, which Connect adds to every audio message, are
-  ignored. Anything else before READY is still a state error.
+  ignored, in audio messages and next to an event's data part. Anything else
+  before READY is still a state error. (#578)
 
 ## 0.5.7 — 2026-12-11
 
