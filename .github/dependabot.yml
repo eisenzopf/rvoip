@@ -8,6 +8,34 @@ updates:
       rust-dependencies:
         patterns:
           - "*"
+    # Breaking upgrades are done by hand in their own PR, never bundled with
+    # the weekly patch group (#569 mixed them and failed CI across the board).
+    # Dependabot classifies by version position, so a 0.x minor bump such as
+    # webrtc 0.14 -> 0.21 counts as `semver-minor`; for 0.x crates both
+    # positions are ignored.
+    ignore:
+      - dependency-name: "sansio"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "webrtc"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "webrtc-util"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "serde_jcs"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "web-transport"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "metrics"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "metrics-exporter-prometheus"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "jsonschema"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Exact pins in crates/webrtc/rvoip-amazon-connect/Cargo.toml: newer
+      # generated AWS SDK releases need a newer Rust than the workspace's
+      # 1.95.0 toolchain. Move them deliberately, with the toolchain.
+      - dependency-name: "aws-config"
+      - dependency-name: "aws-sdk-connect"
+      - dependency-name: "aws-smithy-types"
   - package-ecosystem: github-actions
     directory: /
     schedule:
