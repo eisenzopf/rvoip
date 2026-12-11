@@ -47,7 +47,7 @@ jwe = ["dep:aws-lc-rs", "dep:zeroize"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
-jsonschema = { version = "0.64.0", default-features = false }
+jsonschema = { version = "0.65.0", default-features = false }
 
 [lints]
 workspace = true

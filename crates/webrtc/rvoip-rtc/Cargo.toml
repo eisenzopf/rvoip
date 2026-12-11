@@ -354,7 +354,7 @@ features = ["std"]
 default-features = false
 
 [dependencies.sansio]
-version = "1"
+version = "2"
 
 [dependencies.sctp]
 version = "=0.21.1"
@@ -412,4 +412,4 @@ version = "1.49.0"
 features = ["full"]
 
 [dev-dependencies.webrtc]
-version = "0.14.0"
+version = "0.21.1"
