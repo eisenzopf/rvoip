@@ -2,7 +2,7 @@ use crate::{
     adapter::{AmazonA2aAdapter, AmazonA2aCall, CallBinding, Command, InputEvent, Route},
     fragment::{self, Reassembler},
     media::{self, AudioReceivers, AudioStream},
-    protocol::{self, InterruptionType, Request},
+    protocol::{self, InterruptionType, Part, Request},
     session::Session,
     trace::TraceContext,
     A2aError, Result,
@@ -487,6 +487,13 @@ where
     }
 }
 
+fn is_audio_part(part: &Part) -> bool {
+    part.raw.is_some()
+        && part.text.is_none()
+        && part.data.is_none()
+        && part.media_type.as_deref() == Some("audio/lpcm")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn receive(
     request: Request,
@@ -566,10 +573,27 @@ fn receive(
         Some("ERROR") => deliver(InputEvent::Diagnostic(request.data("error")?))?,
         Some(_) => return Err(A2aError::Unsupported),
         None => {
+            // Live Connect tags audio messages with a data part carrying
+            // `connectInternalData: true`. It is Connect's own bookkeeping,
+            // not caller input.
+            let parts: Vec<_> = request
+                .params
+                .message
+                .parts
+                .into_iter()
+                .filter(|part| !part.is_connect_internal())
+                .collect();
             if !session.ready {
+                // Live Connect starts streaming caller audio as soon as it
+                // has the INIT_SESSION_RESPONSE, before CHANNEL_STATE READY.
+                // Output is gated on READY anyway; drop that early audio
+                // instead of failing the whole session.
+                if !parts.is_empty() && parts.iter().all(is_audio_part) {
+                    return Ok(());
+                }
                 return Err(A2aError::State);
             }
-            for part in request.params.message.parts {
+            for part in parts {
                 match (part.raw, part.text, part.data) {
                     (Some(raw), None, None)
                         if session.init.is_audio()
