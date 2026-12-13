@@ -89,6 +89,10 @@ socket2 = { workspace = true }
 default = []
 memory-diagnostics = ["rvoip-infra-common/memory-diagnostics"]
 dtls-webrtc = ["dep:dtls_ext", "dep:webrtc-util", "dep:rustls"]
+# Test-only: turns off the mimalloc global allocator of rvoip-infra-common so
+# `tests/rtp_tap_allocations.rs` can install a counting allocator. Changes no
+# library behaviour.
+alloc-counting-tests = ["rvoip-infra-common/no-global-allocator"]
 
 [dev-dependencies]
 socket2 = { workspace = true }
@@ -137,3 +141,8 @@ harness = false
 [[bench]]
 name = "session_demux"
 harness = false
+
+[[test]]
+name = "rtp_tap_allocations"
+path = "tests/rtp_tap_allocations.rs"
+required-features = ["alloc-counting-tests"]

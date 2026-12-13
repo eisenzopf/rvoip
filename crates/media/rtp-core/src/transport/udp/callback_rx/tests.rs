@@ -229,6 +229,7 @@ impl Run {
             secure_media_required: Arc::new(AtomicBool::new(options.srtp)),
             dtmf_seen: Arc::new(DashMap::new()),
             telephone_events: Arc::new(TelephoneEventLedger::new()),
+            rx_tap: Arc::new(std::sync::OnceLock::new()),
             symmetric_rtp_policy: SymmetricRtpPolicy::default(),
             symmetric_rtp_counters: Arc::clone(&counters),
             symmetric_rtp_latched: Arc::clone(&latched),
