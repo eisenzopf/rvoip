@@ -21,6 +21,7 @@ use rvoip_core::ids::{ConnectionId, ParticipantId, SessionId, StreamId};
 use rvoip_core::message::Message;
 use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::stream::{MediaFrame, MediaStream, QualitySnapshot, StreamKind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
@@ -88,6 +89,9 @@ impl MediaStream for StubMediaStream {
 struct StubAdapter {
     streams: Arc<dashmap::DashMap<ConnectionId, Vec<Arc<dyn MediaStream>>>>,
     inbound: StdMutex<Option<mpsc::Receiver<AdapterEvent>>>,
+    /// How often fan-out asked for a subscriber stream / listed streams.
+    allocate_calls: AtomicUsize,
+    streams_calls: AtomicUsize,
 }
 
 impl StubAdapter {
@@ -96,6 +100,8 @@ impl StubAdapter {
         let adapter = Arc::new(Self {
             streams: Arc::new(dashmap::DashMap::new()),
             inbound: StdMutex::new(Some(rx)),
+            allocate_calls: AtomicUsize::new(0),
+            streams_calls: AtomicUsize::new(0),
         });
         (adapter, tx)
     }
@@ -134,7 +140,17 @@ impl ConnectionAdapter for StubAdapter {
     async fn transfer(&self, _: ConnectionId, _: TransferTarget) -> Result<()> {
         Ok(())
     }
+    async fn allocate_subscriber_stream(
+        &self,
+        _subscriber: ConnectionId,
+        _kind: StreamKind,
+        _codec: CodecInfo,
+    ) -> Result<Arc<dyn MediaStream>> {
+        self.allocate_calls.fetch_add(1, Ordering::Relaxed);
+        Err(RvoipError::NotImplemented("stub allocate"))
+    }
     async fn streams(&self, conn: ConnectionId) -> Result<Vec<Arc<dyn MediaStream>>> {
+        self.streams_calls.fetch_add(1, Ordering::Relaxed);
         Ok(self
             .streams
             .get(&conn)
@@ -662,4 +678,85 @@ async fn ended_connection_clears_publisher_registry_rows() {
         registry.entry(&sid, "strm_alt").is_some(),
         "publisher rows for unrelated Connections must not be affected"
     );
+}
+
+#[tokio::test]
+async fn steady_state_fanout_to_a_non_allocating_adapter_skips_the_adapter() {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    let strm_id = StreamId::new();
+    let mut receivers = Vec::new();
+    for _ in 0..3 {
+        let subscriber = ConnectionId::new();
+        let (stream, rx) = StubMediaStream::new(StreamKind::Audio);
+        adapter.add_streams(subscriber.clone(), vec![stream]);
+        register_connection(&events_tx, fake_inbound(subscriber.clone())).await;
+        orch.add_subscription(sid.clone(), subscriber, publisher.clone(), strm_id.clone());
+        receivers.push(rx);
+    }
+
+    const FRAMES: usize = 10;
+    for _ in 0..FRAMES {
+        let delivered = orch
+            .fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"x"))
+            .await;
+        assert_eq!(delivered, 3);
+        for rx in &mut receivers {
+            rx.recv().await.expect("frame");
+        }
+    }
+    // The adapter is consulted once per subscriber route, on the first
+    // frame; every later frame reuses the resolved stream.
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(adapter.streams_calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn a_closed_fallback_stream_is_resolved_again() {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    let strm_id = StreamId::new();
+    let subscriber = ConnectionId::new();
+    let (first, first_rx) = StubMediaStream::new(StreamKind::Audio);
+    adapter.add_streams(subscriber.clone(), vec![first]);
+    register_connection(&events_tx, fake_inbound(subscriber.clone())).await;
+    orch.add_subscription(
+        sid.clone(),
+        subscriber.clone(),
+        publisher.clone(),
+        strm_id.clone(),
+    );
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"a"))
+            .await,
+        1
+    );
+
+    // The subscriber's stream goes away and a new one replaces it.
+    drop(first_rx);
+    let (second, mut second_rx) = StubMediaStream::new(StreamKind::Audio);
+    adapter.add_streams(subscriber.clone(), vec![second]);
+    // The frame that finds the cached stream closed evicts it ...
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"b"))
+            .await,
+        0
+    );
+    // ... and the next one resolves the new stream.
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"c"))
+            .await,
+        1
+    );
+    assert_eq!(&second_rx.recv().await.expect("frame").payload[..], b"c");
 }
