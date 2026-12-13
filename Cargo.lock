@@ -8264,7 +8264,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-testkit"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "async-trait",
  "bytes",
