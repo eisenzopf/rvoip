@@ -1680,6 +1680,10 @@ pub struct Orchestrator {
             Arc<dyn crate::stream::MediaStream>,
         >,
     >,
+    /// Layered publisher sources and per-subscriber layer choices,
+    /// consulted by [`Self::fanout_frame`]. Empty unless an application
+    /// registers layers.
+    stream_layers: Arc<crate::subscriptions::StreamLayerTable>,
     /// Per-Conversation live state (P1). Lookup key is the
     /// `ConversationId` returned by [`open_conversation`]. Each value is
     /// individually `RwLock`ed so lifecycle ops on different
@@ -2282,6 +2286,7 @@ impl Orchestrator {
             ),
             publisher_registry: std::sync::OnceLock::new(),
             subscriber_streams: Arc::new(DashMap::new()),
+            stream_layers: Arc::new(crate::subscriptions::StreamLayerTable::default()),
             conversations: Arc::new(DashMap::new()),
             conversation_mirror,
             sessions: Arc::new(DashMap::new()),
@@ -2388,6 +2393,7 @@ impl Orchestrator {
             ),
             publisher_registry: std::sync::OnceLock::new(),
             subscriber_streams: Arc::new(DashMap::new()),
+            stream_layers: Arc::new(crate::subscriptions::StreamLayerTable::default()),
             conversations: Arc::new(DashMap::new()),
             conversation_mirror,
             sessions: Arc::new(DashMap::new()),
@@ -7927,9 +7933,14 @@ impl Orchestrator {
     ) {
         self.subscriptions
             .drop_publisher_stream(sid, publisher, stream);
+        // A layered source keys subscriber streams by its source id; drop
+        // those once the source's last layer is gone.
+        let emptied_source = self.stream_layers.clear_layer(sid, publisher, stream);
         self.subscriber_streams
             .retain(|(session, _, route_publisher, route_stream), _| {
-                session != sid || route_publisher != publisher || route_stream != stream
+                session != sid
+                    || route_publisher != publisher
+                    || (route_stream != stream && Some(route_stream) != emptied_source.as_ref())
             });
     }
 
@@ -7970,6 +7981,7 @@ impl Orchestrator {
             registry.drop_publisher(conn);
         }
         self.subscriptions.drop_connection(conn);
+        self.stream_layers.drop_connection(conn);
         self.subscriber_streams
             .retain(|(_, subscriber, publisher, _), _| subscriber != conn && publisher != conn);
     }
@@ -7985,6 +7997,7 @@ impl Orchestrator {
             reg.drop_session(sid);
         }
         self.subscriptions.drop_session(sid);
+        self.stream_layers.drop_session(sid);
         // MP3c: drop all per-subscription MediaStreams owned by this
         // Session.
         self.subscriber_streams.retain(|(s, _, _, _), _| s != sid);
@@ -8030,9 +8043,36 @@ impl Orchestrator {
         strm_id: &StreamId,
         frame: crate::stream::MediaFrame,
     ) -> usize {
-        let subscribers = self.subscribers_for(sid, publisher, strm_id);
+        // Layered sources: a subscriber to any layer of the source gets
+        // exactly the one layer its choice selects, on one subscriber-side
+        // stream keyed by the source.
+        let layer_route = if self.stream_layers.is_empty() {
+            None
+        } else {
+            self.stream_layers.route(sid, publisher, strm_id)
+        };
+        let subscribers = match &layer_route {
+            None => self.subscribers_for(sid, publisher, strm_id),
+            Some(route) => {
+                let mut all = Vec::new();
+                for (_, layer_stream) in route.layers.iter() {
+                    for subscriber in self.subscribers_for(sid, publisher, layer_stream) {
+                        if !all.contains(&subscriber) {
+                            all.push(subscriber);
+                        }
+                    }
+                }
+                all
+            }
+        };
         let mut delivered = 0;
         for subscriber_connid in subscribers {
+            if let Some(route) = &layer_route {
+                let wanted = self.stream_layers.choice(&subscriber_connid);
+                if route.selected(wanted) != Some(route.layer) {
+                    continue;
+                }
+            }
             let Ok(adapter) = self.adapter_for(&subscriber_connid) else {
                 continue;
             };
@@ -8040,7 +8080,9 @@ impl Orchestrator {
                 sid.clone(),
                 subscriber_connid.clone(),
                 publisher.clone(),
-                strm_id.clone(),
+                layer_route
+                    .as_ref()
+                    .map_or_else(|| strm_id.clone(), |route| route.source.clone()),
             );
             // (1) Cached per-subscription stream — MP3c path.
             let target_opt: Option<Arc<dyn crate::stream::MediaStream>> = self
@@ -8136,6 +8178,79 @@ impl Orchestrator {
             }
         }
         delivered
+    }
+
+    /// Register publisher Stream `strm_id` as `layer` of the layered source
+    /// `source` (for example one simulcast encoding of a camera).
+    ///
+    /// Once a source has layers, [`Self::fanout_frame`] sends each
+    /// subscriber of any of its layer Streams exactly one layer: the one
+    /// [`Self::set_subscriber_layer`] selects, or the highest layer when the
+    /// subscriber has not chosen. Every layer reaches the subscriber on the
+    /// same subscriber-side stream, so switching layers does not open a new
+    /// one. `source` names the source; it may be one of its layer Streams.
+    ///
+    /// Re-registering a Stream moves it; registering a second Stream at a
+    /// layer the source already has replaces the first. Streams that are
+    /// never registered fan out as before.
+    pub fn set_publisher_stream_layer(
+        &self,
+        sid: &SessionId,
+        publisher: &ConnectionId,
+        source: &StreamId,
+        strm_id: &StreamId,
+        layer: crate::subscriptions::MediaLayer,
+    ) {
+        self.stream_layers
+            .set_layer(sid, publisher, source, strm_id, layer);
+    }
+
+    /// Undo [`Self::set_publisher_stream_layer`] for `strm_id`. The Stream
+    /// then fans out as an ordinary Stream. Idempotent.
+    pub fn clear_publisher_stream_layer(
+        &self,
+        sid: &SessionId,
+        publisher: &ConnectionId,
+        strm_id: &StreamId,
+    ) {
+        if let Some(source) = self.stream_layers.clear_layer(sid, publisher, strm_id) {
+            self.subscriber_streams
+                .retain(|(session, _, route_publisher, route_stream), _| {
+                    session != sid || route_publisher != publisher || route_stream != &source
+                });
+        }
+    }
+
+    /// Choose which layer subscriber `connection` receives from every
+    /// layered source it subscribes to.
+    ///
+    /// The subscriber gets `layer` where a source has it, otherwise the
+    /// closest lower layer, otherwise the source's lowest layer. The choice
+    /// takes effect from the next fanned-out frame and lasts until the
+    /// Connection is forgotten or [`Self::clear_subscriber_layer`] is
+    /// called. It has no effect on Streams that are not registered as
+    /// layers.
+    pub fn set_subscriber_layer(
+        &self,
+        connection: &ConnectionId,
+        layer: crate::subscriptions::MediaLayer,
+    ) {
+        self.stream_layers.set_choice(connection, Some(layer));
+    }
+
+    /// Remove `connection`'s layer choice; it then receives each layered
+    /// source's highest layer. Idempotent.
+    pub fn clear_subscriber_layer(&self, connection: &ConnectionId) {
+        self.stream_layers.set_choice(connection, None);
+    }
+
+    /// The layer `connection` asked for with [`Self::set_subscriber_layer`].
+    #[must_use]
+    pub fn subscriber_layer(
+        &self,
+        connection: &ConnectionId,
+    ) -> Option<crate::subscriptions::MediaLayer> {
+        self.stream_layers.choice(connection)
     }
 
     /// Process-shared `PublisherRegistry` for the multi-party fanout

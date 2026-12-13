@@ -760,3 +760,107 @@ async fn a_closed_fallback_stream_is_resolved_again() {
     );
     assert_eq!(&second_rx.recv().await.expect("frame").payload[..], b"c");
 }
+
+#[tokio::test]
+async fn layered_source_sends_each_subscriber_its_chosen_layer() {
+    use rvoip_core::subscriptions::MediaLayer;
+
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    let source = StreamId::new();
+    let low = StreamId::new();
+    let high = StreamId::new();
+    let subscribers = [
+        ConnectionId::new(),
+        ConnectionId::new(),
+        ConnectionId::new(),
+    ];
+    let mut receivers = Vec::new();
+    for subscriber in &subscribers {
+        let (stream, rx) = StubMediaStream::new(StreamKind::Video);
+        adapter.add_streams(subscriber.clone(), vec![stream]);
+        register_connection(&events_tx, fake_inbound(subscriber.clone())).await;
+        // Subscribing to any one layer subscribes to the source.
+        orch.add_subscription(
+            sid.clone(),
+            subscriber.clone(),
+            publisher.clone(),
+            low.clone(),
+        );
+        receivers.push(rx);
+    }
+    orch.set_publisher_stream_layer(&sid, &publisher, &source, &low, MediaLayer::LOW);
+    orch.set_publisher_stream_layer(&sid, &publisher, &source, &high, MediaLayer::HIGH);
+
+    // Subscriber 0 makes no choice (highest), 1 asks for low, 2 asks for a
+    // layer the source lacks and gets the closest lower one.
+    orch.set_subscriber_layer(&subscribers[1], MediaLayer::LOW);
+    orch.set_subscriber_layer(&subscribers[2], MediaLayer::MEDIUM);
+    assert_eq!(orch.subscriber_layer(&subscribers[0]), None);
+    assert_eq!(
+        orch.subscriber_layer(&subscribers[2]),
+        Some(MediaLayer::MEDIUM)
+    );
+
+    async fn expect(rx: &mut mpsc::Receiver<MediaFrame>, body: Option<&[u8]>) {
+        let got = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+        match body {
+            Some(body) => assert_eq!(&got.expect("frame").expect("open").payload[..], body),
+            None => assert!(got.is_err(), "unexpected frame"),
+        }
+    }
+
+    let delivered = orch
+        .fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+        .await;
+    assert_eq!(delivered, 1);
+    let delivered = orch
+        .fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+        .await;
+    assert_eq!(delivered, 2);
+    expect(&mut receivers[0], Some(b"high")).await;
+    expect(&mut receivers[0], None).await;
+    expect(&mut receivers[1], Some(b"low")).await;
+    expect(&mut receivers[2], Some(b"low")).await;
+
+    // Switching layers takes effect on the next frame.
+    orch.set_subscriber_layer(&subscribers[0], MediaLayer::LOW);
+    orch.clear_subscriber_layer(&subscribers[1]);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+            .await,
+        1
+    );
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+            .await,
+        2
+    );
+    expect(&mut receivers[0], Some(b"low")).await;
+    expect(&mut receivers[1], Some(b"high")).await;
+    expect(&mut receivers[2], Some(b"low")).await;
+
+    // Without layer registrations the Streams fan out as plain Streams:
+    // only the subscribed one reaches subscribers, and to all of them.
+    orch.clear_publisher_stream_layer(&sid, &publisher, &low);
+    orch.clear_publisher_stream_layer(&sid, &publisher, &high);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+            .await,
+        0
+    );
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+            .await,
+        3
+    );
+
+    // Forgetting a subscriber also forgets its choice.
+    orch.drop_connection_subscriptions(&subscribers[0]);
+    assert_eq!(orch.subscriber_layer(&subscribers[0]), None);
+}
