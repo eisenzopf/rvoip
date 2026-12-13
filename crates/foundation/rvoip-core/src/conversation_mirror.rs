@@ -111,7 +111,7 @@ impl ConversationMirror {
 
     fn start_worker(&self) -> Option<mpsc::Sender<MirrorOp>> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let (sender, mut receiver) = mpsc::channel(DEFAULT_CONVERSATION_MIRROR_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::channel(DEFAULT_CONVERSATION_MIRROR_QUEUE_CAPACITY);
         let store = Arc::clone(&self.store);
         let failures = Arc::clone(&self.failures);
         runtime.spawn(async move {
