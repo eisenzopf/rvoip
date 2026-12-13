@@ -1026,6 +1026,7 @@ impl RtpPacketSender {
         // The one send tap point: the sequence number is assigned, SRTP
         // protection has not happened yet, and every session send (the
         // synchronous path defers while a tap is installed) passes here.
+        let mut copies = 1;
         if let Some(tap) = self.send_tap.get() {
             let srtp = self
                 .transport
@@ -1063,29 +1064,25 @@ impl RtpPacketSender {
                     self.record_sent(&mut state.sent, &packet);
                     return Ok(());
                 }
-                RtpSendVerdict::Duplicate => {
-                    let first = if let Some(udp) =
-                        self.transport.as_any().downcast_ref::<UdpRtpTransport>()
-                    {
-                        udp.send_rtp_with_buffer(&packet, destination, &mut state.send_buffer)
-                            .await
-                    } else {
-                        self.transport.send_rtp(&packet, destination).await
-                    };
-                    if let Err(err) = first {
-                        debug!("Duplicate RTP send failed: {}", err);
-                    }
-                }
+                RtpSendVerdict::Duplicate => copies = 2,
             }
         }
 
-        let send_result =
-            if let Some(udp) = self.transport.as_any().downcast_ref::<UdpRtpTransport>() {
-                udp.send_rtp_with_buffer(&packet, destination, &mut state.send_buffer)
-                    .await
-            } else {
-                self.transport.send_rtp(&packet, destination).await
-            };
+        let send_result = if let Some(udp) =
+            self.transport.as_any().downcast_ref::<UdpRtpTransport>()
+        {
+            udp.send_rtp_copies_with_buffer(&packet, destination, &mut state.send_buffer, copies)
+                .await
+        } else {
+            let mut result = Ok(());
+            for _ in 0..copies {
+                result = self.transport.send_rtp(&packet, destination).await;
+                if result.is_err() {
+                    break;
+                }
+            }
+            result
+        };
 
         match send_result {
             Ok(()) => {

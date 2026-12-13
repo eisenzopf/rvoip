@@ -143,7 +143,9 @@ pub enum RtpSendVerdict {
     /// once per session; a packet beyond that is dropped. Packets still
     /// waiting when the session closes are dropped.
     Delay(Duration),
-    /// Send it twice, back to back.
+    /// Send it twice, back to back: the same datagram (under SRTP, one
+    /// protected packet) leaves twice, as a duplicating network would
+    /// deliver it.
     Duplicate,
 }
 

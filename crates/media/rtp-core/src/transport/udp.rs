@@ -2579,6 +2579,20 @@ impl UdpRtpTransport {
         dest: SocketAddr,
         buffer: &mut BytesMut,
     ) -> Result<()> {
+        self.send_rtp_copies_with_buffer(packet, dest, buffer, 1)
+            .await
+    }
+
+    /// [`Self::send_rtp_with_buffer`], putting the one protected datagram
+    /// on the wire `copies` times (a send interceptor's duplicate: SRTP
+    /// never protects one packet index twice).
+    pub(crate) async fn send_rtp_copies_with_buffer(
+        &self,
+        packet: &RtpPacket,
+        dest: SocketAddr,
+        buffer: &mut BytesMut,
+        copies: usize,
+    ) -> Result<()> {
         let protected = {
             let mut srtp_guard = self.srtp_send.lock();
             if let Some(ctx) = srtp_guard.as_mut() {
@@ -2588,18 +2602,20 @@ impl UdpRtpTransport {
             }
         };
 
-        if let Some(protected) = protected {
-            let data = protected.serialize_into(buffer)?;
-            self.send_rtp_wire_bytes_unchecked(&data, dest).await
+        let data = if let Some(protected) = protected {
+            protected.serialize_into(buffer)?
         } else if self.secure_media_required.load(Ordering::Acquire) {
-            Err(Error::InvalidState(
+            return Err(Error::InvalidState(
                 "SRTP is required but no send context is installed".to_string(),
-            ))
+            ));
         } else {
             buffer.clear();
-            let data = packet.serialize_into(buffer)?;
-            self.send_rtp_wire_bytes_unchecked(&data, dest).await
+            packet.serialize_into(buffer)?
+        };
+        for _ in 1..copies {
+            self.send_rtp_wire_bytes_unchecked(&data, dest).await?;
         }
+        self.send_rtp_wire_bytes_unchecked(&data, dest).await
     }
 }
 
