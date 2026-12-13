@@ -217,6 +217,20 @@ pub enum UctpSessionEvent {
         method: String,
         credential: String,
     },
+
+    /// Peer sent `connection.update` with `action = "hold"`
+    /// (CONVERSATION_PROTOCOL.md §7.4). Adapters stop sending server media
+    /// on the Connection until the matching [`Self::PeerResume`].
+    PeerHold {
+        sid: SessionId,
+        connid: ConnectionId,
+    },
+
+    /// Peer sent `connection.update` with `action = "resume"`.
+    PeerResume {
+        sid: SessionId,
+        connid: ConnectionId,
+    },
 }
 
 impl fmt::Debug for UctpSessionEvent {
@@ -301,6 +315,8 @@ impl fmt::Debug for UctpSessionEvent {
                 .field("credential_present", &!credential.is_empty())
                 .field("credential_bytes", &credential.len())
                 .finish(),
+            Self::PeerHold { .. } => formatter.write_str("PeerHold"),
+            Self::PeerResume { .. } => formatter.write_str("PeerResume"),
         }
     }
 }

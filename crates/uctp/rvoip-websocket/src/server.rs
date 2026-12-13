@@ -573,6 +573,7 @@ async fn spawn_peer_session<S>(
                         // can't `.await` `WebRtcMediaBridge::new_answerer()`
                         // inline because that would stall envelope dispatch.
                         let route_streams = Arc::new(DashMap::new());
+                        let hold_gate = rvoip_uctp::substrate::MediaHoldGate::new();
                         let route_cancel = tokio_util::sync::CancellationToken::new();
                         #[cfg(feature = "media-webrtc")]
                         let bridge_slot: Arc<
@@ -597,6 +598,7 @@ async fn spawn_peer_session<S>(
                             streams: Arc::clone(&route_streams),
                             coordinator: Arc::clone(&coord_for_translator),
                             route_cancel: route_cancel.clone(),
+                            hold_gate: hold_gate.clone(),
                             #[cfg(feature = "media-webrtc")]
                             bridge: Arc::clone(&bridge_slot),
                             #[cfg(feature = "media-webrtc")]
@@ -624,6 +626,7 @@ async fn spawn_peer_session<S>(
                             sid.to_string(),
                             id.to_string(),
                             route_cancel,
+                            hold_gate,
                         );
 
                         if !rvoip_uctp::state::try_deliver_orchestrator_event(
@@ -895,6 +898,12 @@ async fn spawn_peer_session<S>(
                                 credential,
                             })
                     }),
+                    UctpSessionEvent::PeerHold { connid, .. } => {
+                        peer_hold_event(&wire_to_core, &routes, &connid, true)
+                    }
+                    UctpSessionEvent::PeerResume { connid, .. } => {
+                        peer_hold_event(&wire_to_core, &routes, &connid, false)
+                    }
                     _ => Some(AdapterEvent::Native {
                         kind: "uctp.internal",
                         detail: "unmapped UCTP session event".into(),
@@ -1156,6 +1165,7 @@ fn spawn_bridge_setup(
     sid: String,
     connid: String,
     route_cancel: tokio_util::sync::CancellationToken,
+    hold_gate: rvoip_uctp::substrate::MediaHoldGate,
 ) {
     use std::time::Duration;
     tokio::spawn(async move {
@@ -1215,7 +1225,13 @@ fn spawn_bridge_setup(
             }
             if let Some(stream) = bridge_for_watcher.media_stream() {
                 let id = rvoip_core::stream::MediaStream::id(stream.as_ref());
-                route_streams.insert(id, stream as Arc<dyn rvoip_core::stream::MediaStream>);
+                // Outbound frames pass through the route's hold gate so a
+                // held Connection stops receiving server media.
+                let gated = rvoip_uctp::substrate::HoldGatedMediaStream::wrap(
+                    stream as Arc<dyn rvoip_core::stream::MediaStream>,
+                    hold_gate,
+                );
+                route_streams.insert(id, gated as Arc<dyn rvoip_core::stream::MediaStream>);
                 debug!("rvoip-websocket: WebRTC bridge connected; stream registered");
             }
         });
@@ -1355,4 +1371,26 @@ mod listener_tests {
         assert_eq!(receiver.recv().await.unwrap().id, envelope.id);
         assert!(receiver.try_recv().is_err());
     }
+}
+
+/// Apply a peer `connection.update` hold/resume to its route's media gate
+/// and report it to adapter subscribers as a `uctp.peer_hold` /
+/// `uctp.peer_resume` native event carrying the core Connection ID.
+fn peer_hold_event(
+    wire_to_core: &std::collections::HashMap<ConnectionId, ConnectionId>,
+    routes: &DashMap<ConnectionId, Route>,
+    wire_connection_id: &ConnectionId,
+    held: bool,
+) -> Option<AdapterEvent> {
+    let connection_id = wire_to_core.get(wire_connection_id).cloned()?;
+    let route = routes.get(&connection_id)?;
+    route.hold_gate.set_remote_hold(held);
+    Some(AdapterEvent::Native {
+        kind: if held {
+            "uctp.peer_hold"
+        } else {
+            "uctp.peer_resume"
+        },
+        detail: connection_id.to_string(),
+    })
 }

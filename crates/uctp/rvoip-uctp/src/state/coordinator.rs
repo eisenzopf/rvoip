@@ -2808,6 +2808,38 @@ impl UctpCoordinator {
                     }
                 }
             }
+            action @ (crate::substrate::HOLD_ACTION | crate::substrate::RESUME_ACTION) => {
+                // §7.4 hold/resume. Surface it to the adapter (which gates
+                // server media and tells the orchestrator), then ack exactly
+                // as before so existing peers see no wire change.
+                let Some(sid) = self
+                    .connection_sessions
+                    .get(&connid)
+                    .map(|entry| entry.clone())
+                else {
+                    return self.not_found(&env, "unknown-connid").await;
+                };
+                let event = if action == crate::substrate::HOLD_ACTION {
+                    UctpSessionEvent::PeerHold {
+                        sid,
+                        connid: connid.clone(),
+                    }
+                } else {
+                    UctpSessionEvent::PeerResume {
+                        sid,
+                        connid: connid.clone(),
+                    }
+                };
+                self.emit_event(event).await?;
+                let ack = UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null)
+                    .with_in_reply_to(env.id.clone());
+                let ack = if let Some(s) = env.sid.clone() {
+                    ack.with_sid(s)
+                } else {
+                    ack
+                };
+                return self.send_out(ack.with_connid(connid_str)).await;
+            }
             // Forward-compat: ack any other (or unknown) action.
             _ => {
                 let ack = UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null)

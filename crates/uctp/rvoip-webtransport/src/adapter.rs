@@ -58,6 +58,9 @@ pub(crate) struct Route {
     pub media_router: Arc<rvoip_uctp::substrate::PeerMediaRouter>,
     pub route_cancel: CancellationToken,
     pub coordinator: Arc<rvoip_uctp::state::UctpCoordinator>,
+    /// Hold state for this route. Every server media stream on the route
+    /// drops outbound frames while it is held.
+    pub hold_gate: rvoip_uctp::substrate::MediaHoldGate,
 }
 
 pub struct UctpWtConfig {
@@ -261,6 +264,31 @@ impl UctpWtAdapter {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Hold or resume: gate server media on the route, then send
+    /// `connection.update { action: "hold" | "resume" }` to the peer
+    /// (CONVERSATION_PROTOCOL.md §7.4).
+    async fn set_hold(&self, conn: ConnectionId, hold: bool) -> RvoipResult<()> {
+        let route = self
+            .route(&conn)
+            .ok_or_else(|| RvoipError::ConnectionNotFound(conn.clone()))?;
+        let wire_connection_id =
+            rvoip_uctp::adapter_helpers::require_bound_wire_connection(&route.binding)?;
+        rvoip_uctp::substrate::send_hold_update(
+            &route.out_tx,
+            &route.hold_gate,
+            &route.sid,
+            wire_connection_id.as_str(),
+            hold,
+        )
+        .await
+    }
+
+    /// Whether the Connection is on hold by this side, the peer, or both.
+    /// `None` when the Connection is unknown.
+    pub fn is_held(&self, conn: &ConnectionId) -> Option<bool> {
+        self.routes.get(conn).map(|route| route.hold_gate.is_held())
     }
 
     fn route(&self, conn: &ConnectionId) -> Option<Route> {
@@ -473,12 +501,12 @@ impl ConnectionAdapter for UctpWtAdapter {
         Ok(())
     }
 
-    async fn hold(&self, _conn: ConnectionId) -> RvoipResult<()> {
-        Err(RvoipError::NotImplemented("rvoip-webtransport::hold"))
+    async fn hold(&self, conn: ConnectionId) -> RvoipResult<()> {
+        self.set_hold(conn, true).await
     }
 
-    async fn resume(&self, _conn: ConnectionId) -> RvoipResult<()> {
-        Err(RvoipError::NotImplemented("rvoip-webtransport::resume"))
+    async fn resume(&self, conn: ConnectionId) -> RvoipResult<()> {
+        self.set_hold(conn, false).await
     }
 
     async fn transfer(&self, _conn: ConnectionId, _target: TransferTarget) -> RvoipResult<()> {
@@ -518,7 +546,7 @@ impl ConnectionAdapter for UctpWtAdapter {
         let local_id = reservation.local_id();
         let stream_id = StreamId::new();
 
-        let stream = crate::media_stream::WebTransportDatagramMediaStream::start_with_cancel(
+        let stream = crate::media_stream::WebTransportDatagramMediaStream::start_with_hold_gate(
             stream_id.clone(),
             kind,
             codec.clone(),
@@ -526,6 +554,7 @@ impl ConnectionAdapter for UctpWtAdapter {
             local_id.get(),
             route.session.clone(),
             reservation.cancellation_token(),
+            Some(route.hold_gate.clone()),
         );
         if route.route_cancel.is_cancelled() {
             drop(reservation);
