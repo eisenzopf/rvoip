@@ -983,3 +983,195 @@ async fn a_conference_broadcast_ends_with_its_publisher_or_conference() {
         .await
         .is_err());
 }
+
+async fn wait_for_event<F>(rx: &mut tokio::sync::broadcast::Receiver<Event>, mut f: F) -> Event
+where
+    F: FnMut(&Event) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match rx.recv().await {
+                Ok(event) if f(&event) => return event,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("event stream closed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("expected event was not emitted")
+}
+
+struct CloseFailingRecordingSink;
+
+#[async_trait::async_trait]
+impl RecordingSink for CloseFailingRecordingSink {
+    async fn write(&self, _frame: MediaFrame) -> RvResult<()> {
+        Ok(())
+    }
+
+    async fn close(&self) -> RvResult<RecordingArtifact> {
+        Err(RvoipError::InvalidState("synthetic close failure"))
+    }
+}
+
+#[tokio::test]
+async fn a_failing_sink_write_emits_recording_failed_once() {
+    use rvoip_core::events::RecordingFailure;
+    let (orch, _events, stream, connid) = setup().await;
+    orch.register_recording_sink("fail", Arc::new(FailingRecordingSink));
+    let mut normalized = orch.subscribe_events();
+    let recording_id = orch
+        .start_recording(RecordingTarget::Connection(connid), "fail")
+        .await
+        .expect("recording starts");
+
+    for value in 0..8 {
+        stream
+            .inbound_tx
+            .send(frame(stream.id.clone(), value))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    let failed = wait_for_event(&mut normalized, |event| {
+        matches!(event, Event::RecordingFailed { recording_id: id, .. } if id == &recording_id)
+    })
+    .await;
+    let Event::RecordingFailed { reason, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(reason, RecordingFailure::SinkWriteFailed);
+    // The owner is removed afterwards; the failure is not repeated.
+    wait_for_event(&mut normalized, |event| {
+        matches!(event, Event::RecordingStopped { recording_id: id, .. } if id == &recording_id)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(event) = normalized.try_recv() {
+        assert!(
+            !matches!(
+                &event,
+                Event::RecordingFailed { recording_id: id, reason: RecordingFailure::SinkWriteFailed, .. }
+                    if id == &recording_id
+            ),
+            "write failure must be reported once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failing_sink_close_emits_recording_failed_on_stop() {
+    use rvoip_core::events::RecordingFailure;
+    let (orch, _events, _stream, connid) = setup().await;
+    orch.register_recording_sink("close-fail", Arc::new(CloseFailingRecordingSink));
+    let mut normalized = orch.subscribe_events();
+    let recording_id = orch
+        .start_recording(RecordingTarget::Connection(connid), "close-fail")
+        .await
+        .expect("recording starts");
+
+    assert!(orch.stop_recording(recording_id.clone()).await.is_err());
+    let failed = wait_for_event(&mut normalized, |event| {
+        matches!(event, Event::RecordingFailed { recording_id: id, .. } if id == &recording_id)
+    })
+    .await;
+    let Event::RecordingFailed { reason, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(reason, RecordingFailure::SinkCloseFailed);
+    assert!(
+        !matches!(normalized.try_recv(), Ok(Event::RecordingComplete { .. })),
+        "a failed close produces no artifact"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum AsrFault {
+    Push,
+    Close,
+}
+
+struct FaultyAsrStream(AsrFault);
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrStream for FaultyAsrStream {
+    async fn push(&self, _frame: MediaFrame) -> RvResult<()> {
+        match self.0 {
+            AsrFault::Push => Err(RvoipError::InvalidState("synthetic push failure")),
+            AsrFault::Close => Ok(()),
+        }
+    }
+    async fn next(&self) -> Option<rvoip_harness::AsrResult> {
+        std::future::pending().await
+    }
+    async fn close(&self) -> RvResult<()> {
+        match self.0 {
+            AsrFault::Push => Ok(()),
+            AsrFault::Close => Err(RvoipError::InvalidState("synthetic close failure")),
+        }
+    }
+}
+
+struct FaultyAsrProvider(AsrFault);
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrProvider for FaultyAsrProvider {
+    async fn open_stream(
+        &self,
+        _connection_id: ConnectionId,
+        _config: rvoip_harness::AsrConfig,
+    ) -> RvResult<Box<dyn rvoip_harness::AsrStream>> {
+        Ok(Box::new(FaultyAsrStream(self.0)))
+    }
+}
+
+#[tokio::test]
+async fn a_failing_asr_push_emits_transcription_failed() {
+    use rvoip_core::events::TranscriptionFailure;
+    let (orch, _events, stream, connid) = setup().await;
+    orch.register_asr_provider("push-fail", Arc::new(FaultyAsrProvider(AsrFault::Push)));
+    let mut normalized = orch.subscribe_events();
+    let transcription_id = orch
+        .start_transcription(RecordingTarget::Connection(connid), "push-fail")
+        .await
+        .expect("transcription starts");
+
+    stream
+        .inbound_tx
+        .send(frame(stream.id.clone(), 1))
+        .await
+        .unwrap();
+    let failed = wait_for_event(&mut normalized, |event| {
+        matches!(event, Event::TranscriptionFailed { transcription_id: id, .. } if id == &transcription_id)
+    })
+    .await;
+    let Event::TranscriptionFailed { reason, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(reason, TranscriptionFailure::PushFailed);
+}
+
+#[tokio::test]
+async fn a_failing_asr_close_emits_transcription_failed() {
+    use rvoip_core::events::TranscriptionFailure;
+    let (orch, _events, _stream, connid) = setup().await;
+    orch.register_asr_provider("close-fail", Arc::new(FaultyAsrProvider(AsrFault::Close)));
+    let mut normalized = orch.subscribe_events();
+    let transcription_id = orch
+        .start_transcription(RecordingTarget::Connection(connid), "close-fail")
+        .await
+        .expect("transcription starts");
+
+    orch.stop_transcription(transcription_id.clone())
+        .await
+        .expect("stop succeeds");
+    let failed = wait_for_event(&mut normalized, |event| {
+        matches!(event, Event::TranscriptionFailed { transcription_id: id, .. } if id == &transcription_id)
+    })
+    .await;
+    let Event::TranscriptionFailed { reason, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(reason, TranscriptionFailure::CloseFailed);
+}

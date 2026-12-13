@@ -310,3 +310,78 @@ async fn invalid_snapshot_is_not_stored_or_announced() {
         "VconReady was unexpectedly emitted"
     );
 }
+
+struct FailingVconStore;
+
+#[async_trait::async_trait]
+impl rvoip_core::store::VconStore for FailingVconStore {
+    async fn put(
+        &self,
+        _tenant_id: &TenantId,
+        _conversation_id: &rvoip_core::ids::ConversationId,
+        _session_id: &rvoip_core::ids::SessionId,
+        _vcon_body: Bytes,
+    ) -> rvoip_core::error::Result<rvoip_core::store::VconHandle> {
+        Err(rvoip_core::error::RvoipError::InvalidState(
+            "synthetic store failure",
+        ))
+    }
+
+    async fn get(
+        &self,
+        _handle: &rvoip_core::store::VconHandle,
+    ) -> rvoip_core::error::Result<Option<Bytes>> {
+        Ok(None)
+    }
+
+    async fn list_for_session(
+        &self,
+        _session_id: &rvoip_core::ids::SessionId,
+    ) -> rvoip_core::error::Result<Vec<rvoip_core::store::VconHandle>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_for_conversation(
+        &self,
+        _conversation_id: &rvoip_core::ids::ConversationId,
+    ) -> rvoip_core::error::Result<Vec<rvoip_core::store::VconHandle>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_failing_vcon_store_emits_vcon_failed_instead_of_vcon_ready() {
+    let mut config = Config::default();
+    config.vcon_store = std::sync::Arc::new(FailingVconStore);
+    let orch = Orchestrator::new(config);
+    let cid = orch
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    let sid = orch
+        .start_session(cid, SessionMedium::Voice, vec![])
+        .await
+        .unwrap();
+    let mut events = orch.subscribe_events();
+    orch.end_session(sid.clone(), EndReason::Normal)
+        .await
+        .unwrap();
+
+    let event = next_matching(&mut events, |e| {
+        matches!(e, Event::VconFailed { .. } | Event::VconReady { .. })
+    })
+    .await;
+    match event {
+        Event::VconFailed {
+            session_id, reason, ..
+        } => {
+            assert_eq!(session_id, sid);
+            assert_eq!(reason, rvoip_core::events::VconFailure::StoreFailed);
+        }
+        other => panic!("expected VconFailed, got {other:?}"),
+    }
+}

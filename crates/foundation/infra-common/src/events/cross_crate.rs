@@ -2927,6 +2927,18 @@ pub enum RvoipCoreCrossCrateEvent {
         recording_id: String,
         sink: String,
     },
+    /// A recording lost audio or could not produce its artifact. `reason` is
+    /// a stable lowercase name; no media or sink error text is carried.
+    RecordingFailed {
+        recording_id: String,
+        reason: String,
+    },
+    /// A transcription lost audio or did not shut down cleanly. `reason` is
+    /// a stable lowercase name; no transcript or provider text is carried.
+    TranscriptionFailed {
+        transcription_id: String,
+        reason: String,
+    },
 
     // --- vCon ---
     VconReady {
@@ -2947,6 +2959,12 @@ pub enum RvoipCoreCrossCrateEvent {
         session_id: String,
         old_url: String,
         new_url: String,
+    },
+    /// A Session ended without a vCon; no `VconReady` follows. `reason` is
+    /// a stable lowercase name.
+    VconFailed {
+        session_id: String,
+        reason: String,
     },
 
     // --- Identity ---
@@ -3087,9 +3105,12 @@ impl RvoipCoreCrossCrateEvent {
             Self::RecordingStarted { .. } => "rvoip_core.recording_started",
             Self::RecordingStopped { .. } => "rvoip_core.recording_stopped",
             Self::RecordingComplete { .. } => "rvoip_core.recording_complete",
+            Self::RecordingFailed { .. } => "rvoip_core.recording_failed",
+            Self::TranscriptionFailed { .. } => "rvoip_core.transcription_failed",
             Self::VconReady { .. } => "rvoip_core.vcon_ready",
             Self::RecordingVconLinked { .. } => "rvoip_core.recording_vcon_linked",
             Self::VconRedacted { .. } => "rvoip_core.vcon_redacted",
+            Self::VconFailed { .. } => "rvoip_core.vcon_failed",
             Self::IdentityAssuranceChanged { .. } => "rvoip_core.identity_assurance_changed",
             Self::IdentityStepUpRequested { .. } => "rvoip_core.identity_step_up_requested",
             Self::IdentityStepUpResponseReceived { .. } => {
@@ -3128,6 +3149,7 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.connection_failed",
         "rvoip_core.connections_bridged",
         "rvoip_core.connections_unbridged",
+        "rvoip_core.peer_handoff_committed",
         "rvoip_core.connection_transferred",
         "rvoip_core.connection_transfer_status",
         "rvoip_core.participant_joined",
@@ -3136,6 +3158,7 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.ai_attached",
         "rvoip_core.ai_detached",
         "rvoip_core.ai_terminated",
+        "rvoip_core.ai_teardown_failed",
         "rvoip_core.listener_attached",
         "rvoip_core.listener_detached",
         "rvoip_core.message_received",
@@ -3148,8 +3171,12 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.recording_started",
         "rvoip_core.recording_stopped",
         "rvoip_core.recording_complete",
+        "rvoip_core.recording_failed",
+        "rvoip_core.transcription_failed",
         "rvoip_core.vcon_ready",
+        "rvoip_core.recording_vcon_linked",
         "rvoip_core.vcon_redacted",
+        "rvoip_core.vcon_failed",
         "rvoip_core.identity_assurance_changed",
         "rvoip_core.identity_step_up_requested",
         "rvoip_core.identity_step_up_response_received",
@@ -3261,6 +3288,36 @@ mod tests {
                 participant_id: "part-1".into(),
                 connection_id: "conn-ai".into(),
                 tool_name: Some("lookup_order".into()),
+            },
+            RvoipCoreCrossCrateEvent::RecordingFailed {
+                recording_id: "rec-1".into(),
+                reason: "sink_write_failed".into(),
+            },
+            RvoipCoreCrossCrateEvent::TranscriptionFailed {
+                transcription_id: "trn-1".into(),
+                reason: "push_failed".into(),
+            },
+            RvoipCoreCrossCrateEvent::VconFailed {
+                session_id: "session-1".into(),
+                reason: "store_failed".into(),
+            },
+            RvoipCoreCrossCrateEvent::PeerHandoffCommitted {
+                previous_bridge_id: "bridge-0".into(),
+                bridge_id: "bridge-1".into(),
+                retained: "conn-r".into(),
+                source: "conn-s".into(),
+                target: "conn-t".into(),
+            },
+            RvoipCoreCrossCrateEvent::AiTeardownFailed {
+                attachment_id: "ai-1".into(),
+                reason: "timed_out".into(),
+            },
+            RvoipCoreCrossCrateEvent::RecordingVconLinked {
+                recording_id: "rec-1".into(),
+                session_id: "session-1".into(),
+                connection_ids: vec!["conn-1".into()],
+                handle_url: "memory:vcon/1".into(),
+                content_hash: "hash".into(),
             },
             RvoipCoreCrossCrateEvent::ParticipantRoleChanged {
                 conversation_id: "conv-1".into(),

@@ -25,7 +25,10 @@ use crate::config::Config;
 use crate::connection::{Direction, Transport};
 use crate::conversation::{Conversation, ConversationPolicy, ConversationState};
 use crate::error::{Result, RvoipError};
-use crate::events::{AiTerminalFailure, AiTerminalOutcome, Event, ProviderTeardownFailure};
+use crate::events::{
+    AiTerminalFailure, AiTerminalOutcome, Event, ProviderTeardownFailure, RecordingFailure,
+    TranscriptionFailure, VconFailure,
+};
 use crate::identity::AuthenticatedPrincipal;
 use crate::ids::{
     BridgeId, ConnectionId, ConversationId, MediaRouteId, MessageId, ParticipantId, SessionId,
@@ -5425,8 +5428,20 @@ impl Orchestrator {
         let cross_crate_publisher = self.cross_crate_publisher.clone();
         tokio::spawn(async move {
             let _ = media.drain_and_wait().await;
-            let Ok(artifact) = sink.close().await else {
-                return;
+            let artifact = match sink.close().await {
+                Ok(artifact) => artifact,
+                Err(_) => {
+                    let _ = Self::emit_to_channels(
+                        &events,
+                        cross_crate_publisher.as_deref(),
+                        Event::RecordingFailed {
+                            recording_id,
+                            reason: RecordingFailure::SinkCloseFailed,
+                            at: Utc::now(),
+                        },
+                    );
+                    return;
+                }
             };
             let event = Event::RecordingComplete {
                 recording_id,
@@ -5447,10 +5462,45 @@ impl Orchestrator {
         let stop = handle.media.begin_cooperative_stop();
         drop(handle);
         let timeout = self.provider_teardown_timeout();
+        let id = id.clone();
+        let events = self.events.clone();
+        let cross_crate_publisher = self.cross_crate_publisher.clone();
         tokio::spawn(async move {
-            let _ = stop.finish(timeout).await;
+            let outcome = stop.finish(timeout).await;
+            Self::report_transcription_teardown(
+                &events,
+                cross_crate_publisher.as_deref(),
+                id,
+                outcome,
+            );
         });
         true
+    }
+
+    /// Emit [`Event::TranscriptionFailed`] when bounded transcription
+    /// teardown did not finish cleanly. A failing `AsrStream::close` is
+    /// reported by the transcription task itself.
+    fn report_transcription_teardown(
+        events: &broadcast::Sender<Event>,
+        cross_crate_publisher: Option<&CrossCrateEventPublisher>,
+        transcription_id: crate::ids::TranscriptionId,
+        outcome: std::result::Result<(), ProviderTeardownFailure>,
+    ) {
+        let reason = match outcome {
+            Ok(()) => return,
+            Err(ProviderTeardownFailure::TimedOut) => TranscriptionFailure::TeardownTimedOut,
+            Err(ProviderTeardownFailure::CloseFailed) => TranscriptionFailure::CloseFailed,
+            Err(_) => TranscriptionFailure::TaskFailed,
+        };
+        let _ = Self::emit_to_channels(
+            events,
+            cross_crate_publisher,
+            Event::TranscriptionFailed {
+                transcription_id,
+                reason,
+                at: Utc::now(),
+            },
+        );
     }
 
     /// Current bound on cooperative provider teardown.
@@ -7348,14 +7398,30 @@ impl Orchestrator {
                                     }
                                 }
                                 Err(e) => {
-                                    warn!(?e, "VconStore::put failed; VconReady not emitted")
+                                    warn!(?e, "VconStore::put failed; VconReady not emitted");
+                                    let _ = Self::emit_to_channels(
+                                        &events_tx,
+                                        cross_crate_publisher.as_deref(),
+                                        Event::VconFailed {
+                                            session_id: sid_clone,
+                                            reason: VconFailure::StoreFailed,
+                                            at: Utc::now(),
+                                        },
+                                    );
                                 }
                             }
                         });
                     }
-                    Err(_) => warn!(
-                        "vCon conversion, validation, or serialization failed; VconReady not emitted"
-                    ),
+                    Err(_) => {
+                        warn!(
+                            "vCon conversion, validation, or serialization failed; VconReady not emitted"
+                        );
+                        self.emit(Event::VconFailed {
+                            session_id: session_id.clone(),
+                            reason: VconFailure::EncodeFailed,
+                            at: Utc::now(),
+                        });
+                    }
                 }
             }
         }
@@ -11673,6 +11739,9 @@ impl Orchestrator {
             None => shared_sink.expect("a sink or factory was resolved above"),
         };
         let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // One RecordingFailed per recording for write loss, however many
+        // per-Connection pumps share the sink.
+        let write_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let connection_ids = conns.clone();
         let mut media = MediaTapHandle::default();
         for connection_id in conns {
@@ -11688,12 +11757,27 @@ impl Orchestrator {
                 };
             let sink_for_task = Arc::clone(&sink);
             let paused_for_task = Arc::clone(&paused);
+            let write_failed = Arc::clone(&write_failed);
+            let events = self.events.clone();
+            let cross_crate_publisher = self.cross_crate_publisher.clone();
+            let recording_id = rid.clone();
             let task = tokio::spawn(async move {
                 while let Some(frame) = receiver.recv().await {
                     if paused_for_task.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }
                     if sink_for_task.write(frame).await.is_err() {
+                        if !write_failed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            let _ = Self::emit_to_channels(
+                                &events,
+                                cross_crate_publisher.as_deref(),
+                                Event::RecordingFailed {
+                                    recording_id,
+                                    reason: RecordingFailure::SinkWriteFailed,
+                                    at: Utc::now(),
+                                },
+                            );
+                        }
                         break;
                     }
                 }
@@ -11748,7 +11832,17 @@ impl Orchestrator {
         let _ = handle.media.drain_and_wait().await;
         // V2.B — permit drops with the handle struct, releasing the
         // tenant's admission slot.
-        let artifact = handle.sink.close().await?;
+        let artifact = match handle.sink.close().await {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                self.emit(Event::RecordingFailed {
+                    recording_id,
+                    reason: RecordingFailure::SinkCloseFailed,
+                    at: Utc::now(),
+                });
+                return Err(error);
+            }
+        };
         self.emit(Event::RecordingStopped {
             recording_id: recording_id.clone(),
             at: Utc::now(),
@@ -11846,6 +11940,7 @@ impl Orchestrator {
         let me = Arc::clone(self);
         let mut media = MediaTapHandle::default();
         let stop = media.shutdown_token();
+        let transcription_id = tid.clone();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -11857,6 +11952,11 @@ impl Orchestrator {
                             pushed = stream.push(frame) => pushed,
                         };
                         if pushed.is_err() {
+                            me.emit(Event::TranscriptionFailed {
+                                transcription_id: transcription_id.clone(),
+                                reason: TranscriptionFailure::PushFailed,
+                                at: Utc::now(),
+                            });
                             break;
                         }
                     }
@@ -11876,7 +11976,13 @@ impl Orchestrator {
             }
             // Teardown signals `stop` and waits for this close under a
             // deadline; aborting the task is only the timeout fallback.
-            let _ = stream.close().await;
+            if stream.close().await.is_err() {
+                me.emit(Event::TranscriptionFailed {
+                    transcription_id,
+                    reason: TranscriptionFailure::CloseFailed,
+                    at: Utc::now(),
+                });
+            }
         });
         media.push(route, task);
         let statuses = media.statuses();
@@ -11915,7 +12021,13 @@ impl Orchestrator {
         if let Some((_, mut handle)) = self.transcriptions.remove(&id) {
             let stop = handle.media.begin_cooperative_stop();
             drop(handle);
-            let _ = stop.finish(self.provider_teardown_timeout()).await;
+            let outcome = stop.finish(self.provider_teardown_timeout()).await;
+            Self::report_transcription_teardown(
+                &self.events,
+                self.cross_crate_publisher.as_deref(),
+                id,
+                outcome,
+            );
             Ok(())
         } else {
             Err(RvoipError::AdmissionRejected("transcription not found"))
