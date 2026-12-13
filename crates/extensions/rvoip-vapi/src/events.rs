@@ -102,13 +102,17 @@ impl VapiEvent {
     /// The fixed failure category for the provider's `endedReason`, when this
     /// event carries one Vapi documents as a failure or a timeout.
     ///
-    /// Only a [`VapiEvent::StatusUpdate`] or [`VapiEvent::EndOfCallReport`]
-    /// can carry it. Normal ends (the customer or assistant hung up, a
+    /// Only a [`VapiEvent::StatusUpdate`] whose status is `ended`, or a
+    /// [`VapiEvent::EndOfCallReport`], can carry it. Normal ends (the customer or assistant hung up, a
     /// forward, voicemail) and values this crate does not recognise return
     /// `None`. The provider string itself is never kept.
     pub(crate) fn ended_reason_failure(&self) -> Option<VapiAgentFailure> {
         let reason = match self {
-            Self::StatusUpdate { ended_reason, .. } => ended_reason.as_deref(),
+            // Only the terminal status update reports why the call ended.
+            Self::StatusUpdate {
+                status,
+                ended_reason,
+            } if status.eq_ignore_ascii_case("ended") => ended_reason.as_deref(),
             Self::EndOfCallReport { report } => report
                 .get("endedReason")
                 .or_else(|| report.get("call").and_then(|call| call.get("endedReason")))
@@ -386,6 +390,13 @@ mod tests {
         }
         assert_eq!(
             VapiEvent::parse(r#"{"type":"status-update","status":"ended"}"#).ended_reason_failure(),
+            None
+        );
+        assert_eq!(
+            VapiEvent::parse(
+                r#"{"type":"status-update","status":"in-progress","endedReason":"silence-timed-out"}"#
+            )
+            .ended_reason_failure(),
             None
         );
         assert_eq!(
