@@ -32,6 +32,30 @@ let ad = LdapPasswordVerifierConfig::active_directory(
 );
 ```
 
+## TLS policy
+
+By default `ldap://` URLs connect in plain text and `ldaps://` URLs verify the
+server against the platform's native roots. `LdapTlsPolicy` makes this
+explicit:
+
+```rust
+use rvoip_ldap::{LdapPasswordVerifier, LdapPasswordVerifierConfig, LdapTlsPolicy};
+
+let verifier = LdapPasswordVerifier::new(LdapPasswordVerifierConfig::openldap(
+    "ldap://directory.example.com",
+    "ou=users,dc=example,dc=com",
+))?
+.with_tls_policy(
+    LdapTlsPolicy::new()
+        .require_tls(true) // refuse plain ldap:// and ldapi://
+        .starttls(true) // upgrade ldap:// with StartTLS before binding
+        .with_extra_ca_pem(std::fs::read("/etc/ssl/corp-ca.pem")?),
+)?;
+```
+
+`with_client_config` supplies a complete `rustls::ClientConfig` instead (for
+client certificates or a custom verifier).
+
 Live tests skip unless LDAP environment variables are set. With the local
 fixture:
 
@@ -61,6 +85,11 @@ cargo test -p rvoip-ldap
 RVOIP_AD_LDAP_URL=ldaps://ad.example.com \
 RVOIP_AD_USER_BASE_DN='CN=Users,DC=example,DC=com' \
 cargo test -p rvoip-ldap
+
+# StartTLS against a server whose certificate is signed by ca.pem
+RVOIP_LDAP_STARTTLS_URL=ldap://ldap.example.test:389 \
+RVOIP_LDAP_CA_PEM_FILE=ca.pem \
+cargo test -p rvoip-ldap live_starttls
 ```
 
 For new CPaaS or enterprise applications, prefer OIDC/SAML for login and SCIM
