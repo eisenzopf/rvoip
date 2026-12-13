@@ -5,6 +5,8 @@ use std::fmt;
 use rvoip_core::ConnectionId;
 use serde_json::Value;
 
+use crate::agent::VapiAgentFailure;
+
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum VapiEvent {
@@ -97,12 +99,80 @@ impl VapiEvent {
         )
     }
 
+    /// The fixed failure category for the provider's `endedReason`, when this
+    /// event carries one Vapi documents as a failure or a timeout.
+    ///
+    /// Only a [`VapiEvent::StatusUpdate`] or [`VapiEvent::EndOfCallReport`]
+    /// can carry it. Normal ends (the customer or assistant hung up, a
+    /// forward, voicemail) and values this crate does not recognise return
+    /// `None`. The provider string itself is never kept.
+    pub(crate) fn ended_reason_failure(&self) -> Option<VapiAgentFailure> {
+        let reason = match self {
+            Self::StatusUpdate { ended_reason, .. } => ended_reason.as_deref(),
+            Self::EndOfCallReport { report } => report
+                .get("endedReason")
+                .or_else(|| report.get("call").and_then(|call| call.get("endedReason")))
+                .and_then(Value::as_str),
+            _ => None,
+        }?;
+        classify_ended_reason(reason)
+    }
+
     pub(crate) fn is_terminal_status(&self) -> bool {
         matches!(
             self,
             Self::StatusUpdate { status, .. } if status.eq_ignore_ascii_case("ended")
         ) || matches!(self, Self::EndOfCallReport { .. })
     }
+}
+
+/// Vapi `endedReason` values that end a call on a provider-side failure.
+/// Families are matched by prefix; see Vapi's "Call ended reasons" guide.
+const PROVIDER_ERROR_PREFIXES: &[&str] = &[
+    // Legacy pipeline failures: `pipeline-error-<provider>-...`.
+    "pipeline-error-",
+    "pipeline-no-available-llm-model",
+    // `call.in-progress.error-{vapifault,providerfault,configfault,...}-*`,
+    // including transport, SIP, transfer and guardrail errors.
+    "call.in-progress.error-",
+    "call.start.error-",
+    "call-start-error-",
+    "call.ringing.error-",
+    // The assistant could not be resolved from the server URL.
+    "assistant-request-",
+];
+
+/// Exact Vapi `endedReason` values that end a call on a provider-side failure.
+const PROVIDER_ERROR_REASONS: &[&str] = &[
+    "assistant-not-found",
+    "assistant-not-valid",
+    "assistant-error",
+    "assistant-join-timed-out",
+    "db-error",
+    "license-check-failed",
+    "no-server-available",
+    "unknown-error",
+    "worker-shutdown",
+    "phone-call-provider-closed-websocket",
+    "phone-call-provider-bypass-enabled-but-no-call-received",
+];
+
+/// Exact Vapi `endedReason` values for a provider-enforced call timeout.
+const TIMEOUT_REASONS: &[&str] = &["silence-timed-out", "exceeded-max-duration"];
+
+fn classify_ended_reason(reason: &str) -> Option<VapiAgentFailure> {
+    let reason = reason.trim();
+    if TIMEOUT_REASONS.contains(&reason) {
+        return Some(VapiAgentFailure::Timeout);
+    }
+    if PROVIDER_ERROR_REASONS.contains(&reason)
+        || PROVIDER_ERROR_PREFIXES
+            .iter()
+            .any(|prefix| reason.starts_with(prefix))
+    {
+        return Some(VapiAgentFailure::ProviderError);
+    }
+    None
 }
 
 fn string_field(value: &Value, name: &str) -> Option<String> {
@@ -242,6 +312,87 @@ mod tests {
                 .is_user_speech_start()
         );
         assert!(!VapiEvent::parse(r#"{"type":"transcript","role":"user"}"#).is_user_speech_start());
+    }
+
+    #[test]
+    fn ended_reason_maps_to_fixed_failure_categories() {
+        for (reason, expected) in [
+            ("silence-timed-out", Some(VapiAgentFailure::Timeout)),
+            ("exceeded-max-duration", Some(VapiAgentFailure::Timeout)),
+            (
+                "pipeline-error-openai-llm-failed",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "pipeline-no-available-llm-model",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "call.in-progress.error-vapifault-worker-died",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "call.in-progress.error-providerfault-openai-llm-failed",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "call.start.error-subscription-concurrency-limit-reached",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "call-start-error-neither-assistant-nor-server-set",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "assistant-request-returned-error",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            ("assistant-not-found", Some(VapiAgentFailure::ProviderError)),
+            (
+                "assistant-join-timed-out",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            (
+                "phone-call-provider-closed-websocket",
+                Some(VapiAgentFailure::ProviderError),
+            ),
+            ("customer-ended-call", None),
+            ("assistant-ended-call", None),
+            ("assistant-said-end-call-phrase", None),
+            ("assistant-forwarded-call", None),
+            ("voicemail", None),
+            ("manually-canceled", None),
+            ("future-reason-not-yet-documented", None),
+            ("", None),
+        ] {
+            let status = VapiEvent::parse(
+                &serde_json::json!({
+                    "type":"status-update", "status":"ended", "endedReason":reason
+                })
+                .to_string(),
+            );
+            assert_eq!(status.ended_reason_failure(), expected, "{reason}");
+            let report = VapiEvent::parse(
+                &serde_json::json!({"type":"end-of-call-report", "endedReason":reason}).to_string(),
+            );
+            assert_eq!(report.ended_reason_failure(), expected, "{reason}");
+            let nested = VapiEvent::parse(
+                &serde_json::json!({
+                    "type":"end-of-call-report", "call":{"endedReason":reason}
+                })
+                .to_string(),
+            );
+            assert_eq!(nested.ended_reason_failure(), expected, "{reason}");
+        }
+        assert_eq!(
+            VapiEvent::parse(r#"{"type":"status-update","status":"ended"}"#).ended_reason_failure(),
+            None
+        );
+        assert_eq!(
+            VapiEvent::parse(r#"{"type":"transcript","endedReason":"silence-timed-out"}"#)
+                .ended_reason_failure(),
+            None
+        );
     }
 
     #[test]

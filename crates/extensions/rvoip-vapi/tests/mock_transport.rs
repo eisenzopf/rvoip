@@ -2346,3 +2346,114 @@ async fn local_end_reason_maps_to_agent_outcome() {
         server.abort();
     }
 }
+
+/// Inject one provider message, which Vapi treats as the end of the call, and
+/// return the supervised outcome.
+async fn outcome_after_provider_message(message: Value) -> VapiAgentOutcome {
+    let (state, server, _orchestrator, call) = attach_interactive_agent().await;
+    state
+        .injected
+        .send(Injected::Text(message.to_string()))
+        .expect("inject provider message");
+    let outcome = agent_outcome(&call).await;
+    server.abort();
+    outcome
+}
+
+/// A pipeline error that Vapi reports as `endedReason` on the terminal status
+/// update is a provider failure, not a normal end.
+#[tokio::test]
+async fn ended_reason_pipeline_error_is_provider_error() {
+    let outcome = outcome_after_provider_message(json!({
+        "type": "status-update",
+        "status": "ended",
+        "endedReason": "pipeline-error-openai-llm-failed",
+    }))
+    .await;
+    assert_eq!(
+        outcome,
+        VapiAgentOutcome::AgentFailed(VapiAgentFailure::ProviderError)
+    );
+    assert_eq!(VapiAgentFailure::ProviderError.as_str(), "provider_error");
+}
+
+/// A Vapi or upstream fault reported on the end-of-call report is a provider
+/// failure.
+#[tokio::test]
+async fn ended_reason_provider_fault_on_report_is_provider_error() {
+    let outcome = outcome_after_provider_message(json!({
+        "type": "end-of-call-report",
+        "endedReason": "call.in-progress.error-vapifault-worker-died",
+    }))
+    .await;
+    assert_eq!(
+        outcome,
+        VapiAgentOutcome::AgentFailed(VapiAgentFailure::ProviderError)
+    );
+}
+
+/// Silence timeouts and the maximum call duration are timeouts.
+#[tokio::test]
+async fn ended_reason_silence_and_max_duration_are_timeouts() {
+    for reason in ["silence-timed-out", "exceeded-max-duration"] {
+        let outcome = outcome_after_provider_message(json!({
+            "type": "status-update",
+            "status": "ended",
+            "endedReason": reason,
+        }))
+        .await;
+        assert_eq!(
+            outcome,
+            VapiAgentOutcome::AgentFailed(VapiAgentFailure::Timeout),
+            "{reason}"
+        );
+    }
+}
+
+/// A normal end reason, and one this crate does not recognise, both stay
+/// `AgentEnded` as before.
+#[tokio::test]
+async fn ended_reason_normal_and_unknown_are_agent_ended() {
+    for reason in [
+        "customer-ended-call",
+        "assistant-ended-call",
+        "future-reason",
+    ] {
+        let outcome = outcome_after_provider_message(json!({
+            "type": "status-update",
+            "status": "ended",
+            "endedReason": reason,
+        }))
+        .await;
+        assert_eq!(outcome, VapiAgentOutcome::AgentEnded, "{reason}");
+        assert_eq!(outcome.failure(), None);
+    }
+}
+
+/// Provider text in `endedReason` or around it never reaches the outcome:
+/// only the fixed category is reported.
+#[tokio::test]
+async fn ended_reason_provider_text_is_redacted_from_the_outcome() {
+    let canary = format!("canary-{:x}", std::process::id());
+    let outcome = outcome_after_provider_message(json!({
+        "type": "end-of-call-report",
+        "endedReason": format!("pipeline-error-{canary}-500-server-error"),
+        "summary": format!("summary {canary}"),
+        "call": {"id": canary, "endedMessage": format!("detail {canary}")},
+    }))
+    .await;
+    assert_eq!(
+        outcome,
+        VapiAgentOutcome::AgentFailed(VapiAgentFailure::ProviderError)
+    );
+    let rendered = format!(
+        "{outcome:?} {} {:?}",
+        VapiAgentFailure::ProviderError,
+        outcome.failure()
+    );
+    assert_eq!(
+        rendered,
+        "AgentFailed(ProviderError) provider_error Some(ProviderError)"
+    );
+    assert!(!rendered.contains(&canary));
+}
