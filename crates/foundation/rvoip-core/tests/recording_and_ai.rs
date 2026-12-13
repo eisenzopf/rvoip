@@ -2064,3 +2064,61 @@ async fn transcription_drain_closes_streams_and_refuses_new_ones() {
         Err(RvoipError::InvalidState(_))
     ));
 }
+
+#[tokio::test]
+async fn a_hung_ai_teardown_cannot_leave_transcriptions_open() {
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Hang, None).await;
+    // Long enough that the caller's budget runs out first.
+    fx.orch
+        .set_provider_teardown_timeout(Duration::from_secs(2));
+    let config = HashMap::from([
+        ("asr".to_string(), "blocking".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let aid = fx
+        .orch
+        .attach_ai(fx.connid.clone(), "blocking", config.clone())
+        .await
+        .unwrap();
+    fx.orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "blocking")
+        .await
+        .unwrap();
+    let probe = fx.probe.clone();
+    wait_until("both ASR streams to block", || {
+        TeardownProbe::get(&probe.blocked) >= 2
+    })
+    .await;
+    let mut events = fx.orch.subscribe_events();
+
+    // A short budget gives up while the AI close still hangs.
+    assert!(tokio::time::timeout(
+        Duration::from_millis(50),
+        fx.orch.drain_ai_and_transcriptions()
+    )
+    .await
+    .is_err());
+
+    // Both drains had already begun: nothing new starts, nothing stays live.
+    assert_eq!(fx.orch.ai_attachment_count(), 0);
+    assert_eq!(fx.orch.transcription_count(), 0);
+    assert!(matches!(
+        fx.orch
+            .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "blocking")
+            .await,
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert!(matches!(
+        fx.orch
+            .attach_ai(fx.connid.clone(), "blocking", config)
+            .await,
+        Err(RvoipError::InvalidState(_))
+    ));
+    // The abandoned AI teardown still finishes and reports.
+    let seen = teardown_events(&mut events, &aid).await;
+    assert!(
+        matches!(seen.last(), Some(Event::AiDetached { .. })),
+        "{seen:?}"
+    );
+}

@@ -297,13 +297,21 @@ impl VapiAdapter {
                 }
             });
         }
+        // Let every terminate finish before reporting the first failure, so
+        // one failed call never leaves the others running.
         let joined = tokio::time::timeout_at(deadline, async {
+            let mut first_error = None;
             while let Some(result) = tasks.join_next().await {
-                result.map_err(|error| {
-                    RvoipError::Adapter(format!("Vapi drain task failed: {error}"))
-                })??;
+                let outcome = result
+                    .map_err(|error| {
+                        RvoipError::Adapter(format!("Vapi drain task failed: {error}"))
+                    })
+                    .and_then(|ended| ended);
+                if let Err(error) = outcome {
+                    first_error.get_or_insert(error);
+                }
             }
-            RvoipResult::<()>::Ok(())
+            first_error.map_or(Ok(()), Err)
         })
         .await;
         match joined {

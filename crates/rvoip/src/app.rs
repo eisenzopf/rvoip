@@ -1101,13 +1101,16 @@ pub struct IngressHealth {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct DrainOutcome {
-    /// Whether every retained lifecycle task and every AI-attachment and
-    /// transcription teardown finished within the budget.
+    /// Whether every retained lifecycle task finished within the budget
+    /// (and, for [`RvoipApp::drain_for_shutdown`], every AI-attachment and
+    /// transcription teardown too).
     pub completed: bool,
     /// Tasks still retained when the budget expired.
     pub remaining_tasks: usize,
     /// AI-attachment and transcription teardowns (provider streams still
-    /// closing) left running when the drain gave up on them.
+    /// closing) left running when [`RvoipApp::drain_for_shutdown`] gave up
+    /// on them. Always zero from [`RvoipApp::drain`], which leaves AI work
+    /// running.
     pub ai_teardowns_remaining: usize,
 }
 
@@ -1618,30 +1621,51 @@ impl RvoipApp {
     /// Stop taking new work and wait, within a budget, for retained
     /// connection lifecycle tasks to converge.
     ///
-    /// AI attachments and transcriptions are drained first: new ones are
-    /// refused, live ones are torn down through the bounded provider
-    /// teardown (their quota slots return), and the teardowns are joined.
-    /// Then prepared outbound connections and connection lifecycle tasks
-    /// drain.
+    /// Terminal: adapter registration and new connection-side work are
+    /// rejected once this begins. The outcome reports honestly whether the
+    /// budget was enough rather than blocking forever.
     ///
-    /// Terminal: adapter registration, new connection-side work, AI
-    /// attachments and transcriptions are rejected once this begins. The
-    /// outcome reports honestly whether the budget was enough rather than
-    /// blocking forever.
+    /// Calls already in progress, and their AI attachments and
+    /// transcriptions, keep running, as a rolling deploy needs. Use
+    /// [`Self::drain_for_shutdown`] to tear them down too.
     pub async fn drain(&self, budget: Duration) -> DrainOutcome {
         let orchestrator = &self.state.orchestrator;
+        orchestrator.drain_prepared_outbound_connections().await;
+        let completed =
+            tokio::time::timeout(budget, orchestrator.drain_connection_lifecycle_tasks())
+                .await
+                .is_ok();
+        DrainOutcome {
+            completed,
+            remaining_tasks: orchestrator.connection_lifecycle_task_count(),
+            ai_teardowns_remaining: 0,
+        }
+    }
+
+    /// Like [`Self::drain`], but first tears down AI work for a process
+    /// shutdown: new AI attachments and transcriptions are refused, live
+    /// ones are torn down through the bounded provider teardown (their
+    /// quota slots return), and the teardowns are joined. Then prepared
+    /// outbound connections and connection lifecycle tasks drain, as in
+    /// [`Self::drain`], under the same budget.
+    ///
+    /// Terminal for everything [`Self::drain`] stops, plus AI attachments
+    /// and transcriptions.
+    pub async fn drain_for_shutdown(&self, budget: Duration) -> DrainOutcome {
+        let orchestrator = &self.state.orchestrator;
         let deadline = tokio::time::Instant::now() + budget;
-        let ai_teardowns_remaining = match tokio::time::timeout_at(deadline, async {
-            let ai = orchestrator.drain_ai_attachments().await;
-            ai + orchestrator.drain_transcriptions().await
-        })
-        .await
-        {
-            Ok(remaining) => remaining,
-            Err(_) => {
-                orchestrator.ai_teardown_count() + orchestrator.transcription_teardown_count()
-            }
-        };
+        // Both drains stop admission and start every teardown before the
+        // first await, so a budget that runs out here still leaves AI
+        // attachments and transcriptions refused.
+        let ai_teardowns_remaining =
+            match tokio::time::timeout_at(deadline, orchestrator.drain_ai_and_transcriptions())
+                .await
+            {
+                Ok(remaining) => remaining,
+                Err(_) => {
+                    orchestrator.ai_teardown_count() + orchestrator.transcription_teardown_count()
+                }
+            };
         orchestrator.drain_prepared_outbound_connections().await;
         let lifecycle_completed =
             tokio::time::timeout_at(deadline, orchestrator.drain_connection_lifecycle_tasks())
@@ -3027,6 +3051,33 @@ mod tests {
         // An idle runtime converges well inside the budget; the point is
         // that the join point exists and answers honestly either way.
         let outcome = app.drain(Duration::from_secs(5)).await;
+        assert!(outcome.completed, "idle drain should finish in budget");
+        assert_eq!(outcome.remaining_tasks, 0);
+        assert_eq!(outcome.ai_teardowns_remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn plain_drain_leaves_ai_work_running() {
+        let app = authoritative_app(AuthoritativeIngressConfig::default()).await;
+        let _ingress = app.take_authoritative_ingress();
+        let outcome = app.drain(Duration::from_secs(5)).await;
+        assert!(outcome.completed);
+        // `drain` does not stop AI admission: the attach fails only because
+        // the Connection is unknown.
+        assert!(!matches!(
+            app.state
+                .orchestrator
+                .attach_ai(ConnectionId::new(), "any", HashMap::new())
+                .await,
+            Err(rvoip_core::RvoipError::InvalidState(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_for_shutdown_is_bounded_and_refuses_ai_work() {
+        let app = authoritative_app(AuthoritativeIngressConfig::default()).await;
+        let _ingress = app.take_authoritative_ingress();
+        let outcome = app.drain_for_shutdown(Duration::from_secs(5)).await;
         assert!(outcome.completed, "idle drain should finish in budget");
         assert_eq!(outcome.remaining_tasks, 0);
         assert_eq!(outcome.ai_teardowns_remaining, 0);
