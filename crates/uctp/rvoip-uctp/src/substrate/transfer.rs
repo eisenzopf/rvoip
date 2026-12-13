@@ -17,7 +17,6 @@
 //! and above failure.
 
 use std::fmt;
-use std::sync::Arc;
 
 use rvoip_core::error::{Result as CoreResult, RvoipError};
 use serde_json::{json, Map, Value};
@@ -238,10 +237,22 @@ pub async fn send_transfer_request(
 }
 
 /// The latest transfer request a peer made on one route, kept until the
-/// application takes it. Cloning shares the same slot.
-#[derive(Clone, Default)]
+/// application takes it.
+///
+/// An empty slot is a small inline lock and allocates nothing; a request is
+/// boxed only when a peer actually asks for a transfer, so routes that never
+/// transfer pay no allocation. The slot belongs to the route entry it lives
+/// in: a clone starts empty rather than sharing the original's request.
+#[derive(Default)]
 pub struct PeerTransferRequestSlot {
-    slot: Arc<parking_lot::Mutex<Option<UctpTransferRequest>>>,
+    slot: parking_lot::Mutex<Option<Box<UctpTransferRequest>>>,
+}
+
+impl Clone for PeerTransferRequestSlot {
+    /// A new, empty slot.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl fmt::Debug for PeerTransferRequestSlot {
@@ -254,19 +265,19 @@ impl fmt::Debug for PeerTransferRequestSlot {
 }
 
 impl PeerTransferRequestSlot {
-    /// An empty slot.
+    /// An empty slot. Allocates nothing.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Store `request`, replacing any earlier one that was not taken.
     pub fn set(&self, request: UctpTransferRequest) {
-        *self.slot.lock() = Some(request);
+        *self.slot.lock() = Some(Box::new(request));
     }
 
     /// Take the stored request, leaving the slot empty.
     pub fn take(&self) -> Option<UctpTransferRequest> {
-        self.slot.lock().take()
+        self.slot.lock().take().map(|request| *request)
     }
 }
 
@@ -327,6 +338,20 @@ fn connection_update(sid: &str, wire_connid: &str, action: &str, details: Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_transfer_slot_is_inline_and_lazy() {
+        // One lock word plus one pointer: nothing allocated until a peer
+        // asks for a transfer.
+        assert!(std::mem::size_of::<PeerTransferRequestSlot>() <= 2 * std::mem::size_of::<usize>());
+        let slot = PeerTransferRequestSlot::new();
+        assert!(slot.take().is_none());
+        let request = UctpTransferRequest::blind(UctpTransferTarget::Uri("sip:bob@example.com".into()));
+        slot.set(request.clone());
+        assert!(slot.clone().take().is_none(), "a clone starts empty");
+        assert_eq!(slot.take(), Some(request));
+        assert!(slot.take().is_none());
+    }
 
     #[test]
     fn details_round_trip() {
