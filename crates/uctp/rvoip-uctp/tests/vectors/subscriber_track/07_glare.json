@@ -1,0 +1,121 @@
+{
+  "name": "07_glare",
+  "description": "The client's own offer collides with the server's. The impolite server refuses it with 409 renegotiation-glare; the polite client rolls back and answers the server.",
+  "valid": true,
+  "steps": [
+    {
+      "from": "server",
+      "envelope": {
+        "v": 1,
+        "type": "connection.update",
+        "id": "env_o1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "payload": {
+          "action": "renegotiate-media",
+          "details": {
+            "substrate_setup": {
+              "kind": "websocket+webrtc",
+              "sdp": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\na=ssrc:305419896 cname:rvoip\r\na=ice-ufrag:vect\r\na=ice-pwd:vectorvectorvectorvector\r\na=fingerprint:sha-256 AB:CD\r\na=setup:actpass\r\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "from": "client",
+      "envelope": {
+        "v": 1,
+        "type": "connection.update",
+        "id": "env_c1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "payload": {
+          "action": "renegotiate-media",
+          "details": {
+            "substrate_setup": {
+              "kind": "websocket+webrtc",
+              "sdp": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\na=ice-ufrag:vect\r\na=ice-pwd:vectorvectorvectorvector\r\na=fingerprint:sha-256 AB:CD\r\na=setup:actpass\r\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "from": "server",
+      "envelope": {
+        "v": 1,
+        "type": "error",
+        "id": "env_g1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "in_reply_to": "env_c1",
+        "payload": {
+          "code": 409,
+          "category": "conflict",
+          "reason": "renegotiation-glare"
+        }
+      }
+    },
+    {
+      "from": "client",
+      "envelope": {
+        "v": 1,
+        "type": "connection.update",
+        "id": "env_a1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "in_reply_to": "env_o1",
+        "payload": {
+          "action": "renegotiate-media",
+          "details": {
+            "substrate_setup": {
+              "kind": "websocket+webrtc",
+              "sdp": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=recvonly\r\na=rtpmap:111 opus/48000/2\r\na=ice-ufrag:vect\r\na=ice-pwd:vectorvectorvectorvector\r\na=fingerprint:sha-256 AB:CD\r\na=setup:active\r\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "from": "server",
+      "envelope": {
+        "v": 1,
+        "type": "connection.update",
+        "id": "env_t1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "payload": {
+          "action": "subscriber-track",
+          "streams": [
+            "strm_publisher_audio"
+          ],
+          "details": {
+            "mid": "1",
+            "ssrc": 305419896,
+            "stream_local_id": 7
+          }
+        }
+      }
+    },
+    {
+      "from": "client",
+      "envelope": {
+        "v": 1,
+        "type": "ack",
+        "id": "env_k1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "in_reply_to": "env_t1",
+        "payload": {}
+      }
+    }
+  ],
+  "outcome": "added"
+}

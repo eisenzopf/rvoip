@@ -1,0 +1,44 @@
+{
+  "name": "11_announce_without_offer",
+  "description": "Invalid: subscriber-track must follow a server re-offer.",
+  "valid": false,
+  "steps": [
+    {
+      "from": "server",
+      "envelope": {
+        "v": 1,
+        "type": "connection.update",
+        "id": "env_t1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "payload": {
+          "action": "subscriber-track",
+          "streams": [
+            "strm_publisher_audio"
+          ],
+          "details": {
+            "mid": "1",
+            "ssrc": 305419896,
+            "stream_local_id": 7
+          }
+        }
+      }
+    },
+    {
+      "from": "client",
+      "envelope": {
+        "v": 1,
+        "type": "ack",
+        "id": "env_k1",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_subscriber",
+        "in_reply_to": "env_t1",
+        "payload": {}
+      }
+    }
+  ],
+  "violation": "subscriber-track must follow a server re-offer",
+  "error": "announce-without-offer"
+}
