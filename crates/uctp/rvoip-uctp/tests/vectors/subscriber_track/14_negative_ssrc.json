@@ -1,0 +1,29 @@
+{
+  "name": "14_negative_ssrc",
+  "description": "Invalid: ssrc is unsigned.",
+  "valid": false,
+  "announce": {
+    "v": 1,
+    "type": "connection.update",
+    "id": "env_14",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "connid": "conn_subscriber",
+    "payload": {
+      "action": "subscriber-track",
+      "streams": [
+        "strm_publisher_audio"
+      ],
+      "details": {
+        "op": "add",
+        "mid": "1",
+        "ssrc": -1,
+        "stream_local_id": 7,
+        "from_participant": "part_publisher",
+        "kind": "audio"
+      }
+    }
+  },
+  "violation": "ssrc is unsigned"
+}

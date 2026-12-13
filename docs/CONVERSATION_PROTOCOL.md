@@ -1091,6 +1091,78 @@ Removes routing-table entries for the listed Streams toward this Connection. Ide
 
 `active_participant: null` indicates silence / no dominant speaker. Detection algorithm is implementation-policy; servers may emit at any cadence or not at all.
 
+#### `connection.update` action `subscriber-track` (S→C, WebSocket+WebRTC)
+
+On QUIC and WebTransport a subscriber learns which media belongs to which
+Stream from `stream_local_id` in each datagram (§10.1). On the WebSocket
+fallback (§10.2) media arrives as WebRTC tracks on the subscriber's
+PeerConnection instead, so the server announces each track it adds or removes
+for a subscription with a `connection.update` on the **subscriber's**
+Connection:
+
+```json
+{
+  "type": "connection.update",
+  "id": "env_...",
+  "cid": "conv_...",
+  "sid": "sess_...",
+  "connid": "conn_subscriber",
+  "payload": {
+    "action": "subscriber-track",
+    "streams": ["strm_publisher_audio"],
+    "details": {
+      "op": "add",
+      "mid": "1",
+      "ssrc": 305419896,
+      "stream_local_id": 7,
+      "from_participant": "part_publisher",
+      "kind": "audio",
+      "substrate_setup": { "kind": "websocket+webrtc", "sdp": "<complete SDP offer>" }
+    }
+  }
+}
+```
+
+| Field | Rule |
+|---|---|
+| `streams` | Exactly one entry: the publisher's `strm_id` this track carries. |
+| `details.op` | `"add"` (a track now carries the Stream) or `"remove"` (it no longer does). |
+| `details.mid` | Nonempty string: the `a=mid` of the m-line in the subscriber's PeerConnection that carries the track. |
+| `details.ssrc` | Integer 0–4294967295: the RTP SSRC the server sends on that m-line for this Stream. |
+| `details.stream_local_id` | Integer 0–65535: the subscriber peer's handle for this Stream, the same value its `stream.opened` (§7.4) announces, so applications can join track events to Stream events. |
+| `details.from_participant` | Optional. The publishing Participant. |
+| `details.kind` | Optional. `audio`, `video` or `screenshare`, matching the m-line's media type. |
+| `details.substrate_setup` | Present when the change needs SDP renegotiation: a complete §10.2.1 offer whose m-line `details.mid` carries `a=ssrc:<details.ssrc>` (for `add`), or is set `inactive` (for `remove`). Absent when the track reuses an m-line already negotiated with the same `mid` and SSRC. |
+
+Rules:
+
+- The server sends `subscriber-track` only on `websocket+webrtc` Connections,
+  and only for Streams the Connection subscribed to (§7.7). The server sends
+  `add` before it forwards media on that SSRC, and `remove` when it stops.
+  One envelope announces one track.
+- A `(mid, ssrc)` pair identifies at most one Stream on a Connection at a time.
+  A new `add` for a `mid` replaces the previous mapping for that `mid`.
+- With `substrate_setup`, the client applies the offer and replies with a
+  correlated `connection.update` with `action: "subscriber-track"`, the same
+  `streams`, and `details.substrate_setup` holding its complete SDP answer.
+  Without it, the client replies `ack`.
+- A client that cannot apply the change replies `error`: `488`
+  `incompatible-capabilities` for an SDP it cannot accept, `404` for an
+  unknown `mid`, `501` when it does not implement subscriber tracks.
+- Backward compatibility: a peer that does not know this action replies with
+  a plain `ack`, as rvoip's coordinator does for every `connection.update`
+  action it does not recognize. Therefore an
+  `add` that carried `substrate_setup` and got only an `ack`, with no SDP
+  answer, means the client does not support subscriber tracks. The server
+  MUST NOT forward media for that Stream on that Connection. It SHOULD send
+  no further `subscriber-track` updates there.
+- Clients MUST NOT send `subscriber-track` except as the reply above.
+
+Wire vectors (valid and invalid announcements and replies) live in
+`crates/uctp/rvoip-uctp/tests/vectors/subscriber_track/`. The Rust tests and
+the `sdk/uctp-js` tests both run them. This revision defines the wire format
+only; the `rvoip-websocket` fallback does not emit it yet.
+
 ---
 
 ## 8. Capability negotiation

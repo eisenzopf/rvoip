@@ -1,0 +1,28 @@
+{
+  "name": "06_ssrc_boundaries",
+  "description": "SSRC and stream_local_id accept their full unsigned ranges.",
+  "valid": true,
+  "announce": {
+    "v": 1,
+    "type": "connection.update",
+    "id": "env_st06",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "connid": "conn_subscriber",
+    "payload": {
+      "action": "subscriber-track",
+      "streams": [
+        "strm_publisher_audio"
+      ],
+      "details": {
+        "op": "add",
+        "mid": "1",
+        "ssrc": 4294967295,
+        "stream_local_id": 65535,
+        "from_participant": "part_publisher",
+        "kind": "audio"
+      }
+    }
+  }
+}

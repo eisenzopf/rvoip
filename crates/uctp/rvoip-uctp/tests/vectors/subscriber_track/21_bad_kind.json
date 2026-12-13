@@ -1,0 +1,29 @@
+{
+  "name": "21_bad_kind",
+  "description": "Invalid: kind is audio, video or screenshare.",
+  "valid": false,
+  "announce": {
+    "v": 1,
+    "type": "connection.update",
+    "id": "env_21",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "connid": "conn_subscriber",
+    "payload": {
+      "action": "subscriber-track",
+      "streams": [
+        "strm_publisher_audio"
+      ],
+      "details": {
+        "op": "add",
+        "mid": "1",
+        "ssrc": 305419896,
+        "stream_local_id": 7,
+        "from_participant": "part_publisher",
+        "kind": "data"
+      }
+    }
+  },
+  "violation": "kind is audio, video or screenshare"
+}

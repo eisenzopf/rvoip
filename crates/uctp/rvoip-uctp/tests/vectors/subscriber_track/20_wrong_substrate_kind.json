@@ -1,0 +1,33 @@
+{
+  "name": "20_wrong_substrate_kind",
+  "description": "Invalid: substrate_setup.kind must be websocket+webrtc.",
+  "valid": false,
+  "announce": {
+    "v": 1,
+    "type": "connection.update",
+    "id": "env_20",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "connid": "conn_subscriber",
+    "payload": {
+      "action": "subscriber-track",
+      "streams": [
+        "strm_publisher_audio"
+      ],
+      "details": {
+        "op": "add",
+        "mid": "1",
+        "ssrc": 305419896,
+        "stream_local_id": 7,
+        "from_participant": "part_publisher",
+        "kind": "audio",
+        "substrate_setup": {
+          "kind": "quic",
+          "sdp": "v=0\r\no=- 1 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\na=ssrc:305419896 cname:rvoip\r\na=ice-ufrag:vect\r\na=ice-pwd:vectorvectorvectorvector\r\na=fingerprint:sha-256 AB:CD\r\na=setup:actpass\r\n"
+        }
+      }
+    }
+  },
+  "violation": "substrate_setup.kind must be websocket+webrtc"
+}
