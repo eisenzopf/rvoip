@@ -6,8 +6,8 @@
 //!
 //! - [`claim`](RedisMoqPublicationAuthority::claim) takes a time-limited lease
 //!   when no live lease exists. Every successful claim draws a new generation
-//!   from a Redis `INCR` counter, so fences only ever move forward and a
-//!   publication that is released and claimed again gets a different fence.
+//!   from a Redis `INCR` counter, so a publication that is released and
+//!   claimed again gets a different, higher fence.
 //! - [`renew`](RedisMoqPublicationAuthority::renew) extends the lease, and
 //!   [`release`](RedisMoqPublicationAuthority::release) ends it; both succeed
 //!   only for the caller holding the current fence.
@@ -17,13 +17,31 @@
 //!   absent, so a replica that lost its lease is fenced out on its next
 //!   revalidation.
 //!
-//! Each fence also carries a random per-claim nonce, so fences stay unique
-//! even if the generation counter is lost with Redis data. All keys for one
-//! publication share a hash tag, so the Lua operations are valid on a
-//! cluster-aware Redis client.
+//! # One clock
+//!
+//! Lease liveness is decided by the Redis server's clock alone: the scripts
+//! read `TIME` and set the key's expiry from it, and a lease is live exactly
+//! while its key exists. Replica clocks never decide who holds a
+//! publication, so a replica whose clock runs ahead cannot take over a live
+//! lease, and one whose clock runs behind cannot shorten its own lease.
+//!
+//! # Fence uniqueness
+//!
+//! Each fence is `g<generation>-<nonce>`, where the nonce is random per
+//! claim. The generation counter is kept for
+//! [`with_generation_retention`](RedisMoqPublicationAuthorityConfig::with_generation_retention)
+//! (24 hours by default, and never less than the lease TTL) after the last
+//! claim, so an idle publication does not leave a key behind for ever. When
+//! the counter expires, or is lost with Redis data, generations restart, but
+//! fences stay unique because of the nonce.
+//!
+//! All keys for one publication share a hash tag, so the Lua operations are
+//! valid on a cluster-aware Redis client.
+
+use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use rvoip_moq::{
     MoqNamespace, MoqPublisherPublicationAuthority, MoqPublisherPublicationAuthorityError,
     MoqPublisherPublicationGrant, MoqPublisherPublicationRequest,
@@ -32,6 +50,12 @@ use rvoip_moq::{
 use crate::moq::hex_bytes;
 
 const DEFAULT_NAMESPACE: &str = "rvoip:moq";
+const DEFAULT_GENERATION_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound for lease TTLs and generation retention. It keeps every
+/// millisecond timestamp the scripts compute exact in Lua's doubles.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_NAMESPACE_BYTES: usize = 128;
 const MAX_HOLDER_BYTES: usize = 128;
 
@@ -41,49 +65,49 @@ const RESULT_STALE_FENCE: i64 = 2;
 const RESULT_EXPIRED: i64 = 3;
 
 /// KEYS[1] = lease hash, KEYS[2] = generation counter.
-/// ARGV: now_ms, expires_ms, holder, nonce.
+/// ARGV: ttl_ms, holder, nonce, generation_retention_ms.
+/// Returns {code, generation, fence, expires_ms}.
 const CLAIM_SCRIPT: &str = r#"
-local now_ms = tonumber(ARGV[1])
-local expires_ms = tonumber(ARGV[2])
-if expires_ms <= now_ms then
-    return {3, 0, ""}
-end
-if redis.call("EXISTS", KEYS[1]) == 1 then
-    local current_expiry = tonumber(redis.call("HGET", KEYS[1], "expires_ms"))
-    if current_expiry and current_expiry > now_ms then
-        return {1, 0, ""}
-    end
+local time = redis.call("TIME")
+local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local current_expiry = tonumber(redis.call("HGET", KEYS[1], "expires_ms"))
+if current_expiry and current_expiry > now_ms then
+    return {1, 0, "", 0}
 end
 local generation = redis.call("INCR", KEYS[2])
-local fence = "g" .. generation .. "-" .. ARGV[4]
+redis.call("PEXPIRE", KEYS[2], ARGV[4])
+local expires_ms = now_ms + tonumber(ARGV[1])
+local fence = "g" .. generation .. "-" .. ARGV[3]
 redis.call("DEL", KEYS[1])
 redis.call("HSET", KEYS[1],
     "fence", fence,
-    "holder", ARGV[3],
+    "holder", ARGV[2],
     "generation", generation,
-    "expires_ms", ARGV[2])
-redis.call("PEXPIREAT", KEYS[1], expires_ms)
-return {0, generation, fence}
+    "expires_ms", string.format("%d", expires_ms))
+redis.call("PEXPIREAT", KEYS[1], string.format("%d", expires_ms))
+return {0, generation, fence, expires_ms}
 "#;
 
-/// KEYS[1] = lease hash. ARGV: now_ms, expires_ms, fence, holder.
+/// KEYS[1] = lease hash. ARGV: ttl_ms, fence, holder.
+/// Returns {code, expires_ms}.
 const RENEW_SCRIPT: &str = r#"
-local now_ms = tonumber(ARGV[1])
-local expires_ms = tonumber(ARGV[2])
+local time = redis.call("TIME")
+local now_ms = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 local fence = redis.call("HGET", KEYS[1], "fence")
 if not fence then
-    return 3
+    return {3, 0}
 end
-if fence ~= ARGV[3] or redis.call("HGET", KEYS[1], "holder") ~= ARGV[4] then
-    return 2
+if fence ~= ARGV[2] or redis.call("HGET", KEYS[1], "holder") ~= ARGV[3] then
+    return {2, 0}
 end
 local current_expiry = tonumber(redis.call("HGET", KEYS[1], "expires_ms"))
-if not current_expiry or current_expiry <= now_ms or expires_ms <= now_ms then
-    return 3
+if not current_expiry or current_expiry <= now_ms then
+    return {3, 0}
 end
-redis.call("HSET", KEYS[1], "expires_ms", ARGV[2])
-redis.call("PEXPIREAT", KEYS[1], expires_ms)
-return 0
+local expires_ms = now_ms + tonumber(ARGV[1])
+redis.call("HSET", KEYS[1], "expires_ms", string.format("%d", expires_ms))
+redis.call("PEXPIREAT", KEYS[1], string.format("%d", expires_ms))
+return {0, expires_ms}
 "#;
 
 /// KEYS[1] = lease hash. ARGV: fence, holder.
@@ -115,7 +139,7 @@ pub enum RedisMoqPublicationError {
     /// The lease lapsed before it was renewed; claim the publication again.
     #[error("MOQT publication lease has expired")]
     Expired,
-    /// Redis could not be reached or returned an unexpected reply.
+    /// Redis could not be reached, timed out or returned an unexpected reply.
     #[error("Redis MOQT publication authority operation failed")]
     BackendUnavailable,
 }
@@ -126,14 +150,22 @@ pub enum RedisMoqPublicationError {
 pub struct RedisMoqPublicationAuthorityConfig {
     redis_url: String,
     namespace: String,
+    generation_retention: Duration,
+    connection_timeout: Duration,
+    response_timeout: Duration,
 }
 
 impl RedisMoqPublicationAuthorityConfig {
-    /// Configuration for `redis_url` with the default key namespace.
+    /// Configuration for `redis_url` with the default key namespace, a
+    /// 24-hour generation retention and 2-second connection and response
+    /// timeouts.
     pub fn new(redis_url: impl Into<String>) -> Self {
         Self {
             redis_url: redis_url.into(),
             namespace: DEFAULT_NAMESPACE.to_owned(),
+            generation_retention: DEFAULT_GENERATION_RETENTION,
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
         }
     }
 
@@ -143,9 +175,43 @@ impl RedisMoqPublicationAuthorityConfig {
         self
     }
 
+    /// How long a publication's generation counter is kept after its last
+    /// claim. A claim never keeps it for less than its own lease TTL.
+    pub const fn with_generation_retention(mut self, retention: Duration) -> Self {
+        self.generation_retention = retention;
+        self
+    }
+
+    /// Bound on establishing a Redis connection.
+    pub const fn with_connection_timeout(mut self, timeout: Duration) -> Self {
+        self.connection_timeout = timeout;
+        self
+    }
+
+    /// Bound on each Redis command's response.
+    pub const fn with_response_timeout(mut self, timeout: Duration) -> Self {
+        self.response_timeout = timeout;
+        self
+    }
+
     /// The configured key namespace.
     pub fn namespace(&self) -> &str {
         &self.namespace
+    }
+
+    /// The configured generation retention.
+    pub const fn generation_retention(&self) -> Duration {
+        self.generation_retention
+    }
+
+    /// The configured connection timeout.
+    pub const fn connection_timeout(&self) -> Duration {
+        self.connection_timeout
+    }
+
+    /// The configured response timeout.
+    pub const fn response_timeout(&self) -> Duration {
+        self.response_timeout
     }
 }
 
@@ -155,6 +221,9 @@ impl std::fmt::Debug for RedisMoqPublicationAuthorityConfig {
             .debug_struct("RedisMoqPublicationAuthorityConfig")
             .field("redis_url", &"<redacted>")
             .field("namespace", &self.namespace)
+            .field("generation_retention", &self.generation_retention)
+            .field("connection_timeout", &self.connection_timeout)
+            .field("response_timeout", &self.response_timeout)
             .finish()
     }
 }
@@ -188,7 +257,8 @@ impl RedisMoqPublicationLease {
         &self.holder
     }
 
-    /// Monotonic generation drawn when this lease was claimed.
+    /// Generation drawn when this lease was claimed. It increases with every
+    /// claim while the generation counter is retained.
     pub const fn generation(&self) -> u64 {
         self.generation
     }
@@ -198,7 +268,7 @@ impl RedisMoqPublicationLease {
         &self.fence
     }
 
-    /// When the lease lapses unless renewed.
+    /// When the lease lapses unless renewed, by the Redis server's clock.
     pub const fn expires_at(&self) -> DateTime<Utc> {
         self.expires_at
     }
@@ -224,11 +294,12 @@ impl std::fmt::Debug for RedisMoqPublicationLease {
 }
 
 /// Redis-backed [`MoqPublisherPublicationAuthority`] that allows one writer
-/// per publication at a time, fenced by a monotonic generation.
+/// per publication at a time, fenced by a per-claim generation.
 #[derive(Clone)]
 pub struct RedisMoqPublicationAuthority {
     client: redis::Client,
     config: RedisMoqPublicationAuthorityConfig,
+    connection_config: redis::AsyncConnectionConfig,
     namespace_hex: String,
 }
 
@@ -242,7 +313,7 @@ impl std::fmt::Debug for RedisMoqPublicationAuthority {
 }
 
 impl RedisMoqPublicationAuthority {
-    /// Authority for `redis_url` with the default key namespace.
+    /// Authority for `redis_url` with the default configuration.
     pub fn new(redis_url: impl Into<String>) -> Result<Self, RedisMoqPublicationError> {
         Self::from_config(RedisMoqPublicationAuthorityConfig::new(redis_url))
     }
@@ -259,12 +330,27 @@ impl RedisMoqPublicationAuthority {
                 "Redis namespace must contain 1 to 128 non-control bytes",
             ));
         }
+        duration_millis(config.generation_retention).map_err(|_| {
+            RedisMoqPublicationError::InvalidInput("generation retention is invalid")
+        })?;
+        if config.connection_timeout.is_zero() || config.response_timeout.is_zero() {
+            return Err(RedisMoqPublicationError::InvalidInput(
+                "Redis timeouts must be greater than zero",
+            ));
+        }
+        if config.redis_url.starts_with("rediss:") {
+            crate::ensure_process_crypto_provider();
+        }
         let client = redis::Client::open(config.redis_url.as_str())
             .map_err(|_| RedisMoqPublicationError::InvalidInput("Redis URL is invalid"))?;
+        let connection_config = redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(config.connection_timeout))
+            .set_response_timeout(Some(config.response_timeout));
         let namespace_hex = hex_bytes(config.namespace.as_bytes());
         Ok(Self {
             client,
             config,
+            connection_config,
             namespace_hex,
         })
     }
@@ -274,37 +360,42 @@ impl RedisMoqPublicationAuthority {
         &self.config
     }
 
-    /// Claims the publication for `holder` until `now + ttl`.
+    /// Claims the publication for `holder` for `ttl`, timed by the Redis
+    /// server's clock.
     ///
     /// Fails with [`RedisMoqPublicationError::AlreadyClaimed`] while any
     /// holder, including `holder` itself, has a live lease. Once that lease
-    /// lapses or is released, the next claim draws a new, higher generation.
+    /// lapses or is released, the next claim gets a new fence.
     pub async fn claim(
         &self,
         request: &MoqPublisherPublicationRequest,
         holder: &str,
-        ttl: std::time::Duration,
-        now: DateTime<Utc>,
+        ttl: Duration,
     ) -> Result<RedisMoqPublicationLease, RedisMoqPublicationError> {
         validate_holder(holder)?;
-        let expires_at = lease_expiry(now, ttl)?;
+        let ttl_ms = lease_ttl_millis(ttl)?;
+        let retention_ms = duration_millis(self.config.generation_retention)
+            .map_err(|_| RedisMoqPublicationError::InvalidInput("generation retention is invalid"))?
+            .max(ttl_ms);
         let certificate_sha256 = request.certificate_sha256_hex();
         let keys = self.keys(&certificate_sha256, request.namespace());
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let mut connection = self.connection().await?;
-        let (code, generation, fence): (i64, i64, String) = redis::Script::new(CLAIM_SCRIPT)
-            .key(&keys.lease)
-            .key(&keys.generation)
-            .arg(now.timestamp_millis())
-            .arg(expires_at.timestamp_millis())
-            .arg(holder)
-            .arg(&nonce)
-            .invoke_async(&mut connection)
-            .await
-            .map_err(backend_error)?;
+        let (code, generation, fence, expires_ms): (i64, i64, String, i64) =
+            redis::Script::new(CLAIM_SCRIPT)
+                .key(&keys.lease)
+                .key(&keys.generation)
+                .arg(ttl_ms)
+                .arg(holder)
+                .arg(&nonce)
+                .arg(retention_ms)
+                .invoke_async(&mut connection)
+                .await
+                .map_err(backend_error)?;
         match_result(code)?;
         let generation =
             u64::try_from(generation).map_err(|_| RedisMoqPublicationError::BackendUnavailable)?;
+        let expires_at = redis_instant(expires_ms)?;
         if generation == 0 || MoqPublisherPublicationGrant::new(fence.clone(), expires_at).is_err()
         {
             return Err(RedisMoqPublicationError::BackendUnavailable);
@@ -319,7 +410,8 @@ impl RedisMoqPublicationAuthority {
         })
     }
 
-    /// Extends `lease` until `now + ttl`, keeping its fence.
+    /// Extends `lease` to `ttl` from now by the Redis server's clock,
+    /// keeping its fence.
     ///
     /// Fails with [`RedisMoqPublicationError::StaleFence`] once another holder
     /// has claimed the publication, and with
@@ -327,16 +419,14 @@ impl RedisMoqPublicationAuthority {
     pub async fn renew(
         &self,
         lease: &RedisMoqPublicationLease,
-        ttl: std::time::Duration,
-        now: DateTime<Utc>,
+        ttl: Duration,
     ) -> Result<RedisMoqPublicationLease, RedisMoqPublicationError> {
-        let expires_at = lease_expiry(now, ttl)?;
+        let ttl_ms = lease_ttl_millis(ttl)?;
         let keys = self.keys(&lease.certificate_sha256, &lease.namespace);
         let mut connection = self.connection().await?;
-        let code: i64 = redis::Script::new(RENEW_SCRIPT)
+        let (code, expires_ms): (i64, i64) = redis::Script::new(RENEW_SCRIPT)
             .key(&keys.lease)
-            .arg(now.timestamp_millis())
-            .arg(expires_at.timestamp_millis())
+            .arg(ttl_ms)
             .arg(&lease.fence)
             .arg(&lease.holder)
             .invoke_async(&mut connection)
@@ -344,7 +434,7 @@ impl RedisMoqPublicationAuthority {
             .map_err(backend_error)?;
         match_result(code)?;
         Ok(RedisMoqPublicationLease {
-            expires_at,
+            expires_at: redis_instant(expires_ms)?,
             ..lease.clone()
         })
     }
@@ -373,7 +463,7 @@ impl RedisMoqPublicationAuthority {
         &self,
     ) -> Result<redis::aio::MultiplexedConnection, RedisMoqPublicationError> {
         self.client
-            .get_multiplexed_async_connection()
+            .get_multiplexed_async_connection_with_config(&self.connection_config)
             .await
             .map_err(backend_error)
     }
@@ -393,10 +483,13 @@ impl RedisMoqPublicationAuthority {
 
 #[async_trait]
 impl MoqPublisherPublicationAuthority for RedisMoqPublicationAuthority {
+    /// Reports the live lease, if any. Liveness is decided by the lease key's
+    /// Redis expiry, not by `now`; the admission policy compares the
+    /// returned `expires_at` with its own clock.
     async fn active_publication(
         &self,
         request: &MoqPublisherPublicationRequest,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Result<Option<MoqPublisherPublicationGrant>, MoqPublisherPublicationAuthorityError> {
         let keys = self.keys(&request.certificate_sha256_hex(), request.namespace());
         let mut connection = self
@@ -413,11 +506,8 @@ impl MoqPublisherPublicationAuthority for RedisMoqPublicationAuthority {
         let (Some(fence), Some(expires_ms)) = (fence, expires_ms) else {
             return Ok(None);
         };
-        let expires_at = DateTime::from_timestamp_millis(expires_ms)
-            .ok_or(MoqPublisherPublicationAuthorityError::Unavailable)?;
-        if expires_at <= now {
-            return Ok(None);
-        }
+        let expires_at = redis_instant(expires_ms)
+            .map_err(|_| MoqPublisherPublicationAuthorityError::Unavailable)?;
         MoqPublisherPublicationGrant::new(fence, expires_at)
             .map(Some)
             .map_err(|_| MoqPublisherPublicationAuthorityError::Unavailable)
@@ -439,20 +529,28 @@ fn validate_holder(holder: &str) -> Result<(), RedisMoqPublicationError> {
     Ok(())
 }
 
-fn lease_expiry(
-    now: DateTime<Utc>,
-    ttl: std::time::Duration,
-) -> Result<DateTime<Utc>, RedisMoqPublicationError> {
-    let invalid = RedisMoqPublicationError::InvalidInput("publication lease TTL is invalid");
-    if ttl.as_millis() == 0 {
-        return Err(invalid);
+/// Whole milliseconds in `duration`, which must be at least 1 ms and at most
+/// [`MAX_DURATION`].
+fn duration_millis(duration: Duration) -> Result<u64, ()> {
+    if duration > MAX_DURATION {
+        return Err(());
     }
-    let ttl = Duration::from_std(ttl).map_err(|_| invalid.clone())?;
-    // Redis stores millisecond expiries; truncate so the lease and the grant
-    // `active_publication` reports carry the same instant.
-    now.checked_add_signed(ttl)
-        .and_then(|expiry| DateTime::from_timestamp_millis(expiry.timestamp_millis()))
-        .ok_or(invalid)
+    match u64::try_from(duration.as_millis()) {
+        Ok(0) | Err(_) => Err(()),
+        Ok(millis) => Ok(millis),
+    }
+}
+
+fn lease_ttl_millis(ttl: Duration) -> Result<u64, RedisMoqPublicationError> {
+    duration_millis(ttl)
+        .map_err(|_| RedisMoqPublicationError::InvalidInput("publication lease TTL is invalid"))
+}
+
+fn redis_instant(millis: i64) -> Result<DateTime<Utc>, RedisMoqPublicationError> {
+    if millis <= 0 {
+        return Err(RedisMoqPublicationError::BackendUnavailable);
+    }
+    DateTime::from_timestamp_millis(millis).ok_or(RedisMoqPublicationError::BackendUnavailable)
 }
 
 fn match_result(code: i64) -> Result<(), RedisMoqPublicationError> {
@@ -500,23 +598,49 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_namespace_holder_and_ttl() {
-        assert_eq!(
-            RedisMoqPublicationAuthority::from_config(
-                RedisMoqPublicationAuthorityConfig::new("redis://127.0.0.1").with_namespace(""),
-            )
-            .err(),
-            Some(RedisMoqPublicationError::InvalidInput(
-                "Redis namespace must contain 1 to 128 non-control bytes"
-            ))
-        );
+    fn rejects_invalid_configuration() {
+        let config = || RedisMoqPublicationAuthorityConfig::new("redis://127.0.0.1");
+        for (config, message) in [
+            (
+                config().with_namespace(""),
+                "Redis namespace must contain 1 to 128 non-control bytes",
+            ),
+            (
+                config().with_generation_retention(Duration::ZERO),
+                "generation retention is invalid",
+            ),
+            (
+                config().with_generation_retention(MAX_DURATION + Duration::from_secs(1)),
+                "generation retention is invalid",
+            ),
+            (
+                config().with_connection_timeout(Duration::ZERO),
+                "Redis timeouts must be greater than zero",
+            ),
+            (
+                config().with_response_timeout(Duration::ZERO),
+                "Redis timeouts must be greater than zero",
+            ),
+        ] {
+            assert_eq!(
+                RedisMoqPublicationAuthority::from_config(config).err(),
+                Some(RedisMoqPublicationError::InvalidInput(message))
+            );
+        }
+        assert!(RedisMoqPublicationAuthority::from_config(config()).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_holder_and_ttl() {
         assert!(validate_holder("").is_err());
         assert!(validate_holder("replica\n1").is_err());
         assert!(validate_holder(&"r".repeat(129)).is_err());
         assert!(validate_holder("replica-1").is_ok());
-        assert!(lease_expiry(Utc::now(), std::time::Duration::ZERO).is_err());
-        assert!(lease_expiry(Utc::now(), std::time::Duration::from_micros(500)).is_err());
-        assert!(lease_expiry(Utc::now(), std::time::Duration::from_secs(u64::MAX)).is_err());
+        assert!(lease_ttl_millis(Duration::ZERO).is_err());
+        assert!(lease_ttl_millis(Duration::from_micros(500)).is_err());
+        assert!(lease_ttl_millis(MAX_DURATION + Duration::from_millis(1)).is_err());
+        assert_eq!(lease_ttl_millis(MAX_DURATION), Ok(31_536_000_000));
+        assert_eq!(lease_ttl_millis(Duration::from_millis(1)), Ok(1));
     }
 
     #[test]
