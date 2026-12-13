@@ -24,6 +24,16 @@ let scim = ScimService::new(auth_service, admin_bearer, config)?.with_group_stor
 Groups are stored under `ScimConfig::provider_id`, so services with different
 provider ids can share one database without seeing each other's groups.
 
+If the group store fails (the database is unreachable, for example), the
+`/Groups` endpoints answer `503 Service Unavailable` so the SCIM client retries,
+rather than a `400` it would treat as permanent.
+
+A PATCH of a group reads the group, applies the operations and writes the whole
+group back. With a store shared between instances, two concurrent PATCHes of
+one group can both start from the old group, and the later write replaces the
+earlier one's change. Send changes to one group one at a time, or use PUT with
+the complete group.
+
 ## Configuration
 
 `ScimConfig::new(provider_id)` sets the defaults below; each has a builder
