@@ -7413,6 +7413,13 @@ impl Orchestrator {
             conversation_id,
             at: now,
         });
+        // A drain sets its flag before it scans Sessions, and this Session
+        // was inserted before this read; the map's shard lock orders the
+        // two, so either the drain ends this Session or it is ended here.
+        if self.sessions_draining.load(Ordering::SeqCst) {
+            let _ = self.end_session_inner(sid, EndReason::Normal);
+            return Err(RvoipError::InvalidState("sessions are draining"));
+        }
         Ok(sid)
     }
 
@@ -7606,21 +7613,34 @@ impl Orchestrator {
             .map(|entry| entry.key().clone())
             .collect();
         let mut ending = tokio::task::JoinSet::new();
+        // Sessions whose bounded shutdown has not returned yet.
+        let mut unfinished: HashSet<SessionId> = live.iter().cloned().collect();
         for session_id in live {
             let core = Arc::clone(self);
             ending.spawn(async move {
-                core.end_session_bounded(session_id, EndReason::Normal, per_connection_timeout)
-                    .await
+                let result = core
+                    .end_session_bounded(
+                        session_id.clone(),
+                        EndReason::Normal,
+                        per_connection_timeout,
+                    )
+                    .await;
+                (session_id, result)
             });
         }
         let mut sessions = Vec::new();
         let _ = tokio::time::timeout_at(deadline, async {
             while let Some(joined) = ending.join_next().await {
                 match joined {
-                    Ok(Ok(report)) if report.finalized => sessions.push(report),
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
-                        warn!(%error, "bounded session shutdown refused during drain")
+                    Ok((session_id, result)) => {
+                        unfinished.remove(&session_id);
+                        match result {
+                            Ok(report) if report.finalized => sessions.push(report),
+                            Ok(_) => {}
+                            Err(error) => {
+                                warn!(%error, "bounded session shutdown refused during drain")
+                            }
+                        }
                     }
                     Err(error) => {
                         warn!(%error, "bounded session shutdown task failed during drain")
@@ -7629,8 +7649,12 @@ impl Orchestrator {
             }
         })
         .await;
+        // Aborting a shutdown finalizes its Session on drop; it is listed as
+        // forced, since its Connections were not all seen to end.
         ending.abort_all();
         while ending.join_next().await.is_some() {}
+        let mut sessions_forced: Vec<SessionId> = unfinished.into_iter().collect();
+        sessions_forced.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
         // Anything still live or Ending (an abandoned or concurrent
         // shutdown, or a Session that started while the drain began) is
         // finalized now so its quota slot returns.
@@ -7645,12 +7669,12 @@ impl Orchestrator {
             })
             .map(|entry| entry.key().clone())
             .collect();
-        let mut sessions_forced = Vec::new();
         for session_id in stragglers {
             if matches!(
                 self.end_session_inner(session_id.clone(), EndReason::Normal),
                 Ok(true)
-            ) {
+            ) && !sessions_forced.contains(&session_id)
+            {
                 sessions_forced.push(session_id);
             }
         }

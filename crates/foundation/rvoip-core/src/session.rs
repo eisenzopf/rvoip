@@ -142,6 +142,12 @@ pub struct SessionDrainReport {
 impl SessionDrainReport {
     /// `true` when every Session ended in bounds, every recording and AI
     /// teardown finished, and no tenant holds a quota slot.
+    ///
+    /// It does not look at individual Connections: a Session whose bounded
+    /// shutdown returned in time counts as ended in bounds even if some of
+    /// its Connections timed out or failed. Check
+    /// [`SessionShutdownReport::timed_out`] on each of
+    /// [`Self::sessions`] for those.
     pub fn completed(&self) -> bool {
         self.sessions_forced.is_empty()
             && self.recordings_remaining == 0

@@ -914,3 +914,67 @@ async fn drain_sessions_ends_every_session_and_returns_every_quota_slot() {
         Err(RvoipError::InvalidState(_))
     ));
 }
+
+#[tokio::test]
+async fn a_drain_that_runs_out_of_budget_lists_the_aborted_shutdowns_as_forced() {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, inbound_tx) = StubAdapter::new();
+    orch.register(adapter.clone()).expect("register");
+    let cid = orch
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let stuck = orch
+        .start_session(cid.clone(), SessionMedium::Voice, vec![])
+        .await
+        .unwrap();
+    let hung = accept_inbound(&orch, &inbound_tx, &stuck)
+        .await
+        .expect("accept");
+    adapter.hang_end.lock().unwrap().push(hung);
+
+    // No budget: the bounded shutdown is aborted before it can return.
+    let report = orch.drain_sessions(Duration::ZERO).await;
+
+    assert!(!report.completed(), "{report:?}");
+    assert_eq!(report.sessions_forced, vec![stuck.clone()], "{report:?}");
+    assert!(report.sessions.is_empty(), "{report:?}");
+    assert_eq!(
+        orch.session(&stuck).unwrap().read().unwrap().state,
+        SessionState::Ended
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_session_racing_a_drain_never_leaves_a_live_session() {
+    let orch = Orchestrator::new(Config::default());
+    let cid = orch
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let starts: Vec<_> = (0..64)
+        .map(|_| {
+            let orch = orch.clone();
+            let cid = cid.clone();
+            tokio::spawn(async move { orch.start_session(cid, SessionMedium::Voice, vec![]).await })
+        })
+        .collect();
+    let _ = orch.drain_sessions(Duration::from_millis(200)).await;
+    for start in starts {
+        if let Ok(sid) = start.await.unwrap() {
+            assert_ne!(
+                orch.session(&sid).unwrap().read().unwrap().state,
+                SessionState::Initiating,
+                "a Session admitted before the drain was ended by it"
+            );
+        }
+    }
+}
