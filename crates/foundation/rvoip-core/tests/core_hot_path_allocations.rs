@@ -3,18 +3,14 @@
 //!
 //! The observers' own per-frame work (the recording pump with its strict
 //! pause fence, and the listener's forwarding loop) allocates nothing. The
-//! frames still pass through known allocation sites outside the observers:
+//! graph routes a single-sink frame without allocating
+//! (`rvoip_core::media_graph::route_source_frame`), and a sink that takes
+//! frames through `RecordingSink::try_write_now` skips the boxed future of
+//! the `#[async_trait]` `RecordingSink::write`. This test's sink does, so
+//! both scenarios allocate nothing per frame.
 //!
-//! - `rvoip_core_traits::harness::RecordingSink::write` is an
-//!   `#[async_trait]` method, so every write boxes its future (recordings
-//!   only).
-//!
-//! `rvoip_core::media_graph::route_source_frame` routes a single-sink frame
-//! without allocating, so a Connection listener allocates nothing per frame.
-//!
-//! The budgets below are the measured values. An observer change that adds
-//! a per-frame allocation pushes the count over; tighten a budget when a
-//! site above is removed.
+//! The budgets below are zero: an observer change that adds a per-frame
+//! allocation fails this test.
 //!
 //! The counter is process-wide, so both scenarios run in one `#[test]`,
 //! one after the other, each on its own runtime.
@@ -37,7 +33,7 @@ use rvoip_core::message::Message;
 use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::session::SessionMedium;
 use rvoip_core::stream::{MediaFrame, MediaStream, QualitySnapshot, StreamKind};
-use rvoip_harness::{RecordingArtifact, RecordingSink};
+use rvoip_harness::{RecordingArtifact, RecordingSink, RecordingWrite};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -279,7 +275,7 @@ impl Call {
     }
 }
 
-/// A recording sink that only counts frames.
+/// A recording sink that only counts frames, on the non-blocking fast path.
 struct CountingSink(Arc<AtomicUsize>);
 
 #[async_trait::async_trait]
@@ -287,6 +283,10 @@ impl RecordingSink for CountingSink {
     async fn write(&self, _frame: MediaFrame) -> RvResult<()> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+    fn try_write_now(&self, _frame: MediaFrame) -> RecordingWrite {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        RecordingWrite::Done(Ok(()))
     }
     async fn close(&self) -> RvResult<RecordingArtifact> {
         Ok(RecordingArtifact {
@@ -302,7 +302,7 @@ const WARMUP: usize = 64;
 const FRAMES: usize = 2_000;
 const PACE: usize = 16;
 /// Measured allocations per recorded frame; see the module docs.
-const RECORDING_PER_FRAME_BUDGET: u64 = 1;
+const RECORDING_PER_FRAME_BUDGET: u64 = 0;
 /// Measured allocations per listened frame; see the module docs.
 const LISTENER_PER_FRAME_BUDGET: u64 = 0;
 /// Background tasks (timers, runtime bookkeeping) may allocate a little.
