@@ -430,3 +430,62 @@ async fn writes_lost_to_a_panicking_store_are_counted() {
     );
     assert_eq!(orchestrator.conversation_store_failures(), 3);
 }
+
+/// Never finishes a write.
+#[derive(Default)]
+struct StalledStore {
+    started: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ConversationStore for StalledStore {
+    async fn put(&self, _: Conversation) -> Result<()> {
+        self.started.store(true, Ordering::Release);
+        std::future::pending().await
+    }
+
+    async fn get(&self, _: &ConversationId) -> Result<Option<Conversation>> {
+        Ok(None)
+    }
+
+    async fn delete(&self, _: &ConversationId) -> Result<()> {
+        Ok(())
+    }
+
+    async fn list_for_tenant(&self, _: &TenantId) -> Result<Vec<Conversation>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn runtime_shutdown_mid_write_is_not_a_store_failure() {
+    let store = Arc::new(StalledStore::default());
+    let orchestrator = Orchestrator::new(
+        Config::default()
+            .with_conversation_store(store.clone())
+            .with_conversation_store_mirroring(true),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        orchestrator
+            .open_conversation(
+                TenantId::new(),
+                ConversationPolicy::default(),
+                HashMap::new(),
+            )
+            .await
+            .expect("open");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !store.started.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker starts the write");
+    });
+    drop(runtime);
+    assert_eq!(orchestrator.conversation_store_failures(), 0);
+}
