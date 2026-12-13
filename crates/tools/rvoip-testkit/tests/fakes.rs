@@ -5,9 +5,13 @@ use rvoip_core::adapter::{ConnectionAdapter, EndReason};
 use rvoip_core::error::RvoipError;
 use rvoip_core::ids::ConnectionId;
 use rvoip_core::stream::MediaStream;
-use rvoip_testkit::{accepted_inbound_call, AdapterCall, FakeConnectionAdapter, FakeMediaStream};
+use rvoip_testkit::{
+    accepted_inbound_call, AdapterCall, FakeConnectionAdapter, FakeMediaStream,
+    DEFAULT_CHANNEL_CAPACITY,
+};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
 
 #[tokio::test]
 async fn stream_inbound_receiver_has_one_owner_and_reservations_roll_back() {
@@ -122,4 +126,31 @@ async fn accepted_call_reaches_the_adapter_and_ends_through_it() {
     })
     .await
     .expect("the orchestrator ends the Connection through the adapter");
+}
+
+#[tokio::test]
+async fn stream_channels_are_bounded_and_the_bound_is_configurable() {
+    let stream = FakeMediaStream::pcmu();
+    let out = stream.try_frames_out().expect("outbound sender");
+    for _ in 0..DEFAULT_CHANNEL_CAPACITY {
+        out.try_send(stream.frame(&b"x"[..], 0))
+            .expect("room up to the default capacity");
+    }
+    assert!(matches!(
+        out.try_send(stream.frame(&b"x"[..], 0)),
+        Err(TrySendError::Full(_))
+    ));
+
+    let stream = FakeMediaStream::pcmu().with_channel_capacity(2);
+    let out = stream.try_frames_out().expect("outbound sender");
+    let mut outbound = stream.take_outbound().expect("outbound receiver");
+    out.try_send(stream.frame(&b"a"[..], 0)).expect("first");
+    out.try_send(stream.frame(&b"b"[..], 0)).expect("second");
+    assert!(matches!(
+        out.try_send(stream.frame(&b"c"[..], 0)),
+        Err(TrySendError::Full(_))
+    ));
+    assert_eq!(&outbound.recv().await.expect("frame").payload[..], b"a");
+    out.try_send(stream.frame(&b"c"[..], 0))
+        .expect("draining one frame makes room for one more");
 }

@@ -32,4 +32,4 @@ mod stream;
 
 pub use adapter::{AdapterCall, FakeConnectionAdapter, FakeConnectionAdapterBuilder};
 pub use call::{accepted_inbound_call, AcceptedCall};
-pub use stream::FakeMediaStream;
+pub use stream::{FakeMediaStream, DEFAULT_CHANNEL_CAPACITY};
