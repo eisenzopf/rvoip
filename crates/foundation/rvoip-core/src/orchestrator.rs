@@ -1480,9 +1480,6 @@ impl PeerHandoffOutcome {
     fn fail_with(&mut self, error: &RvoipError) {
         self.fail(match error {
             RvoipError::BridgeNotFound(_) => PeerHandoffFailure::Superseded,
-            RvoipError::InvalidState(detail) if detail.contains("in flight") => {
-                PeerHandoffFailure::DeliveryInFlight
-            }
             _ => PeerHandoffFailure::Rejected,
         });
     }
@@ -15234,8 +15231,7 @@ impl Orchestrator {
                 reservation,
                 outcome,
             } = rejected;
-            self.stop_prepared_bridge_in_background(prepared, reservation);
-            drop(outcome);
+            self.stop_prepared_bridge_in_background(prepared, reservation, outcome);
             error
         })
     }
@@ -15296,25 +15292,28 @@ impl Orchestrator {
             outcome,
             ..
         } = handoff;
-        self.stop_prepared_bridge_in_background(prepared, reservation);
-        drop(outcome);
+        self.stop_prepared_bridge_in_background(prepared, reservation, outcome);
     }
 
     /// Retire a prepared-but-unpublished bridge from a synchronous context.
     /// The target reservation is released now, exactly as dropping a
     /// [`PreparedPeerHandoff`] would; route removal converges under the
-    /// lifecycle supervisor. If the supervisor refuses the task, dropping the
-    /// future drops the route owners, whose `Drop` implementations remove the
-    /// routes and abort the data workers as the fail-closed fallback.
+    /// lifecycle supervisor, and `outcome` reports the failure once it has.
+    /// If the supervisor refuses the task, dropping the future drops the
+    /// route owners, whose `Drop` implementations remove the routes and abort
+    /// the data workers as the fail-closed fallback, and the outcome with
+    /// them.
     fn stop_prepared_bridge_in_background(
         &self,
         prepared: PreparedCrossBridge,
         reservation: ReplacementDestinationReservation,
+        outcome: PeerHandoffOutcome,
     ) {
         let bridge_id = prepared.handle.id.clone();
-        let spawned = self
-            .connection_lifecycle_tasks
-            .spawn(async move { prepared.stop().await });
+        let spawned = self.connection_lifecycle_tasks.spawn(async move {
+            prepared.stop().await;
+            drop(outcome);
+        });
         if !spawned {
             debug!(
                 bridge_id = %bridge_id,
@@ -15608,6 +15607,9 @@ impl Orchestrator {
         );
         let mut prepared = Some(prepared);
         let mut reservation = Some(reservation);
+        // Set when the commit is refused because a fenced transport still
+        // holds a delivery guard.
+        let mut delivery_in_flight = false;
         // Keep the non-Send std::sync lifecycle guards inside this entirely
         // synchronous scope so the public commit futures remain Send.
         let commit = match self.lock_connection_lifecycles(&lifecycle_tickets) {
@@ -15655,6 +15657,7 @@ impl Orchestrator {
                             // generation change. Without it, a fenced
                             // transport may still hold a delivery guard.
                             return Err(if expected_peer.is_current() {
+                                delivery_in_flight = true;
                                 RvoipError::InvalidState(
                                     "bridge transport delivery is in flight; use a bounded handoff commit",
                                 )
@@ -15753,7 +15756,11 @@ impl Orchestrator {
                 committed
             }
             Err(error) => {
-                outcome.fail_with(&error);
+                if delivery_in_flight {
+                    outcome.fail(PeerHandoffFailure::DeliveryInFlight);
+                } else {
+                    outcome.fail_with(&error);
+                }
                 return Err(RejectedPeerHandoff {
                     outcome,
                     error,
