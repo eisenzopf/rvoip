@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "the re-offer m-line for mid must carry a=ssrc for the announced SSRC"
+  "violation": "the re-offer m-line for mid must carry a=ssrc for the announced SSRC",
+  "error": "ssrc-not-in-offer"
 }

@@ -59,5 +59,6 @@
       }
     }
   ],
-  "violation": "no subscriber-track after an unsupported reply"
+  "violation": "no subscriber-track after an unsupported reply",
+  "error": "announce-after-unsupported"
 }

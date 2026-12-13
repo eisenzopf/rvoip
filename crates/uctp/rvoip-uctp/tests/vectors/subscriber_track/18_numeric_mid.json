@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "mid is a string"
+  "violation": "mid is a string",
+  "error": "invalid-mid"
 }

@@ -68,5 +68,6 @@
       }
     }
   ],
-  "violation": "removed is a boolean"
+  "violation": "removed is a boolean",
+  "error": "removed-not-boolean"
 }

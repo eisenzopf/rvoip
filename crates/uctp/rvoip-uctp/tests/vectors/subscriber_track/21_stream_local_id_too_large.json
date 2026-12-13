@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "stream_local_id must fit in 16 bits"
+  "violation": "stream_local_id must fit in 16 bits",
+  "error": "invalid-stream-local-id"
 }

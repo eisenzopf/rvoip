@@ -81,5 +81,6 @@
       }
     }
   ],
-  "violation": "one announcement names exactly one Stream"
+  "violation": "one announcement names exactly one Stream",
+  "error": "streams-not-one"
 }

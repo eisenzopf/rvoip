@@ -79,5 +79,6 @@
       }
     }
   ],
-  "violation": "stream_local_id is required"
+  "violation": "stream_local_id is required",
+  "error": "invalid-stream-local-id"
 }

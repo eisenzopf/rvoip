@@ -46,5 +46,6 @@
       }
     }
   ],
-  "violation": "subscriber-track must follow the applied answer"
+  "violation": "subscriber-track must follow the applied answer",
+  "error": "announce-before-answer"
 }

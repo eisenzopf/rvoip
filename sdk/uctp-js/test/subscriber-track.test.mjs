@@ -24,18 +24,18 @@ function mediaSection(sdp, mid) {
 }
 
 function sdpOf(setup) {
-  if (setup?.kind !== 'websocket+webrtc') fail('substrate_setup.kind must be websocket+webrtc');
-  if (!nonempty(setup.sdp)) fail('substrate_setup.sdp must be a nonempty string');
+  if (setup?.kind !== 'websocket+webrtc') fail('substrate-kind');
+  if (!nonempty(setup.sdp)) fail('substrate-sdp-empty');
   return setup.sdp;
 }
 
 function validateTrack(payload) {
   const { streams, details = {} } = payload;
-  if (!Array.isArray(streams) || streams.length !== 1 || !nonempty(streams[0])) fail('streams must have exactly one entry');
-  if (!nonempty(details.mid)) fail('mid must be a nonempty string');
-  if (!uint(details.ssrc, 0xffffffff)) fail('ssrc must be an unsigned 32-bit integer');
-  if (!uint(details.stream_local_id, 0xffff)) fail('stream_local_id must be an unsigned 16-bit integer');
-  if ('removed' in details && typeof details.removed !== 'boolean') fail('removed must be a boolean');
+  if (!Array.isArray(streams) || streams.length !== 1 || !nonempty(streams[0])) fail('streams-not-one');
+  if (!nonempty(details.mid)) fail('invalid-mid');
+  if (!uint(details.ssrc, 0xffffffff)) fail('invalid-ssrc');
+  if (!uint(details.stream_local_id, 0xffff)) fail('invalid-stream-local-id');
+  if ('removed' in details && typeof details.removed !== 'boolean') fail('removed-not-boolean');
   return details;
 }
 
@@ -50,52 +50,54 @@ function checkExchange(steps) {
     if (from === 'server') {
       if (update?.action === 'renegotiate-media') {
         if (frame.in_reply_to) {
-          if (clientOffers.get(frame.in_reply_to)) fail('impolite server must not answer a colliding client offer');
+          if (clientOffers.get(frame.in_reply_to)) fail('server-answered-colliding-offer');
           continue;
         }
-        offers.set(frame.id, sdpOf(setup)); pending = frame.id;
+        offers.set(frame.id, sdpOf(setup ?? fail('reoffer-missing-setup'))); pending = frame.id;
       } else if (update?.action === 'subscriber-track') {
         const details = validateTrack(update);
-        if (unsupported) fail('no subscriber-track after an unsupported reply');
-        if (pending) fail('subscriber-track must follow the applied answer');
-        if (!applied) fail('subscriber-track must follow a server re-offer');
-        const section = mediaSection(applied, details.mid) ?? fail('announced mid is not in the re-offer');
+        if (unsupported) fail('announce-after-unsupported');
+        if (pending) fail('announce-before-answer');
+        if (!applied) fail('announce-without-offer');
+        const section = mediaSection(applied, details.mid) ?? fail('mid-not-in-offer');
         if (details.removed) {
-          if (!section.includes('a=inactive')) fail('a removed track m-line must be inactive');
-        } else if (!section.includes('a=sendonly') || !section.some(line => line.startsWith(`a=ssrc:${details.ssrc} `))) {
-          fail('an added track m-line must be sendonly with a=ssrc');
-        }
+          if (!section.includes('a=inactive')) fail('removed-mline-not-inactive');
+        } else if (!section.includes('a=sendonly')) fail('added-mline-not-sendonly');
+        else if (!section.some(line => line.startsWith(`a=ssrc:${details.ssrc} `))) fail('ssrc-not-in-offer');
         announced.add(frame.id); outcome = details.removed ? 'removed' : 'added';
       } else if (frame.type === 'error' && clientOffers.get(frame.in_reply_to)) {
-        if (frame.payload.code !== 409) fail('a colliding offer is refused with 409');
+        if (frame.payload.code !== 409) fail('glare-refusal-not-409');
         refused.add(frame.in_reply_to);
-      } else fail(`unexpected server envelope ${frame.type}`);
+      } else fail('unexpected-server-envelope');
       continue;
     }
-    if (update?.action === 'subscriber-track') fail('clients never send subscriber-track');
+    if (update?.action === 'subscriber-track') fail('client-sent-subscriber-track');
     if (!frame.in_reply_to) {
-      if (update?.action !== 'renegotiate-media') fail('unexpected client envelope');
-      sdpOf(setup); clientOffers.set(frame.id, pending !== null);
+      if (update?.action !== 'renegotiate-media') fail('unexpected-client-envelope');
+      sdpOf(setup ?? fail('client-offer-missing-setup')); clientOffers.set(frame.id, pending !== null);
     } else if (frame.in_reply_to === pending) {
       pending = null;
       if (frame.type === 'error') outcome = 'rejected';
       else if (update?.action === 'renegotiate-media' && setup) { sdpOf(setup); applied = offers.get(frame.in_reply_to); }
       else if (frame.type === 'ack' || update?.action === 'renegotiate-media') { unsupported = true; outcome = 'unsupported'; }
-      else fail('unexpected reply to a re-offer');
+      else fail('unexpected-reoffer-reply');
     } else if (announced.has(frame.in_reply_to)) {
-      if (frame.type !== 'ack') fail('subscriber-track is acknowledged with ack');
-    } else fail('client reply must correlate to a server envelope');
+      if (frame.type !== 'ack') fail('announcement-not-acked');
+    } else fail('uncorrelated-reply');
   }
-  for (const [id, collided] of clientOffers) if (collided && !refused.has(id)) fail('a colliding client offer must be refused with 409');
+  for (const [id, collided] of clientOffers) if (collided && !refused.has(id)) fail('colliding-offer-not-refused');
   return outcome;
 }
 
-test('subscriber-track vector files are present', () => assert.ok(vectors.length >= 29));
+test('subscriber-track vector files are present', () => assert.ok(vectors.length >= 30));
 
 for (const vector of vectors) {
   test(`subscriber-track vector ${vector.name}`, () => {
     if (vector.valid) assert.equal(checkExchange(vector.steps), vector.outcome);
-    else assert.throws(() => checkExchange(vector.steps));
+    else {
+      assert.ok(vector.error, 'invalid vectors name an error key');
+      assert.throws(() => checkExchange(vector.steps), { message: vector.error });
+    }
   });
 }
 

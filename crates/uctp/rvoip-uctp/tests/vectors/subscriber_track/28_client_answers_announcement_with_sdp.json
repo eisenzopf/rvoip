@@ -88,5 +88,6 @@
       }
     }
   ],
-  "violation": "subscriber-track is acknowledged with ack"
+  "violation": "subscriber-track is acknowledged with ack",
+  "error": "announcement-not-acked"
 }

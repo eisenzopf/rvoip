@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "the announced mid must exist in the re-offer"
+  "violation": "the announced mid must exist in the re-offer",
+  "error": "mid-not-in-offer"
 }

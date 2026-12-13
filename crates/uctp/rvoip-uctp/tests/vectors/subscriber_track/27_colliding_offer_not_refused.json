@@ -100,5 +100,6 @@
       }
     }
   ],
-  "violation": "a colliding client offer must be refused with 409"
+  "violation": "a colliding client offer must be refused with 409",
+  "error": "colliding-offer-not-refused"
 }

@@ -68,5 +68,6 @@
       }
     }
   ],
-  "violation": "a removed track's m-line must be inactive"
+  "violation": "a removed track's m-line must be inactive",
+  "error": "removed-mline-not-inactive"
 }

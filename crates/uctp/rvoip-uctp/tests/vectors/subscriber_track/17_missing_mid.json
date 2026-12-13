@@ -79,5 +79,6 @@
       }
     }
   ],
-  "violation": "mid is required"
+  "violation": "mid is required",
+  "error": "invalid-mid"
 }

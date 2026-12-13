@@ -102,5 +102,6 @@
       }
     }
   ],
-  "violation": "clients never send subscriber-track"
+  "violation": "clients never send subscriber-track",
+  "error": "client-sent-subscriber-track"
 }

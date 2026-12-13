@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "a client answer must correlate to the server re-offer"
+  "violation": "a client answer must correlate to the server re-offer",
+  "error": "uncorrelated-reply"
 }

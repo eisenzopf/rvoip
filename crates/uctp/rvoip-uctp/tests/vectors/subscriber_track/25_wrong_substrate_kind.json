@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "substrate_setup.kind must be websocket+webrtc"
+  "violation": "substrate_setup.kind must be websocket+webrtc",
+  "error": "substrate-kind"
 }

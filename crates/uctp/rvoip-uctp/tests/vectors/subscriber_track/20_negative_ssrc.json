@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "ssrc is unsigned"
+  "violation": "ssrc is unsigned",
+  "error": "invalid-ssrc"
 }

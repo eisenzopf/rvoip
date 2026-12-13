@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "ssrc must fit in 32 bits"
+  "violation": "ssrc must fit in 32 bits",
+  "error": "invalid-ssrc"
 }

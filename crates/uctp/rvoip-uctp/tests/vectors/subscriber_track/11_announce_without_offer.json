@@ -39,5 +39,6 @@
       }
     }
   ],
-  "violation": "subscriber-track must follow a server re-offer"
+  "violation": "subscriber-track must follow a server re-offer",
+  "error": "announce-without-offer"
 }

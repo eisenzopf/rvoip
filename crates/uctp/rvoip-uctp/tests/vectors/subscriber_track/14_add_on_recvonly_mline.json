@@ -80,5 +80,6 @@
       }
     }
   ],
-  "violation": "an added track's m-line must be sendonly"
+  "violation": "an added track's m-line must be sendonly",
+  "error": "added-mline-not-sendonly"
 }

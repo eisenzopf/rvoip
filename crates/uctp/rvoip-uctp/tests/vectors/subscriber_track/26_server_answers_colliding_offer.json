@@ -65,5 +65,6 @@
       }
     }
   ],
-  "violation": "the impolite server must not answer a colliding client offer"
+  "violation": "the impolite server must not answer a colliding client offer",
+  "error": "server-answered-colliding-offer"
 }
