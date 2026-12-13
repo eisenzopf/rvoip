@@ -52,6 +52,21 @@ impl UctpWtServer {
         tokio::spawn(async move {
             let connection_slots = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
             while let Some(conn) = accept_rx.recv().await {
+                if coordinator_caps.require_client_certificate
+                    && !rvoip_uctp::substrate::quic_peer_presented_certificate(&conn)
+                {
+                    metrics::counter!(
+                        "uctp_connections_rejected_total",
+                        "transport" => "webtransport",
+                        "reason" => "client-certificate"
+                    )
+                    .increment(1);
+                    conn.close(
+                        quinn::VarInt::from_u32(0x101),
+                        b"client certificate required",
+                    );
+                    continue;
+                }
                 let permit = match Arc::clone(&connection_slots).try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {

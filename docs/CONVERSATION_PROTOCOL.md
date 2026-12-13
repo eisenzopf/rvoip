@@ -126,6 +126,8 @@ A binary encoding is planned for v1. Likely candidates: CBOR (general-purpose, s
 
 ## 4. Substrate framing
 
+QUIC and WebTransport always run over TLS; WebSocket runs over TLS (`wss://`) except where a deployment accepts plain `ws://`, which belongs only on a trusted local link. A server may also require mutual TLS, with a client certificate verified during the handshake; this suits server-to-server links such as an edge talking to a worker. A connection without an acceptable client certificate is refused before any UCTP envelope is exchanged, and plain `ws://` is refused outright. The client certificate gates the transport only: it is not bound to the principal that authenticates over it, so bearer authentication (§5) still applies on top and decides who the peer is.
+
 ### 4.1 QUIC (native apps, embedded, server-server)
 
 - **Signaling:** one bidirectional stream per logical UCTP channel. Each envelope is length-prefixed (4-byte big-endian uint32 followed by JSON bytes). Multiple envelopes per stream are allowed.

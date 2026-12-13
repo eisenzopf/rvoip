@@ -174,6 +174,18 @@ impl UctpWtConfig {
         self
     }
 
+    /// Opt-in mutual TLS: refuse every peer connection that did not present
+    /// a TLS client certificate. Verification happens in the TLS handshake,
+    /// so the server TLS config must request client certificates, for
+    /// example from
+    /// `rvoip_uctp::substrate::server_config_requiring_client_certificates`.
+    /// Off by default. Set it after [`Self::with_coordinator_caps`], which
+    /// replaces the whole caps value.
+    pub fn with_client_certificate_required(mut self, required: bool) -> Self {
+        self.coordinator_caps.require_client_certificate = required;
+        self
+    }
+
     /// Share `store` across every peer connection so a reconnecting client
     /// can resume with `auth.response { method: "session-resume" }`
     /// (CONVERSATION_PROTOCOL.md §5.2). Off by default. Set it after

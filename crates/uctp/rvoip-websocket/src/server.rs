@@ -129,6 +129,22 @@ impl UctpWsServer {
                                     return;
                                 }
                             };
+                            if caps.require_client_certificate
+                                && !tls_stream
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .is_some_and(|chain| !chain.is_empty())
+                            {
+                                metrics::counter!(
+                                    "uctp_connections_rejected_total",
+                                    "transport" => "websocket",
+                                    "reason" => "client-certificate"
+                                )
+                                .increment(1);
+                                warn!(%peer_addr, "rvoip-websocket: client certificate required");
+                                return;
+                            }
                             let ws = match tokio::select! {
                                 biased;
                                 _ = peer_stop.cancelled() => return,
@@ -170,6 +186,17 @@ impl UctpWsServer {
                         }
                     }
 
+                    if caps.require_client_certificate {
+                        // Plain WebSocket carries no client certificate.
+                        metrics::counter!(
+                            "uctp_connections_rejected_total",
+                            "transport" => "websocket",
+                            "reason" => "client-certificate"
+                        )
+                        .increment(1);
+                        warn!(%peer_addr, "rvoip-websocket: client certificate required; TLS is not configured");
+                        return;
+                    }
                     let ws = match tokio::select! {
                         biased;
                         _ = peer_stop.cancelled() => return,
