@@ -716,12 +716,6 @@ async fn bounded_shutdown_reports_hung_adapter_and_refuses_joins_meanwhile() {
         )
         .await
         .is_err());
-    // A second bounded shutdown does not race the first.
-    assert!(matches!(
-        orch.end_session_bounded(sid.clone(), EndReason::Normal, Duration::from_millis(10))
-            .await,
-        Err(RvoipError::InvalidState(_))
-    ));
 
     let report = tokio::time::timeout(Duration::from_secs(5), shutdown)
         .await
@@ -773,4 +767,71 @@ async fn plain_end_session_still_leaves_connections_to_the_caller() {
         orch.session(&sid).unwrap().read().unwrap().state,
         SessionState::Ended
     );
+}
+
+#[tokio::test]
+async fn bounded_shutdown_on_an_ending_session_finalizes_it() {
+    let (orch, adapter, inbound_tx, sid) = session_with_stub().await;
+    let hung = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    adapter.hang_end.lock().unwrap().push(hung);
+
+    let first = tokio::spawn({
+        let orch = Arc::clone(&orch);
+        let sid = sid.clone();
+        async move {
+            orch.end_session_bounded(sid, EndReason::Normal, Duration::from_millis(500))
+                .await
+        }
+    });
+    for _ in 0..100 {
+        if orch.session(&sid).unwrap().read().unwrap().state == SessionState::Ending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A second shutdown does not wait on the first or error: it finalizes.
+    let second = orch
+        .end_session_bounded(sid.clone(), EndReason::Normal, Duration::from_millis(10))
+        .await
+        .expect("second shutdown");
+    assert!(second.finalized);
+    assert!(second.connections.is_empty());
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ended
+    );
+    let first = first.await.unwrap().expect("first shutdown");
+    assert!(!first.finalized, "the Session is finalized exactly once");
+}
+
+#[tokio::test]
+async fn dropping_a_bounded_shutdown_still_finalizes_the_session() {
+    let (orch, adapter, inbound_tx, sid) = session_with_stub().await;
+    let hung = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    adapter.hang_end.lock().unwrap().push(hung);
+    let mut events = orch.subscribe_events();
+
+    // The caller gives up long before the per-Connection bound.
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(50),
+        orch.end_session_bounded(sid.clone(), EndReason::Normal, Duration::from_secs(30)),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the shutdown was still waiting");
+
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ended,
+        "a dropped shutdown never leaves the Session Ending"
+    );
+    loop {
+        if let Event::SessionEnded { session_id, .. } = next_event(&mut events).await {
+            assert_eq!(session_id, sid);
+            break;
+        }
+    }
 }

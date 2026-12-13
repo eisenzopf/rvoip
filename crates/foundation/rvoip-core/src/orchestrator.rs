@@ -613,6 +613,29 @@ impl ConnectionLifecycleTaskSupervisor {
     }
 }
 
+/// Finalizes a Session whose [`Orchestrator::end_session_bounded`] future
+/// was dropped before it finished, so the Session never stays `Ending`.
+struct FinalizeOnDrop<'a> {
+    core: &'a Orchestrator,
+    /// `None` once the shutdown completed normally.
+    session_id: Option<SessionId>,
+    reason: EndReason,
+}
+
+impl Drop for FinalizeOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(session_id) = self.session_id.take() else {
+            return;
+        };
+        // Finalization may spawn vCon work; without a runtime the Session
+        // stays `Ending` and a later `end_session` finalizes it.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let _ = self.core.end_session_inner(session_id, self.reason.clone());
+    }
+}
+
 impl PreparedOutboundSupervisor {
     fn new(capacity: usize) -> Self {
         Self {
@@ -6915,10 +6938,12 @@ impl Orchestrator {
     ///
     /// [`Self::end_session`] is unchanged and still leaves the Connections to
     /// the caller. A Session that already ended returns a report with
-    /// `finalized == false` and no Connections. A Session that another
-    /// bounded shutdown is already ending is refused with `InvalidState`.
-    /// If this future is dropped before it completes, the Session stays
-    /// `Ending`; call [`Self::end_session`] to finalize it.
+    /// `finalized == false` and no Connections. A Session that is already
+    /// `Ending` (another bounded shutdown is waiting on its Connections, or
+    /// one was abandoned) is finalized at once, with no Connections in the
+    /// report; the other shutdown then reports `finalized == false`.
+    /// If this future is dropped before it completes, the Session is
+    /// finalized on drop, so it never stays `Ending`.
     #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
     pub async fn end_session_bounded(
         &self,
@@ -6943,17 +6968,31 @@ impl Orchestrator {
                         finalized: false,
                     });
                 }
-                SessionState::Ending => {
-                    return Err(RvoipError::InvalidState(
-                        "end_session_bounded: session is already ending",
-                    ));
+                SessionState::Ending => None,
+                SessionState::Initiating | SessionState::Active => {
+                    // Binding commits check the state under this lock, so no
+                    // Connection joins after this snapshot.
+                    sess.state = SessionState::Ending;
+                    Some(sess.connections.keys().cloned().collect::<Vec<_>>())
                 }
-                SessionState::Initiating | SessionState::Active => {}
             }
-            // Binding commits check the state under this lock, so no
-            // Connection joins after this snapshot.
-            sess.state = SessionState::Ending;
-            sess.connections.keys().cloned().collect::<Vec<_>>()
+        };
+        let Some(members) = members else {
+            // Already Ending: finalize rather than wait on someone else's
+            // (possibly abandoned) shutdown.
+            let finalized = self.end_session_inner(session_id.clone(), reason)?;
+            return Ok(SessionShutdownReport {
+                session_id,
+                connections: Vec::new(),
+                finalized,
+            });
+        };
+        // Finalizes the Session if this future is dropped while the
+        // Connections are ending, so it never stays `Ending`.
+        let mut abandoned = FinalizeOnDrop {
+            core: self,
+            session_id: Some(session_id.clone()),
+            reason: reason.clone(),
         };
 
         let mut connections = Vec::with_capacity(members.len());
@@ -7008,6 +7047,7 @@ impl Orchestrator {
             }
         }
 
+        abandoned.session_id = None;
         let finalized = self.end_session_inner(session_id.clone(), reason)?;
         Ok(SessionShutdownReport {
             session_id,
