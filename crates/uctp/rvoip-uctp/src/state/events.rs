@@ -231,6 +231,17 @@ pub enum UctpSessionEvent {
         sid: SessionId,
         connid: ConnectionId,
     },
+
+    /// The authenticated peer went silent for longer than
+    /// `UctpCoordinatorCaps::keepalive_idle_timeout` (`reachable: false`) or
+    /// was heard from again (`reachable: true`). Only emitted when that
+    /// timeout is configured. `last_seen` is when the peer was last heard.
+    ReachabilityChanged {
+        reachable: bool,
+        last_seen: std::time::Instant,
+        /// The authenticated peer's participant ID.
+        participant_id: Option<String>,
+    },
 }
 
 impl fmt::Debug for UctpSessionEvent {
@@ -317,6 +328,10 @@ impl fmt::Debug for UctpSessionEvent {
                 .finish(),
             Self::PeerHold { .. } => formatter.write_str("PeerHold"),
             Self::PeerResume { .. } => formatter.write_str("PeerResume"),
+            Self::ReachabilityChanged { reachable, .. } => formatter
+                .debug_struct("ReachabilityChanged")
+                .field("reachable", reachable)
+                .finish(),
         }
     }
 }

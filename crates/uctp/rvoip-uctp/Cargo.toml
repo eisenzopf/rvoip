@@ -51,6 +51,8 @@ metrics.workspace = true
 
 # Errors
 thiserror.workspace = true
+# Constant-time session-token comparison for auth.keepalive
+subtle.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

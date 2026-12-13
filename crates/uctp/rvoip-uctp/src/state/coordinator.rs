@@ -230,6 +230,13 @@ pub struct UctpCoordinatorCaps {
     /// `error 429 transient/application-handler-busy` instead of being queued
     /// behind a long-running handler.
     pub application_handler_concurrency: usize,
+    /// Reachability idle timeout. `Some(t)`: once the authenticated peer has
+    /// sent nothing (no envelope, no `auth.keepalive`) for `t`, the
+    /// coordinator emits [`UctpSessionEvent::ReachabilityChanged`] with
+    /// `reachable: false`, and again with `reachable: true` when the peer is
+    /// heard from. The transport is not closed. `None` (default) disables the
+    /// check; [`UctpCoordinator::last_seen`] is tracked either way.
+    pub keepalive_idle_timeout: Option<Duration>,
 }
 
 impl Default for UctpCoordinatorCaps {
@@ -244,6 +251,7 @@ impl Default for UctpCoordinatorCaps {
             scope_policy: UctpScopePolicy::secure_defaults(),
             application_handler_timeout: APPLICATION_HANDLER_TIMEOUT,
             application_handler_concurrency: 1,
+            keepalive_idle_timeout: None,
         }
     }
 }
@@ -264,6 +272,13 @@ impl UctpCoordinatorCaps {
             scope_policy: UctpScopePolicy::default(),
             ..Self::default()
         }
+    }
+
+    /// Enable the reachability idle check. See
+    /// [`Self::keepalive_idle_timeout`].
+    pub fn with_keepalive_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.keepalive_idle_timeout = Some(timeout);
+        self
     }
 
     /// Replace the command-level authorization policy.
@@ -298,6 +313,9 @@ enum PeerAuthState {
         #[allow(dead_code)]
         assurance: IdentityAssurance,
         principal: AuthenticatedPrincipal,
+        /// The `session_token` issued in the latest `auth.session`. An
+        /// `auth.keepalive` must present it.
+        session_token: String,
     },
 }
 
@@ -306,6 +324,14 @@ enum PeerAuthState {
 struct AdapterStreamLocalIds {
     outstanding: std::collections::HashSet<u16>,
     released: Vec<u16>,
+}
+
+/// Liveness of the authenticated peer, refreshed by every authenticated
+/// inbound envelope and by `auth.keepalive`.
+#[derive(Clone, Copy, Debug)]
+struct Reachability {
+    last_seen: Option<Instant>,
+    reachable: bool,
 }
 
 impl std::fmt::Debug for PeerAuthState {
@@ -317,6 +343,7 @@ impl std::fmt::Debug for PeerAuthState {
                 participant_id,
                 assurance,
                 principal,
+                ..
             } => formatter
                 .debug_struct("PeerAuthState::Authenticated")
                 .field("identity_present", &!identity_id.is_empty())
@@ -386,6 +413,7 @@ pub struct UctpCoordinator {
     /// envelope dispatch to refuse traffic from un-authed peers with
     /// `error 401 auth/unauthenticated`.
     peer_auth: Arc<Mutex<PeerAuthState>>,
+    reachability: Mutex<Reachability>,
     /// Per-coordinator resource caps. Set at construction via
     /// [`Self::start_full_with_caps`]; defaults from
     /// [`UctpCoordinatorCaps::default`] for the legacy entry points.
@@ -577,6 +605,10 @@ impl UctpCoordinator {
             announced_stream_local_ids: Mutex::new(HashMap::new()),
             adapter_stream_local_ids: Mutex::new(AdapterStreamLocalIds::default()),
             peer_auth: Arc::new(Mutex::new(PeerAuthState::Unauthenticated)),
+            reachability: Mutex::new(Reachability {
+                last_seen: None,
+                reachable: false,
+            }),
             replay_cache: caps
                 .replay_protection
                 .map(|ttl| Arc::new(rvoip_core::signing::ReplayCache::new(ttl))),
@@ -713,6 +745,10 @@ impl UctpCoordinator {
             announced_stream_local_ids: Mutex::new(HashMap::new()),
             adapter_stream_local_ids: Mutex::new(AdapterStreamLocalIds::default()),
             peer_auth: Arc::new(Mutex::new(PeerAuthState::Unauthenticated)),
+            reachability: Mutex::new(Reachability {
+                last_seen: None,
+                reachable: false,
+            }),
             replay_cache: caps
                 .replay_protection
                 .map(|ttl| Arc::new(rvoip_core::signing::ReplayCache::new(ttl))),
@@ -814,6 +850,10 @@ impl UctpCoordinator {
             announced_stream_local_ids: Mutex::new(HashMap::new()),
             adapter_stream_local_ids: Mutex::new(AdapterStreamLocalIds::default()),
             peer_auth: Arc::new(Mutex::new(PeerAuthState::Unauthenticated)),
+            reachability: Mutex::new(Reachability {
+                last_seen: None,
+                reachable: false,
+            }),
             replay_cache: caps
                 .replay_protection
                 .map(|ttl| Arc::new(rvoip_core::signing::ReplayCache::new(ttl))),
@@ -1015,6 +1055,12 @@ impl UctpCoordinator {
 
     #[instrument(name = "uctp.coordinator.driver", skip(self, in_rx), fields(transport = %self.transport))]
     async fn run(self: Arc<Self>, mut in_rx: mpsc::Receiver<UctpEnvelope>) {
+        let mut idle_check = self.caps.keepalive_idle_timeout.map(|timeout| {
+            let period = (timeout / 4).max(Duration::from_millis(10));
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval
+        });
         loop {
             tokio::select! {
                 biased;
@@ -1024,6 +1070,16 @@ impl UctpCoordinator {
                         self.finish_shutdown().await;
                     }
                     return;
+                }
+                // Disabled (not polled at all) unless the idle check is on.
+                _ = async {
+                    if let Some(interval) = idle_check.as_mut() {
+                        interval.tick().await;
+                    }
+                }, if idle_check.is_some() => {
+                    if let Err(e) = self.check_reachability().await {
+                        warn!(error = %e, "uctp.coordinator: reachability event not delivered");
+                    }
                 }
                 next = in_rx.recv() => {
                     match next {
@@ -1245,6 +1301,8 @@ impl UctpCoordinator {
             if !self.require_authenticated(&env).await? {
                 return Ok(());
             }
+            // A correlated reply is a sign of life like any other envelope.
+            self.peer_seen().await?;
             if !self.require_scope(&env).await? {
                 return Ok(());
             }
@@ -1271,9 +1329,12 @@ impl UctpCoordinator {
                 .map(|profile| (Arc::clone(handler), handler.profile() == profile))
         });
         if let Some((handler, profile_matches)) = profile_request {
-            if !self.require_authenticated(&env).await?
-                || !self.require_resource_authorization(&env).await?
-            {
+            if !self.require_authenticated(&env).await? {
+                return Ok(());
+            }
+            // Application-profile traffic keeps the peer reachable too.
+            self.peer_seen().await?;
+            if !self.require_resource_authorization(&env).await? {
                 return Ok(());
             }
             if !profile_matches {
@@ -1487,7 +1548,11 @@ impl UctpCoordinator {
                 if !self.record_replay_id(&env, false) {
                     return Ok(());
                 }
+                if other != MessageType::AuthKeepalive {
+                    self.peer_seen().await?;
+                }
                 match other {
+                    MessageType::AuthKeepalive => self.handle_auth_keepalive(env).await,
                     MessageType::SessionInvite => self.handle_session_invite(env).await,
                     MessageType::SessionAccept => self.handle_session_accept(env).await,
                     MessageType::SessionCancel => self.handle_session_cancel(env).await,
@@ -1760,6 +1825,121 @@ impl UctpCoordinator {
             pending_replies: self.pending.len(),
             authenticated: matches!(*self.peer_auth.lock(), PeerAuthState::Authenticated { .. }),
         }
+    }
+
+    /// When the authenticated peer was last heard from: authentication, its
+    /// latest valid `auth.keepalive`, and, when
+    /// [`UctpCoordinatorCaps::keepalive_idle_timeout`] is set, its latest
+    /// authenticated envelope of any kind. Without the idle check, ordinary
+    /// envelopes are not timestamped, so they cost nothing extra. `None`
+    /// before authentication.
+    pub fn last_seen(&self) -> Option<Instant> {
+        self.reachability.lock().last_seen
+    }
+
+    /// Record the initial authentication as the first sign of life. No
+    /// event: the peer has never been reported unreachable.
+    fn mark_authenticated_seen(&self) {
+        let mut reachability = self.reachability.lock();
+        reachability.last_seen = Some(Instant::now());
+        reachability.reachable = true;
+    }
+
+    fn authenticated_participant_id(&self) -> Option<String> {
+        match &*self.peer_auth.lock() {
+            PeerAuthState::Authenticated { participant_id, .. } => Some(participant_id.clone()),
+            PeerAuthState::Unauthenticated => None,
+        }
+    }
+
+    /// Per-envelope liveness: refreshes [`Self::last_seen`] only while the
+    /// idle check is on, so the default path does no clock read or lock.
+    #[inline]
+    async fn peer_seen(&self) -> Result<()> {
+        if self.caps.keepalive_idle_timeout.is_none() {
+            return Ok(());
+        }
+        self.record_seen().await
+    }
+
+    /// Refresh liveness for an authenticated peer and report a return from
+    /// unreachable.
+    async fn record_seen(&self) -> Result<()> {
+        let now = Instant::now();
+        let returned = {
+            let mut reachability = self.reachability.lock();
+            reachability.last_seen = Some(now);
+            !std::mem::replace(&mut reachability.reachable, true)
+        };
+        if returned && self.caps.keepalive_idle_timeout.is_some() {
+            self.emit_event(UctpSessionEvent::ReachabilityChanged {
+                reachable: true,
+                last_seen: now,
+                participant_id: self.authenticated_participant_id(),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Driver tick: report the peer unreachable once it has been silent for
+    /// [`UctpCoordinatorCaps::keepalive_idle_timeout`].
+    async fn check_reachability(&self) -> Result<()> {
+        let Some(timeout) = self.caps.keepalive_idle_timeout else {
+            return Ok(());
+        };
+        let lost = {
+            let mut reachability = self.reachability.lock();
+            match reachability.last_seen {
+                Some(last_seen) if reachability.reachable && last_seen.elapsed() >= timeout => {
+                    reachability.reachable = false;
+                    Some(last_seen)
+                }
+                _ => None,
+            }
+        };
+        if let Some(last_seen) = lost {
+            metrics::counter!(
+                "uctp_peer_unreachable_total",
+                "transport" => self.transport
+            )
+            .increment(1);
+            self.emit_event(UctpSessionEvent::ReachabilityChanged {
+                reachable: false,
+                last_seen,
+                participant_id: self.authenticated_participant_id(),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// `auth.keepalive` (CONVERSATION_PROTOCOL.md §5.2): the token must
+    /// match the latest issued `session_token` (compared in constant time).
+    /// A match refreshes liveness and is acknowledged with `ack`; a mismatch
+    /// gets `401 auth/invalid-session-token` and does not count as liveness.
+    async fn handle_auth_keepalive(&self, env: UctpEnvelope) -> Result<()> {
+        let presented = match env.decode_payload::<payloads::auth::AuthKeepalive>() {
+            Ok(payload) => payload.session_token,
+            Err(_) => String::new(),
+        };
+        let valid = match &*self.peer_auth.lock() {
+            PeerAuthState::Authenticated { session_token, .. } => {
+                use subtle::ConstantTimeEq;
+                !presented.is_empty()
+                    && bool::from(session_token.as_bytes().ct_eq(presented.as_bytes()))
+            }
+            PeerAuthState::Unauthenticated => false,
+        };
+        if !valid {
+            return self
+                .emit_error(env.id, 401, "auth", "invalid-session-token")
+                .await;
+        }
+        self.record_seen().await?;
+        let ack =
+            UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null).with_in_reply_to(env.id);
+        self.send_out(ack).await
     }
 
     /// Returns `true` if the peer has completed the auth handshake.
@@ -2302,7 +2482,9 @@ impl UctpCoordinator {
                     participant_id: session.participant_id.clone(),
                     assurance: assurance.clone(),
                     principal,
+                    session_token: session.session_token.clone(),
                 };
+                self.mark_authenticated_seen();
                 let reply =
                     UctpEnvelope::new(MessageType::AuthSession, serde_json::to_value(&session)?)
                         .with_in_reply_to(env.id);
@@ -3503,6 +3685,7 @@ impl UctpCoordinator {
                     participant_id: participant_id.clone(),
                     assurance: assurance.clone(),
                     principal,
+                    session_token: session.session_token.clone(),
                 };
                 let reply =
                     UctpEnvelope::new(MessageType::AuthSession, serde_json::to_value(&session)?)
