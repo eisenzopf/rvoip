@@ -49,6 +49,10 @@ use crate::ids::MediaRouteId;
 use crate::stream::{GatedFrameAdmission, GatedFrameInput, MediaFrame};
 
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Error detail when the graph actor has already shut down.
+pub(crate) const GRAPH_CLOSED: &str = "media graph is closed";
+/// Error detail when the graph actor shut down before acknowledging a removal.
+pub(crate) const GRAPH_REMOVAL_CANCELLED: &str = "media graph removal was cancelled";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 /// Maximum publication cadence for retained source-activity observations.
@@ -394,6 +398,14 @@ impl ManagedMediaRoute {
         self.status.state()
     }
 
+    /// Cut this lease off from its graph actor while its status still reads
+    /// live: the race between graph teardown and the status update.
+    #[cfg(test)]
+    pub(crate) fn detach_from_graph_for_test(&mut self) {
+        let (commands, _) = mpsc::channel(1);
+        self.commands = commands;
+    }
+
     pub async fn wait_active(&self) -> std::result::Result<(), MediaGraphRouteTerminalReason> {
         self.status.wait_active().await
     }
@@ -468,12 +480,12 @@ impl ManagedMediaRoute {
         )
         .await
         .map_err(|_| RvoipError::InvalidState("media graph command queue is full"))?
-        .map_err(|_| RvoipError::InvalidState("media graph is closed"))?;
+        .map_err(|_| RvoipError::InvalidState(GRAPH_CLOSED))?;
         self.remove_on_drop = false;
         tokio::time::timeout(SNAPSHOT_TIMEOUT, done)
             .await
             .map_err(|_| RvoipError::InvalidState("media graph removal timed out"))?
-            .map_err(|_| RvoipError::InvalidState("media graph removal was cancelled"))
+            .map_err(|_| RvoipError::InvalidState(GRAPH_REMOVAL_CANCELLED))
     }
 
     /// Detach a recording route and drain queued frames within two seconds.
@@ -1346,7 +1358,7 @@ impl MediaGraphHandle {
         tokio::time::timeout(SNAPSHOT_TIMEOUT, done)
             .await
             .map_err(|_| RvoipError::InvalidState("media graph removal timed out"))?
-            .map_err(|_| RvoipError::InvalidState("media graph removal was cancelled"))
+            .map_err(|_| RvoipError::InvalidState(GRAPH_REMOVAL_CANCELLED))
     }
 
     /// Update the source codec and rebuild every codec group's transcoder.
@@ -1568,7 +1580,7 @@ impl MediaGraphHandle {
         tokio::time::timeout(SNAPSHOT_TIMEOUT, self.commands.send(command))
             .await
             .map_err(|_| RvoipError::InvalidState("media graph command queue is full"))?
-            .map_err(|_| RvoipError::InvalidState("media graph is closed"))
+            .map_err(|_| RvoipError::InvalidState(GRAPH_CLOSED))
     }
 }
 
@@ -1585,7 +1597,7 @@ fn map_try_send_error(error: mpsc::error::TrySendError<Command>) -> RvoipError {
         mpsc::error::TrySendError::Full(_) => {
             RvoipError::InvalidState("media graph command queue is full")
         }
-        mpsc::error::TrySendError::Closed(_) => RvoipError::InvalidState("media graph is closed"),
+        mpsc::error::TrySendError::Closed(_) => RvoipError::InvalidState(GRAPH_CLOSED),
     }
 }
 

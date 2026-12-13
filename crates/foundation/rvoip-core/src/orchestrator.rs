@@ -7095,10 +7095,9 @@ impl Orchestrator {
             .get(&conv_id)
             .map(|e| Arc::clone(e.value()))
         {
-            conv_arc
-                .write()
-                .expect("conversation lock poisoned")
-                .last_activity_at = now;
+            let mut conv = conv_arc.write().expect("conversation lock poisoned");
+            conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
         }
 
         // P9 — snapshot the per-Session quality aggregator.
