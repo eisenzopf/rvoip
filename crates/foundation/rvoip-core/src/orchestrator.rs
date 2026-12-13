@@ -15199,10 +15199,13 @@ impl Orchestrator {
     ///
     /// With [`HandoffSourceDisposition::End`] the source is ended only after
     /// the replacement bridge is published, so the retained Connection hears
-    /// the target with no gap. The end runs under the lifecycle supervisor,
-    /// bounded by `timeout`, and is requested exactly once; the receipt is
-    /// returned as soon as the bridge is published, so cancelling this future
-    /// after commit cannot hide the cutover. Watch for the source's
+    /// the target with no gap. The end runs under the lifecycle supervisor
+    /// and is requested exactly once. `timeout` bounds the commit and the
+    /// end together: the end gets whatever the commit left of it. The
+    /// receipt is normally returned as soon as the bridge is published; only
+    /// if the lifecycle supervisor is at capacity or draining does the end
+    /// run before this returns. Cancelling this future after commit cannot
+    /// hide the cutover. Watch for the source's
     /// [`Event::ConnectionEnded`] to observe completion. A failed commit
     /// leaves the source untouched.
     pub async fn commit_peer_handoff_with_disposition(
@@ -15211,16 +15214,24 @@ impl Orchestrator {
         timeout: Duration,
         disposition: HandoffSourceDisposition,
     ) -> Result<PeerHandoffReceipt> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let receipt = self.commit_peer_handoff_bounded(handoff, timeout).await?;
         if let HandoffSourceDisposition::End(reason) = disposition {
-            self.end_handoff_source(receipt.source.clone(), reason, timeout);
+            self.end_handoff_source(receipt.source.clone(), reason, deadline)
+                .await;
         }
         Ok(receipt)
     }
 
-    /// End a handoff's retired source under the lifecycle supervisor,
-    /// bounded by `timeout`.
-    fn end_handoff_source(&self, source: ConnectionId, reason: EndReason, timeout: Duration) {
+    /// End a handoff's retired source under the lifecycle supervisor, by
+    /// `deadline`. If the supervisor is at capacity or draining, the end
+    /// runs inline instead, so it is never silently skipped.
+    async fn end_handoff_source(
+        &self,
+        source: ConnectionId,
+        reason: EndReason,
+        deadline: tokio::time::Instant,
+    ) {
         let adapter = match self.adapter_for_cleanup(&source) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -15228,17 +15239,27 @@ impl Orchestrator {
                 return;
             }
         };
-        let spawned = self.connection_lifecycle_tasks.spawn(async move {
-            match tokio::time::timeout(timeout, adapter.end(source.clone(), reason)).await {
+        let task_source = source.clone();
+        let end = async move {
+            // `timeout_at` polls the end once even if the deadline has passed.
+            match tokio::time::timeout_at(deadline, adapter.end(task_source.clone(), reason)).await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    warn!(source = %source, %error, "ending the handoff source failed")
+                    warn!(source = %task_source, %error, "ending the handoff source failed")
                 }
-                Err(_) => warn!(source = %source, "ending the handoff source timed out"),
+                Err(_) => warn!(
+                    source = %task_source,
+                    "ending the handoff source did not finish within the commit timeout"
+                ),
             }
-        });
-        if !spawned {
-            warn!("handoff source end was not admitted while lifecycle tasks drain");
+        };
+        if let Err(end) = self.connection_lifecycle_tasks.try_spawn(end) {
+            debug!(
+                source = %source,
+                "lifecycle supervisor refused the handoff source end; ending it inline"
+            );
+            end.await;
         }
     }
 
