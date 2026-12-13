@@ -78,12 +78,22 @@ pub fn dev_client_config_trusting(
 /// the WebSocket adapter's TLS config, and pair it with the adapter's
 /// `with_client_certificate_required` so a misconfigured endpoint is refused
 /// instead of silently accepting clients without certificates.
+///
+/// The certificate gates the transport only. It is not bound to the
+/// principal that later authenticates over the connection: bearer
+/// authentication still decides who the peer is, and any certificate from
+/// `client_roots` admits any principal.
+///
+/// Uses the process-default rustls crypto provider when one is installed,
+/// and ring (the provider the rest of this module uses) otherwise.
 pub fn server_config_requiring_client_certificates(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_roots: rustls::RootCertStore,
 ) -> Result<rustls::ServerConfig, SubstrateError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_roots),
         Arc::clone(&provider),
