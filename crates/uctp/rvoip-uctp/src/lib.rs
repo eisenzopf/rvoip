@@ -29,6 +29,7 @@ pub mod ids;
 pub mod types;
 
 pub mod payloads;
+pub mod session_token;
 
 pub mod state;
 

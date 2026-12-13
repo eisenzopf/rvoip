@@ -179,6 +179,18 @@ impl UctpQuicConfig {
         self
     }
 
+    /// Share `store` across every peer connection so a reconnecting client
+    /// can resume with `auth.response { method: "session-resume" }`
+    /// (CONVERSATION_PROTOCOL.md §5.2). Off by default. Set it after
+    /// [`Self::with_coordinator_caps`], which replaces the whole caps value.
+    pub fn with_session_token_store(
+        mut self,
+        store: std::sync::Arc<dyn rvoip_uctp::session_token::SessionTokenStore>,
+    ) -> Self {
+        self.coordinator_caps.session_token_store = Some(store);
+        self
+    }
+
     pub fn with_outbound(
         mut self,
         endpoint: Arc<quinn::Endpoint>,
