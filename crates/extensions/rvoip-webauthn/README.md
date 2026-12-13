@@ -15,6 +15,7 @@ finished on the node that started it.
 If more than one node serves the WebAuthn endpoints, use sticky routing so the
 `start_*` and `finish_*` requests of one ceremony reach the same node, for
 example load-balancer session affinity on a cookie set when the ceremony
-starts, or routing on the returned `ceremony_id`. A `finish_*` call that lands
-on another node, arrives after the TTL, or follows a restart fails with
-`WebauthnAdapterError::UnknownCeremony`; the client starts a new ceremony.
+starts. The returned `ceremony_id` is a random UUID that does not say which
+node issued it, so a load balancer cannot route on it alone. A `finish_*` call
+that lands on another node, arrives after the TTL, or follows a restart fails
+with `WebauthnAdapterError::UnknownCeremony`; the client starts a new ceremony.

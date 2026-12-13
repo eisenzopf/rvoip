@@ -18,11 +18,13 @@
 //!
 //! When more than one node serves the WebAuthn endpoints, route both halves of
 //! a ceremony (`start_*` and `finish_*`) to the same node, for example with
-//! load-balancer session affinity on a cookie set when the ceremony starts, or
-//! by routing on the returned `ceremony_id`. A `finish_*` call that reaches
-//! another node fails with [`WebauthnAdapterError::UnknownCeremony`], as does
-//! one that arrives after [`WebauthnConfig::ceremony_ttl`] or after the node
-//! restarted; the client then starts a new ceremony.
+//! load-balancer session affinity on a cookie set when the ceremony starts.
+//! The returned `ceremony_id` is a random UUID that does not identify the
+//! issuing node, so it cannot be used for routing on its own. A `finish_*`
+//! call that reaches another node fails with
+//! [`WebauthnAdapterError::UnknownCeremony`], as does one that arrives after
+//! [`WebauthnConfig::ceremony_ttl`] or after the node restarted; the client
+//! then starts a new ceremony.
 
 use std::collections::HashMap;
 use std::sync::Arc;
