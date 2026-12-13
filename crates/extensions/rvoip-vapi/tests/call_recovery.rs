@@ -423,18 +423,30 @@ async fn list_calls_rejects_bad_queries_before_any_request() {
 }
 
 #[tokio::test]
-async fn list_calls_refuses_malformed_responses_without_leaking_them() {
+async fn list_calls_refuses_a_malformed_page_without_leaking_it() {
     let (api_base, mock) = start().await;
     let adapter = adapter(api_base);
-    for body in [
-        json!({"results": [], "canary": CALL_CANARY}),
-        json!([{"id": "", "status": "queued"}]),
-        json!([{"id": CALL_CANARY, "monitor": {"controlUrl": "http://control.example.invalid/c"}}]),
-    ] {
-        *mock.list_body.lock().unwrap() = Some(body);
-        let error = adapter.list_calls(&VapiCallQuery::new()).await.unwrap_err();
-        assert!(matches!(error, VapiError::InvalidResponse(_)), "{error:?}");
-        assert!(!error.to_string().contains(CALL_CANARY));
-        assert!(!error.to_string().contains("example.invalid"));
-    }
+    *mock.list_body.lock().unwrap() = Some(json!({"results": [], "canary": CALL_CANARY}));
+    let error = adapter.list_calls(&VapiCallQuery::new()).await.unwrap_err();
+    assert!(matches!(error, VapiError::InvalidResponse(_)), "{error:?}");
+    assert!(!error.to_string().contains(CALL_CANARY));
+}
+
+#[tokio::test]
+async fn list_calls_skips_unusable_calls_and_keeps_the_rest() {
+    let (api_base, mock) = start().await;
+    let adapter = adapter(api_base);
+    *mock.list_body.lock().unwrap() = Some(json!([
+        {"id": "", "status": "queued"},
+        {"id": "bad\nid", "status": "queued"},
+        {"id": CALL_CANARY, "status": "in-progress",
+         "monitor": {"controlUrl": "http://control.example.invalid/c"}},
+        {"id": "ws-canary", "status": "in-progress",
+         "transport": {"websocketCallUrl": "ws://socket.example.invalid/t"}},
+        {"id": "good-call", "status": "ended", "endedReason": "customer-ended-call"},
+    ]));
+    let calls = adapter.list_calls(&VapiCallQuery::new()).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].reference().expose_secret(), "good-call");
+    assert_eq!(calls[0].status(), VapiCallStatus::Ended);
 }

@@ -227,9 +227,12 @@ const MAX_LIST_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 fn list_response_limit(config: &VapiConfig, query: &VapiCallQuery) -> usize {
     // Vapi returns 100 calls when no limit is sent.
     let calls = query.limit.unwrap_or(100) as usize;
+    // Never below the configured message bound, never above the ceiling.
+    // Not `clamp`: a configured bound above the ceiling would panic there.
     calls
         .saturating_mul(LIST_RESPONSE_BYTES_PER_CALL)
-        .clamp(config.max_message_bytes, MAX_LIST_RESPONSE_BYTES)
+        .max(config.max_message_bytes)
+        .min(MAX_LIST_RESPONSE_BYTES)
 }
 
 /// Check the status and read the body within `limit` bytes.
@@ -317,15 +320,29 @@ fn parse_call_list(
         if !query.matches_metadata(call.metadata.as_ref()) {
             continue;
         }
-        if call.id.trim().is_empty() || call.id.chars().any(char::is_control) {
-            return Err(VapiError::InvalidResponse("the call ID was invalid"));
+        // One unusable call (a bad ID, or a WebSocket or control URL this
+        // configuration does not permit) is skipped, not allowed to hide the
+        // rest of the page. Only the fixed reason is logged.
+        let reference = if call.id.trim().is_empty() || call.id.chars().any(char::is_control) {
+            None
+        } else {
+            ExternalConnectionReference::new(
+                crate::adapter::VAPI_CALL_REFERENCE_KIND,
+                call.id.as_str(),
+            )
+            .ok()
+        };
+        let Some(reference) = reference else {
+            tracing::warn!("skipping a listed Vapi call with an invalid call ID");
+            continue;
+        };
+        match call_info_from(call, reference, config) {
+            Ok(info) => calls.push(info),
+            Err(VapiError::InvalidResponse(reason)) => {
+                tracing::warn!(reason, "skipping a listed Vapi call");
+            }
+            Err(error) => return Err(error),
         }
-        let reference = ExternalConnectionReference::new(
-            crate::adapter::VAPI_CALL_REFERENCE_KIND,
-            call.id.as_str(),
-        )
-        .map_err(|_| VapiError::InvalidResponse("the call ID was invalid"))?;
-        calls.push(call_info_from(call, reference, config)?);
     }
     Ok(calls)
 }
@@ -483,6 +500,36 @@ mod tests {
         VapiConfig::new(VapiApiKey::new("test-key").unwrap())
             .with_api_base(Url::parse("http://127.0.0.1:3000/").unwrap())
             .with_loopback_test_transport()
+    }
+
+    #[test]
+    fn list_response_limit_never_panics_and_stays_bounded() {
+        let mut config = test_config();
+        let default = VapiCallQuery::new();
+        assert_eq!(
+            list_response_limit(&config, &default),
+            100 * LIST_RESPONSE_BYTES_PER_CALL
+        );
+        assert_eq!(
+            list_response_limit(&config, &VapiCallQuery::new().with_limit(1)),
+            LIST_RESPONSE_BYTES_PER_CALL.max(config.max_message_bytes)
+        );
+        assert_eq!(
+            list_response_limit(&config, &VapiCallQuery::new().with_limit(1000)),
+            MAX_LIST_RESPONSE_BYTES
+        );
+        // A configured message bound above the list ceiling used to panic.
+        config.max_message_bytes = MAX_LIST_RESPONSE_BYTES * 2;
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            list_response_limit(&config, &default),
+            MAX_LIST_RESPONSE_BYTES
+        );
+        config.max_message_bytes = usize::MAX;
+        assert_eq!(
+            list_response_limit(&config, &default),
+            MAX_LIST_RESPONSE_BYTES
+        );
     }
 
     #[test]
