@@ -66,7 +66,9 @@ impl ConversationMirror {
     }
 
     /// Queue a snapshot. Call while holding the Conversation's lock so the
-    /// queue order matches the change order.
+    /// queue order matches the change order. With mirroring off this is one
+    /// branch on a bool set at construction: no clone, lock or allocation.
+    #[inline]
     pub(crate) fn put(&self, conversation: &Conversation) {
         if self.enabled {
             self.enqueue(MirrorOp::Put(Box::new(conversation.clone())));
@@ -74,6 +76,7 @@ impl ConversationMirror {
     }
 
     /// Queue removal of a Conversation the Orchestrator no longer holds.
+    #[inline]
     pub(crate) fn delete(&self, id: &ConversationId) {
         if self.enabled {
             self.enqueue(MirrorOp::Delete(id.clone()));
