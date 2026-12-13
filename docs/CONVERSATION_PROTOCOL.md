@@ -1671,8 +1671,7 @@ to the profile unchanged.
 Types this server does not recognise are eligible. Without a served profile, an
 unknown type is ignored as §3.2 says, profile field or not. With a served
 profile, an unknown type carrying `payload.profile` is a profile command, so a
-profile can define its own operation types (for example
-`conversation.subscribe` in §18). A profile command passes the authentication
+profile can define its own operation types. A profile command passes the authentication
 gate (§17.3), so in practice only an authenticated peer's commands reach the
 profile.
 
@@ -1727,6 +1726,8 @@ with these exceptions:
   driver, and the connection is torn down without a reply. Only concurrent mode
   (§17.5) answers a panic with `500`.
 - When the connection closes first, there is no reply.
+
+The reply takes one of three forms:
 
 - **Success.** The reply is whatever envelope the profile returns (for example
   `ack`, or a profile event type). The server sets `in_reply_to` to the

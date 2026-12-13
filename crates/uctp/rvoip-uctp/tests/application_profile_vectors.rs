@@ -313,11 +313,7 @@ async fn application_profile_vectors() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     files.sort();
-    assert!(
-        files.len() >= 14,
-        "vector files missing from {}",
-        dir.display()
-    );
+    assert_eq!(files.len(), 16, "vector file count in {}", dir.display());
     for file in files {
         run(file).await;
     }

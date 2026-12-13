@@ -33,7 +33,7 @@ function server(advertisement) {
   };
 }
 
-test('vector files are present', () => assert.ok(vectors.length >= 14));
+test('vector files are present', () => assert.equal(vectors.length, 16));
 
 for (const vector of vectors) {
   test(`application profile vector ${vector.name}`, async t => {

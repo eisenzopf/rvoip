@@ -1360,22 +1360,10 @@ impl UctpCoordinator {
         // non-command `ack` / `error` types never reach a profile: a
         // `profile` field on them is ordinary data, so it cannot turn the
         // pre-auth handshake into a 401.
-        let profile_eligible = !matches!(
-            env.msg_type,
-            MessageType::AuthHello
-                | MessageType::AuthChallenge
-                | MessageType::AuthResponse
-                | MessageType::AuthSession
-                | MessageType::AuthKeepalive
-                | MessageType::AuthBye
-                | MessageType::AuthRefresh
-                | MessageType::Ack
-                | MessageType::Error
-        ) && !matches!(&env.msg_type, MessageType::Unknown(kind) if kind.starts_with("auth."));
         let profile_request = self
             .application_handler
             .get()
-            .filter(|_| profile_eligible)
+            .filter(|_| is_profile_eligible(&env.msg_type))
             .and_then(|handler| {
                 env.payload
                     .get("profile")
@@ -4005,6 +3993,25 @@ impl UctpCoordinator {
         }
         Ok(())
     }
+}
+
+/// Whether an envelope type may be a profile command (CONVERSATION_PROTOCOL.md
+/// §17.2): never a handshake (`auth.*`, known or not) or a non-command reply
+/// (`ack`, `error`). Evaluated only when a handler is installed.
+#[inline]
+fn is_profile_eligible(msg_type: &MessageType) -> bool {
+    !matches!(
+        msg_type,
+        MessageType::AuthHello
+            | MessageType::AuthChallenge
+            | MessageType::AuthResponse
+            | MessageType::AuthSession
+            | MessageType::AuthKeepalive
+            | MessageType::AuthBye
+            | MessageType::AuthRefresh
+            | MessageType::Ack
+            | MessageType::Error
+    ) && !matches!(msg_type, MessageType::Unknown(kind) if kind.starts_with("auth."))
 }
 
 fn resource_binding_error_category(code: u16) -> &'static str {
