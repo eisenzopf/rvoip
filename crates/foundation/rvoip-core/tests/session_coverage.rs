@@ -21,7 +21,7 @@ use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::session::SessionMedium;
 use rvoip_core::stream::{MediaFrame, MediaStream, QualitySnapshot, StreamKind};
 use rvoip_harness::{
-    AsrConfig, AsrProvider, AsrResult, AsrStream, RecordingArtifact, RecordingSink,
+    AsrConfig, AsrProvider, AsrResult, AsrStream, RecordingArtifact, RecordingSink, RecordingWrite,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -276,10 +276,12 @@ impl Call {
     }
 }
 
-/// Records the first payload byte of every written frame.
+/// Records the first payload byte of every written frame. With `fast`, it
+/// takes frames through `try_write_now` instead of `write`.
 #[derive(Default)]
 struct TaggedSink {
     written: Mutex<Vec<u8>>,
+    fast: bool,
 }
 
 impl TaggedSink {
@@ -293,6 +295,13 @@ impl RecordingSink for TaggedSink {
     async fn write(&self, frame: MediaFrame) -> RvResult<()> {
         self.written.lock().unwrap().push(frame.payload[0]);
         Ok(())
+    }
+    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
+        if !self.fast {
+            return RecordingWrite::Pending(frame);
+        }
+        self.written.lock().unwrap().push(frame.payload[0]);
+        RecordingWrite::Done(Ok(()))
     }
     async fn close(&self) -> RvResult<RecordingArtifact> {
         Ok(RecordingArtifact {
@@ -465,9 +474,22 @@ async fn a_session_transcription_covers_every_connection_including_late_joiners(
 
 #[tokio::test]
 async fn no_frame_reaches_the_sink_after_pause_returns() {
+    pause_is_strict(TaggedSink::default()).await;
+}
+
+#[tokio::test]
+async fn no_fast_path_frame_reaches_the_sink_after_pause_returns() {
+    pause_is_strict(TaggedSink {
+        fast: true,
+        ..TaggedSink::default()
+    })
+    .await;
+}
+
+async fn pause_is_strict(sink: TaggedSink) {
     let call = Call::new().await;
     let connection_id = call.join().await;
-    let sink = Arc::new(TaggedSink::default());
+    let sink = Arc::new(sink);
     call.orch.register_recording_sink("tagged", sink.clone());
     let recording_id = call
         .orch

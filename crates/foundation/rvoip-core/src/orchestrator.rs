@@ -13167,7 +13167,13 @@ impl Orchestrator {
                     // Paused: queued frames are dropped, not written later.
                     continue;
                 };
-                let written = sink.write(frame).await;
+                // The fast path first; a pending frame is awaited before the
+                // next one is offered, so frames stay in order. Both run
+                // inside the busy guard, so neither lands after a pause.
+                let written = match sink.try_write_now(frame).into_result() {
+                    Ok(result) => result,
+                    Err(frame) => sink.write(frame).await,
+                };
                 drop(busy);
                 if written.is_err() {
                     if !write_failed.swap(true, Ordering::AcqRel) {
