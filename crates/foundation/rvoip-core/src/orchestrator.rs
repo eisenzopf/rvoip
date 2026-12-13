@@ -66,7 +66,7 @@ use rvoip_infra_common::events::cross_crate::RvoipCrossCrateEvent;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Weak;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -1983,91 +1983,99 @@ const RECORDING_PAUSE_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Strict pause fence for one recording.
 ///
-/// `pause` sets the flag, publishes a new generation and waits until every
-/// live pump has acknowledged it. A pump acknowledges a generation only once
-/// it can no longer start a sink write without observing the flag, so after
-/// `pause_recording` returns no further frame reaches the sink until resume.
+/// Each pump marks itself busy before it checks the flag and idle after its
+/// sink write. `pause` sets the flag and then waits until no pump is busy.
+/// Both sides use sequentially consistent ordering, so a pump either sees
+/// the flag and skips the frame, or `pause` sees the pump busy and waits for
+/// that write to finish. After `pause_recording` returns no further frame
+/// reaches the sink until resume. A pump pays two atomic stores and two
+/// atomic loads per frame: no lock, allocation or wakeup registration.
 pub(crate) struct RecordingPause {
     paused: AtomicBool,
-    generation: tokio::sync::watch::Sender<u64>,
-    pumps: Mutex<Vec<Arc<AtomicU64>>>,
-    acknowledged: tokio::sync::Notify,
+    /// Pauses currently waiting for busy pumps to go idle.
+    waiting: AtomicUsize,
+    pumps: Mutex<Vec<Arc<AtomicBool>>>,
+    idle: tokio::sync::Notify,
 }
 
 impl RecordingPause {
     fn new() -> Arc<Self> {
-        let (generation, _) = tokio::sync::watch::channel(0);
         Arc::new(Self {
             paused: AtomicBool::new(false),
-            generation,
+            waiting: AtomicUsize::new(0),
             pumps: Mutex::new(Vec::new()),
-            acknowledged: tokio::sync::Notify::new(),
+            idle: tokio::sync::Notify::new(),
         })
     }
 
-    fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::SeqCst)
-    }
-
-    /// Register a pump; it starts acknowledged at the current generation.
-    fn register_pump(&self) -> (Arc<AtomicU64>, tokio::sync::watch::Receiver<u64>) {
-        let receiver = self.generation.subscribe();
-        let ack = Arc::new(AtomicU64::new(*receiver.borrow()));
+    /// Register a pump. It starts idle.
+    fn register_pump(&self) -> Arc<AtomicBool> {
+        let busy = Arc::new(AtomicBool::new(false));
         self.pumps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(Arc::clone(&ack));
-        (ack, receiver)
+            .push(Arc::clone(&busy));
+        busy
     }
 
-    fn acknowledge(&self, ack: &AtomicU64, generation: u64) {
-        ack.fetch_max(generation, Ordering::AcqRel);
-        self.acknowledged.notify_waiters();
+    /// Mark the pump busy and report whether it may write: `false` while
+    /// paused, in which case the pump is already idle again.
+    fn enter(&self, busy: &AtomicBool) -> bool {
+        busy.store(true, Ordering::SeqCst);
+        if self.paused.load(Ordering::SeqCst) {
+            self.leave(busy);
+            return false;
+        }
+        true
     }
 
-    /// A pump that exits can no longer write; it never blocks a pause.
-    fn retire(&self, ack: &AtomicU64) {
-        self.acknowledge(ack, u64::MAX);
+    /// Mark the pump idle, waking a waiting pause if there is one.
+    fn leave(&self, busy: &AtomicBool) {
+        busy.store(false, Ordering::SeqCst);
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            self.idle.notify_waiters();
+        }
     }
 
-    fn advance(&self) -> u64 {
-        let mut current = 0;
-        self.generation.send_modify(|generation| {
-            *generation += 1;
-            current = *generation;
-        });
-        current
+    /// Forget a pump that has exited.
+    fn retire(&self, busy: &Arc<AtomicBool>) {
+        self.leave(busy);
+        self.pumps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|pump| !Arc::ptr_eq(pump, busy));
     }
 
-    /// Pause and wait (bounded) for every pump to acknowledge. Returns
-    /// `false` when a pump stayed inside one sink write past the bound; that
-    /// write began before the pause and no later frame is written.
+    /// Pause and wait (bounded) until no pump is inside a sink write.
+    /// Returns `false` when a pump stayed inside one write past the bound;
+    /// that write began before the pause and no later frame is written.
     async fn pause(&self) -> bool {
         self.paused.store(true, Ordering::SeqCst);
-        let generation = self.advance();
+        self.waiting.fetch_add(1, Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + RECORDING_PAUSE_ACK_TIMEOUT;
-        loop {
-            let notified = self.acknowledged.notified();
+        let drained = loop {
+            let notified = self.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let pending = self
+            let busy = self
                 .pumps
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .iter()
-                .any(|ack| ack.load(Ordering::Acquire) < generation);
-            if !pending {
-                return true;
+                .any(|pump| pump.load(Ordering::SeqCst));
+            if !busy {
+                break true;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return false;
+                break false;
             }
-        }
+        };
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        drained
     }
 
     fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
-        self.advance();
     }
 }
 
@@ -13069,30 +13077,15 @@ impl Orchestrator {
     ) -> tokio::task::JoinHandle<()> {
         let events = self.events.clone();
         let cross_crate_publisher = self.cross_crate_publisher.clone();
-        let (ack, mut generation) = pause.register_pump();
+        let busy = pause.register_pump();
         tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    biased;
-                    changed = generation.changed() => {
-                        if changed.is_ok() {
-                            let seen = *generation.borrow_and_update();
-                            pause.acknowledge(&ack, seen);
-                        }
-                        continue;
-                    }
-                    frame = receiver.recv() => frame,
-                };
-                let Some(frame) = frame else { break };
-                // Read the generation before the flag: a pump that has seen
-                // a pause generation has necessarily seen the flag.
-                let seen = *generation.borrow_and_update();
-                if pause.is_paused() {
-                    pause.acknowledge(&ack, seen);
+            while let Some(frame) = receiver.recv().await {
+                if !pause.enter(&busy) {
+                    // Paused: queued frames are dropped, not written later.
                     continue;
                 }
                 let written = sink.write(frame).await;
-                pause.acknowledge(&ack, seen);
+                pause.leave(&busy);
                 if written.is_err() {
                     if !write_failed.swap(true, Ordering::AcqRel) {
                         let _ = Self::emit_to_channels(
@@ -13108,7 +13101,7 @@ impl Orchestrator {
                     break;
                 }
             }
-            pause.retire(&ack);
+            pause.retire(&busy);
         })
     }
 
