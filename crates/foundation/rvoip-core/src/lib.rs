@@ -125,6 +125,7 @@ pub mod conference;
 pub mod config;
 pub mod connection;
 pub mod conversation;
+pub mod conversation_mirror;
 pub mod error;
 pub mod events;
 pub mod harness;

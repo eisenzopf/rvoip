@@ -144,9 +144,35 @@ pub struct Config {
     /// broadcast and recording graphs, keep the queued delivery. Default
     /// `false`; it has no effect when no stream publishes a lane.
     pub lane_inline_graph_delivery: bool,
+    /// Mirror live Conversations into [`Self::conversation_store`].
+    ///
+    /// When enabled, every Conversation change the Orchestrator makes (open,
+    /// close, reopen, Session start, Participant join, leave and role change,
+    /// messages, idle close) writes the Conversation's snapshot to the store,
+    /// and releasing closed history deletes it. Writes run in change order
+    /// on a background worker, so the store never delays or fails a call;
+    /// failed or dropped writes are logged and counted (see
+    /// `Orchestrator::conversation_store_failures`). Changes made directly
+    /// through `Orchestrator::conversation` handles are not mirrored.
+    ///
+    /// The mirror has no revisions or recovery: it is a write-through copy
+    /// for observation and external indexing. Default `false`.
+    pub conversation_store_mirroring: bool,
 }
 
 impl Config {
+    /// Use `store` as [`Self::conversation_store`].
+    pub fn with_conversation_store(mut self, store: Arc<dyn ConversationStore>) -> Self {
+        self.conversation_store = store;
+        self
+    }
+
+    /// Set [`Self::conversation_store_mirroring`].
+    pub fn with_conversation_store_mirroring(mut self, enabled: bool) -> Self {
+        self.conversation_store_mirroring = enabled;
+        self
+    }
+
     /// Set [`Self::lane_inline_graph_delivery`].
     pub fn with_lane_inline_graph_delivery(mut self, enabled: bool) -> Self {
         self.lane_inline_graph_delivery = enabled;
@@ -170,6 +196,7 @@ impl Default for Config {
             outbound_preparation_timeout: Duration::from_secs(30),
             capacity_report_interval: Some(Duration::from_secs(30)),
             lane_inline_graph_delivery: false,
+            conversation_store_mirroring: false,
         }
     }
 }
