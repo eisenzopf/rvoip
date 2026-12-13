@@ -11102,7 +11102,70 @@ impl Orchestrator {
             .map(|entry| Arc::clone(entry.value()))
             .ok_or(RvoipError::AdmissionRejected("conference not found"))?;
         let members = conference.members.lock().await;
-        Ok(members.keys().cloned().collect())
+        Ok(members
+            .iter()
+            .filter(|(_, member)| !member.broadcast_tap)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    /// Feed a broadcast publisher from a conference's mix.
+    ///
+    /// The composition of a mixed broadcast: the conference mixer is the one
+    /// source, and the publisher receives the full mix (every contributing
+    /// member) encoded in [`BroadcastPublisher::codec`], resampled from the
+    /// conference rate when they differ. The tap contributes nothing and is
+    /// not listed by [`Self::conference_members`], so members cannot tell it
+    /// is there. For a single Connection's audio, attach the
+    /// publisher to that Connection's media graph instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the conference is unknown, the publisher's frame
+    /// input is already closed, or its codec cannot be built.
+    ///
+    /// [`BroadcastPublisher::codec`]: crate::broadcast::BroadcastPublisher::codec
+    pub async fn conference_attach_broadcast_publisher(
+        &self,
+        conference_id: &crate::conference::ConferenceId,
+        publisher: Arc<dyn crate::broadcast::BroadcastPublisher>,
+    ) -> Result<crate::conference::ConferenceBroadcast> {
+        let conference = self
+            .conferences
+            .get(conference_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or(RvoipError::AdmissionRejected("conference not found"))?;
+        let outbound = publisher.frames_out();
+        if outbound.is_closed() {
+            return Err(RvoipError::InvalidState(
+                "broadcast publisher frame input is closed",
+            ));
+        }
+        // The tap never speaks. Its inbound sender lives in the member's tap
+        // slot so the receiver stays open (and empty) for the member's life.
+        let (silence, inbound) = tokio::sync::mpsc::channel(1);
+        let tap_id = ConnectionId::new();
+        let mut member = crate::conference::build_member(
+            tap_id.clone(),
+            inbound,
+            outbound,
+            publisher.codec(),
+            conference.mix_rate_hz,
+            Some(Box::new(silence)),
+        )?;
+        member.contributes = false;
+        member.broadcast_tap = true;
+        conference
+            .members
+            .lock()
+            .await
+            .insert(tap_id.clone(), member);
+        Ok(crate::conference::ConferenceBroadcast::new(
+            conference_id.clone(),
+            tap_id,
+            publisher,
+            &conference.members,
+        ))
     }
 
     /// Register a factory that opens one sink per recording.
