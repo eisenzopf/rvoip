@@ -243,6 +243,8 @@ client sends {type:"auth.bye"}                ── graceful logout
 }
 ```
 
+`session_token` must be the token from the latest `auth.session` (a new one replaces the old after `auth.refresh`). The server acknowledges a valid keepalive with `ack` (`in_reply_to` the keepalive) and answers a wrong or missing token with `error 401 auth/invalid-session-token`. Any authenticated envelope also counts as a sign of life; a server may report a peer it has not heard from within its idle timeout as unreachable without closing the transport.
+
 #### `auth.bye` (either direction)
 ```json
 {

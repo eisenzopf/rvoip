@@ -1027,6 +1027,16 @@ async fn spawn_peer_session(
                     UctpSessionEvent::PeerResume { connid, .. } => {
                         peer_hold_event(&wire_to_core, &routes, &connid, false)
                     }
+                    UctpSessionEvent::ReachabilityChanged { reachable, .. } => {
+                        Some(AdapterEvent::Native {
+                            kind: "uctp.reachability",
+                            detail: if reachable {
+                                "reachable".into()
+                            } else {
+                                "unreachable".into()
+                            },
+                        })
+                    }
                     _ => Some(AdapterEvent::Native {
                         kind: "uctp.internal",
                         detail: "unmapped UCTP session event".into(),
