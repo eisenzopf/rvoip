@@ -6937,6 +6937,22 @@ impl Orchestrator {
             }
         }
 
+        self.finalize_ended_session(session_id, conv_id, now);
+        Ok(())
+    }
+
+    /// Shared tail of every Session end, explicit or automatic: link the
+    /// Session's recordings to its finalized vCon (emitting `VconReady` and
+    /// one `RecordingVconLinked` per recording), clear the per-Session vCon
+    /// and recording rows, touch the Conversation, snapshot quality and emit
+    /// `SessionEnded`. The caller has already moved the Session to `Ended`
+    /// under its lock, so this runs exactly once per Session.
+    fn finalize_ended_session(
+        &self,
+        session_id: SessionId,
+        conv_id: ConversationId,
+        now: chrono::DateTime<Utc>,
+    ) {
         // Recordings started under this Session; linked to its vCon below.
         let session_recordings = self
             .session_recordings
@@ -7033,7 +7049,6 @@ impl Orchestrator {
             session_id,
             at: now,
         });
-        Ok(())
     }
 
     /// P3 — read access to a Session's vCon builder. Returns None if
@@ -7412,44 +7427,30 @@ impl Orchestrator {
         let Some(sess_arc) = self.sessions.get(&sid).map(|e| Arc::clone(e.value())) else {
             return;
         };
+        let now = Utc::now();
         let (auto_end, conv_id) = {
             let mut sess = sess_arc.write().expect("session lock poisoned");
             sess.connections.remove(conn);
+            // Transition under the same lock that removed the last member, so
+            // a concurrent `end_session` sees `Ended` and the Session is
+            // finalized exactly once.
             let auto_end = sess.state == SessionState::Active && sess.connections.is_empty();
+            if auto_end {
+                sess.state = SessionState::Ended;
+                sess.ended_at = Some(now);
+                sess.end_reason = Some(EndReason::Normal);
+                self.release_session_admission(&sid);
+            }
             (auto_end, sess.conversation_id.clone())
         };
         if !auto_end {
             return;
         }
-        let now = Utc::now();
-        {
-            let mut sess = sess_arc.write().expect("session lock poisoned");
-            sess.state = SessionState::Ended;
-            sess.ended_at = Some(now);
-            sess.end_reason = Some(EndReason::Normal);
-            self.release_session_admission(&sid);
-        }
         self.drop_session_subscriptions(&sid);
-        if let Some(conv_arc) = self
-            .conversations
-            .get(&conv_id)
-            .map(|e| Arc::clone(e.value()))
-        {
-            conv_arc
-                .write()
-                .expect("conversation lock poisoned")
-                .last_activity_at = now;
-        }
-        // P9 — snapshot the per-Session quality aggregator.
-        let report = self
-            .session_quality
-            .remove(&sid)
-            .and_then(|(_, agg)| agg.finish());
-        self.emit(Event::SessionEnded {
-            report,
-            session_id: sid,
-            at: now,
-        });
+        // The automatic end finalizes exactly like `end_session`: the vCon
+        // is written, recordings are linked to it, and per-Session rows are
+        // cleared.
+        self.finalize_ended_session(sid, conv_id, now);
     }
 
     // --- Multi-party subscription routing (v0.x MP1) -------------------
@@ -15192,6 +15193,108 @@ mod bounded_lifecycle_tests {
         let ticket = core.claim_outbound_connection(id, Transport::Sip).unwrap();
         core.commit_outbound_connection(&ticket, Transport::Sip, session, ParticipantId::new())
             .unwrap();
+    }
+
+    /// When both legs of a two-leg call hang up, the automatic Session end
+    /// finalizes exactly like `end_session`: `VconReady`, one
+    /// `RecordingVconLinked` per recording, and no per-Session rows left.
+    #[cfg(feature = "vcon")]
+    #[tokio::test]
+    async fn automatic_session_end_finalizes_vcon_and_links_recordings() {
+        let core = Orchestrator::new(Config::default());
+        core.configure_bounded_connection_lifecycles(8).unwrap();
+        let conversation = core
+            .open_conversation(
+                TenantId::new(),
+                ConversationPolicy::Ephemeral {
+                    idle_close_secs: 30,
+                },
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let sid = core
+            .start_session(conversation.clone(), SessionMedium::Voice, Vec::new())
+            .await
+            .unwrap();
+        let caller = ConnectionId::new();
+        let callee = ConnectionId::new();
+        bind_outbound(&core, &caller, &sid);
+        bind_outbound(&core, &callee, &sid);
+        let both = crate::ids::RecordingId::new();
+        let first_leg = crate::ids::RecordingId::new();
+        core.session_recordings.insert(
+            sid.clone(),
+            vec![
+                (both.clone(), vec![caller.clone(), callee.clone()]),
+                (first_leg.clone(), vec![caller.clone()]),
+            ],
+        );
+        let mut events = core.subscribe_events();
+
+        for leg in [&caller, &callee] {
+            let ended =
+                core.begin_connection_teardown(leg, InboundAdmissionTermination::RemoteEnded);
+            core.finish_connection_teardown(leg, ended).await;
+        }
+
+        let mut ended = false;
+        let mut ready = None;
+        let mut linked = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !ended || ready.is_none() || linked.len() < 2 {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("SessionEnded, VconReady and both links arrive")
+                .expect("event channel open");
+            match event {
+                Event::SessionEnded { session_id, .. } if session_id == sid => ended = true,
+                Event::VconReady {
+                    session_id, handle, ..
+                } if session_id == sid => ready = Some(handle),
+                Event::RecordingVconLinked {
+                    recording_id,
+                    session_id,
+                    handle,
+                    ..
+                } if session_id == sid => {
+                    let ready = ready.as_ref().expect("links follow VconReady");
+                    assert_eq!(handle.url, ready.url);
+                    linked.push(recording_id);
+                }
+                _ => {}
+            }
+        }
+        linked.sort_by_key(|id| id.to_string());
+        let mut expected = vec![both, first_leg];
+        expected.sort_by_key(|id| id.to_string());
+        assert_eq!(linked, expected, "each recording is linked exactly once");
+        assert!(!core.session_vcons.contains_key(&sid));
+        assert!(!core.session_recordings.contains_key(&sid));
+        let session = core.sessions.get(&sid).unwrap().clone();
+        assert_eq!(session.read().unwrap().state, SessionState::Ended);
+
+        // Ending the already-ended Session again finalizes nothing twice.
+        core.end_session(sid.clone(), EndReason::Normal)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = events.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    Event::VconReady { .. }
+                        | Event::RecordingVconLinked { .. }
+                        | Event::SessionEnded { .. }
+                ),
+                "no duplicate finalization: {event:?}"
+            );
+        }
+        // The finalized vCon no longer pins the closed Conversation.
+        core.close_conversation(conversation.clone(), false)
+            .await
+            .unwrap();
+        core.release_closed_conversation(&conversation).unwrap();
     }
 
     #[tokio::test]
