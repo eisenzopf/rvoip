@@ -87,6 +87,7 @@ pub(crate) mod ssrc_hash;
 pub mod stats;
 #[cfg(target_os = "linux")]
 mod sys_mmsg;
+pub mod tap;
 pub mod time;
 pub mod traits;
 pub mod transport;
@@ -148,6 +149,12 @@ pub use session::{
     PeerReceptionReport, PeerRtcpBye, RtpFrameNow, RtpSendHandle, RtpSendNowReport, RtpSession,
     RtpSessionBufferConfig, RtpSessionConfig, RtpSessionEvent, RtpSessionStats, RtpStream,
     RtpStreamStats,
+};
+
+// Re-export per-packet tap types
+pub use tap::{
+    RtpPacketTaps, RtpReceiveTap, RtpSendInterceptor, RtpSendVerdict, RtpTapDirection,
+    RtpTapPacket, RtpTapRecord, RtpTapRecorder,
 };
 
 // Re-export transport types
