@@ -36,6 +36,9 @@ pub const UNMUTE_ACTION: &str = "unmute";
 struct HoldFlags {
     local: AtomicBool,
     remote: AtomicBool,
+    /// Serializes local hold/resume updates so the gate and the last
+    /// `connection.update` sent to the peer always agree.
+    update: tokio::sync::Mutex<()>,
 }
 
 /// Shared hold state for one UCTP route.
@@ -109,6 +112,10 @@ pub fn connection_update_envelope(sid: &str, wire_connid: &str, action: &str) ->
 
 /// Put a route on hold or take it off hold: update the gate, then tell the
 /// peer with `connection.update`. On a send failure the gate is restored.
+///
+/// Concurrent calls on the same gate are serialized, so a racing `hold` and
+/// `resume` leave the gate matching the last update the peer was sent, and
+/// a rollback never overwrites another call's state.
 pub async fn send_hold_update(
     out_tx: &mpsc::Sender<UctpEnvelope>,
     gate: &MediaHoldGate,
@@ -116,6 +123,7 @@ pub async fn send_hold_update(
     wire_connid: &str,
     hold: bool,
 ) -> CoreResult<()> {
+    let _update = gate.flags.update.lock().await;
     let previous = gate.set_local_hold(hold);
     let action = if hold { HOLD_ACTION } else { RESUME_ACTION };
     let envelope = connection_update_envelope(sid, wire_connid, action);

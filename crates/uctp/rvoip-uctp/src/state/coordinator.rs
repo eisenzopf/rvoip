@@ -2712,8 +2712,10 @@ impl UctpCoordinator {
     ///   `connection.update` envelope carrying the chosen codec under
     ///   the same action label. On no overlap, replies with `error 488
     ///   not-acceptable`.
-    /// - `"hold"`, `"resume"`, `"mute"`, `"unmute"` — currently emit
-    ///   `ack`. The actual stream-direction change is a future hop.
+    /// - `"hold"`, `"resume"` — emit [`UctpSessionEvent::PeerHold`] /
+    ///   [`UctpSessionEvent::PeerResume`] and `ack`. The adapters stop
+    ///   sending server media to a held peer until it resumes.
+    /// - `"mute"`, `"unmute"` — emit `ack`.
     /// - Unknown actions — emit `ack` for forward-compat (peers may
     ///   send v1 actions we don't yet recognize).
     ///
