@@ -1674,12 +1674,10 @@ pub struct Orchestrator {
     /// not UCTP-family) the map stays unused and `fanout_frame` falls
     /// back to the legacy pick-by-kind path so single-publisher rooms
     /// keep working everywhere.
-    subscriber_streams: Arc<
-        DashMap<
-            (SessionId, ConnectionId, ConnectionId, StreamId),
-            Arc<dyn crate::stream::MediaStream>,
-        >,
-    >,
+    ///
+    /// Keyed by `(Session, subscriber, publisher, stream)`, looked up by
+    /// reference so the per-frame read allocates nothing.
+    subscriber_streams: Arc<crate::subscriptions::SubscriberStreamCache>,
     /// Layered publisher sources and per-subscriber layer choices,
     /// consulted by [`Self::fanout_frame`]. Empty unless an application
     /// registers layers.
@@ -2285,7 +2283,7 @@ impl Orchestrator {
                 ),
             ),
             publisher_registry: std::sync::OnceLock::new(),
-            subscriber_streams: Arc::new(DashMap::new()),
+            subscriber_streams: Arc::new(crate::subscriptions::SubscriberStreamCache::default()),
             stream_layers: Arc::new(crate::subscriptions::StreamLayerTable::default()),
             conversations: Arc::new(DashMap::new()),
             conversation_mirror,
@@ -2392,7 +2390,7 @@ impl Orchestrator {
                 ),
             ),
             publisher_registry: std::sync::OnceLock::new(),
-            subscriber_streams: Arc::new(DashMap::new()),
+            subscriber_streams: Arc::new(crate::subscriptions::SubscriberStreamCache::default()),
             stream_layers: Arc::new(crate::subscriptions::StreamLayerTable::default()),
             conversations: Arc::new(DashMap::new()),
             conversation_mirror,
@@ -7936,7 +7934,7 @@ impl Orchestrator {
                 self.subscriptions
                     .drop_publisher_stream(sid, publisher, stream);
                 self.subscriber_streams
-                    .retain(|(session, _, route_publisher, route_stream), _| {
+                    .retain(|session, _, route_publisher, route_stream| {
                         session != sid || route_publisher != publisher || route_stream != stream
                     });
             }
@@ -7968,7 +7966,7 @@ impl Orchestrator {
             }
         }
         self.subscriber_streams
-            .retain(|(session, _, route_publisher, route_stream), _| {
+            .retain(|session, _, route_publisher, route_stream| {
                 session != sid
                     || route_publisher != publisher
                     || Some(route_stream) == keep
@@ -7998,12 +7996,8 @@ impl Orchestrator {
         // so it goes only once the subscriber follows none of them.
         match self.stream_layers.source_of_member(sid, publisher, strm_id) {
             None => {
-                self.subscriber_streams.remove(&(
-                    sid.clone(),
-                    subscriber.clone(),
-                    publisher.clone(),
-                    strm_id.clone(),
-                ));
+                self.subscriber_streams
+                    .remove(sid, subscriber, publisher, strm_id);
             }
             Some((source, members)) => {
                 let still_follows = members.iter().any(|member| {
@@ -8011,12 +8005,8 @@ impl Orchestrator {
                         .contains(subscriber)
                 });
                 if !still_follows {
-                    self.subscriber_streams.remove(&(
-                        sid.clone(),
-                        subscriber.clone(),
-                        publisher.clone(),
-                        source,
-                    ));
+                    self.subscriber_streams
+                        .remove(sid, subscriber, publisher, &source);
                 }
             }
         }
@@ -8032,7 +8022,10 @@ impl Orchestrator {
         publisher: &ConnectionId,
         strm_id: &StreamId,
     ) -> Vec<ConnectionId> {
-        self.subscriptions.subscribers_for(sid, publisher, strm_id)
+        self.subscriptions
+            .subscriber_snapshot(sid, publisher, strm_id)
+            .map(|snapshot| snapshot.to_vec())
+            .unwrap_or_default()
     }
 
     /// Drop every subscription, publisher row, and subscriber-side media
@@ -8048,8 +8041,7 @@ impl Orchestrator {
         }
         self.subscriptions.drop_connection(conn);
         self.stream_layers.drop_connection(conn);
-        self.subscriber_streams
-            .retain(|(_, subscriber, publisher, _), _| subscriber != conn && publisher != conn);
+        self.subscriber_streams.drop_connection(conn);
     }
 
     /// Drop the entire subscription table for a Session. Called on
@@ -8066,7 +8058,7 @@ impl Orchestrator {
         self.stream_layers.drop_session(sid);
         // MP3c: drop all per-subscription MediaStreams owned by this
         // Session.
-        self.subscriber_streams.retain(|(s, _, _, _), _| s != sid);
+        self.subscriber_streams.retain(|s, _, _, _| s != sid);
     }
 
     /// Fan a publisher's `MediaFrame` out to every subscriber of
@@ -8118,45 +8110,52 @@ impl Orchestrator {
         } else {
             None
         };
-        let subscribers = match &layer_route {
-            None => self.subscribers_for(sid, publisher, strm_id),
+        // Without layers this is a shared snapshot: no allocation.
+        let subscribers: Arc<[ConnectionId]> = match &layer_route {
+            None => match self
+                .subscriptions
+                .subscriber_snapshot(sid, publisher, strm_id)
+            {
+                Some(snapshot) => snapshot,
+                None => return 0,
+            },
             Some(route) => {
                 let mut seen = std::collections::HashSet::new();
                 let mut all = Vec::new();
                 for member in route.members.iter() {
-                    for subscriber in self.subscribers_for(sid, publisher, member) {
+                    let Some(snapshot) = self
+                        .subscriptions
+                        .subscriber_snapshot(sid, publisher, member)
+                    else {
+                        continue;
+                    };
+                    for subscriber in snapshot.iter() {
                         if seen.insert(subscriber.clone()) {
-                            all.push(subscriber);
+                            all.push(subscriber.clone());
                         }
                     }
                 }
-                all
+                Arc::from(all)
             }
         };
+        // Subscriber-side streams of a layered source are keyed by the
+        // source, so every layer reaches the same stream.
+        let route_stream = layer_route.as_ref().map_or(strm_id, |route| &route.source);
         let mut delivered = 0;
-        for subscriber_connid in subscribers {
+        for subscriber_connid in subscribers.iter() {
             if let Some(route) = &layer_route {
-                let wanted = self.stream_layers.choice(&subscriber_connid);
+                let wanted = self.stream_layers.choice(subscriber_connid);
                 if route.selected(wanted) != Some(route.layer) {
                     continue;
                 }
             }
-            let Ok(adapter) = self.adapter_for(&subscriber_connid) else {
+            let Ok(adapter) = self.adapter_for(subscriber_connid) else {
                 continue;
             };
-            let key = (
-                sid.clone(),
-                subscriber_connid.clone(),
-                publisher.clone(),
-                layer_route
-                    .as_ref()
-                    .map_or_else(|| strm_id.clone(), |route| route.source.clone()),
-            );
             // (1) Cached per-subscription stream — MP3c path.
-            let target_opt: Option<Arc<dyn crate::stream::MediaStream>> = self
-                .subscriber_streams
-                .get(&key)
-                .map(|entry| Arc::clone(entry.value()));
+            let target_opt =
+                self.subscriber_streams
+                    .get(sid, subscriber_connid, publisher, route_stream);
             let target = if let Some(s) = target_opt {
                 Some(s)
             } else {
@@ -8173,14 +8172,19 @@ impl Orchestrator {
                 let request = crate::adapter::SubscriberStreamRequest::new(
                     subscriber_connid.clone(),
                     publisher.clone(),
-                    key.3.clone(),
+                    route_stream.clone(),
                     frame.kind,
                     codec,
                 );
                 match adapter.allocate_subscriber_stream_for(request).await {
                     Ok(stream) => {
-                        self.subscriber_streams
-                            .insert(key.clone(), Arc::clone(&stream));
+                        self.subscriber_streams.insert(
+                            sid,
+                            subscriber_connid,
+                            publisher,
+                            route_stream,
+                            Arc::clone(&stream),
+                        );
                         Some(stream)
                     }
                     Err(RvoipError::NotImplemented(_)) => {
@@ -8196,8 +8200,13 @@ impl Orchestrator {
                                 streams.into_iter().find(|s| s.kind() == frame.kind)
                             });
                         if let Some(stream) = &legacy {
-                            self.subscriber_streams
-                                .insert(key.clone(), Arc::clone(stream));
+                            self.subscriber_streams.insert(
+                                sid,
+                                subscriber_connid,
+                                publisher,
+                                route_stream,
+                                Arc::clone(stream),
+                            );
                         }
                         legacy
                     }
@@ -8241,7 +8250,8 @@ impl Orchestrator {
                         "reason" => "subscriber-closed"
                     )
                     .increment(1);
-                    self.subscriber_streams.remove(&key);
+                    self.subscriber_streams
+                        .remove(sid, subscriber_connid, publisher, route_stream);
                 }
             }
         }

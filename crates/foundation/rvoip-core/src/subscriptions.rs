@@ -19,23 +19,98 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 
 use crate::ids::{ConnectionId, SessionId, StreamId};
 
 mod layers;
+mod stream_cache;
 
 pub use layers::MediaLayer;
 pub(crate) use layers::{EmptiedSource, LayerEnd, StreamLayerTable};
+pub(crate) use stream_cache::SubscriberStreamCache;
+
+/// Subscribers of one `(publisher, Stream)` route.
+///
+/// Fan-out reads a snapshot, which is one `Arc` clone and no allocation.
+/// Subscribe and unsubscribe replace the snapshot.
+struct RouteSubscribers {
+    snapshot: std::sync::RwLock<Arc<[ConnectionId]>>,
+}
+
+impl RouteSubscribers {
+    fn new() -> Self {
+        Self {
+            snapshot: std::sync::RwLock::new(Arc::from(Vec::new())),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<[ConnectionId]> {
+        Arc::clone(
+            &self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn insert(&self, subscriber: ConnectionId) {
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.contains(&subscriber) {
+            return;
+        }
+        *snapshot = snapshot
+            .iter()
+            .cloned()
+            .chain(std::iter::once(subscriber))
+            .collect();
+    }
+
+    fn remove(&self, subscriber: &ConnectionId) -> bool {
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !snapshot.contains(subscriber) {
+            return false;
+        }
+        *snapshot = snapshot
+            .iter()
+            .filter(|existing| *existing != subscriber)
+            .cloned()
+            .collect();
+        true
+    }
+}
+
+/// Routes on one Stream id, by publisher. Ids are unique, so this almost
+/// always holds one entry.
+type StreamRoutes = Vec<(ConnectionId, Arc<RouteSubscribers>)>;
+
+fn route_of<'a>(
+    routes: &'a StreamRoutes,
+    publisher: &ConnectionId,
+) -> Option<&'a Arc<RouteSubscribers>> {
+    routes
+        .iter()
+        .find(|(owner, _)| owner == publisher)
+        .map(|(_, route)| route)
+}
 
 /// Subscription routing table for one Session.
 ///
 /// Key: `(publisher Connection, Stream)`. Value: set of subscriber
 /// Connections. A subscriber receives every media datagram the
 /// publisher emits on that Stream.
+///
+/// Routes are indexed by Stream id, so a lookup borrows the ids it is
+/// given and allocates nothing.
 #[derive(Default)]
 pub struct SessionSubscriptions {
-    inner: DashMap<(ConnectionId, StreamId), Arc<DashSet<ConnectionId>>>,
+    inner: DashMap<StreamId, StreamRoutes>,
 }
 
 impl SessionSubscriptions {
@@ -46,12 +121,16 @@ impl SessionSubscriptions {
     /// Add `subscriber` to the set for `(publisher, strm_id)`.
     /// Idempotent — adding the same subscriber twice is a no-op.
     pub fn add(&self, publisher: ConnectionId, strm_id: StreamId, subscriber: ConnectionId) {
-        let entry = self
-            .inner
-            .entry((publisher, strm_id))
-            .or_insert_with(|| Arc::new(DashSet::new()))
-            .clone();
-        entry.insert(subscriber);
+        // The insert happens under the row's map guard, so a concurrent
+        // `drop_publisher_stream` either runs first or removes it.
+        let mut routes = self.inner.entry(strm_id).or_default();
+        if let Some(route) = route_of(&routes, &publisher) {
+            route.insert(subscriber);
+            return;
+        }
+        let route = Arc::new(RouteSubscribers::new());
+        route.insert(subscriber);
+        routes.push((publisher, route));
     }
 
     /// Remove `subscriber` from the set for `(publisher, strm_id)`.
@@ -63,16 +142,12 @@ impl SessionSubscriptions {
         strm_id: &StreamId,
         subscriber: &ConnectionId,
     ) -> bool {
-        let key = (publisher.clone(), strm_id.clone());
-        let removed = if let Some(entry) = self.inner.get(&key) {
-            entry.remove(subscriber).is_some()
-        } else {
-            false
-        };
-        // Keep empty rows until Session teardown. A check-then-remove here
-        // can delete a subscriber concurrently inserted into the same Arc.
-        // Stream/session caps bound these rows for the Session lifetime.
-        removed
+        // Empty rows stay until Session teardown, as before; they are
+        // bounded by the Session's stream caps.
+        self.inner
+            .get(strm_id)
+            .and_then(|routes| route_of(&routes, publisher).map(|route| route.remove(subscriber)))
+            .unwrap_or(false)
     }
 
     /// Look up subscribers for `(publisher, strm_id)`. Returns a
@@ -83,10 +158,20 @@ impl SessionSubscriptions {
         publisher: &ConnectionId,
         strm_id: &StreamId,
     ) -> Vec<ConnectionId> {
-        match self.inner.get(&(publisher.clone(), strm_id.clone())) {
-            Some(set) => set.iter().map(|e| e.clone()).collect(),
-            None => Vec::new(),
-        }
+        self.subscriber_snapshot(publisher, strm_id)
+            .map(|snapshot| snapshot.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// The fan-out read: the current subscribers as a shared snapshot,
+    /// with no allocation.
+    pub(crate) fn subscriber_snapshot(
+        &self,
+        publisher: &ConnectionId,
+        strm_id: &StreamId,
+    ) -> Option<Arc<[ConnectionId]>> {
+        let routes = self.inner.get(strm_id)?;
+        route_of(&routes, publisher).map(|route| route.snapshot())
     }
 
     /// Drop every subscription that names `connid` — either as
@@ -95,22 +180,16 @@ impl SessionSubscriptions {
     /// `crate::Orchestrator::forget_connection` so cleanup happens
     /// eagerly without requiring callers to track teardown order.
     pub fn drop_connection(&self, connid: &ConnectionId) {
-        // Walk every (publisher, strm_id) entry. If the publisher is
-        // this connid, remove the whole entry. Otherwise remove this
-        // connid from the subscriber set.
-        let keys: Vec<(ConnectionId, StreamId)> =
-            self.inner.iter().map(|e| e.key().clone()).collect();
-        for key in keys {
-            if key.0 == *connid {
-                self.inner.remove(&key);
-                continue;
-            }
-            if let Some(set) = self.inner.get(&key) {
-                set.remove(connid);
-            }
-            // Empty subscriber rows are reclaimed by `drop_session`; removing
-            // them here races a concurrent subscription to the same row.
-        }
+        self.inner.retain(|_, routes| {
+            routes.retain(|(publisher, route)| {
+                if publisher == connid {
+                    return false;
+                }
+                route.remove(connid);
+                true
+            });
+            !routes.is_empty()
+        });
     }
 
     /// Snapshot of every (publisher, strm_id, subscribers) row. Used
@@ -118,10 +197,15 @@ impl SessionSubscriptions {
     pub fn rows(&self) -> Vec<(ConnectionId, StreamId, Vec<ConnectionId>)> {
         self.inner
             .iter()
-            .map(|e| {
-                let (pub_id, strm) = e.key().clone();
-                let subs = e.value().iter().map(|s| s.clone()).collect();
-                (pub_id, strm, subs)
+            .flat_map(|entry| {
+                let strm = entry.key().clone();
+                entry
+                    .value()
+                    .iter()
+                    .map(|(publisher, route)| {
+                        (publisher.clone(), strm.clone(), route.snapshot().to_vec())
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -132,7 +216,10 @@ impl SessionSubscriptions {
 
     /// Drop one exact publisher Stream row and every subscriber it names.
     pub fn drop_publisher_stream(&self, publisher: &ConnectionId, stream: &StreamId) {
-        self.inner.remove(&(publisher.clone(), stream.clone()));
+        self.inner.remove_if_mut(stream, |_, routes| {
+            routes.retain(|(owner, _)| owner != publisher);
+            routes.is_empty()
+        });
     }
 }
 
@@ -204,17 +291,16 @@ impl SubscriptionRegistry {
 
     /// Subscribers of `(publisher, strm_id)` in `sid`, without creating a
     /// table for a Session that has none. This is the per-frame fan-out
-    /// read: it takes no write lock and allocates no Session key.
-    pub(crate) fn subscribers_for(
+    /// read: it takes no write lock and allocates nothing.
+    pub(crate) fn subscriber_snapshot(
         &self,
         sid: &SessionId,
         publisher: &ConnectionId,
         strm_id: &StreamId,
-    ) -> Vec<ConnectionId> {
-        match self.sessions.get(sid) {
-            Some(table) => table.subscribers_for(publisher, strm_id),
-            None => Vec::new(),
-        }
+    ) -> Option<Arc<[ConnectionId]>> {
+        self.sessions
+            .get(sid)?
+            .subscriber_snapshot(publisher, strm_id)
     }
 
     /// Get the per-Session table, creating it lazily on first use.
@@ -845,5 +931,62 @@ mod publisher_registry_tests {
             .all(|(_, _, subscribers)| subscribers.is_empty()));
         registry.drop_session(&sid);
         assert!(registry.for_session(&sid).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_subscriptions_tests {
+    use super::*;
+
+    #[test]
+    fn reads_share_one_snapshot_until_the_route_changes() {
+        let table = SessionSubscriptions::new();
+        let publisher = ConnectionId::new();
+        let strm = StreamId::new();
+        let (a, b) = (ConnectionId::new(), ConnectionId::new());
+        assert!(table.subscriber_snapshot(&publisher, &strm).is_none());
+
+        table.add(publisher.clone(), strm.clone(), a.clone());
+        table.add(publisher.clone(), strm.clone(), a.clone());
+        let first = table.subscriber_snapshot(&publisher, &strm).unwrap();
+        assert_eq!(&first[..], std::slice::from_ref(&a));
+        // Steady-state reads hand out the same allocation.
+        let again = table.subscriber_snapshot(&publisher, &strm).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+
+        table.add(publisher.clone(), strm.clone(), b.clone());
+        let second = table.subscriber_snapshot(&publisher, &strm).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.len(), 2);
+        // A snapshot taken before the change is unaffected by it.
+        assert_eq!(first.len(), 1);
+
+        assert!(table.remove(&publisher, &strm, &a));
+        assert!(!table.remove(&publisher, &strm, &a));
+        assert_eq!(table.subscribers_for(&publisher, &strm), vec![b.clone()]);
+    }
+
+    #[test]
+    fn routes_are_scoped_by_publisher_and_dropped_with_connections() {
+        let table = SessionSubscriptions::new();
+        let (pub_a, pub_b, sub) = (
+            ConnectionId::new(),
+            ConnectionId::new(),
+            ConnectionId::new(),
+        );
+        let strm = StreamId::new();
+        table.add(pub_a.clone(), strm.clone(), sub.clone());
+        table.add(pub_b.clone(), strm.clone(), pub_a.clone());
+        assert_eq!(table.rows().len(), 2);
+        assert_eq!(table.subscribers_for(&pub_b, &strm), vec![pub_a.clone()]);
+
+        // pub_a goes: its route goes, and it leaves pub_b's route.
+        table.drop_connection(&pub_a);
+        assert!(table.subscriber_snapshot(&pub_a, &strm).is_none());
+        assert!(table.subscribers_for(&pub_b, &strm).is_empty());
+        assert!(!table.is_empty(), "empty rows stay until Session teardown");
+
+        table.drop_publisher_stream(&pub_b, &strm);
+        assert!(table.is_empty());
     }
 }
