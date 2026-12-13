@@ -66,7 +66,7 @@ use rvoip_infra_common::events::cross_crate::RvoipCrossCrateEvent;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Weak;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -1924,6 +1924,9 @@ pub struct Orchestrator {
     /// taps. Drained when the Session's vCon is finalized so every recording
     /// can be linked to it with `Event::RecordingVconLinked`.
     session_recordings: Arc<DashMap<SessionId, Vec<(crate::ids::RecordingId, Vec<ConnectionId>)>>>,
+    /// Transcriptions whose target is a whole Session, so Connections that
+    /// join later get their own ASR stream.
+    session_transcriptions: Arc<DashMap<SessionId, Vec<crate::ids::TranscriptionId>>>,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -1943,10 +1946,15 @@ pub(crate) struct RecordingHandle {
     pub sink: Arc<dyn crate::harness::RecordingSink>,
     pub media: MediaTapHandle,
     pub connection_ids: Vec<ConnectionId>,
-    /// P5 — `false` while paused; pump task watches this and drops
-    /// frames silently rather than writing them to the sink. Resumed
-    /// by flipping back to `true`.
-    pub paused: Arc<std::sync::atomic::AtomicBool>,
+    /// Strict pause fence shared by every per-Connection pump.
+    pub pause: Arc<RecordingPause>,
+    /// Set once a sink write fails, so loss is reported once per recording.
+    pub write_failed: Arc<AtomicBool>,
+    /// The Session for a `RecordingTarget::Session` recording; Connections
+    /// that join it later are tapped too. `None` for a single Connection.
+    pub session_id: Option<SessionId>,
+    /// Connections tapped, or being tapped, by this recording.
+    pub covered: Arc<Mutex<HashSet<ConnectionId>>>,
     /// V2.B — admission permit; held while recording is live, released
     /// automatically on Drop (i.e. on `stop_recording` removal). `None`
     /// when the tenant had no `max_concurrent_recordings` quota at
@@ -1955,7 +1963,107 @@ pub(crate) struct RecordingHandle {
 }
 pub(crate) struct TranscriptionHandle {
     pub media: MediaTapHandle,
-    pub connection_id: ConnectionId,
+    /// Every Connection with its own ASR stream in this transcription.
+    pub connection_ids: Vec<ConnectionId>,
+    /// The Session for a `RecordingTarget::Session` transcription.
+    pub session_id: Option<SessionId>,
+    pub provider: Arc<dyn crate::harness::AsrProvider>,
+    pub provider_name: String,
+    /// Connections transcribed, or being attached, by this transcription.
+    pub covered: Arc<Mutex<HashSet<ConnectionId>>>,
+}
+
+/// Bound on waiting for every recording pump to acknowledge a pause.
+const RECORDING_PAUSE_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Strict pause fence for one recording.
+///
+/// `pause` sets the flag, publishes a new generation and waits until every
+/// live pump has acknowledged it. A pump acknowledges a generation only once
+/// it can no longer start a sink write without observing the flag, so after
+/// `pause_recording` returns no further frame reaches the sink until resume.
+pub(crate) struct RecordingPause {
+    paused: AtomicBool,
+    generation: tokio::sync::watch::Sender<u64>,
+    pumps: Mutex<Vec<Arc<AtomicU64>>>,
+    acknowledged: tokio::sync::Notify,
+}
+
+impl RecordingPause {
+    fn new() -> Arc<Self> {
+        let (generation, _) = tokio::sync::watch::channel(0);
+        Arc::new(Self {
+            paused: AtomicBool::new(false),
+            generation,
+            pumps: Mutex::new(Vec::new()),
+            acknowledged: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Register a pump; it starts acknowledged at the current generation.
+    fn register_pump(&self) -> (Arc<AtomicU64>, tokio::sync::watch::Receiver<u64>) {
+        let receiver = self.generation.subscribe();
+        let ack = Arc::new(AtomicU64::new(*receiver.borrow()));
+        self.pumps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::clone(&ack));
+        (ack, receiver)
+    }
+
+    fn acknowledge(&self, ack: &AtomicU64, generation: u64) {
+        ack.fetch_max(generation, Ordering::AcqRel);
+        self.acknowledged.notify_waiters();
+    }
+
+    /// A pump that exits can no longer write; it never blocks a pause.
+    fn retire(&self, ack: &AtomicU64) {
+        self.acknowledge(ack, u64::MAX);
+    }
+
+    fn advance(&self) -> u64 {
+        let mut current = 0;
+        self.generation.send_modify(|generation| {
+            *generation += 1;
+            current = *generation;
+        });
+        current
+    }
+
+    /// Pause and wait (bounded) for every pump to acknowledge. Returns
+    /// `false` when a pump stayed inside one sink write past the bound; that
+    /// write began before the pause and no later frame is written.
+    async fn pause(&self) -> bool {
+        self.paused.store(true, Ordering::SeqCst);
+        let generation = self.advance();
+        let deadline = tokio::time::Instant::now() + RECORDING_PAUSE_ACK_TIMEOUT;
+        loop {
+            let notified = self.acknowledged.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pending = self
+                .pumps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|ack| ack.load(Ordering::Acquire) < generation);
+            if !pending {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+        self.advance();
+    }
 }
 
 /// A graph route owned by an observer attachment. Dropping it removes only
@@ -2510,6 +2618,7 @@ impl Orchestrator {
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
+            session_transcriptions: Arc::new(DashMap::new()),
         });
         orchestrator
             .self_weak
@@ -2624,6 +2733,7 @@ impl Orchestrator {
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
+            session_transcriptions: Arc::new(DashMap::new()),
         });
         orchestrator
             .self_weak
@@ -5175,6 +5285,8 @@ impl Orchestrator {
         self.sessions_by_connection
             .insert(lifecycle.connection_id.clone(), session_id.clone());
         let resumed_grace = self.resume_session_grace(session_id);
+        // Live Session recordings and transcriptions cover late joiners.
+        self.schedule_session_coverage(session_id.clone(), Some(lifecycle.connection_id.clone()));
         Ok(ConnectionSessionBinding {
             connection_id: lifecycle.connection_id.clone(),
             session_id: session_id.clone(),
@@ -5365,6 +5477,8 @@ impl Orchestrator {
             connection_id: lifecycle.connection_id.clone(),
             at: Utc::now(),
         });
+        // Live Session recordings and transcriptions cover late joiners.
+        self.schedule_session_coverage(session_id.clone(), Some(lifecycle.connection_id.clone()));
         Ok(ConnectionSessionBinding {
             connection_id: lifecycle.connection_id.clone(),
             session_id: session_id.clone(),
@@ -5736,6 +5850,7 @@ impl Orchestrator {
         let Some((_, mut handle)) = self.transcriptions.remove(id) else {
             return false;
         };
+        self.forget_session_transcription(handle.session_id.as_ref(), id);
         // Signal rather than abort, so the task still closes its ASR stream.
         let stop = handle.media.begin_cooperative_stop();
         drop(handle);
@@ -6169,7 +6284,7 @@ impl Orchestrator {
         let transcription_ids: Vec<_> = self
             .transcriptions
             .iter()
-            .filter(|entry| &entry.value().connection_id == conn)
+            .filter(|entry| entry.value().connection_ids.contains(conn))
             .map(|entry| entry.key().clone())
             .collect();
         for transcription_id in transcription_ids {
@@ -7388,6 +7503,7 @@ impl Orchestrator {
             self.sessions.remove(sid);
             self.release_session_admission(sid);
             self.session_recordings.remove(sid);
+            self.session_transcriptions.remove(sid);
         }
         if let Some(index) = self.conversations_by_tenant.get(&conv.tenant_id) {
             index.remove(id);
@@ -10711,6 +10827,11 @@ impl Orchestrator {
                         OperationalEventKind::Connected,
                     )
                     .await;
+                // A Session member whose audio stream was not ready when it
+                // joined is covered once it connects.
+                if let Some(session_id) = self.session_of(&connection_id) {
+                    self.schedule_session_coverage(session_id, Some(connection_id.clone()));
+                }
                 self.emit(Event::ConnectionConnected { connection_id, at });
                 if !authoritative {
                     return;
@@ -12591,6 +12712,11 @@ impl Orchestrator {
             RecordingTarget::Connection(c) => self.session_of(c),
             RecordingTarget::Session(sid) => Some(sid.clone()),
         };
+        // A Session recording also covers Connections that join later.
+        let covered_session = match &target {
+            RecordingTarget::Connection(_) => None,
+            RecordingTarget::Session(sid) => Some(sid.clone()),
+        };
         // Resolve target → list of Connections to tap.
         let (conns, tenant_id) = match target {
             RecordingTarget::Connection(c) => {
@@ -12681,56 +12807,35 @@ impl Orchestrator {
             Some(factory) => factory.open(&rid).await?,
             None => shared_sink.expect("a sink or factory was resolved above"),
         };
-        let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause = RecordingPause::new();
         // One RecordingFailed per recording for write loss, however many
         // per-Connection pumps share the sink.
-        let write_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write_failed = Arc::new(AtomicBool::new(false));
         let connection_ids = conns.clone();
+        let mut covered = HashSet::new();
         let mut media = MediaTapHandle::default();
         for connection_id in conns {
-            let (route, mut receiver) =
-                match self.recording_tap_for_connection(connection_id, 64).await {
-                    Ok(tap) => tap,
-                    // Preserve the pre-graph API contract: recording admission
-                    // can reserve a quota slot before a transport publishes its
-                    // first audio stream. Once a stream exists, callers can stop
-                    // and restart the recording to attach it.
-                    Err(RvoipError::AdmissionRejected("no audio stream")) => continue,
-                    Err(error) => return Err(error),
-                };
-            let sink_for_task = Arc::clone(&sink);
-            let paused_for_task = Arc::clone(&paused);
-            let write_failed = Arc::clone(&write_failed);
-            let events = self.events.clone();
-            let cross_crate_publisher = self.cross_crate_publisher.clone();
-            let recording_id = rid.clone();
-            let task = tokio::spawn(async move {
-                while let Some(frame) = receiver.recv().await {
-                    if paused_for_task.load(std::sync::atomic::Ordering::Relaxed) {
-                        continue;
-                    }
-                    // The fast path first; a pending frame is awaited before
-                    // the next one is offered, so frames stay in order.
-                    let written = match sink_for_task.try_write_now(frame).into_result() {
-                        Ok(result) => result,
-                        Err(frame) => sink_for_task.write(frame).await,
-                    };
-                    if written.is_err() {
-                        if !write_failed.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                            let _ = Self::emit_to_channels(
-                                &events,
-                                cross_crate_publisher.as_deref(),
-                                Event::RecordingFailed {
-                                    recording_id,
-                                    reason: RecordingFailure::SinkWriteFailed,
-                                    at: Utc::now(),
-                                },
-                            );
-                        }
-                        break;
-                    }
-                }
-            });
+            let (route, receiver) = match self
+                .recording_tap_for_connection(connection_id.clone(), 64)
+                .await
+            {
+                Ok(tap) => tap,
+                // Preserve the pre-graph API contract: recording admission
+                // can reserve a quota slot before a transport publishes its
+                // first audio stream. A Session recording taps it once the
+                // Connection publishes media; a single-Connection recording
+                // can be stopped and restarted to attach it.
+                Err(RvoipError::AdmissionRejected("no audio stream")) => continue,
+                Err(error) => return Err(error),
+            };
+            let task = self.spawn_recording_pump(
+                rid.clone(),
+                receiver,
+                Arc::clone(&sink),
+                Arc::clone(&pause),
+                Arc::clone(&write_failed),
+            );
+            covered.insert(connection_id);
             media.push(route, task);
         }
 
@@ -12750,7 +12855,10 @@ impl Orchestrator {
                 sink: Arc::clone(&sink),
                 media,
                 connection_ids: connection_ids.clone(),
-                paused: Arc::clone(&paused),
+                pause,
+                write_failed,
+                session_id: covered_session.clone(),
+                covered: Arc::new(Mutex::new(covered)),
                 _permit: permit,
             },
         );
@@ -12766,7 +12874,67 @@ impl Orchestrator {
         });
         drop(lifecycle_guards);
         self.supervise_recording_routes(rid.clone(), statuses);
+        if let Some(session_id) = covered_session {
+            // A Connection bound while the taps above were being set up saw
+            // no Session recording yet; cover it now.
+            self.schedule_session_coverage(session_id, None);
+        }
         Ok(rid)
+    }
+
+    /// Spawn the task that writes one Connection's tapped frames into a
+    /// recording's sink, honouring the strict pause fence.
+    fn spawn_recording_pump(
+        &self,
+        recording_id: crate::ids::RecordingId,
+        mut receiver: tokio::sync::mpsc::Receiver<crate::stream::MediaFrame>,
+        sink: Arc<dyn crate::harness::RecordingSink>,
+        pause: Arc<RecordingPause>,
+        write_failed: Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let events = self.events.clone();
+        let cross_crate_publisher = self.cross_crate_publisher.clone();
+        let (ack, mut generation) = pause.register_pump();
+        tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    changed = generation.changed() => {
+                        if changed.is_ok() {
+                            let seen = *generation.borrow_and_update();
+                            pause.acknowledge(&ack, seen);
+                        }
+                        continue;
+                    }
+                    frame = receiver.recv() => frame,
+                };
+                let Some(frame) = frame else { break };
+                // Read the generation before the flag: a pump that has seen
+                // a pause generation has necessarily seen the flag.
+                let seen = *generation.borrow_and_update();
+                if pause.is_paused() {
+                    pause.acknowledge(&ack, seen);
+                    continue;
+                }
+                let written = sink.write(frame).await;
+                pause.acknowledge(&ack, seen);
+                if written.is_err() {
+                    if !write_failed.swap(true, Ordering::AcqRel) {
+                        let _ = Self::emit_to_channels(
+                            &events,
+                            cross_crate_publisher.as_deref(),
+                            Event::RecordingFailed {
+                                recording_id,
+                                reason: RecordingFailure::SinkWriteFailed,
+                                at: Utc::now(),
+                            },
+                        );
+                    }
+                    break;
+                }
+            }
+            pause.retire(&ack);
+        })
     }
 
     pub async fn stop_recording(
@@ -12805,27 +12973,24 @@ impl Orchestrator {
         Ok(artifact)
     }
 
-    /// P5 — set the pause flag on the recording's pump task. Frames
-    /// arriving while the flag is set are dropped silently (the sink
-    /// doesn't see them). `resume_recording` clears the flag.
+    /// P5 — pause a recording. No frame is written to the sink after this
+    /// returns until [`Self::resume_recording`]: frames that arrive while
+    /// paused, including any already queued for the recording, are dropped.
     ///
-    /// Concurrency note: the pause flag is `Relaxed`-ordered and
-    /// checked per-frame in each per-stream pump task. Frames that are
-    /// already in the per-stream mpsc buffer at the moment `pause` is
-    /// called may still be drained and written before subsequent
-    /// per-frame checks observe the flag — pause means "drop new
-    /// frames", not "abandon frames already accepted". For strict
-    /// drain-on-pause semantics, follow `pause_recording` with
-    /// `stop_recording` (no resume) instead.
+    /// The call waits (bounded) until every per-Connection pump has
+    /// acknowledged the pause. A sink write that had already started when
+    /// the pause was requested is allowed to finish first; if one does not
+    /// finish within a few seconds the call returns anyway, and no later
+    /// frame is written.
     pub async fn pause_recording(&self, id: crate::ids::RecordingId) -> Result<()> {
-        let entry = self
+        let pause = self
             .recordings
             .get(&id)
+            .map(|entry| Arc::clone(&entry.value().pause))
             .ok_or_else(|| RvoipError::AdmissionRejected("recording not found"))?;
-        entry
-            .value()
-            .paused
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if !pause.pause().await {
+            warn!(recording_id = %id, "recording pause acknowledgement timed out");
+        }
         Ok(())
     }
     pub async fn resume_recording(&self, id: crate::ids::RecordingId) -> Result<()> {
@@ -12833,15 +12998,16 @@ impl Orchestrator {
             .recordings
             .get(&id)
             .ok_or_else(|| RvoipError::AdmissionRejected("recording not found"))?;
-        entry
-            .value()
-            .paused
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        entry.value().pause.resume();
         Ok(())
     }
 
     /// P5 — start transcription. Pulls audio frames into the named
     /// AsrProvider; emits `TranscriptTurn` for each final result.
+    ///
+    /// A [`RecordingTarget::Session`](crate::commands::RecordingTarget)
+    /// transcription opens one ASR stream per Connection in the Session,
+    /// including Connections that join it later.
     pub async fn start_transcription(
         self: &Arc<Self>,
         target: crate::commands::RecordingTarget,
@@ -12858,32 +13024,144 @@ impl Orchestrator {
             .get(&provider_name)
             .map(|e| Arc::clone(e.value()))
             .ok_or_else(|| RvoipError::AdmissionRejected("ASR provider not registered"))?;
-        let conn = match target {
-            RecordingTarget::Connection(c) => c,
-            RecordingTarget::Session(sid) => self
-                .sessions
-                .get(&sid)
-                .and_then(|e| {
-                    e.value()
-                        .read()
-                        .expect("sess lock poisoned")
-                        .connections
-                        .keys()
-                        .next()
-                        .cloned()
-                })
-                .ok_or_else(|| RvoipError::SessionNotFound(sid))?,
+        let (conns, covered_session) = match target {
+            RecordingTarget::Connection(c) => (vec![c], None),
+            RecordingTarget::Session(sid) => {
+                let conns = self
+                    .sessions
+                    .get(&sid)
+                    .map(|e| {
+                        e.value()
+                            .read()
+                            .expect("sess lock poisoned")
+                            .connections
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                if conns.is_empty() {
+                    return Err(RvoipError::SessionNotFound(sid));
+                }
+                (conns, Some(sid))
+            }
         };
-        let _ = self.adapter_for(&conn)?;
-        let lifecycle_tickets = self.capture_connection_lifecycles(std::slice::from_ref(&conn))?;
+        for connection_id in &conns {
+            let _ = self.adapter_for(connection_id)?;
+        }
+        let lifecycle_tickets = self.capture_connection_lifecycles(&conns)?;
 
         let tid = crate::ids::TranscriptionId::new();
+        let mut media = MediaTapHandle::default();
+        let stop = media.shutdown_token();
+        let mut covered = HashSet::new();
+        let mut unattached = None;
+        for connection_id in &conns {
+            match self
+                .open_transcription_leg(
+                    &tid,
+                    connection_id.clone(),
+                    &provider,
+                    &provider_name,
+                    stop.clone(),
+                )
+                .await
+            {
+                Ok((route, task)) => {
+                    media.push(route, task);
+                    covered.insert(connection_id.clone());
+                }
+                // A Session member without media yet is attached once it
+                // publishes its audio stream.
+                Err(error @ RvoipError::AdmissionRejected("no audio stream"))
+                    if covered_session.is_some() =>
+                {
+                    unattached = Some(error);
+                }
+                Err(error) => {
+                    let _ = media
+                        .begin_cooperative_stop()
+                        .finish(self.provider_teardown_timeout())
+                        .await;
+                    return Err(error);
+                }
+            }
+        }
+        if covered.is_empty() {
+            if let Some(error) = unattached {
+                return Err(error);
+            }
+        }
+        let statuses = media.statuses();
+        if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
+            let _ = media
+                .begin_cooperative_stop()
+                .finish(self.provider_teardown_timeout())
+                .await;
+            return Err(error);
+        }
+        let lifecycle_guards = match self.lock_connection_lifecycles(&lifecycle_tickets) {
+            Ok(guards) => guards,
+            Err(error) => {
+                // Lifecycle guards are not Send, so finish teardown off-task.
+                // Tracked, so a drain waits for this teardown as well.
+                let stop = media.begin_cooperative_stop();
+                let timeout = self.provider_teardown_timeout();
+                self.transcription_teardown_tasks.spawn(async move {
+                    let _ = stop.finish(timeout).await;
+                });
+                return Err(error);
+            }
+        };
+        self.transcriptions.insert(
+            tid.clone(),
+            TranscriptionHandle {
+                media,
+                connection_ids: conns,
+                session_id: covered_session.clone(),
+                provider,
+                provider_name,
+                covered: Arc::new(Mutex::new(covered)),
+            },
+        );
+        if let Some(session_id) = &covered_session {
+            self.session_transcriptions
+                .entry(session_id.clone())
+                .or_default()
+                .push(tid.clone());
+        }
+        drop(lifecycle_guards);
+        // A drain that began while this start was in flight either saw the
+        // insert above or is seen here; either way the stream is torn down.
+        if self.transcriptions_draining.load(Ordering::SeqCst) {
+            self.remove_transcription_owner(&tid);
+            return Err(RvoipError::InvalidState("transcriptions are draining"));
+        }
+        self.supervise_transcription_routes(tid.clone(), statuses);
+        if let Some(session_id) = covered_session {
+            // Cover a Connection bound while the streams above were opening.
+            self.schedule_session_coverage(session_id, None);
+        }
+        Ok(tid)
+    }
+
+    /// Open one Connection's ASR stream and tap, and spawn the task that
+    /// feeds it. The task stops when `stop` is cancelled and then closes the
+    /// stream itself.
+    async fn open_transcription_leg(
+        self: &Arc<Self>,
+        transcription_id: &crate::ids::TranscriptionId,
+        connection_id: ConnectionId,
+        provider: &Arc<dyn crate::harness::AsrProvider>,
+        provider_name: &str,
+        stop: CancellationToken,
+    ) -> Result<(MediaTapRoute, tokio::task::JoinHandle<()>)> {
         let stream: Arc<dyn crate::harness::AsrStream> = Arc::from(
             provider
-                .open_stream(conn.clone(), crate::harness::AsrConfig::default())
+                .open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
                 .await?,
         );
-        let (route, mut receiver) = match self.media_tap_for_connection(conn.clone(), 64).await {
+        let (route, mut receiver) = match self.media_tap_for_connection(connection_id, 64).await {
             Ok(tap) => tap,
             Err(error) => {
                 let _ = stream.close().await;
@@ -12891,9 +13169,8 @@ impl Orchestrator {
             }
         };
         let me = Arc::clone(self);
-        let mut media = MediaTapHandle::default();
-        let stop = media.shutdown_token();
-        let transcription_id = tid.clone();
+        let transcription_id = transcription_id.clone();
+        let provider_name = provider_name.to_string();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -12937,48 +13214,265 @@ impl Orchestrator {
                 });
             }
         });
-        media.push(route, task);
-        let statuses = media.statuses();
-        if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
-            let _ = media
-                .begin_cooperative_stop()
-                .finish(self.provider_teardown_timeout())
-                .await;
-            return Err(error);
+        Ok((route, task))
+    }
+
+    /// Cover Connections of `session_id` that a live Session recording or
+    /// transcription does not tap yet: `connection_id` alone, or every
+    /// Connection in the Session when `None`. Runs in the background; a
+    /// Connection without an audio stream yet is retried when it reports
+    /// `Connected`.
+    fn schedule_session_coverage(
+        &self,
+        session_id: SessionId,
+        connection_id: Option<ConnectionId>,
+    ) {
+        let recorded = self
+            .session_recordings
+            .get(&session_id)
+            .is_some_and(|recordings| !recordings.is_empty());
+        let transcribed = self
+            .session_transcriptions
+            .get(&session_id)
+            .is_some_and(|transcriptions| !transcriptions.is_empty());
+        if !recorded && !transcribed {
+            return;
         }
-        let lifecycle_guards = match self.lock_connection_lifecycles(&lifecycle_tickets) {
-            Ok(guards) => guards,
-            Err(error) => {
-                // Lifecycle guards are not Send, so finish teardown off-task.
-                // Tracked, so a drain waits for this teardown as well.
-                let stop = media.begin_cooperative_stop();
-                let timeout = self.provider_teardown_timeout();
-                self.transcription_teardown_tasks.spawn(async move {
-                    let _ = stop.finish(timeout).await;
-                });
-                return Err(error);
-            }
+        let Some(orchestrator) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
         };
-        self.transcriptions.insert(
-            tid.clone(),
-            TranscriptionHandle {
-                media,
-                connection_id: conn.clone(),
-            },
-        );
-        drop(lifecycle_guards);
-        // A drain that began while this start was in flight either saw the
-        // insert above or is seen here; either way the stream is torn down.
-        if self.transcriptions_draining.load(Ordering::SeqCst) {
-            self.remove_transcription_owner(&tid);
-            return Err(RvoipError::InvalidState("transcriptions are draining"));
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            orchestrator
+                .extend_session_coverage(session_id, connection_id)
+                .await;
+        });
+    }
+
+    async fn extend_session_coverage(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        connection_id: Option<ConnectionId>,
+    ) {
+        let members = match connection_id {
+            Some(connection_id) => vec![connection_id],
+            None => self
+                .sessions
+                .get(&session_id)
+                .map(|entry| {
+                    entry
+                        .value()
+                        .read()
+                        .expect("sess lock poisoned")
+                        .connections
+                        .keys()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let recordings = self
+            .session_recordings
+            .get(&session_id)
+            .map(|entry| entry.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let transcriptions = self
+            .session_transcriptions
+            .get(&session_id)
+            .map(|entry| entry.clone())
+            .unwrap_or_default();
+        for member in &members {
+            for recording_id in &recordings {
+                self.cover_recording_connection(recording_id, &session_id, member)
+                    .await;
+            }
+            for transcription_id in &transcriptions {
+                self.cover_transcription_connection(transcription_id, &session_id, member)
+                    .await;
+            }
         }
-        self.supervise_transcription_routes(tid.clone(), statuses);
-        Ok(tid)
+    }
+
+    /// Add `connection_id` to a live Session recording if it is not tapped
+    /// yet. Frames join the same sink under the same pause fence.
+    async fn cover_recording_connection(
+        self: &Arc<Self>,
+        recording_id: &crate::ids::RecordingId,
+        session_id: &SessionId,
+        connection_id: &ConnectionId,
+    ) {
+        let Some((sink, pause, write_failed, covered)) =
+            self.recordings.get(recording_id).and_then(|entry| {
+                let handle = entry.value();
+                (handle.session_id.as_ref() == Some(session_id)).then(|| {
+                    (
+                        Arc::clone(&handle.sink),
+                        Arc::clone(&handle.pause),
+                        Arc::clone(&handle.write_failed),
+                        Arc::clone(&handle.covered),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        if !Self::claim_coverage(&covered, connection_id) {
+            return;
+        }
+        let tapped = async {
+            let tickets = self
+                .capture_connection_lifecycles(std::slice::from_ref(connection_id))
+                .ok()?;
+            let (route, receiver) = self
+                .recording_tap_for_connection(connection_id.clone(), 64)
+                .await
+                .ok()?;
+            let current = self.validate_connection_lifecycles(&tickets).is_ok()
+                && self.session_of(connection_id).as_ref() == Some(session_id);
+            current.then_some((route, receiver))
+        }
+        .await;
+        let Some((route, receiver)) = tapped else {
+            Self::release_coverage(&covered, connection_id);
+            return;
+        };
+        let Some(mut entry) = self.recordings.get_mut(recording_id) else {
+            // Stopped meanwhile; dropping the route removes the tap.
+            return;
+        };
+        let task =
+            self.spawn_recording_pump(recording_id.clone(), receiver, sink, pause, write_failed);
+        let statuses = route.status().into_iter().collect();
+        let handle = entry.value_mut();
+        handle.media.push(route, task);
+        if !handle.connection_ids.contains(connection_id) {
+            handle.connection_ids.push(connection_id.clone());
+        }
+        drop(entry);
+        // Same policy as the Connections tapped at start: a source that
+        // ends stops the whole recording.
+        self.supervise_recording_routes(recording_id.clone(), statuses);
+        if let Some(mut recordings) = self.session_recordings.get_mut(session_id) {
+            if let Some((_, connection_ids)) =
+                recordings.iter_mut().find(|(id, _)| id == recording_id)
+            {
+                if !connection_ids.contains(connection_id) {
+                    connection_ids.push(connection_id.clone());
+                }
+            }
+        }
+    }
+
+    /// Give `connection_id` its own ASR stream in a live Session
+    /// transcription if it has none yet.
+    async fn cover_transcription_connection(
+        self: &Arc<Self>,
+        transcription_id: &crate::ids::TranscriptionId,
+        session_id: &SessionId,
+        connection_id: &ConnectionId,
+    ) {
+        let Some((provider, provider_name, covered, stop)) =
+            self.transcriptions.get(transcription_id).and_then(|entry| {
+                let handle = entry.value();
+                (handle.session_id.as_ref() == Some(session_id)).then(|| {
+                    (
+                        Arc::clone(&handle.provider),
+                        handle.provider_name.clone(),
+                        Arc::clone(&handle.covered),
+                        handle.media.shutdown_token(),
+                    )
+                })
+            })
+        else {
+            return;
+        };
+        if stop.is_cancelled() || !Self::claim_coverage(&covered, connection_id) {
+            return;
+        }
+        let Ok(tickets) = self.capture_connection_lifecycles(std::slice::from_ref(connection_id))
+        else {
+            Self::release_coverage(&covered, connection_id);
+            return;
+        };
+        // A child token stops this leg alone, and still follows the
+        // transcription's own stop.
+        let leg_stop = stop.child_token();
+        let Ok((route, task)) = self
+            .open_transcription_leg(
+                transcription_id,
+                connection_id.clone(),
+                &provider,
+                &provider_name,
+                leg_stop.clone(),
+            )
+            .await
+        else {
+            Self::release_coverage(&covered, connection_id);
+            return;
+        };
+        let current = self.validate_connection_lifecycles(&tickets).is_ok()
+            && self.session_of(connection_id).as_ref() == Some(session_id);
+        let entry = if current {
+            self.transcriptions.get_mut(transcription_id)
+        } else {
+            None
+        };
+        let Some(mut entry) = entry else {
+            // Stopped meanwhile, or the Connection left: stop this leg alone.
+            // The task closes its own ASR stream once signalled.
+            Self::release_coverage(&covered, connection_id);
+            leg_stop.cancel();
+            drop(route);
+            drop(task);
+            return;
+        };
+        let statuses = route.status().into_iter().collect();
+        let handle = entry.value_mut();
+        handle.media.push(route, task);
+        if !handle.connection_ids.contains(connection_id) {
+            handle.connection_ids.push(connection_id.clone());
+        }
+        drop(entry);
+        self.supervise_transcription_routes(transcription_id.clone(), statuses);
+    }
+
+    fn claim_coverage(
+        covered: &Mutex<HashSet<ConnectionId>>,
+        connection_id: &ConnectionId,
+    ) -> bool {
+        covered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(connection_id.clone())
+    }
+
+    fn release_coverage(covered: &Mutex<HashSet<ConnectionId>>, connection_id: &ConnectionId) {
+        covered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(connection_id);
+    }
+
+    fn forget_session_transcription(
+        &self,
+        session_id: Option<&SessionId>,
+        transcription_id: &crate::ids::TranscriptionId,
+    ) {
+        let Some(session_id) = session_id else {
+            return;
+        };
+        if let Some(mut transcriptions) = self.session_transcriptions.get_mut(session_id) {
+            transcriptions.retain(|id| id != transcription_id);
+        }
+        self.session_transcriptions
+            .remove_if(session_id, |_, transcriptions| transcriptions.is_empty());
     }
 
     pub async fn stop_transcription(&self, id: crate::ids::TranscriptionId) -> Result<()> {
         if let Some((_, mut handle)) = self.transcriptions.remove(&id) {
+            self.forget_session_transcription(handle.session_id.as_ref(), &id);
             let stop = handle.media.begin_cooperative_stop();
             drop(handle);
             let outcome = stop.finish(self.provider_teardown_timeout()).await;

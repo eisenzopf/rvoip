@@ -1,0 +1,460 @@
+//! Session recordings and transcriptions cover every Connection in the
+//! Session, including ones that join after they start, and pause is a strict
+//! fence.
+
+use bytes::Bytes;
+use chrono::Utc;
+use rvoip_core::adapter::{
+    AdapterEvent, AdapterKind, ConnectionAdapter, ConnectionHandle, EndReason, OriginateRequest,
+    RejectReason, SignatureHeaders, TransferTarget,
+};
+use rvoip_core::capability::{CapabilityDescriptor, CodecInfo, NegotiatedCodecs};
+use rvoip_core::commands::{InboundAction, RecordingTarget};
+use rvoip_core::config::Config;
+use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
+use rvoip_core::conversation::ConversationPolicy;
+use rvoip_core::error::{Result as RvResult, RvoipError};
+use rvoip_core::identity::IdentityAssurance;
+use rvoip_core::ids::{ConnectionId, ParticipantId, SessionId, StreamId, TenantId};
+use rvoip_core::message::Message;
+use rvoip_core::orchestrator::Orchestrator;
+use rvoip_core::session::SessionMedium;
+use rvoip_core::stream::{MediaFrame, MediaStream, QualitySnapshot, StreamKind};
+use rvoip_harness::{
+    AsrConfig, AsrProvider, AsrResult, AsrStream, RecordingArtifact, RecordingSink,
+};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+struct TestStream {
+    id: StreamId,
+    inbound_rx: Mutex<Option<mpsc::Receiver<MediaFrame>>>,
+    outbound_tx: mpsc::Sender<MediaFrame>,
+    _outbound_rx: Mutex<Option<mpsc::Receiver<MediaFrame>>>,
+}
+
+#[async_trait::async_trait]
+impl MediaStream for TestStream {
+    fn id(&self) -> StreamId {
+        self.id.clone()
+    }
+    fn kind(&self) -> StreamKind {
+        StreamKind::Audio
+    }
+    fn codec(&self) -> CodecInfo {
+        CodecInfo {
+            name: "PCMU".into(),
+            clock_rate_hz: 8_000,
+            channels: 1,
+            fmtp: None,
+            payload_type: None,
+        }
+    }
+    fn direction(&self) -> Direction {
+        Direction::Inbound
+    }
+    fn frames_in(&self) -> mpsc::Receiver<MediaFrame> {
+        self.inbound_rx.lock().unwrap().take().expect("once")
+    }
+    fn frames_out(&self) -> mpsc::Sender<MediaFrame> {
+        self.outbound_tx.clone()
+    }
+    fn quality_snapshot(&self) -> QualitySnapshot {
+        QualitySnapshot::default()
+    }
+    async fn close(self: Arc<Self>) -> RvResult<()> {
+        Ok(())
+    }
+}
+
+/// One audio stream per Connection; the test feeds each through its sender.
+struct MultiStreamAdapter {
+    inbound: Mutex<Option<mpsc::Receiver<AdapterEvent>>>,
+    streams: Mutex<HashMap<ConnectionId, (Arc<TestStream>, mpsc::Sender<MediaFrame>)>>,
+}
+
+impl MultiStreamAdapter {
+    fn stream(&self, connection_id: &ConnectionId) -> (Arc<TestStream>, mpsc::Sender<MediaFrame>) {
+        let mut streams = self.streams.lock().unwrap();
+        streams
+            .entry(connection_id.clone())
+            .or_insert_with(|| {
+                let (in_tx, in_rx) = mpsc::channel(256);
+                let (out_tx, out_rx) = mpsc::channel(64);
+                (
+                    Arc::new(TestStream {
+                        id: StreamId::new(),
+                        inbound_rx: Mutex::new(Some(in_rx)),
+                        outbound_tx: out_tx,
+                        _outbound_rx: Mutex::new(Some(out_rx)),
+                    }),
+                    in_tx,
+                )
+            })
+            .clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ConnectionAdapter for MultiStreamAdapter {
+    fn transport(&self) -> Transport {
+        Transport::Sip
+    }
+    fn kind(&self) -> AdapterKind {
+        AdapterKind::Interop
+    }
+    async fn originate(&self, _: OriginateRequest) -> RvResult<ConnectionHandle> {
+        Err(RvoipError::NotImplemented("orig"))
+    }
+    async fn accept(&self, _: ConnectionId) -> RvResult<()> {
+        Ok(())
+    }
+    async fn reject(&self, _: ConnectionId, _: RejectReason) -> RvResult<()> {
+        Ok(())
+    }
+    async fn end(&self, _: ConnectionId, _: EndReason) -> RvResult<()> {
+        Ok(())
+    }
+    async fn hold(&self, _: ConnectionId) -> RvResult<()> {
+        Ok(())
+    }
+    async fn resume(&self, _: ConnectionId) -> RvResult<()> {
+        Ok(())
+    }
+    async fn transfer(&self, _: ConnectionId, _: TransferTarget) -> RvResult<()> {
+        Ok(())
+    }
+    async fn streams(&self, connection_id: ConnectionId) -> RvResult<Vec<Arc<dyn MediaStream>>> {
+        Ok(vec![self.stream(&connection_id).0 as Arc<dyn MediaStream>])
+    }
+    async fn send_message(&self, _: ConnectionId, _: Message) -> RvResult<()> {
+        Ok(())
+    }
+    async fn send_dtmf(&self, _: ConnectionId, _: &str, _: u32) -> RvResult<()> {
+        Ok(())
+    }
+    async fn renegotiate_media(
+        &self,
+        _: ConnectionId,
+        _: CapabilityDescriptor,
+    ) -> RvResult<NegotiatedCodecs> {
+        Ok(NegotiatedCodecs::default())
+    }
+    fn subscribe_events(&self) -> mpsc::Receiver<AdapterEvent> {
+        self.inbound.lock().unwrap().take().unwrap()
+    }
+    fn capabilities(&self) -> CapabilityDescriptor {
+        CapabilityDescriptor::default()
+    }
+    async fn verify_request_signature(
+        &self,
+        _: ConnectionId,
+        _: SignatureHeaders,
+    ) -> RvResult<IdentityAssurance> {
+        Ok(IdentityAssurance::Anonymous)
+    }
+}
+
+struct Call {
+    orch: Arc<Orchestrator>,
+    adapter: Arc<MultiStreamAdapter>,
+    events: mpsc::Sender<AdapterEvent>,
+    session_id: SessionId,
+}
+
+impl Call {
+    async fn new() -> Self {
+        let orch = Orchestrator::new(Config::default());
+        let (events, rx) = mpsc::channel(16);
+        let adapter = Arc::new(MultiStreamAdapter {
+            inbound: Mutex::new(Some(rx)),
+            streams: Mutex::new(HashMap::new()),
+        });
+        orch.register(adapter.clone()).unwrap();
+        let conversation_id = orch
+            .open_conversation(
+                TenantId::new(),
+                ConversationPolicy::default(),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+        let session_id = orch
+            .start_session(conversation_id, SessionMedium::Voice, vec![])
+            .await
+            .unwrap();
+        Self {
+            orch,
+            adapter,
+            events,
+            session_id,
+        }
+    }
+
+    /// Admit one inbound Connection into the Session.
+    async fn join(&self) -> ConnectionId {
+        let connection_id = ConnectionId::new();
+        let participant_id = ParticipantId::new();
+        self.events
+            .send(AdapterEvent::InboundConnection {
+                connection: Connection {
+                    id: connection_id.clone(),
+                    session_id: self.session_id.clone(),
+                    participant_id: participant_id.clone(),
+                    transport: Transport::Sip,
+                    direction: Direction::Inbound,
+                    state: ConnectionState::Connecting,
+                    capabilities: CapabilityDescriptor::default(),
+                    negotiated_codecs: NegotiatedCodecs::default(),
+                    streams: vec![],
+                    messaging_enabled: false,
+                    transport_handle: TransportHandle(Arc::new(())),
+                    opened_at: Utc::now(),
+                    closed_at: None,
+                },
+            })
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match self
+                .orch
+                .route_inbound_connection(
+                    connection_id.clone(),
+                    InboundAction::Accept {
+                        session_id: self.session_id.clone(),
+                        participant_id: participant_id.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(()) => break,
+                Err(error) if tokio::time::Instant::now() >= deadline => {
+                    panic!("inbound Connection never routed: {error:?}")
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        connection_id
+    }
+
+    async fn send(&self, connection_id: &ConnectionId, byte: u8) {
+        let (stream, sender) = self.adapter.stream(connection_id);
+        sender
+            .send(MediaFrame {
+                stream_id: stream.id.clone(),
+                kind: StreamKind::Audio,
+                payload: Bytes::from(vec![byte; 4]),
+                timestamp_rtp: 0,
+                captured_at: Utc::now(),
+                payload_type: Some(0),
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// Records the first payload byte of every written frame.
+#[derive(Default)]
+struct TaggedSink {
+    written: Mutex<Vec<u8>>,
+}
+
+impl TaggedSink {
+    fn written(&self) -> Vec<u8> {
+        self.written.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl RecordingSink for TaggedSink {
+    async fn write(&self, frame: MediaFrame) -> RvResult<()> {
+        self.written.lock().unwrap().push(frame.payload[0]);
+        Ok(())
+    }
+    async fn close(&self) -> RvResult<RecordingArtifact> {
+        Ok(RecordingArtifact {
+            url: "memory:rec/tagged".into(),
+            bytes_written: 0,
+            duration_ms: 0,
+            content_hash: String::new(),
+        })
+    }
+}
+
+async fn eventually(mut check: impl FnMut() -> bool, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !check() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_session_recording_records_a_connection_that_joins_later() {
+    let call = Call::new().await;
+    let first = call.join().await;
+    let sink = Arc::new(TaggedSink::default());
+    call.orch.register_recording_sink("tagged", sink.clone());
+    let recording_id = call
+        .orch
+        .start_recording(RecordingTarget::Session(call.session_id.clone()), "tagged")
+        .await
+        .unwrap();
+
+    let late = call.join().await;
+    // The late joiner is tapped in the background; keep offering its audio
+    // until the sink sees it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !sink.written().contains(&2) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "late joiner was never recorded"
+        );
+        call.send(&late, 2).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    call.send(&first, 1).await;
+    eventually(|| sink.written().contains(&1), "first member recorded").await;
+
+    call.orch.stop_recording(recording_id).await.unwrap();
+}
+
+/// An ASR provider that counts streams and pushed frames per Connection.
+#[derive(Default)]
+struct CountingAsr {
+    pushed: Arc<Mutex<HashMap<ConnectionId, usize>>>,
+    opened: AtomicUsize,
+}
+
+struct CountingStream {
+    connection_id: ConnectionId,
+    pushed: Arc<Mutex<HashMap<ConnectionId, usize>>>,
+}
+
+#[async_trait::async_trait]
+impl AsrStream for CountingStream {
+    async fn push(&self, _frame: MediaFrame) -> RvResult<()> {
+        *self
+            .pushed
+            .lock()
+            .unwrap()
+            .entry(self.connection_id.clone())
+            .or_default() += 1;
+        Ok(())
+    }
+    async fn next(&self) -> Option<AsrResult> {
+        std::future::pending().await
+    }
+    async fn close(&self) -> RvResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AsrProvider for CountingAsr {
+    async fn open_stream(
+        &self,
+        connection_id: ConnectionId,
+        _config: AsrConfig,
+    ) -> RvResult<Box<dyn AsrStream>> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(CountingStream {
+            connection_id,
+            pushed: Arc::clone(&self.pushed),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn a_session_transcription_covers_every_connection_including_late_joiners() {
+    let call = Call::new().await;
+    let first = call.join().await;
+    let second = call.join().await;
+    let asr = Arc::new(CountingAsr::default());
+    call.orch.register_asr_provider("counting", asr.clone());
+    let transcription_id = call
+        .orch
+        .start_transcription(
+            RecordingTarget::Session(call.session_id.clone()),
+            "counting",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        asr.opened.load(Ordering::SeqCst),
+        2,
+        "one ASR stream per Connection at start"
+    );
+
+    let late = call.join().await;
+    let pushed = Arc::clone(&asr.pushed);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !pushed.lock().unwrap().contains_key(&late) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "late joiner was never transcribed"
+        );
+        call.send(&late, 3).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    call.send(&first, 1).await;
+    call.send(&second, 2).await;
+    eventually(
+        || {
+            let pushed = pushed.lock().unwrap();
+            pushed.contains_key(&first) && pushed.contains_key(&second)
+        },
+        "every member transcribed",
+    )
+    .await;
+    assert_eq!(asr.opened.load(Ordering::SeqCst), 3);
+
+    call.orch
+        .stop_transcription(transcription_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn no_frame_reaches_the_sink_after_pause_returns() {
+    let call = Call::new().await;
+    let connection_id = call.join().await;
+    let sink = Arc::new(TaggedSink::default());
+    call.orch.register_recording_sink("tagged", sink.clone());
+    let recording_id = call
+        .orch
+        .start_recording(RecordingTarget::Connection(connection_id.clone()), "tagged")
+        .await
+        .unwrap();
+
+    // Keep audio queued in front of the pump while pausing.
+    for _ in 0..64 {
+        call.send(&connection_id, 1).await;
+    }
+    call.orch
+        .pause_recording(recording_id.clone())
+        .await
+        .unwrap();
+    let at_pause = sink.written().len();
+    for _ in 0..32 {
+        call.send(&connection_id, 2).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        sink.written().len(),
+        at_pause,
+        "a frame was written after pause returned"
+    );
+
+    call.orch
+        .resume_recording(recording_id.clone())
+        .await
+        .unwrap();
+    call.send(&connection_id, 3).await;
+    eventually(|| sink.written().contains(&3), "resumed recording writes").await;
+    call.orch.stop_recording(recording_id).await.unwrap();
+}
