@@ -665,6 +665,7 @@ async fn spawn_peer_session(
                                 route_cancel,
                                 coordinator: Arc::clone(&coord_for_translator),
                                 hold_gate: rvoip_uctp::substrate::MediaHoldGate::new(),
+                                transfer_request: rvoip_uctp::substrate::PeerTransferRequestSlot::new(),
                             },
                         );
                         if !rvoip_uctp::state::try_deliver_orchestrator_event(
@@ -1027,6 +1028,43 @@ async fn spawn_peer_session(
                     UctpSessionEvent::PeerResume { connid, .. } => {
                         peer_hold_event(&wire_to_core, &routes, &connid, false)
                     }
+                    UctpSessionEvent::PeerTransferRequested {
+                        connid, request, ..
+                    } => wire_to_core
+                        .get(&connid)
+                        .cloned()
+                        .and_then(|connection_id| {
+                            routes.get(&connection_id)?.transfer_request.set(request);
+                            Some(AdapterEvent::Native {
+                                kind: "uctp.transfer_requested",
+                                detail: connection_id.to_string(),
+                            })
+                        }),
+                    UctpSessionEvent::PeerTransferStatus {
+                        connid,
+                        status_code,
+                        reason,
+                        ..
+                    } => wire_to_core
+                        .get(&connid)
+                        .cloned()
+                        .and_then(|connection_id| {
+                            // Only a transfer this side asked for gets status
+                            // reports; anything else is unsolicited and dropped.
+                            let route = routes.get(&connection_id)?;
+                            if !route.transfer_request.observe_outbound_status(status_code) {
+                                return None;
+                            }
+                            drop(route);
+                            Some(AdapterEvent::TransferStatus {
+                                connection_id,
+                                attempt_id: None,
+                                status: rvoip_uctp::substrate::transfer_status_from_code(
+                                    status_code,
+                                    reason,
+                                ),
+                            })
+                        }),
                     UctpSessionEvent::ReachabilityChanged {
                         reachable,
                         participant_id,

@@ -11,6 +11,7 @@ pub mod hold;
 pub mod peer_media_router;
 pub mod quinn;
 pub mod tls;
+pub mod transfer;
 
 pub use correlation::{send_and_wait, Pending};
 pub use datagram::{
@@ -38,6 +39,11 @@ pub use quinn::{
 pub use tls::{
     dev_client_config_trusting, enable_client_key_log_from_env, enable_server_key_log_from_env,
     self_signed_for_dev,
+};
+pub use transfer::{
+    parse_transfer_status, send_transfer_request, transfer_envelope, transfer_status_envelope,
+    transfer_status_from_code, PeerTransferRequestSlot, TransferDetailsError, UctpTransferRequest,
+    UctpTransferTarget, TRANSFER_ACTION, TRANSFER_STATUS_ACTION,
 };
 
 #[cfg(feature = "dev-dangerous")]

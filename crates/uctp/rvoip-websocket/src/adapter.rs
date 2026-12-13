@@ -86,6 +86,9 @@ pub(crate) struct Route {
     /// Hold state for this route. The WebRTC media stream's outbound frames
     /// are dropped while it is held.
     pub hold_gate: rvoip_uctp::substrate::MediaHoldGate,
+    /// Latest transfer the peer asked for on this route
+    /// (`connection.update` `action = "transfer"`), until taken.
+    pub transfer_request: rvoip_uctp::substrate::PeerTransferRequestSlot,
     #[cfg(feature = "media-webrtc")]
     pub bridge: Arc<parking_lot::Mutex<Option<Arc<crate::media_bridge::WebRtcMediaBridge>>>>,
     #[cfg(feature = "media-webrtc")]
@@ -347,6 +350,17 @@ impl UctpWsAdapter {
         self.routes.get(conn).map(|route| route.hold_gate.is_held())
     }
 
+    /// Take the latest transfer the peer asked for on `conn`
+    /// (`connection.update` `action = "transfer"`). Each request is also
+    /// announced as a `uctp.transfer_requested` native event carrying the
+    /// core Connection ID. Identifiers in the request are wire strings.
+    pub fn take_transfer_request(
+        &self,
+        conn: &ConnectionId,
+    ) -> Option<rvoip_uctp::substrate::UctpTransferRequest> {
+        self.routes.get(conn)?.transfer_request.take()
+    }
+
     fn route(&self, conn: &ConnectionId) -> Option<Route> {
         self.routes.get(conn).map(|r| r.clone())
     }
@@ -601,8 +615,55 @@ impl ConnectionAdapter for UctpWsAdapter {
         self.set_hold(conn, false).await
     }
 
-    async fn transfer(&self, _conn: ConnectionId, _target: TransferTarget) -> RvoipResult<()> {
-        Err(RvoipError::NotImplemented("rvoip-websocket::transfer"))
+    /// Ask the peer to transfer `conn` with `connection.update`
+    /// `action = "transfer"` (CONVERSATION_PROTOCOL.md §7.4). A Connection
+    /// target is an attended transfer that replaces that consult Connection.
+    /// Success means the request was sent; the peer's `transfer-status`
+    /// reports arrive as [`AdapterEvent::TransferStatus`].
+    async fn transfer(&self, conn: ConnectionId, target: TransferTarget) -> RvoipResult<()> {
+        use rvoip_uctp::substrate::{UctpTransferRequest, UctpTransferTarget};
+        let route = self
+            .route(&conn)
+            .ok_or_else(|| RvoipError::ConnectionNotFound(conn.clone()))?;
+        let wire_connection_id =
+            rvoip_uctp::adapter_helpers::require_bound_wire_connection(&route.binding)?;
+        let request = match target {
+            TransferTarget::Uri(uri) => UctpTransferRequest::blind(UctpTransferTarget::Uri(uri)),
+            TransferTarget::Session(session) => {
+                UctpTransferRequest::blind(UctpTransferTarget::Session(session.to_string()))
+            }
+            TransferTarget::Connection(consult) => {
+                // Name the consult leg by its wire ID when this adapter
+                // carries it, so the peer can recognise its own Connection.
+                // A consult leg this adapter does not carry is an error:
+                // the peer only knows wire IDs, never core ones.
+                let consult_route = self
+                    .route(&consult)
+                    .ok_or_else(|| RvoipError::ConnectionNotFound(consult.clone()))?;
+                let consult_wire = rvoip_uctp::adapter_helpers::require_bound_wire_connection(
+                    &consult_route.binding,
+                )?;
+                UctpTransferRequest::attended(consult_wire.to_string())
+            }
+        };
+        // Mark the transfer outstanding before sending, so a fast
+        // `transfer-status` reply is not dropped as unsolicited.
+        if let Some(live) = self.routes.get(&conn) {
+            live.transfer_request.begin_outbound();
+        }
+        let sent = rvoip_uctp::substrate::send_transfer_request(
+            &route.out_tx,
+            &route.sid,
+            wire_connection_id.as_str(),
+            &request,
+        )
+        .await;
+        if sent.is_err() {
+            if let Some(live) = self.routes.get(&conn) {
+                live.transfer_request.end_outbound();
+            }
+        }
+        sent
     }
 
     async fn streams(&self, conn: ConnectionId) -> RvoipResult<Vec<Arc<dyn MediaStream>>> {

@@ -3118,6 +3118,77 @@ impl UctpCoordinator {
                 };
                 return self.send_out(ack.with_connid(connid_str)).await;
             }
+            crate::substrate::TRANSFER_ACTION => {
+                // §7.4 transfer: the peer asks for this Connection to be
+                // transferred. Validate the target, surface it, then ack.
+                let Some(sid) = self
+                    .connection_sessions
+                    .get(&connid)
+                    .map(|entry| entry.clone())
+                else {
+                    return self.not_found(&env, "unknown-connid").await;
+                };
+                let request =
+                    match crate::substrate::UctpTransferRequest::from_details(&payload.details) {
+                        Ok(request) => request,
+                        Err(_) => {
+                            return self
+                                .emit_error_full(
+                                    env.id.clone(),
+                                    400,
+                                    "protocol",
+                                    "invalid-transfer-target",
+                                    env.sid.clone(),
+                                    Some(connid_str),
+                                )
+                                .await;
+                        }
+                    };
+                metrics::counter!(
+                    "uctp_transfer_requests_total",
+                    "kind" => if request.is_attended() { "attended" } else { "blind" },
+                    "transport" => self.transport
+                )
+                .increment(1);
+                self.emit_event(UctpSessionEvent::PeerTransferRequested {
+                    sid,
+                    connid: connid.clone(),
+                    request,
+                })
+                .await?;
+                return self.ack_connection_update(&env, connid_str).await;
+            }
+            crate::substrate::TRANSFER_STATUS_ACTION => {
+                let Some(sid) = self
+                    .connection_sessions
+                    .get(&connid)
+                    .map(|entry| entry.clone())
+                else {
+                    return self.not_found(&env, "unknown-connid").await;
+                };
+                let Some((status_code, reason)) =
+                    crate::substrate::parse_transfer_status(&payload.details)
+                else {
+                    return self
+                        .emit_error_full(
+                            env.id.clone(),
+                            400,
+                            "protocol",
+                            "invalid-transfer-status",
+                            env.sid.clone(),
+                            Some(connid_str),
+                        )
+                        .await;
+                };
+                self.emit_event(UctpSessionEvent::PeerTransferStatus {
+                    sid,
+                    connid: connid.clone(),
+                    status_code,
+                    reason,
+                })
+                .await?;
+                return self.ack_connection_update(&env, connid_str).await;
+            }
             // Forward-compat: ack any other (or unknown) action.
             _ => {
                 let ack = UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null)
@@ -3131,6 +3202,15 @@ impl UctpCoordinator {
                 return self.send_out(ack).await;
             }
         }
+    }
+
+    async fn ack_connection_update(&self, env: &UctpEnvelope, connid: String) -> Result<()> {
+        let mut ack = UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null)
+            .with_in_reply_to(env.id.clone());
+        if let Some(s) = env.sid.clone() {
+            ack = ack.with_sid(s);
+        }
+        self.send_out(ack.with_connid(connid)).await
     }
 
     fn allocate_peer_stream_local_ids(&self, count: usize) -> Result<Vec<u16>> {
