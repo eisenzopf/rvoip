@@ -133,6 +133,12 @@ impl WebSocketOutbound {
 
     /// The SIP URI used as the first route: the URL's host and port with
     /// `transport=ws` or `transport=wss` and `lr`.
+    ///
+    /// `transport=wss` is an rvoip-internal routing marker that selects the
+    /// secure WebSocket client transport. RFC 7118 §5.2 defines only
+    /// `transport=ws` for SIP URIs, so the Contact always uses `ws`. The
+    /// route goes out as a Route header that the WebSocket server consumes
+    /// (`lr`).
     pub fn proxy_route_uri(&self) -> String {
         format!(
             "sip:{}:{};transport={};lr",
@@ -172,9 +178,28 @@ pub(crate) fn random_invalid_host() -> String {
     format!("{token}.invalid")
 }
 
-/// The default Contact for a WebSocket client: `sip:<user>@<host>;transport=ws|wss`.
-pub(crate) fn invalid_host_contact(user: &str, host: &str, outbound: &WebSocketOutbound) -> String {
-    format!("sip:{user}@{host};transport={}", outbound.transport_param())
+/// The default Contact for a WebSocket client: `sip:<user>@<host>;transport=ws`.
+///
+/// RFC 7118 §5.2 defines only `transport=ws` for SIP URIs (`WSS` exists only
+/// as a Via transport; the §8.1 example pairs a `SIP/2.0/WSS` Via with a
+/// `transport=ws` Contact), so a `wss://` client also uses `transport=ws`.
+/// The user part is percent-escaped outside RFC 3261's unreserved and
+/// user-unreserved characters, so `;`, `@`, `%`, `?` and `/` cannot change
+/// the URI's structure.
+pub(crate) fn invalid_host_contact(user: &str, host: &str) -> String {
+    format!("sip:{}@{host};transport=ws", escape_user(user))
+}
+
+fn escape_user(user: &str) -> String {
+    let mut escaped = String::with_capacity(user.len());
+    for byte in user.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()&=+$,".contains(&byte) {
+            escaped.push(byte as char);
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    escaped
 }
 
 impl fmt::Debug for WebSocketOutbound {
@@ -255,11 +280,17 @@ mod tests {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()));
         }
-        let outbound = WebSocketOutbound::new("wss://pbx.example.com").unwrap();
         assert_eq!(
-            invalid_host_contact("alice", &first, &outbound),
-            format!("sip:alice@{first};transport=wss")
+            invalid_host_contact("alice", &first),
+            format!("sip:alice@{first};transport=ws")
         );
+        assert_eq!(
+            invalid_host_contact("a;b@c%d?e/f g", "x.invalid"),
+            "sip:a%3Bb%40c%25d%3Fe%2Ff%20g@x.invalid;transport=ws"
+        );
+        let escaped = invalid_host_contact("a;b@c%d", "x.invalid");
+        let uri: rvoip_sip_core::Uri = escaped.parse().expect("escaped Contact parses");
+        assert_eq!(uri.host.to_string(), "x.invalid");
     }
 
     #[test]

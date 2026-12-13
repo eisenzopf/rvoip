@@ -6190,7 +6190,8 @@ impl Config {
     /// generated once per coordinator: it is the Via sent-by (no port) of
     /// every request on the WebSocket flow and, unless
     /// [`Config::contact_uri`] is set, the Contact
-    /// `sip:<user>@<token>.invalid;transport=ws` (or `wss`). The local bind
+    /// `sip:<user>@<token>.invalid;transport=ws` (RFC 7118 §5.2 defines only
+    /// `transport=ws` for SIP URIs, so `wss://` uses it too). The local bind
     /// address never appears in Via or Contact on that path, and nothing
     /// resolves the `.invalid` host: requests from the server arrive over
     /// the connection.
@@ -6321,6 +6322,29 @@ impl Config {
         let effective_tls_mode = self.effective_tls_mode();
 
         self.validate_address_family()?;
+
+        if let Some(outbound) = &self.websocket_outbound {
+            // The WebSocket client transport only carries requests routed
+            // to a `transport=ws|wss` next hop; any other proxy would send
+            // them over a transport this endpoint did not open.
+            let expected = outbound.transport_param();
+            let routed_over_websocket = self.outbound_proxy_uri.as_deref().is_some_and(|uri| {
+                let uri = uri.trim().trim_start_matches('<');
+                let uri = uri.split(['>', '?']).next().unwrap_or_default();
+                uri.split(';').skip(1).any(|param| {
+                    param.split_once('=').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("transport")
+                            && value.trim().eq_ignore_ascii_case(expected)
+                    })
+                })
+            });
+            if !routed_over_websocket {
+                return Err(SessionError::ConfigError(format!(
+                    "websocket_outbound requires outbound_proxy_uri with transport={expected}; \
+                     set it with Config::with_websocket_outbound"
+                )));
+            }
+        }
 
         if self.sip_tls_proxy_flow_policies.len()
             > rvoip_sip_dialog::api::config::MAX_TLS_PROXY_FLOW_POLICIES
@@ -11796,7 +11820,7 @@ impl UnifiedCoordinator {
             .websocket_outbound
             .as_ref()
             .map(|_| crate::api::websocket_outbound::random_invalid_host());
-        if let (Some(outbound), Some(host)) = (
+        if let (Some(_), Some(host)) = (
             config.websocket_outbound.as_ref(),
             websocket_sent_by_host.as_deref(),
         ) {
@@ -11809,7 +11833,7 @@ impl UnifiedCoordinator {
                     .filter(|user| !user.is_empty())
                     .unwrap_or_else(|| "user".to_string());
                 config.contact_uri = Some(crate::api::websocket_outbound::invalid_host_contact(
-                    &user, host, outbound,
+                    &user, host,
                 ));
             }
         }

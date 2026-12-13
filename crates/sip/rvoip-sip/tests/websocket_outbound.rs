@@ -301,6 +301,159 @@ async fn invalid_host_is_stable_across_register_and_invite() {
     server.close().await.unwrap();
 }
 
+/// A response to `request_text` with `status_line`, the request's Via set
+/// carrying `received=<public>;rport=<port>` on the top entry (what a real
+/// WebSocket server reports for the connection), and `extra` header lines.
+fn respond_with_rport(request_text: &str, status_line: &str, extra: &str) -> Message {
+    let mut response = format!("SIP/2.0 {status_line}\r\n");
+    let mut top_via = true;
+    for line in request_text.split("\r\n").skip(1) {
+        let name = line
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "via" if top_via => {
+                top_via = false;
+                let params: Vec<&str> = line
+                    .split(';')
+                    .filter(|param| !param.trim().eq_ignore_ascii_case("rport"))
+                    .collect();
+                response.push_str(&params.join(";"));
+                response.push_str(";received=203.0.113.5;rport=54012\r\n");
+            }
+            "via" | "from" | "call-id" | "cseq" => {
+                response.push_str(line);
+                response.push_str("\r\n");
+            }
+            "to" => {
+                response.push_str(line);
+                if !line.contains(";tag=") {
+                    response.push_str(";tag=ws-server");
+                }
+                response.push_str("\r\n");
+            }
+            _ => {}
+        }
+    }
+    response.push_str(extra);
+    response.push_str("Content-Length: 0\r\n\r\n");
+    rvoip_sip_core::parse_message(response.as_bytes()).expect("synthesized response parses")
+}
+
+/// Real WebSocket servers answer with `received`/`rport` naming the
+/// connection's ephemeral TCP endpoint. That must never turn the `.invalid`
+/// Contact back into an address: the auth-retried REGISTER keeps it, and the
+/// CANCEL and ACK of a cancelled INVITE carry the `.invalid` WS Via on the
+/// same flow.
+#[tokio::test]
+async fn auth_retry_keeps_the_invalid_contact_despite_rport() {
+    let (coordinator, sip_port, server, mut server_events, _ws_port) = start().await;
+    let registrar = format!("sip:127.0.0.1:{sip_port}");
+    let register = tokio::spawn({
+        let coordinator = coordinator.clone();
+        async move {
+            coordinator
+                .register(registrar, "alice", test_password())
+                .send()
+                .await
+        }
+    });
+
+    let (first, source, flow_id) =
+        next_request(&mut server_events, rvoip_sip_core::Method::Register).await;
+    let host = assert_invalid_identity(&first, sip_port);
+    let flow = TransportRoute::new(source)
+        .with_transport_type(TransportType::Ws)
+        .with_flow_id(flow_id);
+    server
+        .send_message_on_route(
+            respond_with_rport(
+                &first,
+                "401 Unauthorized",
+                "WWW-Authenticate: Digest realm=\"ws.test\", nonce=\"ws-nonce-1\", algorithm=MD5, qop=\"auth\"\r\n",
+            ),
+            flow.clone(),
+        )
+        .await
+        .expect("challenge REGISTER on its flow");
+
+    let (retry, _, retry_flow) =
+        next_request(&mut server_events, rvoip_sip_core::Method::Register).await;
+    assert!(
+        header_line(&retry, "authorization").contains("Digest"),
+        "the retried REGISTER must answer the challenge: {retry}"
+    );
+    assert_eq!(assert_invalid_identity(&retry, sip_port), host);
+    assert!(
+        !retry.contains("203.0.113.5") && !retry.contains("54012"),
+        "received/rport must not reach the retried REGISTER: {retry}"
+    );
+    assert_eq!(retry_flow, flow_id, "the retry must reuse the flow");
+    let contact = header_line(&retry, "contact").to_string();
+    server
+        .send_message_on_route(
+            respond_with_rport(&retry, "200 OK", &format!("{contact};expires=300\r\n")),
+            flow.clone(),
+        )
+        .await
+        .expect("accept REGISTER on its flow");
+    let handle = timeout(Duration::from_secs(10), register)
+        .await
+        .expect("REGISTER did not complete")
+        .expect("register task")
+        .expect("REGISTER succeeds after the challenge");
+    assert!(coordinator.is_registered(&handle).await.unwrap());
+
+    // After two rport observations, an INVITE still names the .invalid host.
+    let call_id = timeout(
+        Duration::from_secs(10),
+        coordinator
+            .invite(None, "sip:bob@pbx.example.invalid")
+            .send(),
+    )
+    .await
+    .expect("INVITE send timed out")
+    .expect("INVITE send");
+    let (invite, _, invite_flow) =
+        next_request(&mut server_events, rvoip_sip_core::Method::Invite).await;
+    assert_eq!(assert_invalid_identity(&invite, sip_port), host);
+    assert!(!invite.contains("203.0.113.5"), "{invite}");
+    assert_eq!(invite_flow, flow_id);
+    server
+        .send_message_on_route(respond_with_rport(&invite, "180 Ringing", ""), flow.clone())
+        .await
+        .expect("ring on the flow");
+
+    // Cancel the ringing call: CANCEL, then the ACK for the 487.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    coordinator.hangup(&call_id).await.expect("cancel the call");
+    let (cancel, _, cancel_flow) =
+        next_request(&mut server_events, rvoip_sip_core::Method::Cancel).await;
+    assert_eq!(invalid_sent_by(&cancel), host, "CANCEL Via: {cancel}");
+    assert_eq!(cancel_flow, flow_id);
+    server
+        .send_message_on_route(respond_with_rport(&cancel, "200 OK", ""), flow.clone())
+        .await
+        .expect("accept CANCEL");
+    server
+        .send_message_on_route(
+            respond_with_rport(&invite, "487 Request Terminated", ""),
+            flow.clone(),
+        )
+        .await
+        .expect("terminate INVITE");
+    let (ack, _, ack_flow) = next_request(&mut server_events, rvoip_sip_core::Method::Ack).await;
+    assert_eq!(invalid_sent_by(&ack), host, "ACK Via: {ack}");
+    assert!(!ack.contains("203.0.113.5"), "{ack}");
+    assert_eq!(ack_flow, flow_id);
+
+    coordinator.shutdown();
+    server.close().await.unwrap();
+}
+
 #[test]
 fn websocket_outbound_sets_route_contact_mode_and_keepalive() {
     let config = Config::local("alice", 5060).with_websocket_outbound(
@@ -325,6 +478,22 @@ fn websocket_outbound_sets_route_contact_mode_and_keepalive() {
             .without_keepalive(),
     );
     assert_eq!(disabled.outbound_keepalive_interval_secs, 0);
+
+    // The WebSocket transport only carries requests routed to a ws/wss next
+    // hop: a different (or missing) proxy is a configuration error.
+    let mut rerouted = disabled.clone();
+    rerouted.outbound_proxy_uri = Some("sip:proxy.example.com;transport=udp;lr".into());
+    assert!(matches!(
+        rerouted.validate(),
+        Err(rvoip_sip::SessionError::ConfigError(_))
+    ));
+    let mut unrouted = disabled.clone();
+    unrouted.outbound_proxy_uri = None;
+    assert!(unrouted.validate().is_err());
+    let mut secure_mismatch = config.clone();
+    secure_mismatch.outbound_proxy_uri = Some("sip:pbx.example.com:8089;transport=ws;lr".into());
+    assert!(secure_mismatch.validate().is_err());
+    assert!(disabled.validate().is_ok());
 }
 
 #[tokio::test]
