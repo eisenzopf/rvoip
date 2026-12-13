@@ -147,13 +147,17 @@ pub struct Config {
     /// Mirror live Conversations into [`Self::conversation_store`].
     ///
     /// When enabled, every Conversation change the Orchestrator makes (open,
-    /// close, reopen, Session start, Participant join, leave and role change,
-    /// messages, idle close) writes the Conversation's snapshot to the store,
-    /// and releasing closed history deletes it. Writes run in change order
-    /// on a background worker, so the store never delays or fails a call;
-    /// failed or dropped writes are logged and counted (see
+    /// close, reopen, Session start and end, Participant join, leave and
+    /// role change, messages, idle close) writes the Conversation's snapshot
+    /// to the store, and releasing closed history deletes it. Writes run in
+    /// change order on a background worker, so the store never delays or
+    /// fails a call; failed or dropped writes are logged and counted (see
     /// `Orchestrator::conversation_store_failures`). Changes made directly
     /// through `Orchestrator::conversation` handles are not mirrored.
+    ///
+    /// Each mirrored change, including every message, clones the whole
+    /// Conversation, so the cost per change grows with the Conversation's
+    /// length (its Sessions, Participants and message ids).
     ///
     /// The mirror has no revisions or recovery: it is a write-through copy
     /// for observation and external indexing. Default `false`.

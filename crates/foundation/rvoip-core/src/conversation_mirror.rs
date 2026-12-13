@@ -10,9 +10,14 @@
 //! not fit in the bounded queue, are logged and counted
 //! ([`Orchestrator::conversation_store_failures`](crate::Orchestrator::conversation_store_failures)).
 //!
+//! Each queued change holds a full clone of the Conversation, so the cost
+//! of a change (a message included) grows with the Conversation's length.
+//!
 //! This is a mirror, not a recovery contract: it carries no revisions, and a
 //! dropped write is not retried. A later change to the same Conversation
-//! writes its full snapshot again.
+//! writes its full snapshot again. A store call that panics ends the worker:
+//! the write in flight and every write still queued behind it are counted as
+//! failures, and the next change starts a new worker.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -86,25 +91,44 @@ impl ConversationMirror {
             self.record_failure("no Tokio runtime to run the conversation store mirror");
             return;
         };
-        if sender.try_send(op).is_err() {
-            self.record_failure("conversation store mirror queue is full");
+        match sender.try_send(op) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.record_failure("conversation store mirror queue is full");
+            }
+            Err(mpsc::error::TrySendError::Closed(op)) => {
+                // The worker panicked after the check above. Replace it once.
+                *queue = self.start_worker();
+                let delivered = queue
+                    .as_ref()
+                    .is_some_and(|sender| sender.try_send(op).is_ok());
+                if !delivered {
+                    self.record_failure("conversation store mirror worker stopped");
+                }
+            }
         }
     }
 
     fn start_worker(&self) -> Option<mpsc::Sender<MirrorOp>> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
-        let (sender, mut receiver) = mpsc::channel(DEFAULT_CONVERSATION_MIRROR_QUEUE_CAPACITY);
+        let (sender, receiver) = mpsc::channel(DEFAULT_CONVERSATION_MIRROR_QUEUE_CAPACITY);
         let store = Arc::clone(&self.store);
         let failures = Arc::clone(&self.failures);
         runtime.spawn(async move {
-            while let Some(op) = receiver.recv().await {
+            let mut worker = MirrorWorker {
+                receiver,
+                failures,
+                in_flight: false,
+            };
+            while let Some(op) = worker.receiver.recv().await {
+                worker.in_flight = true;
                 let (result, action) = match op {
                     MirrorOp::Put(conversation) => (store.put(*conversation).await, "put"),
                     MirrorOp::Delete(id) => (store.delete(&id).await, "delete"),
                 };
+                worker.in_flight = false;
                 if let Err(error) = result {
-                    failures.fetch_add(1, Ordering::Relaxed);
-                    metrics::counter!("rvoip_core_conversation_store_failures_total").increment(1);
+                    count_failures(&worker.failures, 1);
                     warn!(%error, action, "conversation store mirror write failed");
                 }
             }
@@ -113,8 +137,41 @@ impl ConversationMirror {
     }
 
     fn record_failure(&self, reason: &'static str) {
-        self.failures.fetch_add(1, Ordering::Relaxed);
-        metrics::counter!("rvoip_core_conversation_store_failures_total").increment(1);
+        count_failures(&self.failures, 1);
         warn!(reason, "conversation store mirror write dropped");
+    }
+}
+
+fn count_failures(failures: &AtomicU64, lost: u64) {
+    failures.fetch_add(lost, Ordering::Relaxed);
+    metrics::counter!("rvoip_core_conversation_store_failures_total").increment(lost);
+}
+
+/// The worker's queue end. If a store call panics, unwinding drops this
+/// while `in_flight` is set: the write in flight and everything still queued
+/// are lost and counted.
+struct MirrorWorker {
+    receiver: mpsc::Receiver<MirrorOp>,
+    failures: Arc<AtomicU64>,
+    in_flight: bool,
+}
+
+impl Drop for MirrorWorker {
+    fn drop(&mut self) {
+        if !self.in_flight {
+            return;
+        }
+        // Refuse further sends so the count below is final; senders that
+        // see the closed queue start a new worker.
+        self.receiver.close();
+        let mut lost = 1;
+        while self.receiver.try_recv().is_ok() {
+            lost += 1;
+        }
+        count_failures(&self.failures, lost);
+        warn!(
+            lost,
+            "conversation store mirror worker panicked; writes lost"
+        );
     }
 }

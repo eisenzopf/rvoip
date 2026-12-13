@@ -3,9 +3,11 @@
 //! order, and a failing store never fails a call.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rvoip_core::adapter::EndReason;
 use rvoip_core::conversation::{Conversation, ConversationPolicy, ConversationState};
 use rvoip_core::error::{Result, RvoipError};
 use rvoip_core::ids::{ConversationId, ParticipantId, TenantId};
@@ -13,6 +15,7 @@ use rvoip_core::participant::{ParticipantKind, ParticipantRole};
 use rvoip_core::session::SessionMedium;
 use rvoip_core::store::ConversationStore;
 use rvoip_core::{Config, Orchestrator};
+use tokio::sync::Notify;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Op {
@@ -202,6 +205,8 @@ async fn lifecycle_changes_are_written_through_in_order() {
         put(&id, Open, 1, 1, 0, Some(ParticipantRole::Customer)),
         put(&id, Open, 1, 1, 0, Some(ParticipantRole::Agent)),
         put(&id, Open, 1, 1, 1, Some(ParticipantRole::Agent)),
+        // Force-close ends the live Session first.
+        put(&id, Open, 1, 1, 1, Some(ParticipantRole::Agent)),
         put(&id, Closed, 1, 1, 1, Some(ParticipantRole::Agent)),
         put(&id, Open, 1, 1, 1, Some(ParticipantRole::Agent)),
     ];
@@ -294,13 +299,134 @@ async fn a_failing_store_is_counted_and_never_fails_a_call() {
         .await
         .expect("close succeeds");
 
-    wait_for_ops(&store, 4).await;
+    // open, start, join, the forced Session end, close.
+    wait_for_ops(&store, 5).await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while orchestrator.conversation_store_failures() < 4 {
+        while orchestrator.conversation_store_failures() < 5 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("every refused write is counted");
-    assert_eq!(orchestrator.conversation_store_failures(), 4);
+    assert_eq!(orchestrator.conversation_store_failures(), 5);
+}
+
+#[tokio::test]
+async fn session_end_activity_is_mirrored() {
+    let store = Arc::new(RecordingStore::default());
+    let orchestrator = mirrored(store.clone());
+    let id = orchestrator
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let session = orchestrator
+        .start_session(id.clone(), SessionMedium::Voice, vec![])
+        .await
+        .expect("start session");
+    orchestrator
+        .end_session(session, EndReason::Normal)
+        .await
+        .expect("end session");
+
+    use ConversationState::Open;
+    let expected = vec![
+        put(&id, Open, 0, 0, 0, None),
+        put(&id, Open, 1, 0, 0, None),
+        put(&id, Open, 1, 0, 0, None),
+    ];
+    assert_eq!(wait_for_ops(&store, expected.len()).await, expected);
+    assert_eq!(orchestrator.conversation_store_failures(), 0);
+}
+
+/// Panics inside its first `put`, once released; later writes succeed.
+#[derive(Default)]
+struct PanickingStore {
+    panicked: AtomicBool,
+    release: Notify,
+    inner: RecordingStore,
+}
+
+#[async_trait::async_trait]
+impl ConversationStore for PanickingStore {
+    async fn put(&self, conversation: Conversation) -> Result<()> {
+        if !self.panicked.swap(true, Ordering::AcqRel) {
+            self.release.notified().await;
+            panic!("conversation store panicked inside put");
+        }
+        self.inner.put(conversation).await
+    }
+
+    async fn get(&self, _: &ConversationId) -> Result<Option<Conversation>> {
+        Ok(None)
+    }
+
+    async fn delete(&self, id: &ConversationId) -> Result<()> {
+        self.inner.delete(id).await
+    }
+
+    async fn list_for_tenant(&self, _: &TenantId) -> Result<Vec<Conversation>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn writes_lost_to_a_panicking_store_are_counted() {
+    let store = Arc::new(PanickingStore::default());
+    let orchestrator = Orchestrator::new(
+        Config::default()
+            .with_conversation_store(store.clone())
+            .with_conversation_store_mirroring(true),
+    );
+    let id = orchestrator
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let session = orchestrator
+        .start_session(id.clone(), SessionMedium::Voice, vec![])
+        .await
+        .expect("start session");
+    orchestrator
+        .join_session(
+            session,
+            ParticipantId::new(),
+            ParticipantKind::Human,
+            ParticipantRole::Customer,
+        )
+        .await
+        .expect("join");
+
+    // The open write panics; the two writes queued behind it are lost too.
+    store.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while orchestrator.conversation_store_failures() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the panicked write and the queued writes are counted");
+    assert_eq!(orchestrator.conversation_store_failures(), 3);
+
+    // The next change starts a new worker.
+    orchestrator
+        .close_conversation(id.clone(), true)
+        .await
+        .expect("close");
+    use ConversationState::{Closed, Open};
+    let role = Some(ParticipantRole::Customer);
+    assert_eq!(
+        wait_for_ops(&store.inner, 2).await,
+        vec![
+            put(&id, Open, 1, 1, 0, role.clone()),
+            put(&id, Closed, 1, 1, 0, role),
+        ]
+    );
+    assert_eq!(orchestrator.conversation_store_failures(), 3);
 }

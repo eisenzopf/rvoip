@@ -13,8 +13,11 @@ use std::sync::Arc;
 
 use crate::broadcast::BroadcastPublisher;
 use crate::ids::ConnectionId;
-use crate::media_graph::{ManagedMediaRoute, MediaGraphRouteState, MediaGraphRouteStatus};
-use crate::Result;
+use crate::media_graph::{
+    ManagedMediaRoute, MediaGraphRouteState, MediaGraphRouteStatus, GRAPH_CLOSED,
+    GRAPH_REMOVAL_CANCELLED,
+};
+use crate::{Result, RvoipError};
 
 /// Owning lease for a MediaGraph route that feeds a broadcast publisher.
 ///
@@ -64,13 +67,20 @@ impl ManagedBroadcastRoute {
 
     /// Remove the graph route and await the graph's acknowledgement. A route
     /// that already ended (source disconnected, publisher closed) needs no
-    /// second acknowledgement and closes immediately.
+    /// second acknowledgement and closes immediately. A graph that already
+    /// shut down (Connection teardown) has removed every route, so closing
+    /// after it also returns `Ok(())`.
     pub async fn close(mut self) -> Result<()> {
         if let Some(route) = self.route.take() {
             if matches!(route.state(), MediaGraphRouteState::Terminal(_)) {
                 drop(route);
             } else {
-                let _ = route.remove().await?;
+                match route.remove().await {
+                    Ok(_) => {}
+                    Err(RvoipError::InvalidState(detail))
+                        if detail == GRAPH_CLOSED || detail == GRAPH_REMOVAL_CANCELLED => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(())
@@ -85,5 +95,79 @@ impl fmt::Debug for ManagedBroadcastRoute {
             .field("codec", &self.publisher.codec().name)
             .field("route", &self.route.as_ref().map(|route| route.state()))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broadcast::{BroadcastDescriptor, BroadcastTransport};
+    use crate::capability::CodecInfo;
+    use crate::media_graph::start_media_graph;
+    use crate::stream::MediaFrame;
+    use tokio::sync::mpsc;
+
+    fn pcmu() -> CodecInfo {
+        CodecInfo {
+            name: "PCMU".to_owned(),
+            clock_rate_hz: 8_000,
+            channels: 1,
+            fmtp: None,
+            payload_type: None,
+        }
+    }
+
+    struct Publisher(mpsc::Sender<MediaFrame>);
+
+    #[async_trait::async_trait]
+    impl BroadcastPublisher for Publisher {
+        fn descriptor(&self) -> BroadcastDescriptor {
+            BroadcastDescriptor {
+                transport: BroadcastTransport::UctpQuic,
+                namespace: "managed-broadcast".into(),
+                audio_track: "audio".into(),
+                catalog_track: None,
+                protocol_version: "test".into(),
+            }
+        }
+
+        fn codec(&self) -> CodecInfo {
+            pcmu()
+        }
+
+        fn frames_out(&self) -> mpsc::Sender<MediaFrame> {
+            self.0.clone()
+        }
+
+        async fn close(self: Arc<Self>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn close_after_graph_teardown_is_ok() {
+        let (_source_tx, source_rx) = mpsc::channel(1);
+        let graph = start_media_graph(source_rx, pcmu(), Default::default()).unwrap();
+        let (frames_tx, _frames_rx) = mpsc::channel(1);
+        let mut route = graph.add_managed_sink(pcmu(), frames_tx.clone()).unwrap();
+        let status = route.status();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while status.state() != MediaGraphRouteState::Active {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("route becomes active");
+        // Teardown wins the race: the actor no longer takes commands while
+        // the status has not yet reported the shutdown.
+        route.detach_from_graph_for_test();
+        assert_eq!(route.state(), MediaGraphRouteState::Active);
+        let managed = ManagedBroadcastRoute {
+            connection_id: ConnectionId::new(),
+            publisher: Arc::new(Publisher(frames_tx)),
+            route: Some(route),
+        };
+        managed.close().await.expect("close after teardown");
+        drop(graph);
     }
 }
