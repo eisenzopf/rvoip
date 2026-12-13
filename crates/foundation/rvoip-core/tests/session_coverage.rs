@@ -24,7 +24,7 @@ use rvoip_harness::{
     AsrConfig, AsrProvider, AsrResult, AsrStream, RecordingArtifact, RecordingSink,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -389,10 +389,10 @@ impl AsrProvider for CountingAsr {
 }
 
 #[tokio::test]
-async fn a_session_transcription_covers_every_connection_including_late_joiners() {
+async fn a_session_transcription_opens_one_stream_by_default() {
     let call = Call::new().await;
-    let first = call.join().await;
-    let second = call.join().await;
+    let _first = call.join().await;
+    let _second = call.join().await;
     let asr = Arc::new(CountingAsr::default());
     call.orch.register_asr_provider("counting", asr.clone());
     let transcription_id = call
@@ -401,6 +401,31 @@ async fn a_session_transcription_covers_every_connection_including_late_joiners(
             RecordingTarget::Session(call.session_id.clone()),
             "counting",
         )
+        .await
+        .unwrap();
+    let _late = call.join().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        asr.opened.load(Ordering::SeqCst),
+        1,
+        "a Session transcription opens one ASR stream unless per-member is asked for"
+    );
+    call.orch
+        .stop_transcription(transcription_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_session_transcription_covers_every_connection_including_late_joiners() {
+    let call = Call::new().await;
+    let first = call.join().await;
+    let second = call.join().await;
+    let asr = Arc::new(CountingAsr::default());
+    call.orch.register_asr_provider("counting", asr.clone());
+    let transcription_id = call
+        .orch
+        .start_session_transcription_per_member(call.session_id.clone(), "counting")
         .await
         .unwrap();
     assert_eq!(
@@ -538,10 +563,7 @@ async fn a_session_transcription_keeps_running_when_a_member_hangs_up() {
     call.orch.register_asr_provider("counting", asr.clone());
     let transcription_id = call
         .orch
-        .start_transcription(
-            RecordingTarget::Session(call.session_id.clone()),
-            "counting",
-        )
+        .start_session_transcription_per_member(call.session_id.clone(), "counting")
         .await
         .unwrap();
 
@@ -559,4 +581,72 @@ async fn a_session_transcription_keeps_running_when_a_member_hangs_up() {
         .stop_transcription(transcription_id)
         .await
         .expect("the transcription is still running");
+}
+
+/// Never finishes a write whose first payload byte is 9.
+#[derive(Default)]
+struct StallingSink {
+    stalled: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RecordingSink for StallingSink {
+    async fn write(&self, frame: MediaFrame) -> RvResult<()> {
+        if frame.payload[0] == 9 {
+            self.stalled.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+    async fn close(&self) -> RvResult<RecordingArtifact> {
+        Ok(RecordingArtifact {
+            url: "memory:rec/stalling".into(),
+            bytes_written: 0,
+            duration_ms: 0,
+            content_hash: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_aborted_pump_does_not_hold_up_a_later_pause() {
+    let call = Call::new().await;
+    let a = call.join().await;
+    let _b = call.join().await;
+    let sink = Arc::new(StallingSink::default());
+    call.orch.register_recording_sink("stalling", sink.clone());
+    let recording_id = call
+        .orch
+        .start_recording(
+            RecordingTarget::Session(call.session_id.clone()),
+            "stalling",
+        )
+        .await
+        .unwrap();
+
+    // a's pump stalls inside a write; a then hangs up, and its leg is
+    // aborted once the drain bound runs out.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !sink.stalled.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the write never began"
+        );
+        call.send(&a, 9).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    call.leave(&a).await;
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+
+    let started = tokio::time::Instant::now();
+    call.orch
+        .pause_recording(recording_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "pause waited {:?} on a pump that was aborted",
+        started.elapsed()
+    );
+    call.orch.stop_recording(recording_id).await.unwrap();
 }

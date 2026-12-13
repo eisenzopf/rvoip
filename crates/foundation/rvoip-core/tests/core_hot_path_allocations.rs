@@ -3,27 +3,20 @@
 //!
 //! The observers' own per-frame work (the recording pump with its strict
 //! pause fence, and the listener's forwarding loop) allocates nothing. The
-//! frames still pass through three known allocation sites, all outside the
-//! observers:
+//! frames still pass through known allocation sites outside the observers:
 //!
-//! - `crates/foundation/rvoip-core/src/media_graph.rs:3763`:
-//!   `route_source_frame` allocates `grouped` (`Vec::with_capacity(1)`) for
-//!   every group, every frame.
-//! - `crates/foundation/rvoip-core/src/media_graph.rs:3801` and `:3812`:
-//!   `route_source_frame` clones the frame into `grouped` and again per
-//!   sink. `MediaFrame::stream_id` is a `StreamId(String)`, so each clone
-//!   allocates.
-//! - `crates/foundation/rvoip-core-traits/src/harness.rs:199`:
-//!   `RecordingSink::write` is an `#[async_trait]` method, so every write
-//!   boxes its future (recordings only).
+//! - `rvoip_core::media_graph::route_source_frame` routes each source frame
+//!   to its sinks; any allocation it makes per frame is counted here.
+//! - `rvoip_core_traits::harness::RecordingSink::write` is an
+//!   `#[async_trait]` method, so every write boxes its future (recordings
+//!   only).
 //!
-//! Measured on this path: about 7 allocations per frame for either observer.
-//! This test is a regression guard at that budget: an observer change that
-//! adds a per-frame allocation pushes it over. Tighten `PER_FRAME_BUDGET`
-//! as the sites above are removed.
+//! The budgets below are the measured values. An observer change that adds
+//! a per-frame allocation pushes the count over; tighten a budget when a
+//! site above is removed.
 //!
-//! A counting global allocator measures process-wide allocations while a
-//! fixed number of frames flows from a Connection's stream to the observer.
+//! The counter is process-wide, so both scenarios run in one `#[test]`,
+//! one after the other, each on its own runtime.
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -307,11 +300,16 @@ impl RecordingSink for CountingSink {
 const WARMUP: usize = 64;
 const FRAMES: usize = 2_000;
 const PACE: usize = 16;
-/// Known per-frame allocations on the shared path; see the module docs.
-const PER_FRAME_BUDGET: u64 = 7;
+/// Measured allocations per recorded frame; see the module docs.
+const RECORDING_PER_FRAME_BUDGET: u64 = 7;
+/// Measured allocations per listened frame; see the module docs.
+const LISTENER_PER_FRAME_BUDGET: u64 = 7;
 /// Background tasks (timers, runtime bookkeeping) may allocate a little.
 const BACKGROUND_SLACK: u64 = 200;
-const BUDGET: u64 = PER_FRAME_BUDGET * FRAMES as u64 + BACKGROUND_SLACK;
+
+fn budget(per_frame: u64) -> u64 {
+    per_frame * FRAMES as u64 + BACKGROUND_SLACK
+}
 
 /// Frames for `connection_id`, built before measuring. `Bytes::from_static`
 /// payloads clone without allocating.
@@ -384,8 +382,7 @@ async fn measure(
     ALL.load(Ordering::Relaxed) - before
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_active_recording_stays_within_its_allocation_budget() {
+async fn recording_allocations() -> u64 {
     let call = Call::new().await;
     let connection_id = call.join().await;
     let written = Arc::new(AtomicUsize::new(0));
@@ -402,15 +399,11 @@ async fn an_active_recording_stays_within_its_allocation_budget() {
     let frames = frames(&call, &connection_id, WARMUP + FRAMES);
 
     let allocations = measure(&call, &connection_id, &written, frames).await;
-    assert!(
-        allocations <= BUDGET,
-        "{allocations} allocations for {FRAMES} recorded frames; budget {BUDGET}"
-    );
     call.orch.stop_recording(recording_id).await.unwrap();
+    allocations
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_connection_listener_stays_within_its_allocation_budget() {
+async fn listener_allocations() -> u64 {
     let call = Call::new().await;
     let connection_id = call.join().await;
     let listener_id = call
@@ -434,13 +427,41 @@ async fn a_connection_listener_stays_within_its_allocation_budget() {
     let frames = frames(&call, &connection_id, WARMUP + FRAMES);
 
     let allocations = measure(&call, &connection_id, &received, frames).await;
-    assert!(
-        allocations <= BUDGET,
-        "{allocations} allocations for {FRAMES} listened frames; budget {BUDGET}"
-    );
     call.orch
         .detach(rvoip_core::commands::AttachmentRef::Listener(listener_id))
         .await
         .unwrap();
     reader.abort();
+    allocations
+}
+
+fn run(scenario: impl std::future::Future<Output = u64>) -> u64 {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(scenario)
+}
+
+/// One test so that nothing else allocates while a scenario is measured.
+#[test]
+fn recording_and_listener_stay_within_their_allocation_budgets() {
+    let recorded = run(recording_allocations());
+    let listened = run(listener_allocations());
+    eprintln!(
+        "per frame: recording {:.2}, listener {:.2}",
+        recorded as f64 / FRAMES as f64,
+        listened as f64 / FRAMES as f64
+    );
+    let recording_budget = budget(RECORDING_PER_FRAME_BUDGET);
+    assert!(
+        recorded <= recording_budget,
+        "{recorded} allocations for {FRAMES} recorded frames; budget {recording_budget}"
+    );
+    let listener_budget = budget(LISTENER_PER_FRAME_BUDGET);
+    assert!(
+        listened <= listener_budget,
+        "{listened} allocations for {FRAMES} listened frames; budget {listener_budget}"
+    );
 }

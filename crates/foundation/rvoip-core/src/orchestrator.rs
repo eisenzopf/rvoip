@@ -2033,14 +2033,18 @@ impl RecordingPause {
         })
     }
 
-    /// Register a pump. It starts idle.
-    fn register_pump(&self) -> Arc<AtomicBool> {
+    /// Register a pump. It starts idle; dropping the returned slot (the
+    /// pump exiting, or its task being aborted) unregisters it.
+    fn register_pump(self: &Arc<Self>) -> RecordingPumpSlot {
         let busy = Arc::new(AtomicBool::new(false));
         self.pumps
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Arc::clone(&busy));
-        busy
+        RecordingPumpSlot {
+            pause: Arc::clone(self),
+            busy,
+        }
     }
 
     /// Mark the pump busy and report whether it may write: `false` while
@@ -2101,6 +2105,39 @@ impl RecordingPause {
 
     fn resume(&self) {
         self.paused.store(false, Ordering::SeqCst);
+    }
+}
+
+/// One pump's registration with a [`RecordingPause`]. Dropping it
+/// unregisters the pump, so an aborted pump never holds a pause up.
+pub(crate) struct RecordingPumpSlot {
+    pause: Arc<RecordingPause>,
+    busy: Arc<AtomicBool>,
+}
+
+impl RecordingPumpSlot {
+    /// Mark the pump busy for one sink write, or `None` while paused. The
+    /// pump is idle again when the guard drops, including when the write is
+    /// cancelled by an abort.
+    fn enter(&self) -> Option<RecordingPumpBusy<'_>> {
+        self.pause
+            .enter(&self.busy)
+            .then_some(RecordingPumpBusy(self))
+    }
+}
+
+impl Drop for RecordingPumpSlot {
+    fn drop(&mut self) {
+        self.pause.retire(&self.busy);
+    }
+}
+
+/// A pump inside one sink write; see [`RecordingPumpSlot::enter`].
+pub(crate) struct RecordingPumpBusy<'a>(&'a RecordingPumpSlot);
+
+impl Drop for RecordingPumpBusy<'_> {
+    fn drop(&mut self) {
+        self.0.pause.leave(&self.0.busy);
     }
 }
 
@@ -13046,9 +13083,11 @@ impl Orchestrator {
                 Ok(tap) => tap,
                 // Preserve the pre-graph API contract: recording admission
                 // can reserve a quota slot before a transport publishes its
-                // first audio stream. A Session recording taps it once the
-                // Connection publishes media; a single-Connection recording
-                // can be stopped and restarted to attach it.
+                // first audio stream. A Session recording retries the
+                // Connection when it is next bound to the Session or reports
+                // Connected; a stream published later than that (for
+                // example by a re-INVITE) is not attached. Stop and restart
+                // the recording to attach it.
                 Err(RvoipError::AdmissionRejected("no audio stream")) => continue,
                 Err(error) => return Err(error),
             };
@@ -13121,15 +13160,15 @@ impl Orchestrator {
     ) -> tokio::task::JoinHandle<()> {
         let events = self.events.clone();
         let cross_crate_publisher = self.cross_crate_publisher.clone();
-        let busy = pause.register_pump();
+        let slot = pause.register_pump();
         tokio::spawn(async move {
             while let Some(frame) = receiver.recv().await {
-                if !pause.enter(&busy) {
+                let Some(busy) = slot.enter() else {
                     // Paused: queued frames are dropped, not written later.
                     continue;
-                }
+                };
                 let written = sink.write(frame).await;
-                pause.leave(&busy);
+                drop(busy);
                 if written.is_err() {
                     if !write_failed.swap(true, Ordering::AcqRel) {
                         let _ = Self::emit_to_channels(
@@ -13145,7 +13184,6 @@ impl Orchestrator {
                     break;
                 }
             }
-            pause.retire(&busy);
         })
     }
 
@@ -13217,20 +13255,52 @@ impl Orchestrator {
     /// P5 — start transcription. Pulls audio frames into the named
     /// AsrProvider; emits `TranscriptTurn` for each final result.
     ///
-    /// A [`RecordingTarget::Session`](crate::commands::RecordingTarget)
-    /// transcription opens one ASR stream per Connection in the Session,
-    /// including Connections that join it later.
+    /// Opens one ASR stream. For a
+    /// [`RecordingTarget::Session`](crate::commands::RecordingTarget) that
+    /// stream transcribes one Connection of the Session, and it ends when
+    /// that Connection ends. To transcribe every member of a Session,
+    /// including members that join later, use
+    /// [`Self::start_session_transcription_per_member`].
     pub async fn start_transcription(
         self: &Arc<Self>,
         target: crate::commands::RecordingTarget,
         provider_ref: impl Into<String>,
+    ) -> Result<crate::ids::TranscriptionId> {
+        self.start_transcription_inner(target, provider_ref.into(), false)
+            .await
+    }
+
+    /// Start a transcription that opens one ASR stream per Connection in the
+    /// Session, including Connections that join it later. A member hanging
+    /// up ends only its own stream; the transcription runs until it is
+    /// stopped or the Session ends.
+    ///
+    /// Each stream is a separate provider stream, so provider usage grows
+    /// with the number of members.
+    pub async fn start_session_transcription_per_member(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        provider_ref: impl Into<String>,
+    ) -> Result<crate::ids::TranscriptionId> {
+        self.start_transcription_inner(
+            crate::commands::RecordingTarget::Session(session_id),
+            provider_ref.into(),
+            true,
+        )
+        .await
+    }
+
+    async fn start_transcription_inner(
+        self: &Arc<Self>,
+        target: crate::commands::RecordingTarget,
+        provider_name: String,
+        per_member: bool,
     ) -> Result<crate::ids::TranscriptionId> {
         use crate::commands::RecordingTarget;
         let _admission = self.transcription_teardown_tasks.admit();
         if self.transcriptions_draining.load(Ordering::SeqCst) {
             return Err(RvoipError::InvalidState("transcriptions are draining"));
         }
-        let provider_name = provider_ref.into();
         let provider = self
             .asr_providers
             .get(&provider_name)
@@ -13238,6 +13308,23 @@ impl Orchestrator {
             .ok_or_else(|| RvoipError::AdmissionRejected("ASR provider not registered"))?;
         let (conns, covered_session) = match target {
             RecordingTarget::Connection(c) => (vec![c], None),
+            // One stream on one member, as before per-member coverage.
+            RecordingTarget::Session(sid) if !per_member => {
+                let first = self
+                    .sessions
+                    .get(&sid)
+                    .and_then(|e| {
+                        e.value()
+                            .read()
+                            .expect("sess lock poisoned")
+                            .connections
+                            .keys()
+                            .next()
+                            .cloned()
+                    })
+                    .ok_or_else(|| RvoipError::SessionNotFound(sid))?;
+                (vec![first], None)
+            }
             RecordingTarget::Session(sid) => {
                 let conns = self
                     .sessions
@@ -13286,8 +13373,9 @@ impl Orchestrator {
                     covered.insert(connection_id.clone());
                     leg_stops.insert(connection_id.clone(), leg_stop);
                 }
-                // A Session member without media yet is attached once it
-                // publishes its audio stream.
+                // A Session member without media yet is retried when it is
+                // next bound to the Session or reports Connected; a stream
+                // published later than that is not attached.
                 Err(error @ RvoipError::AdmissionRejected("no audio stream"))
                     if covered_session.is_some() =>
                 {
