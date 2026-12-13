@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.5.9 — 2026-12-13
+
+### Fixed
+
+- `rvoip-amazon-a2a` no longer refuses calls when many set up at once. All
+  connections on an adapter share one lifecycle event queue, which was sized by
+  the per-connection `queue_capacity` (64 by default), so a burst of more
+  simultaneous setups than that failed with `A2aError::Capacity` while slots
+  were free. The queue now holds four events per `max_connections` slot. (#580)
+
 ## 0.5.8 — 2026-12-11
 
 ### Added
