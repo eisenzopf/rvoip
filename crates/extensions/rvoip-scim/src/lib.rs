@@ -692,6 +692,13 @@ impl ScimService {
     /// Fails with [`ScimError::InvalidValue`] when a `replace` of `members`
     /// carries more than [`ScimConfig::max_group_members_per_request`]
     /// members.
+    ///
+    /// The patch is a read-modify-write: the group is read, the operations
+    /// are applied, and the whole group is written back. Two concurrent
+    /// PATCHes of one group (on one instance, or on several sharing a store)
+    /// can both read the old group, and the later write replaces the earlier
+    /// one's change. Send changes to one group one at a time, or use PUT with the
+    /// complete group.
     pub async fn patch_group(&self, id: &str, patch: ScimPatchRequest) -> Result<ScimGroup> {
         let mut group = self.get_group(id).await?;
         for operation in patch.operations {
@@ -983,7 +990,7 @@ async fn create_group_handler(
         .create_group_authorized(auth, group)
         .await
         .map(Json)
-        .map_err(scim_http_error)
+        .map_err(scim_group_http_error)
 }
 
 async fn list_groups_handler(
@@ -996,7 +1003,7 @@ async fn list_groups_handler(
         .list_groups_authorized(auth, request)
         .await
         .map(Json)
-        .map_err(scim_http_error)
+        .map_err(scim_group_http_error)
 }
 
 async fn get_group_handler(
@@ -1009,7 +1016,7 @@ async fn get_group_handler(
         .get_group_authorized(auth, &id)
         .await
         .map(Json)
-        .map_err(scim_http_error)
+        .map_err(scim_group_http_error)
 }
 
 async fn replace_group_handler(
@@ -1023,7 +1030,7 @@ async fn replace_group_handler(
         .create_group_authorized(auth, group)
         .await
         .map(Json)
-        .map_err(scim_http_error)
+        .map_err(scim_group_http_error)
 }
 
 async fn patch_group_handler(
@@ -1037,7 +1044,7 @@ async fn patch_group_handler(
         .patch_group_authorized(auth, &id, patch)
         .await
         .map(Json)
-        .map_err(scim_http_error)
+        .map_err(scim_group_http_error)
 }
 
 async fn delete_group_handler(
@@ -1050,7 +1057,7 @@ async fn delete_group_handler(
         .delete_group_authorized(auth, &id)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(scim_http_error)
+        .map_err(scim_group_http_error)
 }
 
 fn authorization_header(headers: &HeaderMap) -> std::result::Result<&str, Response> {
@@ -1077,6 +1084,19 @@ fn scim_http_error(err: ScimError) -> Response {
         ScimError::Config(_) | ScimError::Users(_) => StatusCode::BAD_REQUEST,
     };
     (status, err.to_string()).into_response()
+}
+
+/// [`scim_http_error`] for the `/Groups` endpoints, except that a users-core
+/// database or internal error is a `503 Service Unavailable` rather than a
+/// `400`: SCIM clients treat a `400` as permanent and drop the change, while a
+/// `503` tells them to retry once the group store is reachable again.
+fn scim_group_http_error(err: ScimError) -> Response {
+    match err {
+        ScimError::Users(UsersError::Database(_) | UsersError::Internal(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response()
+        }
+        err => scim_http_error(err),
+    }
 }
 
 /// A SCIM error response body (RFC 7644 §3.12), sent as JSON like the rest of
@@ -1928,6 +1948,66 @@ mod tests {
                 value: "alice".to_string(),
                 display: Some("Alice".to_string()),
             }],
+        }
+    }
+
+    /// A group store whose every call fails, standing in for an unreachable
+    /// database.
+    struct UnavailableGroupStore;
+
+    #[async_trait::async_trait]
+    impl ScimGroupStore for UnavailableGroupStore {
+        async fn upsert_scim_group(
+            &self,
+            _group: ScimGroupRecord,
+        ) -> users_core::Result<ScimGroupRecord> {
+            Err(unavailable())
+        }
+
+        async fn get_scim_group(
+            &self,
+            _provider_id: &str,
+            _group_id: &str,
+        ) -> users_core::Result<Option<ScimGroupRecord>> {
+            Err(unavailable())
+        }
+
+        async fn list_scim_groups(
+            &self,
+            _provider_id: &str,
+        ) -> users_core::Result<Vec<ScimGroupRecord>> {
+            Err(unavailable())
+        }
+
+        async fn delete_scim_group(
+            &self,
+            _provider_id: &str,
+            _group_id: &str,
+        ) -> users_core::Result<bool> {
+            Err(unavailable())
+        }
+    }
+
+    fn unavailable() -> UsersError {
+        UsersError::Internal(anyhow::anyhow!("group store unavailable"))
+    }
+
+    #[tokio::test]
+    async fn group_store_failures_are_service_unavailable() {
+        let (_temp, service) = test_service(vec!["scim.read", "scim.write"]).await;
+        let app = Arc::new(service.with_group_store(Arc::new(UnavailableGroupStore))).router();
+        let group = serde_json::to_vec(&group_json("g1", "supervisors", 1)).unwrap();
+        let patch = serde_json::to_vec(&members_patch_json(1)).unwrap();
+        for (method, uri, body) in [
+            ("POST", "/Groups", group.clone()),
+            ("PUT", "/Groups/g1", group),
+            ("GET", "/Groups", Vec::new()),
+            ("GET", "/Groups/g1", Vec::new()),
+            ("PATCH", "/Groups/g1", patch),
+            ("DELETE", "/Groups/g1", Vec::new()),
+        ] {
+            let (status, _, _) = send(&app, method, uri, body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
         }
     }
 

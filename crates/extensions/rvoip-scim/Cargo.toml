@@ -29,6 +29,7 @@ tower-http = { version = "0.7", features = ["limit"] }
 uuid = { workspace = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
+anyhow = { workspace = true }
 tempfile = "3.14"
 tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
