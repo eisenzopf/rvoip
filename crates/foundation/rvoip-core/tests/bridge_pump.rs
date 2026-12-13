@@ -29,8 +29,8 @@ use rvoip_core::orchestrator::DEFAULT_BRIDGED_DATA_MESSAGE_QUEUE_CAPACITY;
 use rvoip_core::orchestrator::{ReplacementPreparationBoundary, ReplacementPreparationTestGate};
 use rvoip_core::stream::{
     BridgedDataMessageDecision, DataMessageBridgePolicy, GatedFrameAdmission, GatedFrameInput,
-    MediaFrame, MediaLanePlacement, MediaReceiverReservation, MediaStream, QualitySnapshot,
-    StreamKind,
+    MediaFeedbackStats, MediaFrame, MediaLanePlacement, MediaReceiverReservation, MediaStream,
+    QualitySnapshot, StreamKind,
 };
 use rvoip_core::{
     Config, DataMessage, DataReliability, DirectionalMediaBridgePlan, Orchestrator, RvoipError,
@@ -70,6 +70,10 @@ struct MockMediaStream {
     /// A gated input over `out_tx` that records where each frame was
     /// written from, if offered.
     landing_probe: StdMutex<Option<Arc<LandingProbe>>>,
+    /// The leg's own quality reading, once "measured".
+    quality: StdMutex<Option<QualitySnapshot>>,
+    /// The leg's own RTCP feedback and SSRC identity, once "measured".
+    feedback: StdMutex<Option<MediaFeedbackStats>>,
 }
 
 impl MockMediaStream {
@@ -111,7 +115,14 @@ impl MockMediaStream {
             writable: AtomicBool::new(true),
             media_lane: StdMutex::new(None),
             landing_probe: StdMutex::new(None),
+            quality: StdMutex::new(None),
+            feedback: StdMutex::new(None),
         })
+    }
+
+    fn set_measurements(&self, quality: QualitySnapshot, feedback: MediaFeedbackStats) {
+        *self.quality.lock().unwrap() = Some(quality);
+        *self.feedback.lock().unwrap() = Some(feedback);
     }
 
     fn set_media_lane(&self, placement: Option<MediaLanePlacement>) {
@@ -232,7 +243,13 @@ impl MediaStream for MockMediaStream {
         self.media_lane.lock().unwrap().clone()
     }
     fn quality_snapshot(&self) -> QualitySnapshot {
-        QualitySnapshot::default()
+        self.quality.lock().unwrap().clone().unwrap_or_default()
+    }
+    fn has_quality_measurement(&self) -> bool {
+        self.quality.lock().unwrap().is_some()
+    }
+    fn feedback_stats(&self) -> Option<MediaFeedbackStats> {
+        self.feedback.lock().unwrap().clone()
     }
     async fn close(self: Arc<Self>) -> rvoip_core::error::Result<()> {
         Ok(())
@@ -2397,6 +2414,120 @@ async fn seeded_replacement_glare_keeps_one_generation_and_converges() {
         max_total_sinks.load(Ordering::Acquire),
         max_lifecycle_tasks.load(Ordering::Acquire),
     );
+}
+
+/// One leg's simulated RTP identity: it sends as `local`, hears `remote`.
+fn leg_feedback(local: u32, remote: u32, nack_sent: u64, pli_received: u64) -> MediaFeedbackStats {
+    let mut stats = MediaFeedbackStats::default();
+    stats.local_ssrcs = vec![local];
+    stats.remote_ssrcs = vec![remote];
+    stats.nack_sent = nack_sent;
+    stats.pli_received = pli_received;
+    stats
+}
+
+fn leg_quality(jitter_ms: f32, rtt_ms: f32) -> QualitySnapshot {
+    QualitySnapshot {
+        jitter_ms,
+        packet_loss_pct: 0.5,
+        mos: Some(4.2),
+        rtt_ms: Some(rtt_ms),
+        remote_packet_loss_pct: None,
+        remote_jitter_ms: None,
+    }
+}
+
+/// Bridge a PCMU leg to a leg on `codec_b` and check
+/// that quality and feedback are reported per leg: each Connection reads its
+/// own SSRCs and counters, nothing from the other leg leaks across, and the
+/// transcoded frames carry none of the ingress leg's RTP identity.
+async fn per_leg_feedback_across_transcoding_bridge(codec_b: &str) {
+    const A_LOCAL: u32 = 0x0a0a_0001;
+    const A_REMOTE: u32 = 0x0a0a_0002;
+    const B_LOCAL: u32 = 0x0b0b_0001;
+    const B_REMOTE: u32 = 0x0b0b_0002;
+    let (orch, stream_a, stream_b, conn_a, conn_b) =
+        setup_two_connection_orchestrator("PCMU", codec_b).await;
+
+    assert!(
+        orch.connection_quality(&conn_a).await.is_none(),
+        "an unmeasured leg reads as unknown, not flawless"
+    );
+    assert!(orch.connection_feedback_stats(&conn_a).await.is_none());
+    assert!(orch
+        .connection_feedback_stats(&ConnectionId::new())
+        .await
+        .is_none());
+
+    stream_a.set_measurements(
+        leg_quality(3.0, 40.0),
+        leg_feedback(A_LOCAL, A_REMOTE, 2, 0),
+    );
+    stream_b.set_measurements(
+        leg_quality(9.0, 120.0),
+        leg_feedback(B_LOCAL, B_REMOTE, 0, 5),
+    );
+
+    let mut b_out = stream_b.take_external_out();
+    let bridge = orch
+        .bridge_connections(conn_a.clone(), conn_b.clone())
+        .await
+        .expect("transcoding bridge");
+    for value in 0u8..3 {
+        stream_a.inject(caller_pcmu(stream_a.id(), value)).await;
+    }
+    let egress = tokio::time::timeout(Duration::from_secs(2), b_out.recv())
+        .await
+        .expect("transcoded frame timed out")
+        .expect("egress closed");
+    assert_ne!(
+        egress.payload_type,
+        Some(0),
+        "the ingress leg's PCMU payload type must not reach the {codec_b} leg"
+    );
+
+    let quality_a = orch
+        .connection_quality(&conn_a)
+        .await
+        .expect("leg A quality");
+    let quality_b = orch
+        .connection_quality(&conn_b)
+        .await
+        .expect("leg B quality");
+    assert_eq!((quality_a.jitter_ms, quality_a.rtt_ms), (3.0, Some(40.0)));
+    assert_eq!((quality_b.jitter_ms, quality_b.rtt_ms), (9.0, Some(120.0)));
+
+    let a = orch
+        .connection_feedback_stats(&conn_a)
+        .await
+        .expect("leg A feedback");
+    let b = orch
+        .connection_feedback_stats(&conn_b)
+        .await
+        .expect("leg B feedback");
+    assert_eq!(a, leg_feedback(A_LOCAL, A_REMOTE, 2, 0));
+    assert_eq!(b, leg_feedback(B_LOCAL, B_REMOTE, 0, 5));
+    for ssrc in a.local_ssrcs.iter().chain(&a.remote_ssrcs) {
+        assert!(
+            !b.local_ssrcs.contains(ssrc) && !b.remote_ssrcs.contains(ssrc),
+            "ingress SSRC {ssrc:#x} leaked into the egress leg"
+        );
+    }
+
+    orch.unbridge_connections(bridge)
+        .await
+        .expect("remove transcoding bridge");
+}
+
+#[tokio::test]
+async fn feedback_and_quality_stay_per_leg_across_a_g711_transcoding_bridge() {
+    per_leg_feedback_across_transcoding_bridge("PCMA").await;
+}
+
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn feedback_and_quality_stay_per_leg_across_a_pcmu_opus_bridge() {
+    per_leg_feedback_across_transcoding_bridge("opus").await;
 }
 
 #[cfg(feature = "opus")]

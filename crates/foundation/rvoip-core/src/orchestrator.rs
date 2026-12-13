@@ -2004,6 +2004,20 @@ fn average_quality_snapshots(
     })
 }
 
+/// Average the readings of the streams that have measured anything. A
+/// stream that has never reported would contribute zeros, and zeros read as
+/// flawless, so it is skipped.
+fn measured_connection_quality(
+    streams: &[Arc<dyn crate::stream::MediaStream>],
+) -> Option<crate::stream::QualitySnapshot> {
+    let snapshots: Vec<_> = streams
+        .iter()
+        .filter(|stream| stream.has_quality_measurement())
+        .map(|stream| stream.quality_snapshot())
+        .collect();
+    average_quality_snapshots(&snapshots)
+}
+
 impl QualityAggregator {
     pub fn add(&mut self, snap: &crate::stream::QualitySnapshot, codec: Option<String>) {
         self.samples += 1;
@@ -6230,22 +6244,10 @@ impl Orchestrator {
                     .map(|e| (e.key().clone(), e.value().transport))
                     .collect();
                 for (cid, transport) in conns {
-                    let Ok(adapter) = me.adapter(transport) else {
+                    let Some(streams) = me.connection_media_streams(&cid, transport).await else {
                         continue;
                     };
-                    let Ok(streams) = adapter.streams(cid.clone()).await else {
-                        continue;
-                    };
-                    let mut snapshots = Vec::new();
-                    for s in streams {
-                        // A stream that has never reported would contribute
-                        // zeros, and zeros read as flawless.
-                        if !s.has_quality_measurement() {
-                            continue;
-                        }
-                        snapshots.push(s.quality_snapshot());
-                    }
-                    let Some(totaled) = average_quality_snapshots(&snapshots) else {
+                    let Some(totaled) = measured_connection_quality(&streams) else {
                         continue;
                     };
                     me.emit(Event::MediaQuality {
@@ -6256,6 +6258,65 @@ impl Orchestrator {
                 }
             }
         })
+    }
+
+    /// Current media quality of one Connection, pulled on demand.
+    ///
+    /// This is the same per-Connection reading the periodic sampler
+    /// ([`Self::spawn_media_quality_sampler`]) publishes as
+    /// `Event::MediaQuality`: the average over the Connection's streams that
+    /// have reported a measurement. `None` when the Connection is unknown,
+    /// its adapter cannot list streams, or no stream has measured anything
+    /// yet (an unmeasured stream would otherwise read as flawless).
+    ///
+    /// Each Connection is its own leg: a bridge that transcodes between two
+    /// Connections does not merge their readings.
+    pub async fn connection_quality(
+        &self,
+        connection_id: &ConnectionId,
+    ) -> Option<crate::stream::QualitySnapshot> {
+        let transport = self.connections.get(connection_id)?.transport;
+        let streams = self
+            .connection_media_streams(connection_id, transport)
+            .await?;
+        measured_connection_quality(&streams)
+    }
+
+    /// RTCP feedback (NACK, PLI, FIR) and SSRC identity of one Connection,
+    /// merged over its streams.
+    ///
+    /// `None` when the Connection is unknown, its adapter cannot list
+    /// streams, or none of its streams tracks feedback (see
+    /// [`crate::stream::MediaStream::feedback_stats`]). The reading covers
+    /// this leg only: across a transcoding or repacketizing bridge each
+    /// Connection reports its own SSRCs and its own feedback, and an ingress
+    /// leg's SSRCs never appear in the egress leg's reading.
+    pub async fn connection_feedback_stats(
+        &self,
+        connection_id: &ConnectionId,
+    ) -> Option<crate::stream::MediaFeedbackStats> {
+        let transport = self.connections.get(connection_id)?.transport;
+        let streams = self
+            .connection_media_streams(connection_id, transport)
+            .await?;
+        let mut merged: Option<crate::stream::MediaFeedbackStats> = None;
+        for stream in &streams {
+            if let Some(stats) = stream.feedback_stats() {
+                merged.get_or_insert_with(Default::default).merge(&stats);
+            }
+        }
+        merged
+    }
+
+    /// The Connection's streams as its adapter lists them, or `None` when
+    /// the adapter is not registered or the listing fails.
+    async fn connection_media_streams(
+        &self,
+        connection_id: &ConnectionId,
+        transport: Transport,
+    ) -> Option<Vec<Arc<dyn crate::stream::MediaStream>>> {
+        let adapter = self.adapter(transport).ok()?;
+        adapter.streams(connection_id.clone()).await.ok()
     }
 
     /// P10 — drive idle-close of `Ephemeral` Conversations. Spawns
