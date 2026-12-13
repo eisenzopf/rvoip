@@ -1101,10 +1101,14 @@ pub struct IngressHealth {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct DrainOutcome {
-    /// Whether every retained lifecycle task finished within the budget.
+    /// Whether every retained lifecycle task and every AI-attachment and
+    /// transcription teardown finished within the budget.
     pub completed: bool,
     /// Tasks still retained when the budget expired.
     pub remaining_tasks: usize,
+    /// AI-attachment and transcription teardowns (provider streams still
+    /// closing) left running when the drain gave up on them.
+    pub ai_teardowns_remaining: usize,
 }
 
 /// Builder for [`RvoipApp`].
@@ -1614,19 +1618,39 @@ impl RvoipApp {
     /// Stop taking new work and wait, within a budget, for retained
     /// connection lifecycle tasks to converge.
     ///
-    /// Terminal: adapter registration and new connection-side work are
-    /// rejected once this begins. The outcome reports honestly whether the
-    /// budget was enough rather than blocking forever.
+    /// AI attachments and transcriptions are drained first: new ones are
+    /// refused, live ones are torn down through the bounded provider
+    /// teardown (their quota slots return), and the teardowns are joined.
+    /// Then prepared outbound connections and connection lifecycle tasks
+    /// drain.
+    ///
+    /// Terminal: adapter registration, new connection-side work, AI
+    /// attachments and transcriptions are rejected once this begins. The
+    /// outcome reports honestly whether the budget was enough rather than
+    /// blocking forever.
     pub async fn drain(&self, budget: Duration) -> DrainOutcome {
         let orchestrator = &self.state.orchestrator;
+        let deadline = tokio::time::Instant::now() + budget;
+        let ai_teardowns_remaining = match tokio::time::timeout_at(deadline, async {
+            let ai = orchestrator.drain_ai_attachments().await;
+            ai + orchestrator.drain_transcriptions().await
+        })
+        .await
+        {
+            Ok(remaining) => remaining,
+            Err(_) => {
+                orchestrator.ai_teardown_count() + orchestrator.transcription_teardown_count()
+            }
+        };
         orchestrator.drain_prepared_outbound_connections().await;
-        let completed =
-            tokio::time::timeout(budget, orchestrator.drain_connection_lifecycle_tasks())
+        let lifecycle_completed =
+            tokio::time::timeout_at(deadline, orchestrator.drain_connection_lifecycle_tasks())
                 .await
                 .is_ok();
         DrainOutcome {
-            completed,
+            completed: lifecycle_completed && ai_teardowns_remaining == 0,
             remaining_tasks: orchestrator.connection_lifecycle_task_count(),
+            ai_teardowns_remaining,
         }
     }
 
@@ -3005,6 +3029,15 @@ mod tests {
         let outcome = app.drain(Duration::from_secs(5)).await;
         assert!(outcome.completed, "idle drain should finish in budget");
         assert_eq!(outcome.remaining_tasks, 0);
+        assert_eq!(outcome.ai_teardowns_remaining, 0);
+        // AI work is refused once the drain has begun.
+        assert!(matches!(
+            app.state
+                .orchestrator
+                .attach_ai(ConnectionId::new(), "any", HashMap::new())
+                .await,
+            Err(rvoip_core::RvoipError::InvalidState(_))
+        ));
     }
 
     #[tokio::test]

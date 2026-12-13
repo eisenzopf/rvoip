@@ -1951,3 +1951,116 @@ async fn recording_keeps_frame_order_across_fast_and_pending_writes() {
         "only pending frames take the async path"
     );
 }
+
+fn fixture_tenant(fx: &AiFixture) -> TenantId {
+    let sid = fx
+        .orch
+        .session_of(&fx.connid)
+        .expect("connection in a session");
+    let cid = fx
+        .orch
+        .session(&sid)
+        .expect("session")
+        .read()
+        .unwrap()
+        .conversation_id
+        .clone();
+    let tenant = fx
+        .orch
+        .conversation(&cid)
+        .expect("conversation")
+        .read()
+        .unwrap()
+        .tenant_id
+        .clone();
+    tenant
+}
+
+#[tokio::test]
+async fn ai_drain_tears_down_a_slow_provider_and_returns_the_quota() {
+    let quotas = rvoip_core::config::TenantQuotas::default().with_max_concurrent_ai_sessions(1);
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Hang, Some(quotas)).await;
+    fx.orch
+        .set_provider_teardown_timeout(Duration::from_millis(200));
+    let tenant = fixture_tenant(&fx);
+    let config = HashMap::from([
+        ("asr".to_string(), "blocking".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let aid = fx
+        .orch
+        .attach_ai(fx.connid.clone(), "blocking", config.clone())
+        .await
+        .unwrap();
+    let probe = fx.probe.clone();
+    wait_until("ASR next to block", || {
+        TeardownProbe::get(&probe.blocked) > 0
+    })
+    .await;
+    assert_eq!(fx.orch.ai_attachment_count(), 1);
+    assert_eq!(fx.orch.tenant_ai_usage(&tenant).in_use, 1);
+    let mut events = fx.orch.subscribe_events();
+
+    let started = tokio::time::Instant::now();
+    let remaining = fx.orch.drain_ai_attachments().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "drain stays bounded"
+    );
+    assert_eq!(remaining, 0, "every teardown finished inside the drain");
+    assert_eq!(fx.orch.ai_attachment_count(), 0);
+    assert_eq!(fx.orch.ai_teardown_count(), 0);
+    assert_eq!(fx.orch.tenant_ai_usage(&tenant).in_use, 0);
+
+    // The slow close is reported, then the attachment is terminal.
+    let seen = teardown_events(&mut events, &aid).await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        matches!(
+            &seen[0],
+            Event::AiTeardownFailed { reason, .. }
+                if *reason == rvoip_core::ProviderTeardownFailure::TimedOut
+        ),
+        "{seen:?}"
+    );
+    assert!(matches!(&seen[1], Event::AiDetached { .. }), "{seen:?}");
+    assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
+
+    // Draining is terminal for new attachments; a second drain is a no-op.
+    assert!(matches!(
+        fx.orch
+            .attach_ai(fx.connid.clone(), "blocking", config)
+            .await,
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert_eq!(fx.orch.drain_ai_attachments().await, 0);
+}
+
+#[tokio::test]
+async fn transcription_drain_closes_streams_and_refuses_new_ones() {
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
+    let tid = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "blocking")
+        .await
+        .unwrap();
+    let probe = fx.probe.clone();
+    wait_until("ASR next to block", || {
+        TeardownProbe::get(&probe.blocked) > 0
+    })
+    .await;
+    assert_eq!(fx.orch.transcription_count(), 1);
+
+    assert_eq!(fx.orch.drain_transcriptions().await, 0);
+    assert_eq!(fx.orch.transcription_count(), 0);
+    assert_eq!(fx.orch.transcription_teardown_count(), 0);
+    assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
+    assert!(fx.orch.stop_transcription(tid).await.is_err());
+    assert!(matches!(
+        fx.orch
+            .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "blocking")
+            .await,
+        Err(RvoipError::InvalidState(_))
+    ));
+}

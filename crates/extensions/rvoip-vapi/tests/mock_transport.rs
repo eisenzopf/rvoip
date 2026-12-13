@@ -2686,3 +2686,71 @@ async fn vapi_activity_content_is_carried_after_opting_in() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn drain_refuses_new_calls_and_ends_prepared_and_live_calls() {
+    let (api_base, state, _observed, server) = start_mock(Duration::ZERO).await;
+    let mut config = VapiConfig::new(VapiApiKey::new("mock-api-key").expect("mock key"))
+        .with_api_base(api_base)
+        .with_loopback_test_transport();
+    config.heartbeat_interval = Duration::from_secs(60);
+    let adapter = VapiAdapter::new(config).expect("adapter");
+    let mut adapter_events = adapter.subscribe_events();
+    let request = || {
+        OriginateRequest::new(
+            SessionId::new(),
+            ParticipantId::new(),
+            "vapi.websocket",
+            Direction::Outbound,
+            VapiAudioFormat::MuLaw8Khz.capabilities(),
+        )
+        .with_transport(Transport::Vapi)
+        .with_context(VapiCallOptions::new(VapiAssistant::saved("assistant-mock")))
+    };
+
+    // One live call and one prepared (never activated) call.
+    let live = adapter.originate(request()).await.expect("prepare live");
+    let live_id = live.connection.id.clone();
+    adapter
+        .activate_outbound(live_id.clone())
+        .await
+        .expect("activate live");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), adapter_events.recv())
+            .await
+            .expect("connected event timeout")
+            .expect("connected event"),
+        AdapterEvent::Connected { .. }
+    ));
+    let _prepared = adapter.originate(request()).await.expect("prepare dormant");
+    assert_eq!(adapter.call_count(), 2);
+    assert_eq!(state.create_count.load(Ordering::SeqCst), 1);
+
+    adapter
+        .drain(Duration::from_secs(5))
+        .await
+        .expect("drain converges");
+
+    assert!(adapter.is_draining());
+    assert!(
+        !adapter.begin_drain(),
+        "only the first call starts the drain"
+    );
+    assert_eq!(adapter.call_count(), 0);
+    assert!(!adapter.is_connection_live(&live_id));
+    assert!(matches!(
+        adapter.originate(request()).await,
+        Err(RvoipError::AdmissionRejected("Vapi adapter is draining"))
+    ));
+    let mut saw_live_end = false;
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(500), adapter_events.recv()).await
+    {
+        if matches!(&event, AdapterEvent::Ended { connection_id, .. } if *connection_id == live_id)
+        {
+            saw_live_end = true;
+        }
+    }
+    assert!(saw_live_end, "the live call reports its end");
+    server.abort();
+}
