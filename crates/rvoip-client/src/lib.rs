@@ -772,7 +772,14 @@ enum ClientInner {
         client: Arc<rvoip_quic::UctpQuicClient>,
         identity_id: String,
         participant_id: String,
+        session_token: String,
     },
+}
+
+/// How [`Client`] authenticates a new connection.
+enum ClientAuth {
+    Credential(Credential),
+    Resume(String),
 }
 
 impl Client {
@@ -789,6 +796,36 @@ impl Client {
         credential: Credential,
         options: ClientOptions,
     ) -> Result<Self> {
+        Self::connect_authenticated(server_uri, ClientAuth::Credential(credential), options).await
+    }
+
+    /// Reconnect with the `session_token` from an earlier connection
+    /// ([`Client::session_token`]) instead of the original credential. The
+    /// client sends `auth.response { method: "session-resume" }`
+    /// (CONVERSATION_PROTOCOL.md §5.2). The server must have a session
+    /// token store configured; each token resumes once, and the new
+    /// connection carries a fresh token. Sessions from the earlier
+    /// connection are not reattached.
+    pub async fn resume(
+        server_uri: &str,
+        session_token: &str,
+        options: ClientOptions,
+    ) -> Result<Self> {
+        Self::connect_authenticated(
+            server_uri,
+            ClientAuth::Resume(session_token.to_owned()),
+            options,
+        )
+        .await
+    }
+
+    async fn connect_authenticated(
+        server_uri: &str,
+        auth: ClientAuth,
+        options: ClientOptions,
+    ) -> Result<Self> {
+        #[cfg(not(feature = "uctp"))]
+        let _ = (&auth, &options);
         let scheme = server_uri.split("://").next().unwrap_or("");
         match scheme {
             "uctp+quic" => {
@@ -821,7 +858,7 @@ impl Client {
                         ClientError::Protocol("client inbound already taken".into())
                     })?;
 
-                    run_bearer_handshake(&client, &mut wire_rx, &credential, &options).await?;
+                    run_auth_handshake(&client, &mut wire_rx, &auth, &options).await?;
                     let auth_session = wait_for_auth_session(&mut wire_rx)
                         .await
                         .map_err(ClientError::Protocol)?;
@@ -851,6 +888,7 @@ impl Client {
                             client,
                             identity_id: auth_session.identity_id,
                             participant_id,
+                            session_token: auth_session.session_token,
                         },
                     })
                 }
@@ -875,6 +913,16 @@ impl Client {
         match &self.inner {
             #[cfg(feature = "uctp")]
             ClientInner::UctpQuic { identity_id, .. } => identity_id,
+        }
+    }
+
+    /// The opaque `session_token` the server issued for this connection.
+    /// Pass it to [`Client::resume`] to reconnect after the transport is
+    /// lost. Treat it as a secret.
+    pub fn session_token(&self) -> &str {
+        match &self.inner {
+            #[cfg(feature = "uctp")]
+            ClientInner::UctpQuic { session_token, .. } => session_token,
         }
     }
 
@@ -1114,19 +1162,23 @@ fn parse_host_port(authority: &str) -> Result<(String, u16)> {
 }
 
 #[cfg(feature = "uctp")]
-async fn run_bearer_handshake(
+async fn run_auth_handshake(
     client: &Arc<rvoip_quic::UctpQuicClient>,
     wire_rx: &mut mpsc::Receiver<rvoip_uctp::envelope::UctpEnvelope>,
-    credential: &Credential,
+    auth: &ClientAuth,
     options: &ClientOptions,
 ) -> Result<()> {
-    let token = match credential {
-        Credential::Bearer(token) => token.clone(),
-        Credential::OAuth2Dpop { .. } => {
+    let (method, token) = match auth {
+        ClientAuth::Credential(Credential::Bearer(token)) => ("bearer", token.clone()),
+        ClientAuth::Credential(Credential::OAuth2Dpop { .. }) => {
             return Err(ClientError::NotImplemented(
                 "OAuth2 DPoP client handshake is not wired yet",
             ))
         }
+        ClientAuth::Resume(token) => (
+            rvoip_uctp::session_token::SESSION_RESUME_METHOD,
+            token.clone(),
+        ),
     };
     let hello = rvoip_uctp::payloads::auth::AuthHello {
         device: rvoip_uctp::payloads::auth::Device {
@@ -1138,7 +1190,7 @@ async fn run_bearer_handshake(
             platform: "rvoip-client".into(),
             sdk_version: env!("CARGO_PKG_VERSION").into(),
         },
-        auth_methods: vec!["bearer".into()],
+        auth_methods: vec![method.into()],
         capabilities: serde_json::Value::Object(Default::default()),
     };
     client
@@ -1153,7 +1205,7 @@ async fn run_bearer_handshake(
         .await
         .map_err(ClientError::Protocol)?;
     let response = rvoip_uctp::payloads::auth::AuthResponse {
-        method: "bearer".into(),
+        method: method.into(),
         credential: token,
         actor_token: None,
     };
