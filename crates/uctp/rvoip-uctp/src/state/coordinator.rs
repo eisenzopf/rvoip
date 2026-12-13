@@ -143,6 +143,7 @@ impl UctpScopePolicy {
             MessageType::SessionInvite,
             MessageType::SessionAccept,
             MessageType::SessionCancel,
+            MessageType::SessionReject,
             MessageType::SessionEnd,
             MessageType::ConnectionOffer,
             MessageType::ConnectionAnswer,
@@ -1490,6 +1491,7 @@ impl UctpCoordinator {
                     MessageType::SessionInvite => self.handle_session_invite(env).await,
                     MessageType::SessionAccept => self.handle_session_accept(env).await,
                     MessageType::SessionCancel => self.handle_session_cancel(env).await,
+                    MessageType::SessionReject => self.handle_session_reject(env).await,
                     MessageType::SessionEnd | MessageType::ConnectionEnd => {
                         self.handle_end(env).await
                     }
@@ -2485,6 +2487,47 @@ impl UctpCoordinator {
             .await?;
             self.remove_session_resources(&sid);
         }
+        Ok(())
+    }
+
+    /// `session.reject` (CONVERSATION_PROTOCOL.md §7.2): the peer refuses a
+    /// Session that has not been answered. The Session ends with reason
+    /// `rejected`; a reject for an answered Session is refused with
+    /// `409 protocol/session-not-pending` (use `session.end`).
+    async fn handle_session_reject(&self, env: UctpEnvelope) -> Result<()> {
+        let Some(sid_str) = env.sid.clone() else {
+            return self
+                .emit_error_full(env.id, 400, "protocol", "missing-sid", None, env.connid)
+                .await;
+        };
+        let _payload: payloads::session::SessionReject = env.decode_payload()?;
+        let sid = SessionId::from_string(sid_str);
+        let Some(applied) = self
+            .sessions
+            .get(&sid)
+            .map(|machine| machine.lock().apply(SessionInput::CancelReceived).is_ok())
+        else {
+            return self.not_found(&env, "unknown-sid").await;
+        };
+        if !applied {
+            return self
+                .emit_error_full(
+                    env.id,
+                    409,
+                    "protocol",
+                    "session-not-pending",
+                    env.sid,
+                    env.connid,
+                )
+                .await;
+        }
+        self.handshake_started.remove(&sid);
+        self.emit_event(UctpSessionEvent::SessionEnded {
+            sid: sid.clone(),
+            reason: "rejected".into(),
+        })
+        .await?;
+        self.remove_session_resources(&sid);
         Ok(())
     }
 
