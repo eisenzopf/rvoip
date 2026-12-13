@@ -171,18 +171,20 @@ pub(crate) fn extract_nat_discovery(
     response: &Response,
 ) -> Option<std::net::SocketAddr> {
     let via = response.first_via()?;
+    let received_ip = via.received()?;
+    let rport = via.rport()??;
+
     // RFC 7118 §5: a WebSocket client identifies itself by an `.invalid`
     // sent-by. The server's received/rport then names the connection's
     // ephemeral TCP endpoint, which is not an address anyone can reach the
-    // client at, so it is not a NAT observation.
+    // client at, so it is not a NAT observation. Checked only once
+    // received/rport are present, so other responses pay nothing for it.
     if via.0.first().is_some_and(|top| {
         matches!(&top.sent_by_host, rvoip_sip_core::types::uri::Host::Domain(host)
             if is_invalid_host(host))
     }) {
         return None;
     }
-    let received_ip = via.received()?;
-    let rport = via.rport()??;
 
     if received_ip == local_addr.ip() && rport == local_addr.port() {
         // No NAT — discovered address matches what we already know.

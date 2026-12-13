@@ -5441,10 +5441,14 @@ impl DialogAdapter {
         // discovery cache; subsequent REGISTERs (refresh, auth retry)
         // use the discovered address.
         // An RFC 7118 `.invalid` Contact names a WebSocket client reached
-        // over its connection; a NAT observation must never replace it.
-        let rewritten_contact = if contact_host_is_invalid(&requested_contact_uri) {
-            requested_contact_uri.clone()
-        } else if let Some(public) = self.dialog_api.discovered_public_addr().await {
+        // over its connection; a NAT observation must never replace it. The
+        // host check runs only when a NAT observation exists.
+        let rewritten_contact = if let Some(public) = self
+            .dialog_api
+            .discovered_public_addr()
+            .await
+            .filter(|_| !contact_host_is_invalid(&requested_contact_uri))
+        {
             let rewritten = rewrite_contact_host(&requested_contact_uri, public);
             if rewritten != requested_contact_uri {
                 tracing::info!(

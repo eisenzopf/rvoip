@@ -169,8 +169,9 @@ struct WebSocketConnectionKey {
     authority: WebSocketAuthority,
     /// HTTP request target used for the upgrade (`/` unless an outbound URL
     /// names one). Part of the pool identity: two URLs on the same authority
-    /// are two flows.
-    path: Box<str>,
+    /// are two flows. Borrowed for the default `/`, so building a lookup
+    /// key allocates nothing unless a client URL names a path.
+    path: std::borrow::Cow<'static, str>,
     trust_context: u64,
     secure: bool,
 }
@@ -187,7 +188,11 @@ impl WebSocketConnectionKey {
             remote_addr,
             direction: ConnectionDirection::Outbound,
             authority,
-            path: path.into(),
+            path: if path == "/" {
+                std::borrow::Cow::Borrowed("/")
+            } else {
+                std::borrow::Cow::Owned(path.to_owned())
+            },
             trust_context,
             secure,
         }
@@ -203,7 +208,7 @@ impl WebSocketConnectionKey {
             remote_addr,
             direction: ConnectionDirection::Inbound,
             authority: WebSocketAuthority::for_address(local_addr),
-            path: "/".into(),
+            path: std::borrow::Cow::Borrowed("/"),
             trust_context,
             secure,
         }
