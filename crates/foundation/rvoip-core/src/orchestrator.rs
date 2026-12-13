@@ -6106,10 +6106,14 @@ impl Orchestrator {
         handle.connection_ids.retain(|id| id != connection_id);
         Self::release_coverage(&handle.covered, connection_id);
         drop(entry);
-        self.close_recording_spans(recording_id, Some(connection_id));
         if legs.is_empty() {
+            self.close_recording_spans(recording_id, Some(connection_id));
             return;
         }
+        // The span ends once the leg's queued frames have been written.
+        let spans = Arc::clone(&self.recording_spans);
+        let recording_id = recording_id.clone();
+        let connection_id = connection_id.clone();
         tokio::spawn(async move {
             for (mut route, mut task) in legs {
                 if let Some(route) = route.take() {
@@ -6122,6 +6126,7 @@ impl Orchestrator {
                     task.abort();
                 }
             }
+            Self::close_spans_in(&spans, &recording_id, Some(&connection_id));
         });
     }
 
@@ -13272,6 +13277,8 @@ impl Orchestrator {
                 .entry(session_id)
                 .or_default()
                 .push((rid.clone(), connection_ids.clone()));
+            // Only Session-linked recordings keep provenance spans.
+            self.recording_spans.entry(rid.clone()).or_default();
             for connection_id in &tapped {
                 self.open_recording_span(&rid, connection_id);
             }
@@ -13292,6 +13299,8 @@ impl Orchestrator {
 
     /// Start a provenance span for a Session recording tapping
     /// `connection_id`, attributed to the Connection's current participant.
+    /// A recording that is not Session-linked has no span list and gets no
+    /// span.
     fn open_recording_span(
         &self,
         recording_id: &crate::ids::RecordingId,
@@ -13310,15 +13319,15 @@ impl Orchestrator {
         }) else {
             return;
         };
-        self.recording_spans
-            .entry(recording_id.clone())
-            .or_default()
-            .push(RecordingTapSpan {
-                connection_id: connection_id.clone(),
-                participant_id,
-                started_at: Utc::now(),
-                ended_at: None,
-            });
+        let Some(mut spans) = self.recording_spans.get_mut(recording_id) else {
+            return;
+        };
+        spans.push(RecordingTapSpan {
+            connection_id: connection_id.clone(),
+            participant_id,
+            started_at: Utc::now(),
+            ended_at: None,
+        });
     }
 
     /// End the open provenance spans of a recording: those of
@@ -13328,7 +13337,15 @@ impl Orchestrator {
         recording_id: &crate::ids::RecordingId,
         connection_id: Option<&ConnectionId>,
     ) {
-        if let Some(mut spans) = self.recording_spans.get_mut(recording_id) {
+        Self::close_spans_in(&self.recording_spans, recording_id, connection_id);
+    }
+
+    fn close_spans_in(
+        recording_spans: &DashMap<crate::ids::RecordingId, Vec<RecordingTapSpan>>,
+        recording_id: &crate::ids::RecordingId,
+        connection_id: Option<&ConnectionId>,
+    ) {
+        if let Some(mut spans) = recording_spans.get_mut(recording_id) {
             let now = Utc::now();
             for span in spans.iter_mut() {
                 if span.ended_at.is_none()
@@ -16139,7 +16156,6 @@ impl Orchestrator {
             if !handle.connection_ids.contains(target) {
                 handle.connection_ids.push(target.clone());
             }
-            self.close_recording_spans(entry.key(), Some(source));
             recordings.push(entry.key().clone());
         }
         let mut transcriptions = Vec::new();
@@ -16268,6 +16284,8 @@ impl Orchestrator {
             }
             let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
+        // The source's span ends once its queued frames have been written.
+        self.close_recording_spans(recording_id, Some(source));
     }
 
     /// Give a transcription an ASR stream on `target`, then stop its
