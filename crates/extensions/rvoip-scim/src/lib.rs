@@ -694,10 +694,10 @@ impl ScimService {
     /// members.
     ///
     /// The patch is a read-modify-write: the group is read, the operations
-    /// are applied, and the whole group is written back. With a store shared
-    /// between instances, two concurrent PATCHes of the same group can both
-    /// read the old group, and the later write replaces the earlier one's
-    /// change. Send changes to one group one at a time, or use PUT with the
+    /// are applied, and the whole group is written back. Two concurrent
+    /// PATCHes of one group (on one instance, or on several sharing a store)
+    /// can both read the old group, and the later write replaces the earlier
+    /// one's change. Send changes to one group one at a time, or use PUT with the
     /// complete group.
     pub async fn patch_group(&self, id: &str, patch: ScimPatchRequest) -> Result<ScimGroup> {
         let mut group = self.get_group(id).await?;

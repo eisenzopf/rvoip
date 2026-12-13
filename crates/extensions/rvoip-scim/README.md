@@ -29,9 +29,9 @@ If the group store fails (the database is unreachable, for example), the
 rather than a `400` it would treat as permanent.
 
 A PATCH of a group reads the group, applies the operations and writes the whole
-group back. With a store shared between instances, two concurrent PATCHes of
-one group can both start from the old group, and the later write replaces the
-earlier one's change. Send changes to one group one at a time, or use PUT with
+group back. Two concurrent PATCHes of one group (on one instance, or on several
+sharing a store) can both start from the old group, and the later write
+replaces the earlier one's change. Send changes to one group one at a time, or use PUT with
 the complete group.
 
 ## Configuration
