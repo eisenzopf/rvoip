@@ -486,6 +486,7 @@ Events are emitted on `infra-common::events::GlobalEventCoordinator` (per PRD §
 | `ConnectionTransferred` | Transfer completed (with type and target) |
 | `ParticipantJoined` / `ParticipantLeft` | Per-Session participant changes |
 | `AiAttached` / `AiDetached` | In-process AI runtime lifecycle |
+| `AiTerminated` | How an AI attachment ended (`AiTerminalOutcome`: ended, failed with a fixed category, or timed out), emitted right before `AiDetached` |
 | `ListenerAttached` / `ListenerDetached` | Tap lifecycle |
 | `MessageReceived` / `MessageSent` / `MessageDelivered` / `MessageRead` | Messaging events |
 | `TranscriptTurn` | Per-turn ASR result with `stream_id`, `speaker`, `text`, `confidence`, `is_final`, `assigned_provider` |

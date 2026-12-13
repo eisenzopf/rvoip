@@ -881,6 +881,10 @@ enum BlockAt {
     Next,
     Dialog,
     Tts,
+    /// The dialog manager returns an error on the first turn.
+    DialogFails,
+    /// The dialog manager ends the dialog on the first turn.
+    DialogEnds,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -950,7 +954,10 @@ impl rvoip_harness::AsrStream for BlockingAsrStream {
         Ok(())
     }
     async fn next(&self) -> Option<rvoip_harness::AsrResult> {
-        let yields_once = matches!(self.block, BlockAt::Dialog | BlockAt::Tts);
+        let yields_once = matches!(
+            self.block,
+            BlockAt::Dialog | BlockAt::Tts | BlockAt::DialogFails | BlockAt::DialogEnds
+        );
         if yields_once && !self.yielded.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return Some(rvoip_harness::AsrResult {
                 stream_id: StreamId::new(),
@@ -989,6 +996,8 @@ impl rvoip_harness::DialogManager for BlockingDialog {
                 text: "hi".into(),
                 voice: None,
             }),
+            BlockAt::DialogFails => Err(RvoipError::InvalidState("dialog-failure-canary")),
+            BlockAt::DialogEnds => Ok(rvoip_harness::DialogAction::End),
             _ => Ok(rvoip_harness::DialogAction::Listen),
         }
     }
@@ -1558,4 +1567,160 @@ async fn recordings_are_linked_to_the_session_vcon_when_it_is_ready() {
             "no duplicate links"
         );
     }
+}
+
+// --- AI terminal outcome --------------------------------------------------
+
+/// This attachment's `AiTerminated` and `AiDetached`, in emission order.
+async fn terminal_events(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    aid: &rvoip_core::ids::AiAttachmentId,
+) -> (Vec<&'static str>, Option<rvoip_core::AiTerminalOutcome>) {
+    let mut order = Vec::new();
+    let mut outcome = None;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("AiDetached within the teardown bound")
+            .expect("event channel open");
+        match &event {
+            Event::AiTerminated {
+                attachment_id,
+                outcome: reported,
+                ..
+            } if attachment_id == aid => {
+                order.push("terminated");
+                assert!(outcome.replace(*reported).is_none(), "AiTerminated twice");
+            }
+            Event::AiTeardownFailed { attachment_id, .. } if attachment_id == aid => {
+                order.push("teardown_failed");
+            }
+            Event::AiDetached { attachment_id, .. } if attachment_id == aid => {
+                order.push("detached");
+                return (order, outcome);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn ai_terminated_reports_ended_for_detach_and_connection_end() {
+    for path in [TeardownPath::Detach, TeardownPath::ConnectionEnd] {
+        let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
+        let config = HashMap::from([
+            ("asr".to_string(), "blocking".to_string()),
+            ("dialog".to_string(), "blocking".to_string()),
+            ("tts".to_string(), "blocking".to_string()),
+        ]);
+        let mut events = fx.orch.subscribe_events();
+        let aid = fx
+            .orch
+            .attach_ai(fx.connid.clone(), "blocking", config)
+            .await
+            .unwrap();
+        match path {
+            TeardownPath::Detach => fx
+                .orch
+                .detach(rvoip_core::commands::AttachmentRef::Ai(aid.clone()))
+                .await
+                .unwrap(),
+            TeardownPath::ConnectionEnd => fx
+                .tx
+                .send(AdapterEvent::Ended {
+                    connection_id: fx.connid.clone(),
+                    reason: EndReason::Normal,
+                })
+                .await
+                .unwrap(),
+        }
+        let (order, outcome) = terminal_events(&mut events, &aid).await;
+        assert_eq!(order, ["terminated", "detached"], "{path:?}");
+        assert_eq!(
+            outcome,
+            Some(rvoip_core::AiTerminalOutcome::Ended),
+            "{path:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ai_terminated_reports_a_provider_failure_without_its_text() {
+    let fx = ai_fixture(BlockAt::DialogFails, CloseMode::Ok, None).await;
+    let config = HashMap::from([
+        ("asr".to_string(), "blocking".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let mut events = fx.orch.subscribe_events();
+    let aid = fx
+        .orch
+        .attach_ai(fx.connid.clone(), "blocking", config)
+        .await
+        .unwrap();
+    // Nothing else ends the attachment: the dialog failure does.
+    let (order, outcome) = terminal_events(&mut events, &aid).await;
+    assert_eq!(order, ["terminated", "detached"]);
+    let outcome = outcome.expect("AiTerminated");
+    assert_eq!(
+        outcome,
+        rvoip_core::AiTerminalOutcome::Failed(rvoip_core::AiTerminalFailure::Provider)
+    );
+    assert_eq!(outcome.as_str(), "failed");
+    assert_eq!(
+        outcome.failure().map(rvoip_core::AiTerminalFailure::as_str),
+        Some("provider")
+    );
+    let rendered = format!(
+        "{:?}",
+        Event::AiTerminated {
+            attachment_id: aid.clone(),
+            outcome,
+            at: Utc::now(),
+        }
+    );
+    assert!(!rendered.contains("canary"), "{rendered}");
+    assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
+}
+
+#[tokio::test]
+async fn ai_terminated_reports_ended_when_the_agent_ends_the_dialog() {
+    let fx = ai_fixture(BlockAt::DialogEnds, CloseMode::Ok, None).await;
+    let config = HashMap::from([
+        ("asr".to_string(), "blocking".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let mut events = fx.orch.subscribe_events();
+    let aid = fx
+        .orch
+        .attach_ai(fx.connid.clone(), "blocking", config)
+        .await
+        .unwrap();
+    let (order, outcome) = terminal_events(&mut events, &aid).await;
+    assert_eq!(order, ["terminated", "detached"]);
+    assert_eq!(outcome, Some(rvoip_core::AiTerminalOutcome::Ended));
+}
+
+#[tokio::test]
+async fn ai_terminated_follows_a_teardown_failure_and_keeps_the_outcome() {
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Fail, None).await;
+    let config = HashMap::from([
+        ("asr".to_string(), "blocking".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let mut events = fx.orch.subscribe_events();
+    let aid = fx
+        .orch
+        .attach_ai(fx.connid.clone(), "blocking", config)
+        .await
+        .unwrap();
+    fx.orch
+        .detach(rvoip_core::commands::AttachmentRef::Ai(aid.clone()))
+        .await
+        .unwrap();
+    let (order, outcome) = terminal_events(&mut events, &aid).await;
+    assert_eq!(order, ["teardown_failed", "terminated", "detached"]);
+    assert_eq!(outcome, Some(rvoip_core::AiTerminalOutcome::Ended));
 }
