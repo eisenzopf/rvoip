@@ -57,8 +57,8 @@ pub use originate::{
     MAX_WEBRTC_ORIGINATE_PREOPENED_DATA_CHANNELS,
 };
 pub use peer::{
-    connect_loopback, DataChannelOptions, IceCandidateLog, LocalIceEvent, PeerRole,
-    RvoipDataChannel, RvoipPeerConnection, WebRtcFeatureSupport,
+    connect_loopback, DataChannelOptions, IceCandidateLog, LocalAudioTrack, LocalIceEvent,
+    PeerRole, RvoipDataChannel, RvoipPeerConnection, WebRtcFeatureSupport,
 };
 pub use sdp::{sdp_has_inline_ice_candidates, sdp_has_media_line, sdp_indicates_simulcast};
 pub use webrtc::peer_connection::{RTCIceCandidate, RTCIceCandidateInit};
