@@ -814,13 +814,31 @@ mod tests {
         assert!(!rendered.contains("BEGIN CERTIFICATE"));
     }
 
+    /// Password for a live fixture user, read from `var`. Live tests skip
+    /// when it is unset so no fixture password is compiled into the tests.
+    fn live_test_password(var: &str) -> Option<String> {
+        std::env::var(var).ok().filter(|value| !value.is_empty())
+    }
+
+    /// A password that differs per process, for the rejected-password case.
+    fn random_wrong_password() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        format!("wrong-{:016x}", hasher.finish())
+    }
+
     /// Live StartTLS check. Skips unless `RVOIP_LDAP_STARTTLS_URL` (an
-    /// `ldap://` URL to a server offering StartTLS) is set;
-    /// `RVOIP_LDAP_CA_PEM_FILE` names the CA that signed the server
+    /// `ldap://` URL to a server offering StartTLS) and
+    /// `RVOIP_LDAP_TEST_PASSWORD` (the password of the `alice` fixture user)
+    /// are set; `RVOIP_LDAP_CA_PEM_FILE` names the CA that signed the server
     /// certificate when it is not in the platform roots.
     #[tokio::test]
     async fn live_starttls_verifies_password_when_configured() {
         let Some(url) = std::env::var("RVOIP_LDAP_STARTTLS_URL").ok() else {
+            return;
+        };
+        let Some(password) = live_test_password("RVOIP_LDAP_TEST_PASSWORD") else {
             return;
         };
         let user_base_dn = std::env::var("RVOIP_LDAP_USER_BASE_DN")
@@ -841,18 +859,26 @@ mod tests {
             .with_tls_policy(policy)
             .unwrap();
         assert!(matches!(
-            verifier.verify_password("alice", "alicepass").await,
+            verifier.verify_password("alice", &password).await,
             Ok(IdentityAssurance::UserAuthorized { .. })
         ));
         assert!(matches!(
-            verifier.verify_password("alice", "wrong").await,
+            verifier
+                .verify_password("alice", &random_wrong_password())
+                .await,
             Err(CredentialAuthError::Invalid)
         ));
     }
 
+    /// Live OpenLDAP check. Skips unless `RVOIP_LDAP_URL` and
+    /// `RVOIP_LDAP_TEST_PASSWORD` (the password of the `alice` fixture user)
+    /// are set.
     #[tokio::test]
     async fn live_openldap_verifies_password_when_configured() {
         let Some(url) = std::env::var("RVOIP_LDAP_URL").ok() else {
+            return;
+        };
+        let Some(password) = live_test_password("RVOIP_LDAP_TEST_PASSWORD") else {
             return;
         };
         let user_base_dn = std::env::var("RVOIP_LDAP_USER_BASE_DN")
@@ -867,7 +893,7 @@ mod tests {
         let verifier = LdapPasswordVerifier::new(config).unwrap();
 
         let assurance = verifier
-            .verify_password("alice", "alicepass")
+            .verify_password("alice", &password)
             .await
             .expect("alice should authenticate against live LDAP fixture");
         assert!(matches!(
@@ -875,7 +901,9 @@ mod tests {
             IdentityAssurance::UserAuthorized { .. }
         ));
         assert!(matches!(
-            verifier.verify_password("alice", "wrong").await,
+            verifier
+                .verify_password("alice", &random_wrong_password())
+                .await,
             Err(CredentialAuthError::Invalid)
         ));
     }
@@ -889,8 +917,9 @@ mod tests {
             .unwrap_or_else(|_| "CN=Users,DC=rvoip,DC=local".to_string());
         let username =
             std::env::var("RVOIP_AD_TEST_USERNAME").unwrap_or_else(|_| "alice@rvoip.local".into());
-        let password =
-            std::env::var("RVOIP_AD_TEST_PASSWORD").unwrap_or_else(|_| "alicepass".into());
+        let Some(password) = live_test_password("RVOIP_AD_TEST_PASSWORD") else {
+            return;
+        };
         let filter = std::env::var("RVOIP_AD_USER_FILTER").unwrap_or_else(|_| {
             "(|(userPrincipalName={username})(sAMAccountName={username}))".into()
         });
@@ -914,7 +943,9 @@ mod tests {
             IdentityAssurance::UserAuthorized { .. }
         ));
         assert!(matches!(
-            verifier.verify_password(&username, "wrong").await,
+            verifier
+                .verify_password(&username, &random_wrong_password())
+                .await,
             Err(CredentialAuthError::Invalid)
         ));
     }
@@ -928,8 +959,9 @@ mod tests {
             .unwrap_or_else(|_| "ou=people,dc=rvoip,dc=local".to_string());
         let username =
             std::env::var("RVOIP_389DS_TEST_USERNAME").unwrap_or_else(|_| "alice".into());
-        let password =
-            std::env::var("RVOIP_389DS_TEST_PASSWORD").unwrap_or_else(|_| "alicepass".into());
+        let Some(password) = live_test_password("RVOIP_389DS_TEST_PASSWORD") else {
+            return;
+        };
         let mut config = LdapPasswordVerifierConfig::directory_389(url, user_base_dn);
         if let (Ok(bind_dn), Ok(bind_password)) = (
             std::env::var("RVOIP_389DS_BIND_DN"),
@@ -958,8 +990,9 @@ mod tests {
             .unwrap_or_else(|_| "cn=users,cn=accounts,dc=rvoip,dc=local".to_string());
         let username =
             std::env::var("RVOIP_FREEIPA_TEST_USERNAME").unwrap_or_else(|_| "alice".into());
-        let password =
-            std::env::var("RVOIP_FREEIPA_TEST_PASSWORD").unwrap_or_else(|_| "alicepass".into());
+        let Some(password) = live_test_password("RVOIP_FREEIPA_TEST_PASSWORD") else {
+            return;
+        };
         let mut config = LdapPasswordVerifierConfig::freeipa(url, user_base_dn);
         if let (Ok(bind_dn), Ok(bind_password)) = (
             std::env::var("RVOIP_FREEIPA_BIND_DN"),

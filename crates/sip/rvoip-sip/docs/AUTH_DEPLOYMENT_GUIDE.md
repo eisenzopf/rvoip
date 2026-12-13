@@ -155,6 +155,7 @@ RVOIP_LDAP_URL=ldap://127.0.0.1:1389 \
 RVOIP_LDAP_BIND_DN='cn=admin,dc=rvoip,dc=local' \
 RVOIP_LDAP_BIND_PASSWORD=adminpassword \
 RVOIP_LDAP_USER_BASE_DN='ou=users,dc=rvoip,dc=local' \
+RVOIP_LDAP_TEST_PASSWORD=<alice's fixture password> \
   cargo test -p rvoip-ldap
 ```
 
