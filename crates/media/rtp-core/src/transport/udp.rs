@@ -2583,6 +2583,33 @@ impl UdpRtpTransport {
             .await
     }
 
+    /// The datagram [`Self::send_rtp_with_buffer`] would send for `packet`,
+    /// protected now (consuming its SRTP index now), for a send
+    /// interceptor's delayed packet: its later send skips SRTP, so a delay
+    /// of any length never meets the outbound SRTP index window.
+    pub(crate) fn protect_rtp_now(&self, packet: &RtpPacket) -> Result<Bytes> {
+        let mut buffer = BytesMut::with_capacity(packet.size() + 16);
+        let protected = {
+            let mut srtp_guard = self.srtp_send.lock();
+            match srtp_guard.as_mut() {
+                Some(ctx) => Some(ctx.protect(packet)?),
+                None => None,
+            }
+        };
+        match protected {
+            Some(protected) => protected.serialize_into(&mut buffer),
+            None if self.secure_media_required.load(Ordering::Acquire) => Err(Error::InvalidState(
+                "SRTP is required but no send context is installed".to_string(),
+            )),
+            None => packet.serialize_into(&mut buffer),
+        }
+    }
+
+    /// Send a datagram [`Self::protect_rtp_now`] prepared.
+    pub(crate) async fn send_protected_rtp(&self, wire: &[u8], dest: SocketAddr) -> Result<()> {
+        self.send_rtp_wire_bytes_unchecked(wire, dest).await
+    }
+
     /// [`Self::send_rtp_with_buffer`], putting the one protected datagram
     /// on the wire `copies` times (a send interceptor's duplicate: SRTP
     /// never protects one packet index twice).

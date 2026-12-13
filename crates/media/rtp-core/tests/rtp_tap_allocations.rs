@@ -63,9 +63,26 @@ async fn synchronous_send_allocates_nothing_per_packet_with_taps_off() {
     })
     .await
     .unwrap();
+    // Keep the peer's receive buffer drained on another thread (its
+    // allocations are not counted on this one).
+    peer.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drain = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop.load(Ordering::Relaxed) {
+                let _ = peer.recv_from(&mut buf);
+            }
+        })
+    };
     let handle = session.send_handle().expect("send handle");
     let payload = [0x55u8; 160];
-    let send = |timestamp: u32| {
+    // One frame on the synchronous path. A full socket buffer defers it
+    // (`sent == 0`, nothing consumed); it is retried, and a deferral must not
+    // allocate either.
+    let send = |timestamp: u32| loop {
         let report = handle
             .try_send_now(
                 &[RtpFrameNow {
@@ -77,7 +94,10 @@ async fn synchronous_send_allocates_nothing_per_packet_with_taps_off() {
                 false,
             )
             .unwrap();
-        assert_eq!(report.sent, 1, "the synchronous path sent the frame");
+        if report.sent == 1 {
+            break;
+        }
+        std::thread::yield_now();
     };
     // Warm up: first-send caches and buffers.
     for i in 0..64 {
@@ -89,6 +109,8 @@ async fn synchronous_send_allocates_nothing_per_packet_with_taps_off() {
         send(i * 160);
     }
     let allocations = mine() - before;
+    stop.store(true, Ordering::Relaxed);
+    drain.join().unwrap();
     assert_eq!(
         allocations, 0,
         "{allocations} allocations for {PACKETS} synchronous sends"

@@ -886,11 +886,13 @@ struct SendTap {
 }
 
 /// Packets held for [`RtpSendVerdict::Delay`]: how many wait, and whether
-/// the session closed (waiting packets are then dropped).
+/// the session closed (waiting packets are then dropped at once, and their
+/// tasks end, releasing the transport).
 #[derive(Default)]
 struct DelayedSends {
     waiting: AtomicUsize,
     closed: AtomicBool,
+    close_notify: tokio::sync::Notify,
 }
 
 impl DelayedSends {
@@ -905,6 +907,27 @@ impl DelayedSends {
 
     fn release(&self) {
         self.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
+    }
+
+    /// Wait `delay`, then whether the packet should still leave: `false`
+    /// as soon as the session closes.
+    async fn wait(&self, delay: Duration) -> bool {
+        let closed = self.close_notify.notified();
+        tokio::pin!(closed);
+        // Registered before the flag is read, so a close in between wakes it.
+        closed.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => !self.closed.load(Ordering::Acquire),
+            _ = closed => false,
+        }
     }
 }
 
@@ -1046,18 +1069,50 @@ impl RtpPacketSender {
                 }
                 RtpSendVerdict::Delay(delay) => {
                     if tap.delayed.try_hold() {
+                        // On UDP the packet is protected now, in sequence
+                        // order, and only the datagram waits.
+                        let prepared = self
+                            .transport
+                            .as_any()
+                            .downcast_ref::<UdpRtpTransport>()
+                            .map(|udp| udp.protect_rtp_now(&packet));
                         let delayed = tap.delayed.clone();
                         let transport = self.transport.clone();
-                        let held = packet.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(delay).await;
-                            if !delayed.closed.load(Ordering::Acquire) {
-                                if let Err(err) = transport.send_rtp(&held, destination).await {
-                                    debug!("Delayed RTP send failed: {}", err);
-                                }
+                        match prepared {
+                            Some(Ok(wire)) => {
+                                tokio::spawn(async move {
+                                    if delayed.wait(delay).await {
+                                        if let Some(udp) =
+                                            transport.as_any().downcast_ref::<UdpRtpTransport>()
+                                        {
+                                            if let Err(err) =
+                                                udp.send_protected_rtp(&wire, destination).await
+                                            {
+                                                debug!("Delayed RTP send failed: {}", err);
+                                            }
+                                        }
+                                    }
+                                    delayed.release();
+                                });
                             }
-                            delayed.release();
-                        });
+                            Some(Err(err)) => {
+                                debug!("Delayed RTP packet could not be protected: {}", err);
+                                delayed.release();
+                            }
+                            None => {
+                                let held = packet.clone();
+                                tokio::spawn(async move {
+                                    if delayed.wait(delay).await {
+                                        if let Err(err) =
+                                            transport.send_rtp(&held, destination).await
+                                        {
+                                            debug!("Delayed RTP send failed: {}", err);
+                                        }
+                                    }
+                                    delayed.release();
+                                });
+                            }
+                        }
                     } else {
                         trace!("Too many delayed RTP packets; dropping this one");
                     }
@@ -1238,7 +1293,7 @@ impl RtpPacketSender {
         self.closed.store(true, Ordering::Release);
         self.slots.close();
         if let Some(tap) = self.send_tap.get() {
-            tap.delayed.closed.store(true, Ordering::Release);
+            tap.delayed.close();
         }
     }
 }
@@ -1695,6 +1750,9 @@ pub struct RtpSession {
     /// the socket owner. `None` under v1.
     inline_sink_slot: Option<Arc<inline::InlineSinkSlot>>,
 
+    /// Serializes [`Self::install_packet_taps`].
+    tap_install: parking_lot::Mutex<()>,
+
     #[cfg(feature = "memory-diagnostics")]
     _memory_guard: rvoip_infra_common::memory_diagnostics::ObjectGuard,
     #[cfg(feature = "memory-diagnostics")]
@@ -1905,6 +1963,7 @@ impl RtpSession {
             rtcp_mux,
             signalled_remote_rtcp_addr: parking_lot::Mutex::new(None),
             inline_sink_slot: None,
+            tap_install: parking_lot::Mutex::new(()),
             #[cfg(feature = "memory-diagnostics")]
             _memory_guard: rvoip_infra_common::memory_diagnostics::ObjectGuard::new(
                 "rtp_core.rtp_session",
@@ -2037,6 +2096,9 @@ impl RtpSession {
     /// Fails, installing nothing, when `taps` holds a tap this session
     /// already has, or a receive tap on a transport that is not UDP.
     pub fn install_packet_taps(&self, taps: RtpPacketTaps) -> Result<()> {
+        // Installs are serialized, so the checks below still hold when the
+        // taps are set: either every tap in `taps` is installed or none is.
+        let _installing = self.tap_install.lock();
         let RtpPacketTaps { receive, send } = taps;
         let udp = self.transport.as_any().downcast_ref::<UdpRtpTransport>();
         if receive.is_some() {
@@ -2059,6 +2121,9 @@ impl RtpSession {
                 "an RTP send interceptor is already installed".to_string(),
             ));
         }
+        // The receive tap first: the transport's own installer could race
+        // it, and a failure there leaves nothing installed. The send slot is
+        // set only here, under `tap_install`, so it cannot fail after that.
         if let (Some(tap), Some(udp)) = (receive, udp) {
             udp.install_receive_tap(tap).map_err(|_| {
                 Error::InvalidState("an RTP receive tap is already installed".to_string())

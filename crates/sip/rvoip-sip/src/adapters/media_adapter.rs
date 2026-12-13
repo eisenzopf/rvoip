@@ -2839,13 +2839,15 @@ impl MediaAdapter {
 
     /// Install the provider's taps for `session_id` on the RTP session of
     /// `dialog_id`, right after it is created and before its SDP leaves, so
-    /// no packet of the call is missed.
+    /// no packet of the call is missed. `session_id` is `None` when no
+    /// provider is configured (nothing is cloned for calls without taps).
     async fn install_rtp_taps(
         &self,
-        session_id: &SessionId,
+        session_id: Option<&SessionId>,
         dialog_id: &DialogId,
     ) -> std::result::Result<(), SessionError> {
-        let Some(provider) = self.rtp_tap_provider.as_ref() else {
+        let (Some(provider), Some(session_id)) = (self.rtp_tap_provider.as_ref(), session_id)
+        else {
             return Ok(());
         };
         let Some(taps) = provider.taps_for_call(session_id) else {
@@ -4888,7 +4890,8 @@ impl MediaAdapter {
             handle.key().resource_generation_suffix()
         ));
         let resource = MediaSessionResource::new(self, handle.clone(), dialog_id.clone());
-        let tap_session_id = session_id.clone();
+        // Only a configured tap provider needs the call's id later.
+        let tap_session_id = self.rtp_tap_provider.is_some().then(|| session_id.clone());
         let authority = Arc::clone(self.store.authority());
         let adapter = self.clone();
         let operation_key = handle.key().clone();
@@ -4980,7 +4983,9 @@ impl MediaAdapter {
                                                 .to_string(),
                                         )
                                     })?;
-                                adapter.install_rtp_taps(&tap_session_id, &dialog_id).await?;
+                                adapter
+                                    .install_rtp_taps(tap_session_id.as_ref(), &dialog_id)
+                                    .await?;
 
                                 #[cfg(test)]
                                 if adapter

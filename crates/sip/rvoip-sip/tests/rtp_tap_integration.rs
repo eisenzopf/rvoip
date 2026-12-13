@@ -6,6 +6,9 @@
 //! is one consecutive sequence number, and Bob's receive tap sees each of
 //! them once, with the same plaintext payload, on plain RTP and on SRTP.
 
+#[path = "support/free_port.rs"]
+mod free_port;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,29 +27,37 @@ struct Taps {
     calls: Arc<std::sync::Mutex<Vec<SessionId>>>,
 }
 
-fn tapped_config(name: &str, sip: u16, media: (u16, u16), srtp: bool) -> (Config, Taps) {
-    let (recorder, records) = RtpTapRecorder::new(4096, true);
-    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let provider = {
-        let recorder = recorder.clone();
-        let calls = calls.clone();
-        move |call: &SessionId| -> Option<RtpPacketTaps> {
-            calls.lock().unwrap().push(call.clone());
-            Some(recorder.taps())
-        }
-    };
-    let mut config = Config::local(name, sip)
-        .with_media_ports(media.0, media.1)
-        .with_rtp_tap_provider(provider);
-    config.offer_srtp = srtp;
-    (
-        config,
-        Taps {
+impl Taps {
+    fn new() -> Self {
+        let (recorder, records) = RtpTapRecorder::new(4096, true);
+        Self {
             recorder,
             records,
-            calls,
-        },
-    )
+            calls: Arc::default(),
+        }
+    }
+
+    /// A configuration on `sip_port` whose provider hands out this recorder.
+    /// Media ports come from the default range: the allocator binds each one.
+    fn config(&self, name: &str, sip_port: u16, srtp: bool) -> Config {
+        let recorder = self.recorder.clone();
+        let calls = self.calls.clone();
+        let provider = move |call: &SessionId| -> Option<RtpPacketTaps> {
+            calls.lock().unwrap().push(call.clone());
+            Some(recorder.taps())
+        };
+        let mut config = Config::local(name, sip_port).with_rtp_tap_provider(provider);
+        config.offer_srtp = srtp;
+        config
+    }
+}
+
+/// A peer on a free loopback SIP port, and that port.
+async fn peer_on_free_port(taps: &Taps, name: &str, srtp: bool) -> (StreamPeer, u16) {
+    free_port::on_free_udp_port(name, |port| {
+        Box::pin(StreamPeer::with_config(taps.config(name, port, srtp)))
+    })
+    .await
 }
 
 async fn stream_audio(handle: SessionHandle, frames: usize) {
@@ -77,16 +88,11 @@ fn drain(taps: &mut Taps) -> Vec<RtpTapRecord> {
     records
 }
 
-async fn run(srtp: bool, base: u16) {
+async fn run(srtp: bool) {
     let _ = tracing_subscriber::fmt::try_init();
-    let (alice_config, mut alice_taps) = tapped_config("alice", base, (base + 10, base + 30), srtp);
-    let (bob_config, mut bob_taps) = tapped_config("bob", base + 1, (base + 40, base + 60), srtp);
-    let mut bob = StreamPeer::with_config(bob_config)
-        .await
-        .expect("bob starts");
-    let mut alice = StreamPeer::with_config(alice_config)
-        .await
-        .expect("alice starts");
+    let (mut alice_taps, mut bob_taps) = (Taps::new(), Taps::new());
+    let (mut bob, bob_port) = peer_on_free_port(&bob_taps, "bob", srtp).await;
+    let (mut alice, _) = peer_on_free_port(&alice_taps, "alice", srtp).await;
 
     let bob_task = tokio::spawn(async move {
         let incoming = tokio::time::timeout(Duration::from_secs(10), bob.wait_for_incoming())
@@ -97,7 +103,7 @@ async fn run(srtp: bool, base: u16) {
         (bob, handle)
     });
     let call_id = alice
-        .invite(format!("sip:bob@127.0.0.1:{}", base + 1))
+        .invite(format!("sip:bob@127.0.0.1:{bob_port}"))
         .send()
         .await
         .expect("alice sends the INVITE");
@@ -175,10 +181,10 @@ async fn run(srtp: bool, base: u16) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtp_taps_see_every_packet_of_a_plain_rtp_call() {
-    run(false, 37_610).await;
+    run(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rtp_taps_see_plaintext_packets_of_an_srtp_call() {
-    run(true, 37_710).await;
+    run(true).await;
 }
