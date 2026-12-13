@@ -2573,7 +2573,11 @@ impl UctpCoordinator {
                         .take(&payload.credential)
                         .await
                         .filter(|record| !record.is_expired_at(chrono::Utc::now()));
-                    let outcome = if taken.is_some() { "resumed" } else { "invalid" };
+                    let outcome = if taken.is_some() {
+                        "resumed"
+                    } else {
+                        "invalid"
+                    };
                     metrics::counter!(
                         "uctp_session_resumes_total",
                         "outcome" => outcome,

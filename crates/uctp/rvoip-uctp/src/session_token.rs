@@ -357,7 +357,10 @@ mod tests {
         let later = Utc::now() + chrono::Duration::minutes(5);
         let alice = token(0);
         store
-            .insert(&alice, StoredSessionToken::new(principal_named("alice").await, later))
+            .insert(
+                &alice,
+                StoredSessionToken::new(principal_named("alice").await, later),
+            )
             .await;
         let mallory: Vec<String> = (1..20).map(token).collect();
         for (offset, token) in mallory.iter().enumerate() {
