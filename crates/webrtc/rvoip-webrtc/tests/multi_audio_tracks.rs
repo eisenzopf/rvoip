@@ -227,3 +227,93 @@ async fn additional_audio_track_needs_the_primary_track_first() {
         .expect("after primary");
     peer.close().await.ok();
 }
+
+/// The side that answered the first offer adds a track and re-offers; the
+/// side that made the first offer answers. This is how a server adds a
+/// track toward a browser that opened the call.
+#[tokio::test]
+async fn answerer_adds_a_track_and_re_offers() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = WebRtcConfig::loopback();
+    let (browser, server) = connect_loopback(&config).await.expect("loopback");
+
+    // The first-offer roles still guard the role-specific helpers.
+    assert!(server.renegotiate_as_offerer().await.is_err());
+
+    let track = server
+        .add_local_audio_track_with_id("subscriber-7", opus())
+        .await
+        .expect("track");
+    let offer = server.create_renegotiation_offer().await.expect("re-offer");
+    // A second offer while this one is pending is refused.
+    assert!(server.create_renegotiation_offer().await.is_err());
+    let mid = server
+        .local_audio_mid_with_id("subscriber-7")
+        .await
+        .expect("mid assigned by the offer");
+    let section = offer
+        .split("m=")
+        .find(|section| section.contains(&format!("a=mid:{mid}\r\n")))
+        .expect("offer has the new section");
+    assert!(section.contains("a=sendonly"), "{section}");
+    assert!(
+        section.contains(&format!("a=ssrc:{} ", track.ssrc)),
+        "{section}"
+    );
+
+    let answer = browser
+        .answer_renegotiation_offer(&offer)
+        .await
+        .expect("browser answers");
+    server
+        .set_remote_answer(&answer)
+        .await
+        .expect("apply answer");
+    assert!(server.signaling_is_stable().await);
+    assert!(browser.signaling_is_stable().await);
+
+    let stream = from_tracks(
+        StreamId::new(),
+        opus(),
+        track.track.clone(),
+        track.ssrc,
+        OPUS_PT,
+        None,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let remote = loop {
+        assert!(tokio::time::Instant::now() < deadline, "no remote track");
+        stream
+            .frames_out()
+            .send(MediaFrame {
+                stream_id: stream.id(),
+                kind: StreamKind::Audio,
+                payload: Bytes::from_static(PAYLOAD_B),
+                timestamp_rtp: 960,
+                captured_at: chrono::Utc::now(),
+                payload_type: None,
+            })
+            .await
+            .expect("send");
+        if let Some(track) = browser.try_recv_remote_track().await {
+            if track.stream_id().await == "subscriber-7" {
+                break track;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(remote.ssrcs().await.contains(&track.ssrc));
+
+    // An unanswered re-offer can be rolled back.
+    server
+        .add_local_audio_track_with_id("subscriber-8", opus())
+        .await
+        .expect("second track");
+    server.create_renegotiation_offer().await.expect("offer");
+    server.rollback_local().await.expect("rollback");
+    assert!(server.signaling_is_stable().await);
+
+    stream.close().await.ok();
+    browser.close().await.ok();
+    server.close().await.ok();
+}

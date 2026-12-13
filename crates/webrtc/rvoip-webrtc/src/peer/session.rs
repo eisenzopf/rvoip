@@ -20,7 +20,7 @@ use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::media_stream::Track;
 use webrtc::peer_connection::PeerConnection;
 use webrtc::peer_connection::{RTCIceCandidate, RTCIceCandidateInit, RTCSdpType};
-use webrtc::rtp_transceiver::RTCRtpTransceiverDirection;
+use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
 
 use crate::config::WebRtcConfig;
 use crate::errors::{Result, WebRtcError};
@@ -577,14 +577,13 @@ impl RvoipPeerConnection {
     /// Add another local audio sender, identified by `stream_id`, next to
     /// the primary audio track.
     ///
-    /// Each call adds one more `m=audio` section (send and receive) with its
-    /// own SSRC; the remote side sees it as a new remote track whose stream
+    /// Each call adds one more `sendonly` `m=audio` section with its own
+    /// SSRC; the remote side sees it as a new remote track whose stream
     /// id is `stream_id`. Use it to send several audio sources to one peer,
     /// for example one track per publisher in a multi-party call. The new
     /// section is announced by the next offer, so after the session is up,
-    /// follow this with a renegotiation
-    /// ([`Self::renegotiate_as_offerer`], or a fresh remote offer on the
-    /// answerer).
+    /// follow this with a renegotiation: [`Self::renegotiate_as_offerer`],
+    /// or [`Self::create_renegotiation_offer`] on either side.
     ///
     /// The primary audio track must already exist, so it keeps the first
     /// audio section and existing single-track behaviour does not change.
@@ -652,8 +651,17 @@ impl RvoipPeerConnection {
                 ..Default::default()
             }],
         )));
+        // A send-only section: an additional track is a source the peer
+        // only receives, so its section offers no receive direction.
         self.pc
-            .add_track(track.clone() as Arc<dyn TrackLocal>)
+            .add_transceiver_from_track(
+                track.clone() as Arc<dyn TrackLocal>,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    streams: vec![stream_id.clone()],
+                    send_encodings: Vec::new(),
+                }),
+            )
             .await?;
         let info = LocalAudioTrack {
             stream_id,
@@ -1440,7 +1448,10 @@ impl RvoipPeerConnection {
     /// Answerer: create answer, gather ICE, return SDP (after [`Self::apply_remote_offer`]).
     pub async fn create_answer_and_gather(self: &Arc<Self>) -> Result<String> {
         self.require_role(PeerRole::Answerer)?;
+        self.answer_current_offer().await
+    }
 
+    async fn answer_current_offer(self: &Arc<Self>) -> Result<String> {
         let remote = self
             .pc
             .remote_description()
@@ -1482,6 +1493,62 @@ impl RvoipPeerConnection {
         let remote = parse_sdp(remote_sdp, RTCSdpType::Offer)?;
         self.pc.set_remote_description(remote).await?;
         self.create_answer_and_gather().await
+    }
+
+    /// Create a new offer on an established connection, whichever side
+    /// made the first offer.
+    ///
+    /// Use it when this side has a change to announce, for example a track
+    /// added with [`Self::add_local_audio_track_with_id`] on the side that
+    /// answered the first offer. Signaling must be stable. Apply the peer's
+    /// answer with [`Self::set_remote_answer`], or undo the offer with
+    /// [`Self::rollback_local`] when the peer does not answer.
+    pub async fn create_renegotiation_offer(self: &Arc<Self>) -> Result<String> {
+        if !self.signaling_is_stable().await {
+            return Err(WebRtcError::InvalidState(
+                "renegotiation offer needs stable signaling",
+            ));
+        }
+        if self.local_description_sdp().await.is_none() {
+            return Err(WebRtcError::InvalidState(
+                "renegotiation offer needs a completed first negotiation",
+            ));
+        }
+        self.prepare_send_capable_dtmf_for_offer().await?;
+        let offer = self.pc.create_offer(None).await?;
+        self.pc.set_local_description(offer).await?;
+        self.begin_outbound_dtmf_renegotiation();
+        self.wait_gather().await?;
+        let desc = self
+            .pc
+            .local_description()
+            .await
+            .ok_or_else(|| WebRtcError::Sdp("no local description after gather".into()))?;
+        sdp_to_string(&desc)
+    }
+
+    /// Answer a new offer from the peer on an established connection,
+    /// whichever side made the first offer, and return the answer SDP.
+    ///
+    /// The counterpart of [`Self::create_renegotiation_offer`]: a browser
+    /// that made the first offer uses it to accept the server's re-offer.
+    /// Signaling must be stable (a polite peer rolls back its own pending
+    /// offer first with [`Self::rollback_local`]).
+    pub async fn answer_renegotiation_offer(self: &Arc<Self>, remote_sdp: &str) -> Result<String> {
+        if !self.signaling_is_stable().await {
+            return Err(WebRtcError::InvalidState(
+                "answering a renegotiation offer needs stable signaling",
+            ));
+        }
+        self.prepare_answerer_media_for_offer(remote_sdp).await?;
+        let remote = parse_sdp(remote_sdp, RTCSdpType::Offer)?;
+        self.pc.set_remote_description(remote).await?;
+        self.answer_current_offer().await
+    }
+
+    async fn local_description_sdp(&self) -> Option<String> {
+        let desc = self.pc.current_local_description().await?;
+        sdp_to_string(&desc).ok()
     }
 
     /// Offerer: ICE restart — create a fresh offer SDP after the session is up.
