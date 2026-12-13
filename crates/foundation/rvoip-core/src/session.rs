@@ -116,3 +116,42 @@ impl SessionShutdownReport {
             .all(|(_, outcome)| *outcome == ConnectionShutdownOutcome::Ended)
     }
 }
+
+/// The outcome of
+/// [`Orchestrator::drain_sessions`](crate::orchestrator::Orchestrator::drain_sessions).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SessionDrainReport {
+    /// One bounded-shutdown report per Session the drain ended.
+    pub sessions: Vec<SessionShutdownReport>,
+    /// Sessions whose bounded shutdown did not finish inside the budget (or
+    /// that another shutdown was already ending). They were finalized
+    /// directly, without waiting for their Connections.
+    pub sessions_forced: Vec<SessionId>,
+    /// Recordings the drain stopped.
+    pub recordings_stopped: usize,
+    /// Recordings still held when the budget ran out.
+    pub recordings_remaining: usize,
+    /// AI-attachment and transcription teardowns still running at the end.
+    pub ai_teardowns_remaining: usize,
+    /// Tenants that still hold any quota slot after the drain, with their
+    /// usage. Empty when every slot returned.
+    pub tenants_in_use: Vec<(crate::ids::TenantId, crate::config::TenantQuotaUsage)>,
+}
+
+impl SessionDrainReport {
+    /// `true` when every Session ended in bounds, every recording and AI
+    /// teardown finished, and no tenant holds a quota slot.
+    ///
+    /// It does not look at individual Connections: a Session whose bounded
+    /// shutdown returned in time counts as ended in bounds even if some of
+    /// its Connections timed out or failed. Check
+    /// [`SessionShutdownReport::timed_out`] on each of
+    /// [`Self::sessions`] for those.
+    pub fn completed(&self) -> bool {
+        self.sessions_forced.is_empty()
+            && self.recordings_remaining == 0
+            && self.ai_teardowns_remaining == 0
+            && self.tenants_in_use.is_empty()
+    }
+}

@@ -231,7 +231,8 @@ pub use rvoip_core_traits::data::{
     MAX_DATA_LABEL_BYTES, MAX_DATA_MESSAGE_BYTES, MAX_DATA_MESSAGE_ID_BYTES,
 };
 pub use session::{
-    ConnectionShutdownOutcome, Session, SessionMedium, SessionShutdownReport, SessionState,
+    ConnectionShutdownOutcome, Session, SessionDrainReport, SessionMedium, SessionShutdownReport,
+    SessionState,
 };
 pub use store::{
     ConversationFilter, ConversationStore, MemoryConversationStore, MemoryMessageStore,
