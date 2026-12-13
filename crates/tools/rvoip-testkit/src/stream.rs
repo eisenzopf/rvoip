@@ -12,16 +12,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-/// Frames each direction of a [`FakeMediaStream`] buffers.
-const CHANNEL_CAPACITY: usize = 64;
+/// Frames each direction of a [`FakeMediaStream`] buffers unless
+/// [`FakeMediaStream::with_channel_capacity`] says otherwise.
+pub const DEFAULT_CHANNEL_CAPACITY: usize = 64;
 
 /// A channel-backed [`MediaStream`] for tests.
 ///
 /// Inbound frames come from the test ([`Self::push_inbound`] or
 /// [`Self::inbound_sender`]) and reach whoever acquired the stream's receiver.
 /// Frames written to the stream through [`MediaStream::try_frames_out`] land
-/// in a receiver the test takes with [`Self::take_outbound`]. Until it is
-/// taken the stream keeps that receiver open, so writes never fail.
+/// in a receiver the test takes with [`Self::take_outbound`]. The stream keeps
+/// that receiver open until it is taken, so the outbound channel never closes
+/// under a writer. Both directions are bounded, though:
+/// [`DEFAULT_CHANNEL_CAPACITY`] frames each, unless
+/// [`Self::with_channel_capacity`] sets another size. Once a direction holds
+/// that many frames that nobody has drained, `try_send` returns `Full` and an
+/// awaited `send` waits, as on a real transport's bounded queue. A test that
+/// writes more frames than that without reading them should raise the
+/// capacity or drain the receiver.
 ///
 /// The inbound receiver has a single owner, as on a real transport: a second
 /// [`MediaStream::try_frames_in`] fails with [`RvoipError::InvalidState`], and
@@ -42,8 +50,25 @@ pub struct FakeMediaStream {
 impl FakeMediaStream {
     /// A stream of `kind` carrying `codec`, flowing in `direction`.
     pub fn new(kind: StreamKind, codec: CodecInfo, direction: Direction) -> Self {
-        let (inbound_tx, inbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (outbound_tx, outbound_rx) = mpsc::channel(CHANNEL_CAPACITY);
+        Self::with_capacity(kind, codec, direction, DEFAULT_CHANNEL_CAPACITY)
+    }
+
+    /// The same stream with room for `capacity` undrained frames in each
+    /// direction (at least one). Call it before handing the stream out: it
+    /// builds new channels and gives the stream a new id.
+    pub fn with_channel_capacity(self, capacity: usize) -> Self {
+        Self::with_capacity(self.kind, self.codec, self.direction, capacity)
+    }
+
+    fn with_capacity(
+        kind: StreamKind,
+        codec: CodecInfo,
+        direction: Direction,
+        capacity: usize,
+    ) -> Self {
+        let capacity = capacity.max(1);
+        let (inbound_tx, inbound_rx) = mpsc::channel(capacity);
+        let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
         Self {
             id: StreamId::new(),
             kind,
