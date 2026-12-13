@@ -532,7 +532,7 @@ async fn adapter_ended_auto_ends_session_when_last_connection_leaves() {
     // depending on which spawned task runs first.
     let mut saw_conn_ended = false;
     let mut saw_sess_ended = false;
-    for _ in 0..2 {
+    while !(saw_conn_ended && saw_sess_ended) {
         match next_event(&mut events).await {
             Event::ConnectionEnded { connection_id, .. } => {
                 assert_eq!(connection_id, connid);
@@ -542,6 +542,9 @@ async fn adapter_ended_auto_ends_session_when_last_connection_leaves() {
                 assert_eq!(session_id, sid);
                 saw_sess_ended = true;
             }
+            // The automatic end finalizes the Session's vCon, as
+            // `end_session` does.
+            Event::VconReady { session_id, .. } => assert_eq!(session_id, sid),
             other => panic!("unexpected event during auto-end: {other:?}"),
         }
     }
