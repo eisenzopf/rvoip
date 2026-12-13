@@ -1602,7 +1602,8 @@ over the ordinary UCTP envelope (§3) without a new envelope type or wire
 version. This section specifies only the generic mechanism: advertisement,
 opt-in, the gates a profile command passes, how replies and errors are formed,
 and replay. It defines no profile payloads: each profile owns its command
-schema. Mobile push, `rvoip.push/1` (§5.9), is one such profile. The rvoip
+schema. Mobile push, `rvoip.push/1` (§5.9), is one such profile, and §18
+defines the standard profile `conversation-control/1`. The rvoip
 reference implementation is
 `rvoip_uctp::application::ApplicationHandler`, installed on the coordinator.
 
