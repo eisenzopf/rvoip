@@ -7,16 +7,17 @@
 //! adapter's outbound media pumps drop server media instead of sending it to
 //! the peer. Inbound media is never gated here: the peer decides what it
 //! sends.
+//!
+//! The per-frame cost of the gate is one relaxed atomic load
+//! ([`MediaHoldGate::is_held`]); nothing is locked or allocated per frame.
+//! Media stacks with their own send gate (the WebSocket WebRTC bridge)
+//! subscribe with [`MediaHoldGate::on_change`] instead and pay nothing new
+//! per frame.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use rvoip_core::capability::CodecInfo;
-use rvoip_core::connection::Direction;
 use rvoip_core::error::{Result as CoreResult, RvoipError};
-use rvoip_core::ids::StreamId;
-use rvoip_core::stream::{MediaFrame, MediaReceiverReservation, MediaStream, QualitySnapshot};
 use tokio::sync::mpsc;
 
 use crate::envelope::UctpEnvelope;
@@ -32,13 +33,36 @@ pub const MUTE_ACTION: &str = "mute";
 /// `connection.update` action that unmutes the sender's Streams.
 pub const UNMUTE_ACTION: &str = "unmute";
 
+const LOCAL_HOLD: u8 = 0b01;
+const REMOTE_HOLD: u8 = 0b10;
+
+type HoldListener = Box<dyn Fn(bool) + Send + Sync>;
+
 #[derive(Default)]
 struct HoldFlags {
-    local: AtomicBool,
-    remote: AtomicBool,
+    /// `LOCAL_HOLD | REMOTE_HOLD` bits; zero while media flows.
+    held: AtomicU8,
     /// Serializes local hold/resume updates so the gate and the last
     /// `connection.update` sent to the peer always agree.
     update: tokio::sync::Mutex<()>,
+    /// Told the combined held state after every change. Control path only.
+    listener: parking_lot::Mutex<Option<HoldListener>>,
+}
+
+impl HoldFlags {
+    fn set(&self, bit: u8, held: bool) -> bool {
+        let previous = if held {
+            self.held.fetch_or(bit, Ordering::AcqRel)
+        } else {
+            self.held.fetch_and(!bit, Ordering::AcqRel)
+        };
+        // Report under the listener lock, reading the state again, so racing
+        // changes reach the listener in an order that ends on the latest state.
+        if let Some(listener) = self.listener.lock().as_ref() {
+            listener(self.held.load(Ordering::Acquire) != 0);
+        }
+        previous & bit != 0
+    }
 }
 
 /// Shared hold state for one UCTP route.
@@ -69,28 +93,41 @@ impl MediaHoldGate {
     /// Record a local hold (`true`) or resume (`false`). Returns the previous
     /// local state.
     pub fn set_local_hold(&self, held: bool) -> bool {
-        self.flags.local.swap(held, Ordering::AcqRel)
+        self.flags.set(LOCAL_HOLD, held)
     }
 
     /// Record a peer hold (`true`) or resume (`false`). Returns the previous
     /// peer state.
     pub fn set_remote_hold(&self, held: bool) -> bool {
-        self.flags.remote.swap(held, Ordering::AcqRel)
+        self.flags.set(REMOTE_HOLD, held)
     }
 
     /// Whether this side has put the Connection on hold.
     pub fn is_local_hold(&self) -> bool {
-        self.flags.local.load(Ordering::Acquire)
+        self.flags.held.load(Ordering::Acquire) & LOCAL_HOLD != 0
     }
 
     /// Whether the peer has put the Connection on hold.
     pub fn is_remote_hold(&self) -> bool {
-        self.flags.remote.load(Ordering::Acquire)
+        self.flags.held.load(Ordering::Acquire) & REMOTE_HOLD != 0
     }
 
-    /// Whether outbound media must be dropped: either side holds.
+    /// Whether outbound media must be dropped: either side holds. One relaxed
+    /// atomic load, cheap enough for a per-frame check.
+    #[inline]
     pub fn is_held(&self) -> bool {
-        self.is_local_hold() || self.is_remote_hold()
+        self.flags.held.load(Ordering::Relaxed) != 0
+    }
+
+    /// Call `listener` with the combined held state now and after every
+    /// change, replacing any earlier listener. For media stacks that gate
+    /// sends themselves, so the frame path needs no extra check. The
+    /// listener runs on the caller's thread while a lock is held: keep it
+    /// short and do not touch this gate from it.
+    pub fn on_change(&self, listener: impl Fn(bool) + Send + Sync + 'static) {
+        let mut slot = self.flags.listener.lock();
+        listener(self.flags.held.load(Ordering::Acquire) != 0);
+        *slot = Some(Box::new(listener));
     }
 }
 
@@ -134,94 +171,6 @@ pub async fn send_hold_update(
     Ok(())
 }
 
-/// A [`MediaStream`] whose outbound frames pass through a [`MediaHoldGate`].
-///
-/// Used by substrates whose media stream comes from another crate and has no
-/// gate of its own (the WebSocket WebRTC bridge). Outbound frames are relayed
-/// to the inner stream's sender and dropped while the gate is held; every
-/// other call goes to the inner stream.
-pub struct HoldGatedMediaStream {
-    inner: Arc<dyn MediaStream>,
-    out_tx: mpsc::Sender<MediaFrame>,
-}
-
-impl HoldGatedMediaStream {
-    /// Wrap `inner`. Must be called inside a Tokio runtime: it spawns the
-    /// relay task, which ends when the wrapper and every sender it handed out
-    /// are dropped, or when the inner stream stops accepting frames.
-    pub fn wrap(inner: Arc<dyn MediaStream>, gate: MediaHoldGate) -> Arc<Self> {
-        let inner_tx = inner.frames_out();
-        let capacity = inner_tx.max_capacity().max(1);
-        let (out_tx, mut out_rx) = mpsc::channel::<MediaFrame>(capacity);
-        tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if gate.is_held() {
-                    metrics::counter!(
-                        "uctp_datagram_drops_total",
-                        "direction" => "out",
-                        "transport" => "websocket",
-                        "reason" => "held"
-                    )
-                    .increment(1);
-                    continue;
-                }
-                if inner_tx.send(frame).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Arc::new(Self { inner, out_tx })
-    }
-}
-
-#[async_trait]
-impl MediaStream for HoldGatedMediaStream {
-    fn id(&self) -> StreamId {
-        self.inner.id()
-    }
-
-    fn kind(&self) -> rvoip_core::stream::StreamKind {
-        self.inner.kind()
-    }
-
-    fn codec(&self) -> CodecInfo {
-        self.inner.codec()
-    }
-
-    fn direction(&self) -> Direction {
-        self.inner.direction()
-    }
-
-    fn source_ready(&self) -> bool {
-        self.inner.source_ready()
-    }
-
-    #[allow(deprecated)]
-    fn frames_in(&self) -> mpsc::Receiver<MediaFrame> {
-        self.inner.frames_in()
-    }
-
-    fn try_frames_in(&self) -> CoreResult<mpsc::Receiver<MediaFrame>> {
-        self.inner.try_frames_in()
-    }
-
-    fn reserve_frames_in(&self) -> CoreResult<MediaReceiverReservation> {
-        self.inner.reserve_frames_in()
-    }
-
-    fn frames_out(&self) -> mpsc::Sender<MediaFrame> {
-        self.out_tx.clone()
-    }
-
-    fn quality_snapshot(&self) -> QualitySnapshot {
-        self.inner.quality_snapshot()
-    }
-
-    async fn close(self: Arc<Self>) -> CoreResult<()> {
-        Arc::clone(&self.inner).close().await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +197,19 @@ mod tests {
         let payload: ConnectionUpdate = env.decode_payload().unwrap();
         assert_eq!(payload.action, "hold");
         assert!(payload.streams.is_empty());
+    }
+
+    #[test]
+    fn listener_sees_the_initial_and_every_combined_state() {
+        let gate = MediaHoldGate::new();
+        gate.set_remote_hold(true);
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        gate.on_change(move |held| sink.lock().push(held));
+        gate.set_local_hold(true);
+        gate.set_remote_hold(false);
+        gate.set_local_hold(false);
+        assert_eq!(*seen.lock(), vec![true, true, true, false]);
     }
 
     #[tokio::test]

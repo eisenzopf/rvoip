@@ -53,6 +53,7 @@ metrics.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-subscriber.workspace = true
 # Browser and bridge examples negotiate Opus and must exercise the real
@@ -107,3 +108,7 @@ path = "examples/uctp_to_sip_bridge/uctp_agent_ws.rs"
 [[example]]
 name = "sip_caller"
 path = "examples/uctp_to_sip_bridge/sip_caller.rs"
+
+[[bench]]
+name = "default_path"
+harness = false

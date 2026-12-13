@@ -73,6 +73,7 @@ struct WebRtcMediaStreamInner {
     cancel: Arc<Notify>,
     send_deadline_ms: u64,
     task_counter: Option<Arc<AtomicUsize>>,
+    outbound_writer: Arc<OutboundAudioRtpWriter>,
 }
 
 /// Concrete media stream — supports late remote-track attachment.
@@ -81,6 +82,15 @@ pub struct WebRtcMediaStream {
 }
 
 impl WebRtcMediaStream {
+    /// Put outbound media on hold (`true`) or resume it (`false`). While
+    /// held, frames written to [`MediaStream::frames_out`] (and RFC 4733
+    /// events on the same sender) are dropped without an error and use no
+    /// RTP sequence numbers. The check shares the existing per-packet sender
+    /// state, so this adds nothing to the send path when unused.
+    pub fn set_outbound_held(&self, held: bool) {
+        self.inner.outbound_writer.set_held(held);
+    }
+
     /// Attach a remote track after the stream was created (late `on_track`).
     pub fn attach_remote(&self, track: Arc<dyn TrackRemote>) {
         let identity = track_identity(&track);
@@ -256,7 +266,7 @@ pub(crate) fn from_tracks_with_dtmf_events_and_task_counter(
     let outbound_writer = outbound_writer
         .unwrap_or_else(|| OutboundAudioRtpWriter::new(local, local_ssrc, codec.clock_rate_hz));
     pumps.push(spawn_outbound_pump_with_writer_tracked(
-        outbound_writer,
+        Arc::clone(&outbound_writer),
         frames_out_rx,
         payload_type,
         task_counter.clone(),
@@ -294,6 +304,7 @@ pub(crate) fn from_tracks_with_dtmf_events_and_task_counter(
             cancel,
             send_deadline_ms,
             task_counter,
+            outbound_writer,
         }),
     })
 }
@@ -398,6 +409,11 @@ mod receiver_ownership_tests {
                 cancel: Arc::new(Notify::new()),
                 send_deadline_ms: DEFAULT_INBOUND_SEND_DEADLINE_MS,
                 task_counter: None,
+                outbound_writer: OutboundAudioRtpWriter::new(
+                    super::inbound_queue_tests::local_track(),
+                    0x0102_0304,
+                    48_000,
+                ),
             }),
         };
 
@@ -547,7 +563,7 @@ mod inbound_queue_tests {
         }
     }
 
-    fn local_track() -> Arc<TrackLocalStaticRTP> {
+    pub(super) fn local_track() -> Arc<TrackLocalStaticRTP> {
         Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
             "local-stream".into(),
             "local-audio".into(),
