@@ -18,7 +18,8 @@
 //! subscriber tracks. The server rolls the offer back, stops re-offering on
 //! that Connection, and keeps the behaviour it had before subscriber tracks
 //! existed: the Stream's media goes to the Connection's primary audio
-//! track.
+//! track. A client that does not answer in time is treated the same way, so
+//! later publishers do not each wait out the timeout again.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -92,12 +93,49 @@ pub(crate) struct SubscriberTrackStream {
     shared: Arc<Shared>,
 }
 
-fn payload_type_for(codec: &CodecInfo) -> u8 {
-    match codec.name.to_ascii_lowercase().as_str() {
-        "pcmu" | "g.711-mu" => 0,
-        "pcma" | "g.711-a" => 8,
-        // Opus is registered at PT 111 by the WebRTC media engine.
-        _ => 111,
+/// The payload type the answer accepted for `codec` in the section `mid`.
+fn negotiated_payload_type(answer: &str, mid: &str, codec: &CodecInfo) -> Option<u8> {
+    let mid_line = format!("a=mid:{mid}");
+    let section = answer
+        .split("\nm=")
+        .find(|section| section.lines().any(|line| line.trim() == mid_line))?;
+    let mut lines = section.lines();
+    // `audio <port> <proto> <pt> <pt> ...`: the payload types offered here.
+    let formats: Vec<&str> = lines
+        .next()?
+        .trim()
+        .trim_start_matches("m=")
+        .split_whitespace()
+        .skip(3)
+        .collect();
+    section.lines().find_map(|line| {
+        let (pt, encoding) = line.trim().strip_prefix("a=rtpmap:")?.split_once(' ')?;
+        if !formats.contains(&pt) {
+            return None;
+        }
+        let mut parts = encoding.split('/');
+        let name = parts.next()?;
+        let rate: u32 = parts.next()?.parse().ok()?;
+        (name.eq_ignore_ascii_case(&codec.name) && rate == codec.clock_rate_hz)
+            .then(|| pt.parse().ok())
+            .flatten()
+    })
+}
+
+/// Why a subscriber track was not set up.
+struct Failure {
+    reason: &'static str,
+    /// The `stream_local_id` went out in `stream.opened`, so it must not
+    /// be reused.
+    id_sent: bool,
+}
+
+impl From<&'static str> for Failure {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            reason,
+            id_sent: false,
+        }
     }
 }
 
@@ -145,11 +183,18 @@ pub(crate) fn start(
                     *target = Target::Track(media);
                 }
             }
-            Err(reason) => {
+            Err(failure) => {
                 debug!(
                     ?subscriber,
-                    reason, "rvoip-websocket: subscriber track not added; using the primary track"
+                    reason = failure.reason,
+                    "rvoip-websocket: subscriber track not added; using the primary track"
                 );
+                if !failure.id_sent {
+                    shared
+                        .route
+                        .coordinator
+                        .release_stream_local_id(shared.local_id);
+                }
                 if !matches!(*target, Target::Closed) {
                     *target = Target::Primary;
                 }
@@ -195,8 +240,8 @@ fn wire_connection(route: &Route) -> Result<String, &'static str> {
         .map_err(|_| "connection has no bound wire id")
 }
 
-/// Re-offer, apply the client's answer, and return the reply's verdict.
-async fn renegotiate(shared: &Shared) -> Result<(), &'static str> {
+/// Re-offer, apply the client's answer, and return the answer SDP.
+async fn renegotiate(shared: &Shared) -> Result<String, &'static str> {
     let peer = shared.bridge.peer();
     let offer = peer
         .create_renegotiation_offer()
@@ -236,7 +281,10 @@ async fn renegotiate(shared: &Shared) -> Result<(), &'static str> {
         }
         Ok(_) => None,
         Err(_) => {
+            // A client that does not answer in time is not asked again:
+            // otherwise every later publisher would wait out the timeout.
             let _ = peer.rollback_local().await;
+            shared.tracks.unsupported.store(true, Ordering::Release);
             return Err("no reply to the re-offer");
         }
     };
@@ -251,7 +299,7 @@ async fn renegotiate(shared: &Shared) -> Result<(), &'static str> {
         let _ = peer.rollback_local().await;
         return Err("client answer could not be applied");
     }
-    Ok(())
+    Ok(answer.sdp)
 }
 
 async fn announce(
@@ -293,23 +341,27 @@ async fn add_track(
     id: &StreamId,
     kind: StreamKind,
     codec: CodecInfo,
-) -> Result<Arc<WebRtcMediaStream>, &'static str> {
+) -> Result<Arc<WebRtcMediaStream>, Failure> {
     if kind != StreamKind::Audio {
-        return Err("only audio subscriber tracks are supported");
+        return Err("only audio subscriber tracks are supported".into());
     }
     let _turn = shared.tracks.renegotiation.lock().await;
     if shared.tracks.unsupported() {
-        return Err("client does not support subscriber tracks");
+        return Err("client does not support subscriber tracks".into());
     }
     let peer = shared.bridge.peer();
     // The browser's own offer/answer must finish before the server offers.
-    peer.wait_connected(RENEGOTIATION_TIMEOUT)
-        .await
-        .map_err(|_| "connection never came up")?;
+    // Waiting is bounded once per Connection: on timeout the Connection is
+    // marked so later publishers fall back at once.
+    if peer.wait_connected(RENEGOTIATION_TIMEOUT).await.is_err() {
+        shared.tracks.unsupported.store(true, Ordering::Release);
+        return Err("connection never came up".into());
+    }
     let deadline = tokio::time::Instant::now() + RENEGOTIATION_TIMEOUT;
     while !peer.signaling_is_stable().await {
         if tokio::time::Instant::now() >= deadline {
-            return Err("signaling never became stable");
+            shared.tracks.unsupported.store(true, Ordering::Release);
+            return Err("signaling never became stable".into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -317,16 +369,53 @@ async fn add_track(
         .add_local_audio_track_with_id(shared.track_id.clone(), codec.clone())
         .await
         .map_err(|_| "could not add the track")?;
-    if let Err(reason) = renegotiate(shared).await {
-        let _ = peer
-            .remove_local_audio_track_with_id(&shared.track_id)
-            .await;
-        return Err(reason);
+    let answer = match renegotiate(shared).await {
+        Ok(answer) => answer,
+        Err(reason) => {
+            let _ = peer
+                .remove_local_audio_track_with_id(&shared.track_id)
+                .await;
+            return Err(reason.into());
+        }
+    };
+    // From here the track is negotiated: any failure must take it off the
+    // PeerConnection again, or the client keeps an orphaned section.
+    match open_and_announce(shared, id, &codec, &track, &answer).await {
+        Ok(media) => Ok(media),
+        Err(failure) => {
+            if peer
+                .remove_local_audio_track_with_id(&shared.track_id)
+                .await
+                .unwrap_or(false)
+            {
+                if let Err(reason) = renegotiate(shared).await {
+                    debug!(
+                        reason,
+                        "rvoip-websocket: failed subscriber track not renegotiated away"
+                    );
+                }
+            }
+            Err(failure)
+        }
     }
+}
+
+/// Send `stream.opened` and the `subscriber-track` announcement for a
+/// negotiated track, and build the stream that writes into it.
+async fn open_and_announce(
+    shared: &Shared,
+    id: &StreamId,
+    codec: &CodecInfo,
+    track: &rvoip_webrtc::LocalAudioTrack,
+    answer: &str,
+) -> Result<Arc<WebRtcMediaStream>, Failure> {
+    let peer = shared.bridge.peer();
     let mid = peer
         .local_audio_mid_with_id(&shared.track_id)
         .await
         .ok_or("track has no mid")?;
+    let payload_type =
+        negotiated_payload_type(answer, &mid, codec).ok_or("answer did not accept the codec")?;
 
     // The subscriber's handle for the Stream, as on the other substrates.
     let connid = wire_connection(&shared.route)?;
@@ -352,20 +441,26 @@ async fn add_track(
     )
     .with_sid(shared.route.sid.clone())
     .with_connid(connid);
+    // A send that fails never queued the envelope, so the id stays unseen.
     shared
         .route
         .out_tx
         .send(opened)
         .await
         .map_err(|_| "signaling closed")?;
-    announce(shared, &mid, track.ssrc, false).await?;
+    announce(shared, &mid, track.ssrc, false)
+        .await
+        .map_err(|reason| Failure {
+            reason,
+            id_sent: true,
+        })?;
 
     Ok(from_tracks(
         id.clone(),
         codec.clone(),
-        track.track,
+        Arc::clone(&track.track),
         track.ssrc,
-        payload_type_for(&codec),
+        payload_type,
         None,
     ))
 }
@@ -396,7 +491,7 @@ async fn remove_track(shared: Arc<Shared>, media: Option<Arc<WebRtcMediaStream>>
         return;
     };
     match renegotiate(&shared).await {
-        Ok(()) => {
+        Ok(_) => {
             if let Err(reason) = announce(&shared, &mid, track.ssrc, true).await {
                 warn!(
                     reason,
@@ -455,5 +550,68 @@ impl MediaStream for SubscriberTrackStream {
             Target::Pending | Target::Primary | Target::Closed => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codec(name: &str, clock_rate_hz: u32) -> CodecInfo {
+        CodecInfo {
+            name: name.into(),
+            clock_rate_hz,
+            channels: 2,
+            fmtp: None,
+            payload_type: None,
+        }
+    }
+
+    const ANSWER: &str = "v=0\r\n\
+        o=- 1 2 IN IP4 127.0.0.1\r\n\
+        s=-\r\n\
+        t=0 0\r\n\
+        m=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\n\
+        a=mid:0\r\n\
+        a=rtpmap:111 opus/48000/2\r\n\
+        a=rtpmap:0 PCMU/8000\r\n\
+        m=audio 9 UDP/TLS/RTP/SAVPF 109\r\n\
+        a=mid:3\r\n\
+        a=recvonly\r\n\
+        a=rtpmap:109 opus/48000/2\r\n\
+        a=rtpmap:0 PCMU/8000\r\n";
+
+    #[test]
+    fn payload_type_comes_from_the_answered_section() {
+        // The section for mid 3 answered opus at 109, not the usual 111.
+        assert_eq!(
+            negotiated_payload_type(ANSWER, "3", &codec("opus", 48_000)),
+            Some(109)
+        );
+        assert_eq!(
+            negotiated_payload_type(ANSWER, "0", &codec("OPUS", 48_000)),
+            Some(111)
+        );
+        assert_eq!(
+            negotiated_payload_type(ANSWER, "0", &codec("pcmu", 8_000)),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_codec_the_answer_did_not_accept_has_no_payload_type() {
+        // PCMU has an rtpmap in mid 3 but is not on its m-line.
+        assert_eq!(
+            negotiated_payload_type(ANSWER, "3", &codec("pcmu", 8_000)),
+            None
+        );
+        assert_eq!(
+            negotiated_payload_type(ANSWER, "3", &codec("opus", 16_000)),
+            None
+        );
+        assert_eq!(
+            negotiated_payload_type(ANSWER, "7", &codec("opus", 48_000)),
+            None
+        );
     }
 }

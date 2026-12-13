@@ -2467,3 +2467,26 @@ async fn conversation_close_emits_closed_on_reply() {
     assert_eq!(closed.msg_type, MessageType::ConversationClosed);
     assert_eq!(closed.cid.as_deref(), Some("conv_test"));
 }
+
+#[tokio::test]
+async fn released_adapter_stream_local_ids_are_handed_out_again() {
+    let (_in_tx, in_rx) = mpsc::channel(8);
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let (events_tx, _events_rx) = mpsc::channel(8);
+    let coord = UctpCoordinator::start("websocket", in_rx, out_tx, events_tx, bearer_stub());
+
+    let first = coord.allocate_stream_local_id().expect("first");
+    let second = coord.allocate_stream_local_id().expect("second");
+    assert_ne!(first, second);
+
+    // An id given back unused is the next one handed out, once.
+    coord.release_stream_local_id(first);
+    coord.release_stream_local_id(first);
+    assert_eq!(coord.allocate_stream_local_id().expect("reused"), first);
+    let fresh = coord.allocate_stream_local_id().expect("fresh");
+    assert!(fresh != first && fresh != second);
+
+    // Ids this allocator never handed out are not adopted.
+    coord.release_stream_local_id(u16::MAX);
+    assert_ne!(coord.allocate_stream_local_id().expect("next"), u16::MAX);
+}

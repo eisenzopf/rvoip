@@ -92,10 +92,20 @@ struct Harness {
     _adapter: Arc<UctpWsAdapter>,
 }
 
+/// How the client replies to a server re-offer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReOffers {
+    /// Answer with SDP, as the spec asks.
+    Answer,
+    /// Ack without SDP, like a client from before subscriber tracks.
+    AckOnly,
+    /// Never reply.
+    Ignore,
+}
+
 /// Start a server, connect a browser-style client, and complete its first
-/// offer/answer. With `answers` the client answers server re-offers; without
-/// it the client only acks them, like a client from before subscriber tracks.
-async fn connect(answers: bool) -> Harness {
+/// offer/answer. `re_offers` says how the client treats server re-offers.
+async fn connect(re_offers: ReOffers) -> Harness {
     let _ = tracing_subscriber::fmt::try_init();
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -247,11 +257,15 @@ async fn connect(answers: bool) -> Harness {
                     match update.action.as_str() {
                         "renegotiate-media" => {
                             let _ = seen_tx.send(Seen::ReOffer).await;
-                            if !answers {
-                                let _ = client
-                                    .send(reply(MessageType::Ack, serde_json::json!({})))
-                                    .await;
-                                continue;
+                            match re_offers {
+                                ReOffers::Answer => {}
+                                ReOffers::AckOnly => {
+                                    let _ = client
+                                        .send(reply(MessageType::Ack, serde_json::json!({})))
+                                        .await;
+                                    continue;
+                                }
+                                ReOffers::Ignore => continue,
                             }
                             let offer: WebRtcSubstrateSetup =
                                 serde_json::from_value(update.details["substrate_setup"].clone())
@@ -333,7 +347,7 @@ const FROM_B: &[u8] = &[0xF0, 0xAA, 0x55, 0x01];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_publishers_reach_a_websocket_subscriber_on_their_own_tracks() {
-    let mut harness = connect(true).await;
+    let mut harness = connect(ReOffers::Answer).await;
     let orchestrator = Arc::clone(&harness.orchestrator);
     let sid = SessionId::new();
     let publishers = [
@@ -460,7 +474,7 @@ async fn two_publishers_reach_a_websocket_subscriber_on_their_own_tracks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_only_acks_keeps_the_primary_track() {
-    let mut harness = connect(false).await;
+    let mut harness = connect(ReOffers::AckOnly).await;
     let orchestrator = Arc::clone(&harness.orchestrator);
     let sid = SessionId::new();
     let publisher = ConnectionId::new();
@@ -528,4 +542,128 @@ async fn a_client_that_only_acks_keeps_the_primary_track() {
         "nothing announced without an answer: {seen:?}"
     );
     inbound.close().await.ok();
+}
+
+/// The client's primary remote track, once media has arrived on it.
+type PrimaryRx = Option<(
+    Arc<rvoip_webrtc::media::WebRtcMediaStream>,
+    mpsc::Receiver<MediaFrame>,
+)>;
+
+/// Fan `payload` out from `publisher` until it arrives on the client's
+/// primary remote track. Frames with other payloads are skipped.
+async fn primary_media_arrives(
+    harness: &Harness,
+    primary: &mut PrimaryRx,
+    sid: &SessionId,
+    publisher: &ConnectionId,
+    stream: &StreamId,
+    payload: &'static [u8],
+) {
+    let orchestrator = Arc::clone(&harness.orchestrator);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut timestamp = 0u32;
+    if primary.is_none() {
+        let remote = loop {
+            assert!(tokio::time::Instant::now() < deadline, "no primary media");
+            timestamp += 960;
+            orchestrator
+                .fanout_frame(sid, publisher, stream, frame(payload, timestamp))
+                .await;
+            if let Some(track) = harness.peer.try_recv_remote_track().await {
+                break track;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let inbound = from_tracks(
+            StreamId::new(),
+            opus(),
+            harness.peer.local_audio_track().expect("client track"),
+            harness.peer.local_audio_ssrc().expect("client ssrc"),
+            111,
+            Some(remote),
+        );
+        let frames = inbound.try_frames_in().expect("frames in");
+        *primary = Some((inbound, frames));
+    }
+    let (_, frames) = primary.as_mut().expect("primary receiver");
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "no primary media");
+        timestamp += 960;
+        orchestrator
+            .fanout_frame(sid, publisher, stream, frame(payload, timestamp))
+            .await;
+        if let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(100), frames.recv()).await
+        {
+            if &frame.payload[..] == payload {
+                break;
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_never_answers_is_asked_once() {
+    let mut harness = connect(ReOffers::Ignore).await;
+    let orchestrator = Arc::clone(&harness.orchestrator);
+    let sid = SessionId::new();
+    let (publisher_a, stream_a) = (ConnectionId::new(), StreamId::new());
+    let (publisher_b, stream_b) = (ConnectionId::new(), StreamId::new());
+    for (publisher, stream) in [(&publisher_a, &stream_a), (&publisher_b, &stream_b)] {
+        orchestrator.add_subscription(
+            sid.clone(),
+            harness.connection.clone(),
+            publisher.clone(),
+            stream.clone(),
+        );
+    }
+
+    // The first publisher triggers a re-offer the client ignores; after the
+    // timeout its media falls back to the primary track.
+    let mut primary = None;
+    primary_media_arrives(
+        &harness,
+        &mut primary,
+        &sid,
+        &publisher_a,
+        &stream_a,
+        FROM_A,
+    )
+    .await;
+    // A later publisher must not wait out the timeout again: no re-offer,
+    // and its media reaches the primary track right away.
+    let started = tokio::time::Instant::now();
+    primary_media_arrives(
+        &harness,
+        &mut primary,
+        &sid,
+        &publisher_b,
+        &stream_b,
+        FROM_B,
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "second publisher waited {:?}",
+        started.elapsed()
+    );
+
+    let mut seen = Vec::new();
+    while let Ok(event) = harness.seen.try_recv() {
+        seen.push(event);
+    }
+    assert_eq!(
+        seen.iter()
+            .filter(|event| matches!(event, Seen::ReOffer))
+            .count(),
+        1,
+        "one re-offer, then no more: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Seen::Track { .. } | Seen::Opened { .. })),
+        "nothing announced without an answer: {seen:?}"
+    );
 }

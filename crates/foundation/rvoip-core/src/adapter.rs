@@ -322,9 +322,6 @@ pub fn legacy_normalized_event_receiver(
     receiver
 }
 
-/// The cross-transport adapter contract. Every transport-specific crate
-/// (rvoip-sip, rvoip-webrtc, rvoip-quic, rvoip-webtransport, rvoip-websocket)
-/// implements this so the [`crate::Orchestrator`] can dispatch generically.
 /// What [`ConnectionAdapter::allocate_subscriber_stream_for`] is asked to
 /// allocate: a stream on `subscriber`'s Connection carrying `publisher`'s
 /// Stream `publisher_stream`.
@@ -365,6 +362,9 @@ impl SubscriberStreamRequest {
     }
 }
 
+/// The cross-transport adapter contract. Every transport-specific crate
+/// (rvoip-sip, rvoip-webrtc, rvoip-quic, rvoip-webtransport, rvoip-websocket)
+/// implements this so the [`crate::Orchestrator`] can dispatch generically.
 #[async_trait::async_trait]
 pub trait ConnectionAdapter: Send + Sync {
     fn transport(&self) -> Transport;
