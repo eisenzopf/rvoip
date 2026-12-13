@@ -38,13 +38,19 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "error",
+        "id": "env_vec07a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec07a",
         "payload": {
           "code": 422,
           "category": "application",
           "reason": "invalid-command"
-        },
-        "inherit_ids": true
+        }
       }
     }
   ],

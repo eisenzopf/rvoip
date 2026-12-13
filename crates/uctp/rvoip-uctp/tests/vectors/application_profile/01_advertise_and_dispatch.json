@@ -40,11 +40,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "ack",
+        "id": "env_vec01a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec01a",
         "payload": {
           "accepted": true
-        },
-        "inherit_ids": true
+        }
       }
     }
   ],

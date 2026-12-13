@@ -1,6 +1,6 @@
 {
   "name": "11_refusal_does_not_consume_id",
-  "description": "Refused commands (401, 403, 429, 501) do not record their envelope id, so the same id can be sent again and reaches handle, not replay.",
+  "description": "Refused unsigned commands (401, 403, 429, 501) do not record their envelope id, so the same id can be sent again and reaches handle, not replay.",
   "server": {
     "handler": {
       "profile": "example/control-v1",
@@ -40,13 +40,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "error",
+        "id": "env_vec11a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "in_reply_to": "env_vec11a",
         "payload": {
           "code": 501,
           "category": "capability",
-          "reason": "unsupported-application-profile"
-        },
-        "inherit_ids": false
+          "reason": "unsupported-application-profile",
+          "details": null
+        }
       }
     },
     {
@@ -68,11 +72,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "ack",
+        "id": "env_vec11a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec11a",
         "payload": {
           "accepted": true
-        },
-        "inherit_ids": true
+        }
       }
     }
   ],

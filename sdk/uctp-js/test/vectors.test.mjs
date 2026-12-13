@@ -33,12 +33,6 @@ function server(advertisement) {
   };
 }
 
-function reply(request, expect) {
-  const ids = { in_reply_to: request.id };
-  if (expect.inherit_ids) for (const key of ['cid', 'sid', 'connid']) if (request[key]) ids[key] = request[key];
-  return envelope(expect.type, structuredClone(expect.payload), ids);
-}
-
 test('vector files are present', () => assert.ok(vectors.length >= 14));
 
 for (const vector of vectors) {
@@ -86,26 +80,19 @@ for (const vector of vectors) {
       const pending = client.request(request);
       assert.deepEqual(socket.sent.at(-1), request);
       if (!step.expect) { unanswered.push(pending); continue; }
-      socket.emit(reply(request, step.expect));
+      // The exact reply envelope the Rust coordinator produces for this step.
+      socket.emit(step.expect);
       if (step.expect.type === 'error') {
         await assert.rejects(pending, error => {
           assert.ok(error instanceof UctpError);
           assert.equal(error.requestId, request.id);
           assert.equal(error.code, step.expect.payload.code);
           assert.equal(error.outcomeUnknown, false);
-          for (const [key, value] of Object.entries(step.expect.payload)) {
-            assert.deepEqual(error.response.payload[key], value);
-          }
+          assert.deepEqual(error.response, step.expect);
           return true;
         });
       } else {
-        const frame = await pending;
-        assert.equal(frame.type, step.expect.type);
-        assert.equal(frame.in_reply_to, request.id);
-        assert.deepEqual(frame.payload, step.expect.payload);
-        if (step.expect.inherit_ids) {
-          assert.deepEqual([frame.cid, frame.sid, frame.connid], [request.cid, request.sid, request.connid]);
-        }
+        assert.deepEqual(await pending, step.expect);
       }
     }
     client.close();

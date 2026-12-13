@@ -43,11 +43,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "ack",
+        "id": "env_vec12a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec12a",
         "payload": {
           "accepted": true
-        },
-        "inherit_ids": true
+        }
       }
     },
     {
@@ -69,11 +75,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "ack",
+        "id": "env_vec12a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec12a",
         "payload": {
           "accepted": true
-        },
-        "inherit_ids": true
+        }
       }
     }
   ],

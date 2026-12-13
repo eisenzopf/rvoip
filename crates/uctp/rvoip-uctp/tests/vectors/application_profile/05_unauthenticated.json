@@ -22,7 +22,6 @@
   },
   "steps": [
     {
-      "phase": "before_auth",
       "send": {
         "v": 1,
         "type": "message.send",
@@ -41,14 +40,21 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "error",
+        "id": "env_vec05a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec05a",
         "payload": {
           "code": 401,
           "category": "auth",
-          "reason": "unauthenticated"
-        },
-        "inherit_ids": false
-      }
+          "reason": "unauthenticated",
+          "details": null
+        }
+      },
+      "phase": "before_auth"
     }
   ],
   "handler_calls": {

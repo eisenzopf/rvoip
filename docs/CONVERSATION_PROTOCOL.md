@@ -1441,12 +1441,17 @@ Cadence: default every 5s; tunable per Connection via `connection.update`.
   "in_reply_to": "<offending envelope id, if applicable>",
   "payload": {
     "code": 488,
-    "category": "protocol" | "auth" | "media" | "policy" | "transient",
+    "category": "protocol" | "auth" | "media" | "policy" | "transient" | "capability" | "application",
     "reason": "incompatible-capabilities",
     "details": { /* type-specific */ }
   }
 }
 ```
+
+`capability` marks a request the receiver understands but this server
+does not offer, for example an unadvertised application profile (§17.2) or
+`488` incompatible capabilities. `application` marks an error produced by an
+application profile handler (§17.4) rather than by the protocol layer.
 
 ### 11.2 Error code ranges
 
@@ -1606,8 +1611,9 @@ coordinator tests and the `sdk/uctp-js` client tests both run them.
 
 ### 17.1 Profile names and advertisement
 
-A profile is named by an opaque, nonempty string chosen by the host, for
-example `example/control-v1`. Put a version in the name: a changed command
+A profile is named by an opaque string chosen by the host, for example
+`example/control-v1`. The server does not check the name; use a nonempty one,
+because the reference JavaScript client refuses an empty profile name. Put a version in the name: a changed command
 schema is a new profile name. A server serves at most one profile per
 connection in this revision.
 
@@ -1640,8 +1646,8 @@ profile ignore the field.
 ### 17.2 Opting in: `payload.profile`
 
 A client opts a single envelope into a profile by putting the profile name in
-a top-level **string** field `payload.profile`. Any envelope `type` may carry
-it; the profile, not the type, decides what the command means. Everything else
+a top-level **string** field `payload.profile`. The profile, not the type,
+decides what the command means. Everything else
 in the envelope (`id`, `cid`, `sid`, `connid`, the rest of `payload`) is passed
 to the profile unchanged.
 
@@ -1653,7 +1659,23 @@ to the profile unchanged.
 }
 ```
 
-How a server routes an envelope:
+**Eligible types.** Every envelope `type` is eligible except these, whose
+`payload.profile` is always plain data:
+
+- the handshake and session-auth types: `auth.hello`, `auth.challenge`,
+  `auth.response`, `auth.session`, `auth.keepalive`, `auth.bye`,
+  `auth.refresh`, and any other type beginning with `auth.`;
+- the non-command types `ack` and `error`.
+
+Types this server does not recognise are eligible. Without a served profile, an
+unknown type is ignored as §3.2 says, profile field or not. With a served
+profile, an unknown type carrying `payload.profile` is a profile command, so a
+profile can define its own operation types (for example
+`conversation.subscribe` in §18). A profile command passes the authentication
+gate (§17.3), so in practice only an authenticated peer's commands reach the
+profile.
+
+How a server routes an eligible envelope:
 
 | Server state | `payload.profile` | Result |
 |---|---|---|
@@ -1693,8 +1715,17 @@ the objects it names.
 
 ### 17.4 Replies
 
-Every profile command gets exactly one correlated reply, except when the
-connection closes first.
+Every profile command that reaches dispatch gets exactly one correlated reply,
+with these exceptions:
+
+- An envelope whose `id` or `in_reply_to` is not a valid envelope identifier
+  (§3.1) is dropped before any gate, with no reply.
+- A signed resend whose `id` the signature replay store has already seen gets
+  `401 replay-detected` from the signature gate (§17.6).
+- In the default inline mode a handler that panics stops the peer's signaling
+  driver, and the connection is torn down without a reply. Only concurrent mode
+  (§17.5) answers a panic with `500`.
+- When the connection closes first, there is no reply.
 
 - **Success.** The reply is whatever envelope the profile returns (for example
   `ack`, or a profile event type). The server sets `in_reply_to` to the
@@ -1729,8 +1760,9 @@ envelopes (for example a cancel) are dispatched while it is pending, and its
 reply is sent when it completes, so replies may arrive out of order. A command
 that arrives while N calls are in flight is refused at once with `error 429`
 `transient` / `application-handler-busy` rather than queued. In concurrent mode
-a handler that crashes is answered with `error 500` `transient` /
-`application-handler-panic`.
+a handler that panics is answered with `error 500` `transient` /
+`application-handler-panic` and the connection stays up. In inline mode a panic
+tears the connection down (§17.4). The `504` timeout applies in both modes.
 
 When the connection closes, in-flight calls are cancelled and their replies are
 dropped.
@@ -1742,9 +1774,16 @@ default window: 5 minutes, `UctpCoordinatorCaps::replay_protection`). It is
 transport replay protection, not an idempotency store: it does not survive a
 reconnect.
 
-- An `id` is recorded only when the command passes every gate in §17.3. A
-  command refused with `401`, `403`, `429` or `501` leaves no record, so the
-  client may send the same `id` again.
+- An `id` is recorded only when the command passes every gate in §17.3. For
+  unsigned envelopes, a command refused with `401`, `403`, `429` or `501`
+  leaves no record, so the client may send the same `id` again.
+- With RFC 9421 signature checking on (§5.5), the signature gate (step 2)
+  consumes the `id` in its own replay store as soon as the signature verifies,
+  before the later gates run. A signed command refused at a later gate cannot
+  be resent with the same `id`: that gets `401` `auth` / `replay-detected`. A
+  signed resend needs a new `id` and a new signature. The same applies to a
+  signed duplicate of an accepted command: the signature gate refuses it, so
+  `replay` (below) is reached only by unsigned envelopes.
 - The first accepted delivery of an `id` runs the profile's **handle**.
 - A later delivery of the same `id` inside the window runs the profile's
   **replay** instead. Replay MUST NOT repeat any effect. It MAY return the
@@ -1762,7 +1801,9 @@ profile-defined key) before it acts, so a client may resend a command whose
 outcome it does not know after a timeout or a reconnect. Clients MUST NOT
 resend a command automatically. When an application resends one whose outcome
 is unknown, it MUST resend the exact envelope it first sent, with the same `id`
-and content.
+and content. With signed traffic the resend carries a new `id` and signature
+(above), so a profile serving signed clients keys its idempotency on a
+profile-defined key in the payload rather than on the envelope `id`.
 
 ### 17.7 Compatibility
 

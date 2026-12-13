@@ -328,3 +328,61 @@ async fn stalled_application_handler_times_out_without_wedging_the_peer() {
     assert_eq!(after.in_reply_to.as_deref(), Some(legacy.id.as_str()));
     coordinator.shutdown().await;
 }
+
+#[tokio::test]
+async fn handshake_envelopes_with_a_profile_field_never_reach_profile_dispatch() {
+    // A client that stamps `payload.profile` on every envelope, including the
+    // handshake, must still authenticate: `auth.*`, `ack` and `error` are not
+    // profile commands, so the field is ordinary data on them.
+    let handler = Arc::new(Handler::default());
+    let (coordinator, input, mut output) = coordinator(Some(handler.clone()), bearer_stub());
+    let mut hello = serde_json::to_value(auth::AuthHello {
+        device: auth::Device {
+            id: "dev_profile".into(),
+            kind: "desktop".into(),
+            platform: "test".into(),
+            sdk_version: "test/1".into(),
+        },
+        auth_methods: vec!["bearer".into()],
+        capabilities: json!({}),
+    })
+    .unwrap();
+    hello["profile"] = json!("example/control-v1");
+    input
+        .send(UctpEnvelope::new(MessageType::AuthHello, hello))
+        .await
+        .unwrap();
+    let challenge = receive(&mut output).await;
+    assert_eq!(challenge.msg_type, MessageType::AuthChallenge);
+    let mut credential = serde_json::to_value(auth::AuthResponse {
+        method: "bearer".into(),
+        credential: "test-token".into(),
+        actor_token: None,
+    })
+    .unwrap();
+    credential["profile"] = json!("example/control-v1");
+    let response =
+        UctpEnvelope::new(MessageType::AuthResponse, credential).with_in_reply_to(challenge.id);
+    input.send(response).await.unwrap();
+    assert_eq!(
+        receive(&mut output).await.msg_type,
+        MessageType::AuthSession
+    );
+
+    // An unsolicited `ack` with a profile field is not a command either: it is
+    // dropped without a reply, and the next profile command is still served.
+    input
+        .send(UctpEnvelope::new(
+            MessageType::Ack,
+            json!({"profile": "example/control-v1"}),
+        ))
+        .await
+        .unwrap();
+    let command = request();
+    input.send(command.clone()).await.unwrap();
+    let reply = receive(&mut output).await;
+    assert_eq!(reply.in_reply_to.as_deref(), Some(command.id.as_str()));
+    assert_eq!(reply.msg_type, MessageType::Ack);
+    assert_eq!(handler.effects.load(Ordering::SeqCst), 1);
+    coordinator.shutdown().await;
+}

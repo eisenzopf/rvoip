@@ -1356,13 +1356,32 @@ impl UctpCoordinator {
         // complete application context, including recipients and request IDs.
         // The branch is opt-in: without an installed handler, a `profile`
         // payload field is ordinary data and the envelope keeps its legacy
-        // dispatch path below.
-        let profile_request = self.application_handler.get().and_then(|handler| {
-            env.payload
-                .get("profile")
-                .and_then(|v| v.as_str())
-                .map(|profile| (Arc::clone(handler), handler.profile() == profile))
-        });
+        // dispatch path below. Handshake (`auth.*`) envelopes and the
+        // non-command `ack` / `error` types never reach a profile: a
+        // `profile` field on them is ordinary data, so it cannot turn the
+        // pre-auth handshake into a 401.
+        let profile_eligible = !matches!(
+            env.msg_type,
+            MessageType::AuthHello
+                | MessageType::AuthChallenge
+                | MessageType::AuthResponse
+                | MessageType::AuthSession
+                | MessageType::AuthKeepalive
+                | MessageType::AuthBye
+                | MessageType::AuthRefresh
+                | MessageType::Ack
+                | MessageType::Error
+        ) && !matches!(&env.msg_type, MessageType::Unknown(kind) if kind.starts_with("auth."));
+        let profile_request = self
+            .application_handler
+            .get()
+            .filter(|_| profile_eligible)
+            .and_then(|handler| {
+                env.payload
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(|profile| (Arc::clone(handler), handler.profile() == profile))
+            });
         if let Some((handler, profile_matches)) = profile_request {
             if !self.require_authenticated(&env).await? {
                 return Ok(());

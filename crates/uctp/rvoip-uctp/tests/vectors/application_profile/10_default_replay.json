@@ -40,11 +40,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "ack",
+        "id": "env_vec10a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec10a",
         "payload": {
           "accepted": true
-        },
-        "inherit_ids": true
+        }
       }
     },
     {
@@ -66,13 +72,19 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "error",
+        "id": "env_vec10a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec10a",
         "payload": {
           "code": 409,
           "category": "application",
           "reason": "duplicate-request"
-        },
-        "inherit_ids": true
+        }
       }
     }
   ],

@@ -42,7 +42,10 @@ impl ApplicationHandler for VectorHandler {
         _context: ApplicationContext,
         request: UctpEnvelope,
     ) -> Result<UctpEnvelope, ApplicationError> {
-        self.handles.fetch_add(1, Ordering::SeqCst);
+        let call = self.handles.fetch_add(1, Ordering::SeqCst);
+        if self.on_handle == "panic-once" && call == 0 {
+            panic!("vector handler panics on its first call");
+        }
         if self.on_handle == "never-complete" {
             return std::future::pending().await;
         }
@@ -52,7 +55,8 @@ impl ApplicationHandler for VectorHandler {
                 error["reason"].as_str().unwrap(),
             ));
         }
-        let reply = &self.on_handle["reply"];
+        let fallback = json!({"type": "ack", "payload": {"accepted": true}});
+        let reply = self.on_handle.get("reply").unwrap_or(&fallback);
         let reply = UctpEnvelope::new(
             serde_json::from_value(reply["type"].clone()).unwrap(),
             reply["payload"].clone(),
@@ -222,6 +226,14 @@ fn start(server: &Value) -> (Peer, Option<Arc<VectorHandler>>) {
     )
 }
 
+/// Strip the fields the server mints for every envelope.
+fn without_id_and_ts(mut envelope: Value) -> Value {
+    let object = envelope.as_object_mut().expect("envelope object");
+    object.remove("id");
+    object.remove("ts");
+    envelope
+}
+
 fn assert_subset(name: &str, actual: &Value, expected: &Value) {
     for (key, value) in expected.as_object().unwrap() {
         assert_eq!(&actual[key], value, "{name}: payload.{key}");
@@ -261,20 +273,12 @@ async fn run(path: PathBuf) {
             continue;
         }
         let reply = peer.exchange(request.clone()).await;
+        // The whole reply envelope is pinned except its own fresh id and ts.
         assert_eq!(
-            reply.msg_type,
-            serde_json::from_value::<MessageType>(expect["type"].clone()).unwrap(),
-            "{name}: {:?}",
-            reply.payload
+            without_id_and_ts(serde_json::to_value(&reply).unwrap()),
+            without_id_and_ts(expect.clone()),
+            "{name}: reply envelope"
         );
-        assert_subset(&name, &reply.payload, &expect["payload"]);
-        if expect["inherit_ids"] == true {
-            assert_eq!(
-                (&reply.cid, &reply.sid, &reply.connid),
-                (&request.cid, &request.sid, &request.connid),
-                "{name}: inherited ids"
-            );
-        }
     }
     let calls = &vector["handler_calls"];
     let (handles, replays) = (

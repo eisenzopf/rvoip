@@ -43,13 +43,17 @@
         }
       },
       "expect": {
+        "v": 1,
         "type": "error",
+        "id": "env_vec06a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "in_reply_to": "env_vec06a",
         "payload": {
           "code": 403,
           "category": "auth",
-          "reason": "insufficient-scope"
-        },
-        "inherit_ids": false
+          "reason": "insufficient-scope",
+          "details": null
+        }
       }
     }
   ],
