@@ -32,7 +32,33 @@ let ad = LdapPasswordVerifierConfig::active_directory(
 );
 ```
 
-Live tests skip unless LDAP environment variables are set. With the local
+## TLS policy
+
+By default `ldap://` URLs connect in plain text and `ldaps://` URLs verify the
+server against the platform's native roots. `LdapTlsPolicy` makes this
+explicit:
+
+```rust
+use rvoip_ldap::{LdapPasswordVerifier, LdapPasswordVerifierConfig, LdapTlsPolicy};
+
+let verifier = LdapPasswordVerifier::new(LdapPasswordVerifierConfig::openldap(
+    "ldap://directory.example.com",
+    "ou=users,dc=example,dc=com",
+))?
+.with_tls_policy(
+    LdapTlsPolicy::new()
+        .require_tls(true) // refuse plain ldap:// and ldapi://
+        .starttls(true) // upgrade ldap:// with StartTLS before binding
+        .with_extra_ca_pem(std::fs::read("/etc/ssl/corp-ca.pem")?),
+)?;
+```
+
+`with_client_config` supplies a complete `rustls::ClientConfig` instead (for
+client certificates or a custom verifier).
+
+Live tests skip unless LDAP environment variables are set, including the
+fixture user's password (`RVOIP_LDAP_TEST_PASSWORD`, `RVOIP_389DS_TEST_PASSWORD`,
+`RVOIP_FREEIPA_TEST_PASSWORD` or `RVOIP_AD_TEST_PASSWORD`). With the local
 fixture:
 
 ```sh
@@ -44,6 +70,7 @@ RVOIP_LDAP_URL=ldap://127.0.0.1:1389 \
 RVOIP_LDAP_BIND_DN='cn=admin,dc=rvoip,dc=local' \
 RVOIP_LDAP_BIND_PASSWORD=adminpassword \
 RVOIP_LDAP_USER_BASE_DN='ou=users,dc=rvoip,dc=local' \
+RVOIP_LDAP_TEST_PASSWORD=<alice's fixture password> \
 cargo test -p rvoip-ldap
 ```
 
@@ -52,15 +79,24 @@ Additional live-skipping fixture variables:
 ```sh
 RVOIP_389DS_LDAP_URL=ldap://127.0.0.1:3389 \
 RVOIP_389DS_USER_BASE_DN='ou=people,dc=rvoip,dc=local' \
+RVOIP_389DS_TEST_PASSWORD=<fixture user password> \
 cargo test -p rvoip-ldap
 
 RVOIP_FREEIPA_LDAP_URL=ldap://127.0.0.1:7389 \
 RVOIP_FREEIPA_USER_BASE_DN='cn=users,cn=accounts,dc=rvoip,dc=local' \
+RVOIP_FREEIPA_TEST_PASSWORD=<fixture user password> \
 cargo test -p rvoip-ldap
 
 RVOIP_AD_LDAP_URL=ldaps://ad.example.com \
 RVOIP_AD_USER_BASE_DN='CN=Users,DC=example,DC=com' \
+RVOIP_AD_TEST_PASSWORD=<test user password> \
 cargo test -p rvoip-ldap
+
+# StartTLS against a server whose certificate is signed by ca.pem
+RVOIP_LDAP_STARTTLS_URL=ldap://ldap.example.test:389 \
+RVOIP_LDAP_CA_PEM_FILE=ca.pem \
+RVOIP_LDAP_TEST_PASSWORD=<alice's password> \
+cargo test -p rvoip-ldap live_starttls
 ```
 
 For new CPaaS or enterprise applications, prefer OIDC/SAML for login and SCIM

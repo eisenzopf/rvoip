@@ -931,9 +931,9 @@ Optional fixture commands:
 ```sh
 RVOIP_REDIS_URL=redis://127.0.0.1:6379 cargo test -p rvoip-redis --test redis_live
 RVOIP_KEYCLOAK_ENV=~/Developer/keycloak/keycloak-local.env cargo test -p rvoip-keycloak --test keycloak_live
-RVOIP_LDAP_URL=ldap://127.0.0.1:1389 cargo test -p rvoip-ldap
-RVOIP_389DS_LDAP_URL=ldap://127.0.0.1:3389 cargo test -p rvoip-ldap
-RVOIP_FREEIPA_LDAP_URL=ldap://127.0.0.1:7389 cargo test -p rvoip-ldap
+RVOIP_LDAP_URL=ldap://127.0.0.1:1389 RVOIP_LDAP_TEST_PASSWORD=<password> cargo test -p rvoip-ldap
+RVOIP_389DS_LDAP_URL=ldap://127.0.0.1:3389 RVOIP_389DS_TEST_PASSWORD=<password> cargo test -p rvoip-ldap
+RVOIP_FREEIPA_LDAP_URL=ldap://127.0.0.1:7389 RVOIP_FREEIPA_TEST_PASSWORD=<password> cargo test -p rvoip-ldap
 ```
 
 ## Production Security Checklist

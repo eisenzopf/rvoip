@@ -22,6 +22,8 @@ rvoip-core-traits.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Throwaway CA certificates for the TLS policy unit tests.
+rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

@@ -7704,6 +7704,7 @@ version = "0.5.9"
 dependencies = [
  "async-trait",
  "ldap3",
+ "rcgen 0.14.12",
  "rustls",
  "rustls-native-certs",
  "rvoip-auth-core",
