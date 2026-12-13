@@ -1,0 +1,37 @@
+{
+  "name": "08_session_invite",
+  "description": "A voice invitation addresses one Participant; the host resolves its provisioned route.",
+  "request": {
+    "v": 1,
+    "type": "session.invite",
+    "id": "env_cc08",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "medium": "voice",
+      "to": "part_guest",
+      "purpose": "Confirm the pickup time"
+    }
+  },
+  "outcome": {
+    "reply_type": "SessionAck",
+    "reply": {
+      "v": 1,
+      "type": "ack",
+      "id": "env_cc08r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc08",
+      "payload": {
+        "profile": "conversation-control/1",
+        "session": {
+          "sid": "sess_vector",
+          "state": "accepted",
+          "connid": "conn_guest",
+          "participant_id": "part_guest"
+        }
+      }
+    }
+  }
+}

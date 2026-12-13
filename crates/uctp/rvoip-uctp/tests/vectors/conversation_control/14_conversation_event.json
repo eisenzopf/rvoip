@@ -1,0 +1,25 @@
+{
+  "name": "14_conversation_event",
+  "description": "A live lease delivers each journal fact as conversation.event.",
+  "push": {
+    "v": 1,
+    "type": "conversation.event",
+    "id": "env_push_14",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "subscription_id": "sub_1",
+      "event": {
+        "seq": 14,
+        "cid": "conv_vector",
+        "event_type": "session.ended",
+        "payload": {
+          "sid": "sess_vector"
+        },
+        "created_at": "2026-01-01T00:00:05Z"
+      }
+    }
+  },
+  "push_type": "EventPush"
+}

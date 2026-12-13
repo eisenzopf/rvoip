@@ -1,0 +1,23 @@
+{
+  "name": "29_close_with_session",
+  "description": "conversation.close carries no sid or connid.",
+  "request": {
+    "v": 1,
+    "type": "conversation.close",
+    "id": "env_cc29",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "verification_note": "done"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "binding-not-allowed"
+    }
+  }
+}

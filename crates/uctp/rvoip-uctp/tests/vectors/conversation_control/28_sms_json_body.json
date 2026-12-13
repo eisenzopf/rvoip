@@ -1,0 +1,28 @@
+{
+  "name": "28_sms_json_body",
+  "description": "SMS delivery requires text/plain.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc28",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_guest"
+      ],
+      "body": "{}",
+      "delivery": "sms",
+      "content_type": "application/json"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "sms-requires-text-plain"
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "32_invite_video",
+  "description": "Only voice invitations are defined in this revision.",
+  "request": {
+    "v": 1,
+    "type": "session.invite",
+    "id": "env_cc32",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "medium": "video",
+      "to": "part_guest",
+      "purpose": "call"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "medium-must-be-voice"
+    }
+  }
+}

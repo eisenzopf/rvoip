@@ -1,0 +1,37 @@
+{
+  "name": "12_handoff_to_browser",
+  "description": "session.update kind handoff_to_browser makes the answered browser Connection the speaking peer and keeps the remote Connection.",
+  "request": {
+    "v": 1,
+    "type": "session.update",
+    "id": "env_cc12",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "connid": "conn_browser",
+    "payload": {
+      "profile": "conversation-control/1",
+      "kind": "handoff_to_browser"
+    }
+  },
+  "outcome": {
+    "reply_type": "SessionAck",
+    "reply": {
+      "v": 1,
+      "type": "ack",
+      "id": "env_cc12r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc12",
+      "payload": {
+        "profile": "conversation-control/1",
+        "session": {
+          "sid": "sess_vector",
+          "state": "speaking",
+          "connid": "conn_browser",
+          "retained_connid": "conn_guest"
+        }
+      }
+    }
+  }
+}

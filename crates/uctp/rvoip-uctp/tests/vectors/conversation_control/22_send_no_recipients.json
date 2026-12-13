@@ -1,0 +1,24 @@
+{
+  "name": "22_send_no_recipients",
+  "description": "to must name at least one Participant.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc22",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [],
+      "body": "Can we confirm the revised pickup time?"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "invalid-recipients"
+    }
+  }
+}

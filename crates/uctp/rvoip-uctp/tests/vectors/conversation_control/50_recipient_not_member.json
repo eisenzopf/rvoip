@@ -1,0 +1,26 @@
+{
+  "name": "50_recipient_not_member",
+  "description": "Host rule: every recipient must be a Participant of the Conversation.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc50",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_stranger"
+      ],
+      "body": "Can we confirm the revised pickup time?"
+    }
+  },
+  "outcome": {
+    "source": "host",
+    "error": {
+      "code": 403,
+      "reason": "not-a-member"
+    }
+  }
+}

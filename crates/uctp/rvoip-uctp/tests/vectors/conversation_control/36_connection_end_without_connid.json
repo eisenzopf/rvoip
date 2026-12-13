@@ -1,0 +1,22 @@
+{
+  "name": "36_connection_end_without_connid",
+  "description": "connection.end needs sid and connid.",
+  "request": {
+    "v": 1,
+    "type": "connection.end",
+    "id": "env_cc36",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "payload": {
+      "profile": "conversation-control/1"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "binding-required"
+    }
+  }
+}

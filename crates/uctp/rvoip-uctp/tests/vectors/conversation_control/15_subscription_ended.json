@@ -1,0 +1,18 @@
+{
+  "name": "15_subscription_ended",
+  "description": "Best-effort notice that a lease ended, with the last cursor delivered.",
+  "push": {
+    "v": 1,
+    "type": "conversation.subscription_ended",
+    "id": "env_push_15",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "subscription_id": "sub_1",
+      "reason": "expired",
+      "cursor": 14
+    }
+  },
+  "push_type": "SubscriptionEnded"
+}

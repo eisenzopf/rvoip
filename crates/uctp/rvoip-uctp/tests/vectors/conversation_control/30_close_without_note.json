@@ -1,0 +1,22 @@
+{
+  "name": "30_close_without_note",
+  "description": "conversation.close needs a nonempty verification_note.",
+  "request": {
+    "v": 1,
+    "type": "conversation.close",
+    "id": "env_cc30",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "verification_note": " "
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "verification-note-required"
+    }
+  }
+}

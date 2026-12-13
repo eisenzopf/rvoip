@@ -1,0 +1,21 @@
+{
+  "name": "39_unsupported_operation",
+  "description": "An envelope type outside conversation-control/1 is refused with 501.",
+  "request": {
+    "v": 1,
+    "type": "conversation.list",
+    "id": "env_cc39",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 501,
+      "reason": "unsupported-command"
+    }
+  }
+}
