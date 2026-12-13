@@ -81,23 +81,34 @@ async fn synchronous_send_allocates_nothing_per_packet_with_taps_off() {
     let payload = [0x55u8; 160];
     // One frame on the synchronous path. A full socket buffer defers it
     // (`sent == 0`, nothing consumed); it is retried, and a deferral must not
-    // allocate either.
-    let send = |timestamp: u32| loop {
-        let report = handle
-            .try_send_now(
-                &[RtpFrameNow {
-                    timestamp,
-                    payload: &payload,
-                    marker: false,
-                    payload_type: 0,
-                }],
-                false,
-            )
-            .unwrap();
-        if report.sent == 1 {
-            break;
+    // allocate either. The retries are bounded so a path that always defers
+    // fails the test instead of hanging it: yields first, then 1 ms sleeps
+    // (about 9 s in all) for a slow, shared runner.
+    const MAX_ATTEMPTS: u32 = 10_000;
+    const YIELDING_ATTEMPTS: u32 = 1_000;
+    let send = |timestamp: u32| {
+        for attempt in 0..MAX_ATTEMPTS {
+            let report = handle
+                .try_send_now(
+                    &[RtpFrameNow {
+                        timestamp,
+                        payload: &payload,
+                        marker: false,
+                        payload_type: 0,
+                    }],
+                    false,
+                )
+                .unwrap();
+            if report.sent == 1 {
+                return;
+            }
+            if attempt < YIELDING_ATTEMPTS {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        std::thread::yield_now();
+        panic!("the synchronous path deferred one frame {MAX_ATTEMPTS} times in a row");
     };
     // Warm up: first-send caches and buffers.
     for i in 0..64 {
