@@ -168,6 +168,9 @@ pub struct CrossBridgeHandle {
     backend: CrossBridgeBackend,
     pub(crate) peer_ticket: Option<super::peer_switch::PeerRouteTicket>,
     pub(crate) peer_transport_fenced: bool,
+    /// Keyframe-request forwarding between the legs, when either egress leg
+    /// surfaces requests. Forwards only while media is active.
+    pub(crate) keyframe_relay: Option<super::keyframe_relay::KeyframeRelay>,
 }
 
 impl CrossBridgeHandle {
@@ -193,6 +196,7 @@ impl CrossBridgeHandle {
             created_at: Utc::now(),
             peer_ticket: None,
             peer_transport_fenced: false,
+            keyframe_relay: None,
             backend: CrossBridgeBackend::Pumps {
                 a_to_b: Some(a_to_b),
                 b_to_a: Some(b_to_a),
@@ -221,6 +225,7 @@ impl CrossBridgeHandle {
             created_at: Utc::now(),
             peer_ticket: None,
             peer_transport_fenced: false,
+            keyframe_relay: None,
             backend: CrossBridgeBackend::Pumps {
                 a_to_b: Some(a_to_b),
                 b_to_a: Some(b_to_a),
@@ -249,6 +254,7 @@ impl CrossBridgeHandle {
             created_at: Utc::now(),
             peer_ticket: None,
             peer_transport_fenced: false,
+            keyframe_relay: None,
             backend: CrossBridgeBackend::LegacyMediaGraphs {
                 a_graph,
                 b_graph,
@@ -277,6 +283,7 @@ impl CrossBridgeHandle {
             created_at: Utc::now(),
             peer_ticket: None,
             peer_transport_fenced: false,
+            keyframe_relay: None,
             backend: CrossBridgeBackend::ManagedMediaGraphs {
                 a_graph: Some(a_graph),
                 b_graph: Some(b_graph),
@@ -312,6 +319,7 @@ impl CrossBridgeHandle {
             created_at: Utc::now(),
             peer_ticket: None,
             peer_transport_fenced: false,
+            keyframe_relay: None,
             backend: CrossBridgeBackend::ManagedMediaGraphs {
                 a_graph,
                 b_graph,
@@ -345,6 +353,9 @@ impl CrossBridgeHandle {
     /// synchronous and infallible so callers can perform them while holding
     /// the bridge generation/ownership commit guard.
     pub(crate) fn activate_media(&self) {
+        if let Some(relay) = &self.keyframe_relay {
+            relay.set_active(true);
+        }
         let CrossBridgeBackend::ManagedMediaGraphs { a_to_b, b_to_a, .. } = &self.backend else {
             return;
         };
@@ -355,6 +366,9 @@ impl CrossBridgeHandle {
 
     /// Quiesce every managed route before retiring a bridge generation.
     pub(crate) fn deactivate_media(&self) {
+        if let Some(relay) = &self.keyframe_relay {
+            relay.set_active(false);
+        }
         let CrossBridgeBackend::ManagedMediaGraphs { a_to_b, b_to_a, .. } = &self.backend else {
             return;
         };
@@ -445,6 +459,7 @@ impl CrossBridgeHandle {
     /// Converge both media directions before the orchestrator reports the
     /// bridge removed. Drop remains a best-effort fallback for cancellation.
     pub async fn stop(&mut self) -> Result<()> {
+        self.keyframe_relay.take();
         if let Some(ticket) = &self.peer_ticket {
             ticket.retire_if_current();
         }
