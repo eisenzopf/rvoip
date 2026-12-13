@@ -23,6 +23,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
         "004_enterprise_identity_tables",
         include_str!("../../migrations/postgres/004_enterprise_identity_tables.sql"),
     ),
+    (
+        "005_scim_groups",
+        include_str!("../../migrations/postgres/005_scim_groups.sql"),
+    ),
 ];
 
 /// PostgreSQL-backed user store.

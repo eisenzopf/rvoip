@@ -14,6 +14,7 @@ fn expected_migrations() -> Vec<String> {
         "002_auth_security_tables",
         "003_api_key_active_state",
         "004_enterprise_identity_tables",
+        "005_scim_groups",
     ]
     .into_iter()
     .map(str::to_string)
@@ -55,6 +56,7 @@ async fn assert_migrated_schema(pool: &SqlitePool) {
     assert!(table_exists(pool, "sip_digest_credentials").await);
     assert!(table_exists(pool, "external_identities").await);
     assert!(table_exists(pool, "passkey_credentials").await);
+    assert!(table_exists(pool, "scim_groups").await);
     assert!(column_exists(pool, "api_keys", "active").await);
 }
 

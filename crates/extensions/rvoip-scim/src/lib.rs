@@ -54,6 +54,7 @@ use users_core::{
     AuthenticationService, CreateUserRequest, Error as UsersError, ExternalIdentity,
     TokenIssueContext, UpdateUserRequest, UpsertExternalIdentityRequest, User, UserFilter,
 };
+pub use users_core::{ScimGroupMember, ScimGroupRecord, ScimGroupStore};
 use uuid::Uuid;
 
 const SCIM_USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -178,7 +179,107 @@ pub struct ScimService {
     auth_service: Arc<AuthenticationService>,
     admin_bearer: Arc<dyn BearerValidator>,
     config: ScimConfig,
-    groups: Arc<RwLock<BTreeMap<String, ScimGroup>>>,
+    groups: Arc<dyn ScimGroupStore>,
+}
+
+/// Process-local [`ScimGroupStore`], the default for [`ScimService`].
+///
+/// Groups live only as long as the process. Use
+/// [`ScimService::with_group_store`] with a users-core store
+/// (`SqliteUserStore`, or `PostgresUserStore` with the `postgres` feature) to
+/// keep them across restarts and share them between instances.
+#[derive(Debug, Default)]
+pub struct InMemoryScimGroupStore {
+    groups: RwLock<BTreeMap<(String, String), ScimGroupRecord>>,
+}
+
+impl InMemoryScimGroupStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait::async_trait]
+impl ScimGroupStore for InMemoryScimGroupStore {
+    async fn upsert_scim_group(
+        &self,
+        mut group: ScimGroupRecord,
+    ) -> users_core::Result<ScimGroupRecord> {
+        let now = Utc::now();
+        let mut groups = self.groups.write();
+        let key = (group.provider_id.clone(), group.group_id.clone());
+        group.created_at = groups.get(&key).map_or(now, |existing| existing.created_at);
+        group.updated_at = now;
+        groups.insert(key, group.clone());
+        Ok(group)
+    }
+
+    async fn get_scim_group(
+        &self,
+        provider_id: &str,
+        group_id: &str,
+    ) -> users_core::Result<Option<ScimGroupRecord>> {
+        Ok(self
+            .groups
+            .read()
+            .get(&(provider_id.to_string(), group_id.to_string()))
+            .cloned())
+    }
+
+    async fn list_scim_groups(
+        &self,
+        provider_id: &str,
+    ) -> users_core::Result<Vec<ScimGroupRecord>> {
+        Ok(self
+            .groups
+            .read()
+            .iter()
+            .filter(|((provider, _), _)| provider == provider_id)
+            .map(|(_, group)| group.clone())
+            .collect())
+    }
+
+    async fn delete_scim_group(
+        &self,
+        provider_id: &str,
+        group_id: &str,
+    ) -> users_core::Result<bool> {
+        Ok(self
+            .groups
+            .write()
+            .remove(&(provider_id.to_string(), group_id.to_string()))
+            .is_some())
+    }
+}
+
+fn group_to_record(provider_id: &str, group_id: String, group: ScimGroup) -> ScimGroupRecord {
+    ScimGroupRecord::new(provider_id, group_id, group.display_name)
+        .with_external_id(group.external_id)
+        .with_schemas(group.schemas)
+        .with_members(
+            group
+                .members
+                .into_iter()
+                .map(|member| ScimGroupMember::new(member.value, member.display))
+                .collect(),
+        )
+}
+
+fn record_to_group(record: ScimGroupRecord) -> ScimGroup {
+    ScimGroup {
+        schemas: record.schemas,
+        id: Some(record.group_id),
+        external_id: record.external_id,
+        display_name: record.display_name,
+        members: record
+            .members
+            .into_iter()
+            .map(|member| ScimGroupRef {
+                value: member.value,
+                display: member.display,
+            })
+            .collect(),
+    }
 }
 
 impl ScimService {
@@ -200,8 +301,18 @@ impl ScimService {
             auth_service,
             admin_bearer,
             config,
-            groups: Arc::new(RwLock::new(BTreeMap::new())),
+            groups: Arc::new(InMemoryScimGroupStore::new()),
         })
+    }
+
+    /// Keep SCIM Group resources in `store` instead of the default
+    /// [`InMemoryScimGroupStore`].
+    ///
+    /// Groups are stored under [`ScimConfig::provider_id`], so several SCIM
+    /// services with different provider ids can share one store.
+    pub fn with_group_store(mut self, store: Arc<dyn ScimGroupStore>) -> Self {
+        self.groups = store;
+        self
     }
 
     /// Return an Axum router for SCIM service metadata, Users, and Groups.
@@ -504,8 +615,9 @@ impl ScimService {
     /// Create or replace a SCIM group without performing Bearer auth.
     ///
     /// users-core currently models authorization groups as roles; this adapter
-    /// keeps SCIM group resources in memory and maps group display names to
-    /// users-core roles when users are provisioned.
+    /// keeps SCIM group resources in its [`ScimGroupStore`] (in memory unless
+    /// [`ScimService::with_group_store`] sets another) and maps group display
+    /// names to users-core roles when users are provisioned.
     ///
     /// Fails with [`ScimError::InvalidValue`] when the group carries more than
     /// [`ScimConfig::max_group_members_per_request`] members.
@@ -525,15 +637,18 @@ impl ScimService {
         if group.schemas.is_empty() {
             group.schemas.push(SCIM_GROUP_SCHEMA.to_string());
         }
-        self.groups.write().insert(id, group.clone());
-        Ok(group)
+        let stored = self
+            .groups
+            .upsert_scim_group(group_to_record(&self.config.provider_id, id, group))
+            .await?;
+        Ok(record_to_group(stored))
     }
 
     pub async fn get_group(&self, id: &str) -> Result<ScimGroup> {
         self.groups
-            .read()
-            .get(id)
-            .cloned()
+            .get_scim_group(&self.config.provider_id, id)
+            .await?
+            .map(record_to_group)
             .ok_or(ScimError::NotFound)
     }
 
@@ -541,7 +656,13 @@ impl ScimService {
         &self,
         request: ScimListRequest,
     ) -> Result<ScimListResponse<ScimGroup>> {
-        let mut groups = self.groups.read().values().cloned().collect::<Vec<_>>();
+        let mut groups = self
+            .groups
+            .list_scim_groups(&self.config.provider_id)
+            .await?
+            .into_iter()
+            .map(record_to_group)
+            .collect::<Vec<_>>();
         if let Some(search) = request.filter_search() {
             groups.retain(|group| {
                 group.id.as_deref() == Some(search.as_str())
@@ -603,11 +724,15 @@ impl ScimService {
     }
 
     pub async fn delete_group(&self, id: &str) -> Result<()> {
-        self.groups
-            .write()
-            .remove(id)
-            .map(|_| ())
-            .ok_or(ScimError::NotFound)
+        if self
+            .groups
+            .delete_scim_group(&self.config.provider_id, id)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(ScimError::NotFound)
+        }
     }
 
     /// Issue users-core tokens for a provisioned user after an external login
@@ -1791,6 +1916,115 @@ mod tests {
             )
             .await;
         assert!(matches!(denied, Err(ScimError::Unauthorized(_))));
+    }
+
+    fn sample_group(id: &str, display_name: &str) -> ScimGroup {
+        ScimGroup {
+            schemas: vec![],
+            id: Some(id.to_string()),
+            external_id: Some(format!("ext-{id}")),
+            display_name: display_name.to_string(),
+            members: vec![ScimGroupRef {
+                value: "alice".to_string(),
+                display: Some("Alice".to_string()),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn default_group_store_keeps_groups_per_service() {
+        let (_temp, first) = test_service(vec!["scim.write"]).await;
+        let (_temp2, second) = test_service(vec!["scim.write"]).await;
+        let created = first
+            .create_or_update_group(sample_group("g1", "supervisors"))
+            .await
+            .unwrap();
+        assert_eq!(created.schemas, vec![SCIM_GROUP_SCHEMA.to_string()]);
+        assert_eq!(
+            first.get_group("g1").await.unwrap().display_name,
+            "supervisors"
+        );
+        assert!(matches!(
+            second.get_group("g1").await,
+            Err(ScimError::NotFound)
+        ));
+        assert!(matches!(
+            first.delete_group("missing").await,
+            Err(ScimError::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_group_store_persists_and_is_shared_between_services() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_url = format!(
+            "sqlite://{}?mode=rwc",
+            temp.path().join("groups.db").display()
+        );
+        let store: Arc<dyn ScimGroupStore> =
+            Arc::new(users_core::SqliteUserStore::new(&db_url).await.unwrap());
+
+        let (_t1, first) = test_service(vec!["scim.write"]).await;
+        let first = first.with_group_store(store.clone());
+        let (_t2, second) = test_service(vec!["scim.write"]).await;
+        let second = second.with_group_store(store.clone());
+        let (_t3, other_provider) =
+            test_service_with_config(vec!["scim.write"], ScimConfig::new("entra")).await;
+        let other_provider = other_provider.with_group_store(store.clone());
+
+        let created = first
+            .create_or_update_group(sample_group("g1", "supervisors"))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(second.get_group("g1").await.unwrap()).unwrap(),
+            serde_json::to_value(&created).unwrap()
+        );
+        assert!(matches!(
+            other_provider.get_group("g1").await,
+            Err(ScimError::NotFound)
+        ));
+
+        let patched = second
+            .patch_group(
+                "g1",
+                ScimPatchRequest {
+                    operations: vec![ScimPatchOperation {
+                        op: "replace".to_string(),
+                        path: Some("members".to_string()),
+                        value: serde_json::json!([{ "value": "bob" }]),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.members.len(), 1);
+        assert_eq!(first.get_group("g1").await.unwrap().members[0].value, "bob");
+
+        let listed = first
+            .list_groups(ScimListRequest {
+                filter: Some("displayName eq \"supervisors\"".to_string()),
+                ..ScimListRequest::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.total_results, 1);
+
+        // A fresh store on the same database sees the group.
+        drop((first, second));
+        let reopened: Arc<dyn ScimGroupStore> =
+            Arc::new(users_core::SqliteUserStore::new(&db_url).await.unwrap());
+        let (_t4, restarted) = test_service(vec!["scim.write"]).await;
+        let restarted = restarted.with_group_store(reopened);
+        assert_eq!(
+            restarted.get_group("g1").await.unwrap().members[0].value,
+            "bob"
+        );
+        restarted.delete_group("g1").await.unwrap();
+        assert!(matches!(
+            restarted.get_group("g1").await,
+            Err(ScimError::NotFound)
+        ));
     }
 
     #[tokio::test]

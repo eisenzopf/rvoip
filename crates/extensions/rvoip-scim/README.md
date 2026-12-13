@@ -8,6 +8,22 @@ state, and external identity links, and serves them as an Axum router from
 `rvoip-auth-core` `BearerValidator`, so tokens can come from users-core,
 Keycloak/OIDC, OAuth2 introspection, or a custom enterprise service.
 
+## Group storage
+
+SCIM Group resources live in a `ScimGroupStore`. The default,
+`InMemoryScimGroupStore`, keeps them for the life of the process, as before.
+To keep groups across restarts and share them between instances, pass a
+users-core store, which creates a `scim_groups` table in its migrations:
+
+```rust
+let store = Arc::new(users_core::SqliteUserStore::new(&database_url).await?);
+// or users_core::PostgresUserStore with the users-core `postgres` feature
+let scim = ScimService::new(auth_service, admin_bearer, config)?.with_group_store(store);
+```
+
+Groups are stored under `ScimConfig::provider_id`, so services with different
+provider ids can share one database without seeing each other's groups.
+
 ## Configuration
 
 `ScimConfig::new(provider_id)` sets the defaults below; each has a builder

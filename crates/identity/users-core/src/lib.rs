@@ -22,6 +22,7 @@ pub mod config;
 pub mod enterprise_identity_store;
 pub mod error;
 pub mod jwt;
+pub mod scim_group_store;
 pub mod sip_digest_credentials;
 pub mod types;
 pub mod user_store;
@@ -34,6 +35,7 @@ pub use config::UsersConfig;
 pub use enterprise_identity_store::EnterpriseIdentityStore;
 pub use error::{Error, Result};
 pub use jwt::{JwtIssuer, UserClaims};
+pub use scim_group_store::{ScimGroupMember, ScimGroupRecord, ScimGroupStore};
 pub use sip_digest_credentials::{
     CreateSipDigestCredentialRequest, SipDigestAlgorithmFamily, SipDigestCredential,
 };

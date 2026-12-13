@@ -29,6 +29,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "004_enterprise_identity_tables",
         include_str!("../../migrations/004_enterprise_identity_tables.sql"),
     ),
+    (
+        "005_scim_groups",
+        include_str!("../../migrations/005_scim_groups.sql"),
+    ),
 ];
 
 /// User storage trait
