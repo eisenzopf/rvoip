@@ -990,7 +990,7 @@ async fn create_group_handler(
         .create_group_authorized(auth, group)
         .await
         .map(Json)
-        .map_err(scim_group_http_error)
+        .map_err(scim_http_error)
 }
 
 async fn list_groups_handler(
@@ -1003,7 +1003,7 @@ async fn list_groups_handler(
         .list_groups_authorized(auth, request)
         .await
         .map(Json)
-        .map_err(scim_group_http_error)
+        .map_err(scim_http_error)
 }
 
 async fn get_group_handler(
@@ -1016,7 +1016,7 @@ async fn get_group_handler(
         .get_group_authorized(auth, &id)
         .await
         .map(Json)
-        .map_err(scim_group_http_error)
+        .map_err(scim_http_error)
 }
 
 async fn replace_group_handler(
@@ -1030,7 +1030,7 @@ async fn replace_group_handler(
         .create_group_authorized(auth, group)
         .await
         .map(Json)
-        .map_err(scim_group_http_error)
+        .map_err(scim_http_error)
 }
 
 async fn patch_group_handler(
@@ -1044,7 +1044,7 @@ async fn patch_group_handler(
         .patch_group_authorized(auth, &id, patch)
         .await
         .map(Json)
-        .map_err(scim_group_http_error)
+        .map_err(scim_http_error)
 }
 
 async fn delete_group_handler(
@@ -1057,7 +1057,7 @@ async fn delete_group_handler(
         .delete_group_authorized(auth, &id)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(scim_group_http_error)
+        .map_err(scim_http_error)
 }
 
 fn authorization_header(headers: &HeaderMap) -> std::result::Result<&str, Response> {
@@ -1073,6 +1073,10 @@ fn authorization_header(headers: &HeaderMap) -> std::result::Result<&str, Respon
         })
 }
 
+/// Maps a [`ScimError`] to the router's response. A users-core database or
+/// internal error is a `503 Service Unavailable` rather than a `400`: SCIM
+/// clients treat a `400` as permanent and drop the change, while a `503` tells
+/// them to retry once the store is reachable again.
 fn scim_http_error(err: ScimError) -> Response {
     let status = match err {
         ScimError::InvalidValue(detail) => {
@@ -1081,22 +1085,12 @@ fn scim_http_error(err: ScimError) -> Response {
         ScimError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
         ScimError::NotFound => StatusCode::NOT_FOUND,
         ScimError::Conflict(_) => StatusCode::CONFLICT,
+        ScimError::Users(UsersError::Database(_) | UsersError::Internal(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         ScimError::Config(_) | ScimError::Users(_) => StatusCode::BAD_REQUEST,
     };
     (status, err.to_string()).into_response()
-}
-
-/// [`scim_http_error`] for the `/Groups` endpoints, except that a users-core
-/// database or internal error is a `503 Service Unavailable` rather than a
-/// `400`: SCIM clients treat a `400` as permanent and drop the change, while a
-/// `503` tells them to retry once the group store is reachable again.
-fn scim_group_http_error(err: ScimError) -> Response {
-    match err {
-        ScimError::Users(UsersError::Database(_) | UsersError::Internal(_)) => {
-            (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response()
-        }
-        err => scim_http_error(err),
-    }
 }
 
 /// A SCIM error response body (RFC 7644 §3.12), sent as JSON like the rest of
@@ -1990,6 +1984,58 @@ mod tests {
 
     fn unavailable() -> UsersError {
         UsersError::Internal(anyhow::anyhow!("group store unavailable"))
+    }
+
+    #[tokio::test]
+    async fn user_store_failures_are_service_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(format!(
+            "sqlite://{}?mode=rwc",
+            temp.path().join("users.db").display()
+        ));
+        let store = Arc::new(
+            users_core::SqliteUserStore::new(&config.database_url)
+                .await
+                .unwrap(),
+        );
+        let mut auth = AuthenticationService::new(
+            store.clone(),
+            users_core::JwtIssuer::new(config.jwt).unwrap(),
+            store.clone(),
+            config.password,
+        )
+        .unwrap();
+        auth.set_auth_security_store(store.clone());
+        auth.set_enterprise_identity_store(store.clone());
+        let bearer = Arc::new(StaticBearer {
+            scopes: vec!["scim.read".to_string(), "scim.write".to_string()],
+        });
+        let service = ScimService::new(Arc::new(auth), bearer, ScimConfig::new("okta")).unwrap();
+        let app = Arc::new(service).router();
+        // Every users-core call now fails with a database error.
+        store.pool().close().await;
+
+        let user = serde_json::to_vec(&serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": "alice",
+        }))
+        .unwrap();
+        let patch = serde_json::to_vec(&serde_json::json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": false}],
+        }))
+        .unwrap();
+        for (method, uri, body) in [
+            ("POST", "/Users", user.clone()),
+            ("PUT", "/Users/u1", user),
+            ("GET", "/Users", Vec::new()),
+            ("GET", "/Users/u1", Vec::new()),
+            ("PATCH", "/Users/u1", patch),
+            ("DELETE", "/Users/u1", Vec::new()),
+        ] {
+            let (status, _, _) = send(&app, method, uri, body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}");
+        }
     }
 
     #[tokio::test]
