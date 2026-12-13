@@ -56,6 +56,7 @@ jobs:
             --specialty-gate codec-features-sip-clippy
             --specialty-gate codec-features-core
             --specialty-gate feature-targets-amazon-connect
+            --specialty-gate feature-targets-core
             --specialty-gate feature-targets-moq
             --specialty-gate feature-targets-rtc
             --specialty-gate feature-targets-rtp-core

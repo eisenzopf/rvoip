@@ -1930,6 +1930,9 @@ pub struct Orchestrator {
     /// Observer routes retired on purpose while their attachment keeps
     /// running. Their terminal state must not tear the attachment down.
     retired_tap_routes: Arc<dashmap::DashSet<MediaRouteId>>,
+    /// Live Session-scoped recordings and transcriptions. While zero, a
+    /// Connection joining a Session skips the coverage lookups entirely.
+    session_observers: Arc<AtomicUsize>,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -1963,6 +1966,9 @@ pub(crate) struct RecordingHandle {
     /// when the tenant had no `max_concurrent_recordings` quota at
     /// start time.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Counts this recording among the live Session observers while it is
+    /// Session-scoped.
+    pub _session_observer: Option<ObserverCount>,
 }
 pub(crate) struct TranscriptionHandle {
     pub media: MediaTapHandle,
@@ -1976,6 +1982,25 @@ pub(crate) struct TranscriptionHandle {
     pub covered: Arc<Mutex<HashSet<ConnectionId>>>,
     /// Each leg's own stop token, a child of the transcription's.
     pub leg_stops: HashMap<ConnectionId, CancellationToken>,
+    /// Counts this transcription among the live Session observers while it
+    /// is Session-scoped.
+    pub _session_observer: Option<ObserverCount>,
+}
+
+/// One live observer in a count; dropping it takes it out again.
+pub(crate) struct ObserverCount(Arc<AtomicUsize>);
+
+impl ObserverCount {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for ObserverCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Bound on waiting for every recording pump to acknowledge a pause.
@@ -2681,6 +2706,7 @@ impl Orchestrator {
             session_recordings: Arc::new(DashMap::new()),
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
+            session_observers: Arc::new(AtomicUsize::new(0)),
         });
         orchestrator
             .self_weak
@@ -2797,6 +2823,7 @@ impl Orchestrator {
             session_recordings: Arc::new(DashMap::new()),
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
+            session_observers: Arc::new(AtomicUsize::new(0)),
         });
         orchestrator
             .self_weak
@@ -5348,8 +5375,14 @@ impl Orchestrator {
         self.sessions_by_connection
             .insert(lifecycle.connection_id.clone(), session_id.clone());
         let resumed_grace = self.resume_session_grace(session_id);
-        // Live Session recordings and transcriptions cover late joiners.
-        self.schedule_session_coverage(session_id.clone(), Some(lifecycle.connection_id.clone()));
+        // Live Session recordings and transcriptions cover late joiners. With
+        // none running anywhere this is one atomic load.
+        if self.session_observers_active() {
+            self.schedule_session_coverage(
+                session_id.clone(),
+                Some(lifecycle.connection_id.clone()),
+            );
+        }
         Ok(ConnectionSessionBinding {
             connection_id: lifecycle.connection_id.clone(),
             session_id: session_id.clone(),
@@ -5540,8 +5573,14 @@ impl Orchestrator {
             connection_id: lifecycle.connection_id.clone(),
             at: Utc::now(),
         });
-        // Live Session recordings and transcriptions cover late joiners.
-        self.schedule_session_coverage(session_id.clone(), Some(lifecycle.connection_id.clone()));
+        // Live Session recordings and transcriptions cover late joiners. With
+        // none running anywhere this is one atomic load.
+        if self.session_observers_active() {
+            self.schedule_session_coverage(
+                session_id.clone(),
+                Some(lifecycle.connection_id.clone()),
+            );
+        }
         Ok(ConnectionSessionBinding {
             connection_id: lifecycle.connection_id.clone(),
             session_id: session_id.clone(),
@@ -11012,8 +11051,10 @@ impl Orchestrator {
                     .await;
                 // A Session member whose audio stream was not ready when it
                 // joined is covered once it connects.
-                if let Some(session_id) = self.session_of(&connection_id) {
-                    self.schedule_session_coverage(session_id, Some(connection_id.clone()));
+                if self.session_observers_active() {
+                    if let Some(session_id) = self.session_of(&connection_id) {
+                        self.schedule_session_coverage(session_id, Some(connection_id.clone()));
+                    }
                 }
                 self.emit(Event::ConnectionConnected { connection_id, at });
                 if !authoritative {
@@ -13043,6 +13084,9 @@ impl Orchestrator {
                 session_id: covered_session.clone(),
                 covered: Arc::new(Mutex::new(covered)),
                 _permit: permit,
+                _session_observer: covered_session
+                    .as_ref()
+                    .map(|_| ObserverCount::new(&self.session_observers)),
             },
         );
         if let Some(session_id) = recording_session {
@@ -13294,6 +13338,9 @@ impl Orchestrator {
                 provider_name,
                 covered: Arc::new(Mutex::new(covered)),
                 leg_stops,
+                _session_observer: covered_session
+                    .as_ref()
+                    .map(|_| ObserverCount::new(&self.session_observers)),
             },
         );
         if let Some(session_id) = &covered_session {
@@ -13394,6 +13441,12 @@ impl Orchestrator {
     /// Connection in the Session when `None`. Runs in the background; a
     /// Connection without an audio stream yet is retried when it reports
     /// `Connected`.
+    /// Whether any Session-scoped recording or transcription is live.
+    #[inline]
+    fn session_observers_active(&self) -> bool {
+        self.session_observers.load(Ordering::SeqCst) > 0
+    }
+
     fn schedule_session_coverage(
         &self,
         session_id: SessionId,

@@ -83,6 +83,14 @@ class FeatureRun(NamedTuple):
 
 FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
     "feature-targets-amazon-connect": (FeatureRun("rvoip-amazon-connect", "server"),),
+    # A counting global allocator replaces mimalloc for this one target.
+    "feature-targets-core": (
+        FeatureRun(
+            "rvoip-core",
+            "alloc-counting-tests",
+            tests=("core_hot_path_allocations",),
+        ),
+    ),
     "feature-targets-moq": (
         FeatureRun("rvoip-moq", "relay-runtime"),
         FeatureRun("rvoip-redis", "moq,moq-publication"),
