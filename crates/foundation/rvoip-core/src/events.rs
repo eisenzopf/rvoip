@@ -2,7 +2,7 @@ use crate::adapter::{EndReason, TransferStatus, TransferTarget};
 use crate::identity::{AuthenticatedPrincipal, IdentityAssurance};
 use crate::ids::{
     AiAttachmentId, BridgeId, ConnectionId, ConversationId, IdentityId, ListenerId, MessageId,
-    ParticipantId, RecordingId, SessionId, StreamId, TenantId,
+    ParticipantId, RecordingId, SessionId, StreamId, TenantId, TranscriptionId,
 };
 use crate::participant::ParticipantRole;
 use crate::store::VconHandle;
@@ -97,6 +97,79 @@ impl AiTerminalFailure {
         match self {
             Self::Provider => "provider",
             Self::Media => "media",
+        }
+    }
+}
+
+/// Why a recording lost or could not finish its output. Carries no media,
+/// sink error text or other content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordingFailure {
+    /// `RecordingSink::write` returned an error. The recording stops taking
+    /// frames; later audio is not written.
+    SinkWriteFailed,
+    /// `RecordingSink::close` returned an error, so no artifact was produced
+    /// and no [`Event::RecordingComplete`] follows.
+    SinkCloseFailed,
+}
+
+impl RecordingFailure {
+    /// Stable lowercase name, used by the cross-crate projection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SinkWriteFailed => "sink_write_failed",
+            Self::SinkCloseFailed => "sink_close_failed",
+        }
+    }
+}
+
+/// Why a transcription lost audio or did not shut down cleanly. Carries no
+/// transcript text, audio or provider error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TranscriptionFailure {
+    /// `AsrStream::push` returned an error. The transcription stops taking
+    /// audio for that stream.
+    PushFailed,
+    /// `AsrStream::close` returned an error.
+    CloseFailed,
+    /// The provider did not finish within the provider teardown timeout
+    /// (see `Orchestrator::set_provider_teardown_timeout`); its task was
+    /// aborted.
+    TeardownTimedOut,
+    /// The transcription task ended abnormally (for example, it panicked).
+    TaskFailed,
+}
+
+impl TranscriptionFailure {
+    /// Stable lowercase name, used by the cross-crate projection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PushFailed => "push_failed",
+            Self::CloseFailed => "close_failed",
+            Self::TeardownTimedOut => "teardown_timed_out",
+            Self::TaskFailed => "task_failed",
+        }
+    }
+}
+
+/// Why a Session's vCon was not produced. Carries no vCon content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VconFailure {
+    /// Converting, validating or serializing the Session's vCon failed.
+    EncodeFailed,
+    /// `VconStore::put` returned an error.
+    StoreFailed,
+}
+
+impl VconFailure {
+    /// Stable lowercase name, used by the cross-crate projection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EncodeFailed => "encode_failed",
+            Self::StoreFailed => "store_failed",
         }
     }
 }
@@ -355,6 +428,20 @@ pub enum Event {
         vcon_ref: Option<VconRef>,
         at: DateTime<Utc>,
     },
+    /// A recording lost audio or could not produce its artifact. Emitted at
+    /// most once per reason for a recording; see [`RecordingFailure`].
+    RecordingFailed {
+        recording_id: RecordingId,
+        reason: RecordingFailure,
+        at: DateTime<Utc>,
+    },
+    /// A transcription lost audio or did not shut down cleanly; see
+    /// [`TranscriptionFailure`].
+    TranscriptionFailed {
+        transcription_id: TranscriptionId,
+        reason: TranscriptionFailure,
+        at: DateTime<Utc>,
+    },
 
     // --- vCon ---
     VconReady {
@@ -379,6 +466,13 @@ pub enum Event {
         session_id: SessionId,
         old: VconHandle,
         new: VconHandle,
+        at: DateTime<Utc>,
+    },
+    /// The Session ended but its vCon was not produced, so no
+    /// [`Self::VconReady`] (and no [`Self::RecordingVconLinked`]) follows.
+    VconFailed {
+        session_id: SessionId,
+        reason: VconFailure,
         at: DateTime<Utc>,
     },
 
@@ -614,12 +708,24 @@ impl fmt::Debug for Event {
                 .field("sink_bytes", &sink.len())
                 .field("vcon_ref_present", &vcon_ref.is_some())
                 .finish(),
+            Self::RecordingFailed { reason, .. } => formatter
+                .debug_struct("RecordingFailed")
+                .field("reason", reason)
+                .finish(),
+            Self::TranscriptionFailed { reason, .. } => formatter
+                .debug_struct("TranscriptionFailed")
+                .field("reason", reason)
+                .finish(),
             Self::VconReady { .. } => formatter.write_str("VconReady"),
             Self::RecordingVconLinked { connection_ids, .. } => formatter
                 .debug_struct("RecordingVconLinked")
                 .field("connections", &connection_ids.len())
                 .finish(),
             Self::VconRedacted { .. } => formatter.write_str("VconRedacted"),
+            Self::VconFailed { reason, .. } => formatter
+                .debug_struct("VconFailed")
+                .field("reason", reason)
+                .finish(),
             Self::IdentityAssuranceChanged { identity_id, .. } => formatter
                 .debug_struct("IdentityAssuranceChanged")
                 .field("identity_present", &identity_id.is_some())
@@ -1039,6 +1145,28 @@ impl Event {
                 recording_id: recording_id.to_string(),
                 sink: sink.clone(),
             },
+            RecordingFailed {
+                recording_id,
+                reason,
+                ..
+            } => RvoipCoreCrossCrateEvent::RecordingFailed {
+                recording_id: recording_id.to_string(),
+                reason: reason.as_str().to_string(),
+            },
+            TranscriptionFailed {
+                transcription_id,
+                reason,
+                ..
+            } => RvoipCoreCrossCrateEvent::TranscriptionFailed {
+                transcription_id: transcription_id.to_string(),
+                reason: reason.as_str().to_string(),
+            },
+            VconFailed {
+                session_id, reason, ..
+            } => RvoipCoreCrossCrateEvent::VconFailed {
+                session_id: session_id.to_string(),
+                reason: reason.as_str().to_string(),
+            },
             VconReady {
                 session_id, handle, ..
             } => RvoipCoreCrossCrateEvent::VconReady {
@@ -1250,6 +1378,55 @@ mod credential_diagnostic_tests {
                 );
             }
             other => panic!("handoff must retain its semantics: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failure_events_project_stable_reasons_without_content() {
+        let recording_id = RecordingId::new();
+        match projected_core(Event::RecordingFailed {
+            recording_id: recording_id.clone(),
+            reason: RecordingFailure::SinkCloseFailed,
+            at: Utc::now(),
+        }) {
+            RvoipCoreCrossCrateEvent::RecordingFailed {
+                recording_id: id,
+                reason,
+            } => {
+                assert_eq!(id, recording_id.to_string());
+                assert_eq!(reason, "sink_close_failed");
+            }
+            other => panic!("unexpected projection: {other:?}"),
+        }
+        let transcription_id = TranscriptionId::new();
+        match projected_core(Event::TranscriptionFailed {
+            transcription_id: transcription_id.clone(),
+            reason: TranscriptionFailure::TeardownTimedOut,
+            at: Utc::now(),
+        }) {
+            RvoipCoreCrossCrateEvent::TranscriptionFailed {
+                transcription_id: id,
+                reason,
+            } => {
+                assert_eq!(id, transcription_id.to_string());
+                assert_eq!(reason, "teardown_timed_out");
+            }
+            other => panic!("unexpected projection: {other:?}"),
+        }
+        let session_id = SessionId::new();
+        match projected_core(Event::VconFailed {
+            session_id: session_id.clone(),
+            reason: VconFailure::EncodeFailed,
+            at: Utc::now(),
+        }) {
+            RvoipCoreCrossCrateEvent::VconFailed {
+                session_id: id,
+                reason,
+            } => {
+                assert_eq!(id, session_id.to_string());
+                assert_eq!(reason, "encode_failed");
+            }
+            other => panic!("unexpected projection: {other:?}"),
         }
     }
 

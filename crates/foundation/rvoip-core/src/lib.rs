@@ -188,7 +188,8 @@ pub use conversation::{Conversation, ConversationPolicy, ConversationState};
 pub use error::{Result, RvoipError};
 pub use events::{
     AiTerminalFailure, AiTerminalOutcome, AnomalyKind, ConnectionProgressKind, Event,
-    ProviderTeardownFailure, SessionQualityReport, UsageKind,
+    ProviderTeardownFailure, RecordingFailure, SessionQualityReport, TranscriptionFailure,
+    UsageKind, VconFailure,
 };
 pub use identity::{
     AuthenticatedPrincipal, AuthenticationMethod, BearerAuthError, Credential, CredentialKind,
