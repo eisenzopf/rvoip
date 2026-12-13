@@ -364,6 +364,11 @@ pub(crate) fn mix_once(
 /// dropping the handle removes it in the background. Neither closes the
 /// publisher. The tap also ends on its own when the publisher's frame input
 /// closes or the conference ends.
+///
+/// Dropping the handle outside a Tokio runtime while the mixer holds its
+/// member lock cannot remove the tap: it stays in the mixer until the
+/// publisher's input closes or the conference ends. Prefer [`Self::close`],
+/// or close the publisher, when dropping off-runtime.
 #[must_use = "dropping the conference broadcast immediately detaches it"]
 pub struct ConferenceBroadcast {
     conference_id: ConferenceId,

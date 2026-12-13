@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::conversation::Conversation;
 use crate::ids::ConversationId;
@@ -149,7 +149,8 @@ fn count_failures(failures: &AtomicU64, lost: u64) {
 
 /// The worker's queue end. If a store call panics, unwinding drops this
 /// while `in_flight` is set: the write in flight and everything still queued
-/// are lost and counted.
+/// are lost and counted. A worker dropped mid-write without a panic (the
+/// runtime shutting down) is not a store failure and is not counted.
 struct MirrorWorker {
     receiver: mpsc::Receiver<MirrorOp>,
     failures: Arc<AtomicU64>,
@@ -159,6 +160,10 @@ struct MirrorWorker {
 impl Drop for MirrorWorker {
     fn drop(&mut self) {
         if !self.in_flight {
+            return;
+        }
+        if !std::thread::panicking() {
+            debug!("conversation store mirror worker stopped mid-write");
             return;
         }
         // Refuse further sends so the count below is final; senders that
