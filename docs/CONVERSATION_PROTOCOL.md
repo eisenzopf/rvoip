@@ -1861,8 +1861,8 @@ and clients MUST NOT assume another server offers them.
 |---|---|---|---|
 | `conversation.create` | no `cid` | `participants`: nonempty list of `{alias, name, role, sms?, sip?}` | `conversation.opened` with the new `cid`: `{participants: [Member], policy: "persistent"}` |
 | `conversation.subscribe` | `cid` | `after?` (cursor, default 0), `live?` (bool) | `conversation.snapshot`: `{state: "open"\|"closed", participants, events: [JournalEvent] (≤500), cursor, capabilities, subscription?}` |
-| `conversation.close` | `cid`, no `sid`/`connid` | `verification_note` (nonempty) | `conversation.closed`: `{state: "closed"}` |
-| `message.send` | `cid` | `msg_id`, `to` (1–32 distinct Participant IDs), `body` (1–16000 bytes), `content_type?` (default `text/plain`), `delivery?` (`chat` default, or `sms`), `in_reply_to_msg?` | `ack`: `{message: {msg_id, from, to, body, content_type, delivery, in_reply_to_msg?, state: "accepted", deliveries: [{id, participant_id, state}]}}` |
+| `conversation.close` | `cid`, no `sid`/`connid` | `verification_note` (must contain a non-whitespace character) | `conversation.closed`: `{state: "closed"}` |
+| `message.send` | `cid` | `msg_id` (1–128 bytes, each `A`–`Z`, `a`–`z`, `0`–`9`, `_` or `-`), `to` (1–32 distinct, nonempty Participant IDs), `body` (1–16000 bytes), `content_type?` (default `text/plain`), `delivery?` (`chat` default, or `sms`), `in_reply_to_msg?` | `ack`: `{message: {msg_id, from, to, body, content_type, delivery, in_reply_to_msg?, state: "accepted", deliveries: [{id, participant_id, state}]}}` |
 | `message.history` | `cid` | `after?` | `message.history`: `{messages: [{id, conversation_id, from_participant?, medium, body, state, created_at}] (≤500), cursor, has_more}` |
 | `session.invite` | `cid`, no `sid` | `medium: "voice"`, `to` (one Participant ID), `purpose` | `ack`: `{session: {sid, connid, participant_id, state: "accepted"}}` |
 | `session.end` | `cid`, `sid` | — | `ack`: `{session: {sid, state: "ended"}}` |

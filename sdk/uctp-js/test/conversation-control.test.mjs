@@ -39,7 +39,7 @@ async function connected(t) {
   return client;
 }
 
-test('conversation-control vector files are present', () => assert.ok(vectors.length >= 41));
+test('conversation-control vector files are present', () => assert.equal(vectors.length, 42));
 
 for (const vector of vectors) {
   test(`conversation-control vector ${vector.name}`, async t => {

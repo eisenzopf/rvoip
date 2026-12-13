@@ -333,6 +333,7 @@ pub fn parse_request(env: &UctpEnvelope) -> Result<Request, ApplicationError> {
             require(
                 !request.to.is_empty()
                     && request.to.len() <= MAX_RECIPIENTS
+                    && request.to.iter().all(|id| !id.is_empty())
                     && distinct.len() == request.to.len(),
                 "invalid-recipients",
             )?;

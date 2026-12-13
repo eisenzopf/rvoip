@@ -74,11 +74,7 @@ fn conversation_control_vectors() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     files.sort();
-    assert!(
-        files.len() >= 41,
-        "vector files missing from {}",
-        dir.display()
-    );
+    assert_eq!(files.len(), 42, "vector file count in {}", dir.display());
     for file in files {
         let vector: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let name = vector["name"].as_str().unwrap();
