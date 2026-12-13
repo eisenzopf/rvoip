@@ -55,7 +55,7 @@ impl BearerValidator for StablePrincipalValidator {
 }
 
 struct Peer {
-    _coord: Arc<UctpCoordinator>,
+    coord: Arc<UctpCoordinator>,
     in_tx: mpsc::Sender<UctpEnvelope>,
     out_rx: mpsc::Receiver<UctpEnvelope>,
     events_rx: mpsc::Receiver<UctpSessionEvent>,
@@ -144,7 +144,7 @@ async fn connect(caps: UctpCoordinatorCaps, method: &str, credential: &str) -> (
     let result = outcome(next_reply(&mut out_rx).await);
     (
         Peer {
-            _coord: coord,
+            coord,
             in_tx,
             out_rx,
             events_rx,
@@ -265,4 +265,94 @@ async fn refresh_replaces_the_stored_token() {
     assert_eq!(store.len(), 1);
     assert!(store.take(&issued.session_token).await.is_none());
     assert!(store.take(&refreshed.session_token).await.is_some());
+}
+
+/// Wait until `store` no longer holds `token` (checked without consuming).
+async fn wait_revoked(store: &InMemorySessionTokenStore, token: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.get(token).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("token was not revoked");
+}
+
+#[tokio::test]
+async fn auth_bye_revokes_the_token() {
+    let store = Arc::new(InMemorySessionTokenStore::new());
+    let caps = UctpCoordinatorCaps::default().with_session_token_store(store.clone());
+    let (peer, issued) = connect(caps.clone(), "bearer", &bearer_token()).await;
+    let issued = issued.expect("bearer auth");
+
+    peer.in_tx
+        .send(UctpEnvelope::new(
+            MessageType::AuthBye,
+            serde_json::to_value(auth::AuthBye {
+                reason: "logout".into(),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    wait_revoked(&store, &issued.session_token).await;
+
+    let (_peer, replay) = connect(caps, "session-resume", &issued.session_token).await;
+    assert_eq!(
+        replay.err(),
+        Some((401, "invalid-session-token".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn deliberate_shutdown_revokes_the_token() {
+    let store = Arc::new(InMemorySessionTokenStore::new());
+    let caps = UctpCoordinatorCaps::default().with_session_token_store(store.clone());
+    let (peer, issued) = connect(caps, "bearer", &bearer_token()).await;
+    let issued = issued.expect("bearer auth");
+    assert!(store.get(&issued.session_token).await.is_some());
+    peer.coord.shutdown().await;
+    assert!(store.get(&issued.session_token).await.is_none());
+}
+
+/// An external store that checks expiry on `get` but not on `take`.
+#[derive(Debug)]
+struct ExpiresOnTake {
+    inner: InMemorySessionTokenStore,
+}
+
+#[async_trait]
+impl SessionTokenStore for ExpiresOnTake {
+    async fn insert(&self, token: &str, record: rvoip_uctp::session_token::StoredSessionToken) {
+        self.inner.insert(token, record).await;
+    }
+
+    async fn get(&self, token: &str) -> Option<rvoip_uctp::session_token::StoredSessionToken> {
+        self.inner.get(token).await
+    }
+
+    async fn take(&self, token: &str) -> Option<rvoip_uctp::session_token::StoredSessionToken> {
+        let mut record = self.inner.take(token).await?;
+        record.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        Some(record)
+    }
+
+    async fn remove(&self, token: &str) {
+        self.inner.remove(token).await;
+    }
+}
+
+#[tokio::test]
+async fn expiry_is_checked_again_after_take() {
+    let store = Arc::new(ExpiresOnTake {
+        inner: InMemorySessionTokenStore::new(),
+    });
+    let caps = UctpCoordinatorCaps::default().with_session_token_store(store);
+    let (_first, issued) = connect(caps.clone(), "bearer", &bearer_token()).await;
+    let issued = issued.expect("bearer auth");
+    let (_second, refused) = connect(caps, "session-resume", &issued.session_token).await;
+    assert_eq!(
+        refused.err(),
+        Some((401, "invalid-session-token".to_string()))
+    );
 }

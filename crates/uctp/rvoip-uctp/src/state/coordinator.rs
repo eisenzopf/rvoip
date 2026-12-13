@@ -941,6 +941,8 @@ impl UctpCoordinator {
             return;
         }
         info!(transport = %self.transport, "uctp.coordinator: shutdown requested");
+        // A deliberate shutdown ends the session for good.
+        let _ = self.revoke_session_token().await;
         self.cancel.cancel();
         self.wait_for_driver_complete().await;
         self.finish_shutdown().await;
@@ -1569,6 +1571,8 @@ impl UctpCoordinator {
                 }
                 match other {
                     MessageType::AuthKeepalive => self.handle_auth_keepalive(env).await,
+                    // Logout: the current session token must not resume.
+                    MessageType::AuthBye => self.revoke_session_token().await,
                     MessageType::SessionInvite => self.handle_session_invite(env).await,
                     MessageType::SessionAccept => self.handle_session_accept(env).await,
                     MessageType::SessionCancel => self.handle_session_cancel(env).await,
@@ -1934,6 +1938,23 @@ impl UctpCoordinator {
     /// match the latest issued `session_token` (compared in constant time).
     /// A match refreshes liveness and is acknowledged with `ack`; a mismatch
     /// gets `401 auth/invalid-session-token` and does not count as liveness.
+    /// Revoke the peer's current session token so it can no longer resume
+    /// (CONVERSATION_PROTOCOL.md §5.2). Runs on `auth.bye` and on
+    /// [`Self::shutdown`]; call it before closing a peer deliberately. A
+    /// transport that simply drops keeps its token, so the client can
+    /// resume. No-op without a session token store.
+    pub async fn revoke_session_token(&self) -> Result<()> {
+        let Some(store) = self.caps.session_token_store.as_ref() else {
+            return Ok(());
+        };
+        let token = match &*self.peer_auth.lock() {
+            PeerAuthState::Authenticated { session_token, .. } => session_token.clone(),
+            PeerAuthState::Unauthenticated => return Ok(()),
+        };
+        store.remove(&token).await;
+        Ok(())
+    }
+
     async fn handle_auth_keepalive(&self, env: UctpEnvelope) -> Result<()> {
         let presented = match env.decode_payload::<payloads::auth::AuthKeepalive>() {
             Ok(payload) => payload.session_token,
@@ -2428,9 +2449,14 @@ impl UctpCoordinator {
         // an AAuth validator, run the dual-token check; the bearer
         // path stays for every other method (oauth2-dpop, passkey,
         // plain bearer, ...).
+        // Set for `session-resume`: the store to consume the token from once
+        // every check has passed.
+        let mut resume_store = None;
         let validation = if payload.method == crate::session_token::SESSION_RESUME_METHOD {
             // §5.2 reconnect: the credential is a session_token issued on an
-            // earlier connection. Each token resumes once.
+            // earlier connection. Each token resumes once. Peek now; the
+            // token is consumed only after the owner and resource-binding
+            // checks pass, so a refused resume leaves it usable.
             let Some(store) = self.caps.session_token_store.clone() else {
                 metrics::counter!(
                     "uctp_session_resumes_total",
@@ -2442,14 +2468,9 @@ impl UctpCoordinator {
                     .emit_error(env.id, 401, "auth", "session-resume-not-configured")
                     .await;
             };
-            match store.take(&payload.credential).await {
+            match store.get(&payload.credential).await {
                 Some(record) => {
-                    metrics::counter!(
-                        "uctp_session_resumes_total",
-                        "outcome" => "resumed",
-                        "transport" => self.transport
-                    )
-                    .increment(1);
+                    resume_store = Some(store);
                     Ok(record.principal)
                 }
                 None => {
@@ -2542,6 +2563,26 @@ impl UctpCoordinator {
                                 resource_binding_error_category(error.code),
                                 &error.reason,
                             )
+                            .await;
+                    }
+                }
+                if let Some(store) = resume_store {
+                    // Consume the token now, and check expiry again: an
+                    // external store's take may not.
+                    let taken = store
+                        .take(&payload.credential)
+                        .await
+                        .filter(|record| !record.is_expired_at(chrono::Utc::now()));
+                    let outcome = if taken.is_some() { "resumed" } else { "invalid" };
+                    metrics::counter!(
+                        "uctp_session_resumes_total",
+                        "outcome" => outcome,
+                        "transport" => self.transport
+                    )
+                    .increment(1);
+                    if taken.is_none() {
+                        return self
+                            .emit_error(env.id, 401, "auth", "invalid-session-token")
                             .await;
                     }
                 }
