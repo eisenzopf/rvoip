@@ -1309,6 +1309,19 @@ fn redacted_invite_dispatch_error<E>(failure: InviteDispatchFailure, _source: E)
     SessionError::DialogError(failure.diagnostic().to_string())
 }
 
+/// Keep the dialog layer's fixed dispatch stage as a typed reason. The lower
+/// error's message text may name addresses and headers, so it never crosses
+/// here; only the method and the fixed stage do.
+fn classified_invite_dispatch_error(
+    failure: InviteDispatchFailure,
+    kind: rvoip_sip_dialog::RequestDispatchKind,
+) -> SessionError {
+    crate::errors::RequestDispatchReason::from_dialog_kind(kind).into_session_error(
+        &rvoip_sip_core::Method::Invite,
+        || redacted_invite_dispatch_error(failure, ()),
+    )
+}
+
 fn redacted_dialog_operation_error<E>(operation: &'static str, _source: E) -> SessionError {
     SessionError::DialogError(format!("{operation} failed (class=dialog-dispatch)"))
 }
@@ -2652,17 +2665,19 @@ impl DialogAdapter {
         let dispatched = match learned_min_se {
             Some(min_se) => {
                 self.dialog_api
-                    .send_invite_with_session_timer_options(&dialog_id, opts, min_se, min_se)
+                    .send_invite_with_session_timer_options_classified(
+                        &dialog_id, opts, min_se, min_se,
+                    )
                     .await
             }
             None => {
                 self.dialog_api
-                    .send_invite_with_auth_options(&dialog_id, opts)
+                    .send_invite_with_auth_options_classified(&dialog_id, opts)
                     .await
             }
         };
         dispatched.map_err(|error| {
-            redacted_invite_dispatch_error(InviteDispatchFailure::AuthRetry, error)
+            classified_invite_dispatch_error(InviteDispatchFailure::AuthRetry, error.kind())
         })?;
         Ok(())
     }
@@ -2687,10 +2702,18 @@ impl DialogAdapter {
             opts.outbound_proxy_uri = self.outbound_proxy_uri.clone();
         }
         self.dialog_api
-            .send_invite_with_session_timer_options(&dialog_id, opts, session_secs, min_se)
+            .send_invite_with_session_timer_options_classified(
+                &dialog_id,
+                opts,
+                session_secs,
+                min_se,
+            )
             .await
             .map_err(|error| {
-                redacted_invite_dispatch_error(InviteDispatchFailure::SessionTimerRetry, error)
+                classified_invite_dispatch_error(
+                    InviteDispatchFailure::SessionTimerRetry,
+                    error.kind(),
+                )
             })?;
         Ok(())
     }
@@ -2813,9 +2836,9 @@ impl DialogAdapter {
         })?;
         let plan = self
             .dialog_api
-            .plan_initial_invite(Some(session_id.0.clone()), opts)
+            .plan_initial_invite_classified(Some(session_id.0.clone()), opts)
             .await
-            .map_err(|error| redacted_invite_dispatch_error(failure, error))?;
+            .map_err(|error| classified_invite_dispatch_error(failure, error.kind()))?;
         tracing::trace!(
             session_id = %session_id,
             operation = failure.diagnostic(),
@@ -2917,9 +2940,13 @@ impl DialogAdapter {
                                     .await;
                                 }
                             }
+                            drop(error);
                             return rollback_owned_invite(
                                 operation,
-                                Err(redacted_invite_dispatch_error(failure, error)),
+                                Err(classified_invite_dispatch_error(
+                                    failure,
+                                    rvoip_sip_dialog::RequestDispatchKind::AdmissionRefused,
+                                )),
                             )
                             .await;
                         }
@@ -2963,19 +2990,22 @@ impl DialogAdapter {
                             commit_owned_invite(operation, Ok(())).await
                         }
                         Err(error) => {
+                            let kind = error.dispatch_kind();
                             match wire_outcome {
                                 InitialInviteWireOutcome::ZeroWire => {
                                     // The dialog layer proved no INVITE byte
                                     // was offered to the transport.
-                                    let value = Err(SessionError::InviteNotSent(
-                                        failure.diagnostic().to_string(),
-                                    ));
+                                    let value = Err(
+                                        crate::errors::RequestDispatchReason::from_dialog_kind(
+                                            kind,
+                                        )
+                                        .into_invite_not_sent(),
+                                    );
                                     rollback_owned_invite(operation, value).await
                                 }
                                 InitialInviteWireOutcome::Sent
                                 | InitialInviteWireOutcome::Unknown => {
-                                    let value =
-                                        Err(redacted_invite_dispatch_error(failure, error));
+                                    let value = Err(classified_invite_dispatch_error(failure, kind));
                                     commit_owned_invite(operation, value).await
                                 }
                             }
@@ -4343,15 +4373,21 @@ impl DialogAdapter {
                     )?,
                 };
                 self.dialog_api
-                    .send_message_out_of_dialog_with_options(options)
+                    .send_message_out_of_dialog_with_options_classified(options)
                     .await
                     .map_err(|error| {
-                        let operation = if authenticated {
-                            "MESSAGE with auth"
-                        } else {
-                            "MESSAGE"
-                        };
-                        SessionError::DialogError(format!("Failed to send {operation}: {error}"))
+                        crate::errors::RequestDispatchReason::from_dialog_kind(error.kind())
+                            .into_session_error(&rvoip_sip_core::Method::Message, || {
+                                let operation = if authenticated {
+                                    "MESSAGE with auth"
+                                } else {
+                                    "MESSAGE"
+                                };
+                                let error = error.api_error();
+                                SessionError::DialogError(format!(
+                                    "Failed to send {operation}: {error}"
+                                ))
+                            })
                     })
             }
             StandaloneRequestOptions::Options(mut options) => {
@@ -4370,15 +4406,21 @@ impl DialogAdapter {
                     )?,
                 };
                 self.dialog_api
-                    .send_options_out_of_dialog_with_options(options)
+                    .send_options_out_of_dialog_with_options_classified(options)
                     .await
                     .map_err(|error| {
-                        let operation = if authenticated {
-                            "OPTIONS with auth"
-                        } else {
-                            "OPTIONS"
-                        };
-                        SessionError::DialogError(format!("Failed to send {operation}: {error}"))
+                        crate::errors::RequestDispatchReason::from_dialog_kind(error.kind())
+                            .into_session_error(&rvoip_sip_core::Method::Options, || {
+                                let operation = if authenticated {
+                                    "OPTIONS with auth"
+                                } else {
+                                    "OPTIONS"
+                                };
+                                let error = error.api_error();
+                                SessionError::DialogError(format!(
+                                    "Failed to send {operation}: {error}"
+                                ))
+                            })
                     })
             }
             StandaloneRequestOptions::Subscribe {
@@ -6604,10 +6646,13 @@ mod tests {
         assert!(!resolver.contains("session_to_dialog"));
 
         for (retry, lower_wire) in [
-            ("resend_invite_with_auth", ".send_invite_with_auth_options("),
+            (
+                "resend_invite_with_auth",
+                ".send_invite_with_auth_options_classified(",
+            ),
             (
                 "resend_invite_with_session_timer_override",
-                ".send_invite_with_session_timer_options(",
+                ".send_invite_with_session_timer_options_classified(",
             ),
         ] {
             let body = rust_function_source(source, retry);

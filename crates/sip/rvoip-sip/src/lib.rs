@@ -667,7 +667,7 @@ pub use api::lifecycle::NegotiatedMedia;
 
 // Errors
 pub use errors::{
-    CallRejection, RegisterDispatchReason, Result, SdesBase64Padding, SdesNegotiationDiagnostic,
+    CallRejection, RegisterDispatchReason, RequestDispatchReason, Result, SdesBase64Padding, SdesNegotiationDiagnostic,
     SdesNegotiationFailureClass, SdesNegotiationStage, SessionError,
 };
 

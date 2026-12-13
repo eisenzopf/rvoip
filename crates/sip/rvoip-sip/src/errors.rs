@@ -211,6 +211,188 @@ impl fmt::Display for RegisterDispatchReason {
     }
 }
 
+/// Why a SIP request could not be dispatched.
+///
+/// Read it, with the request's method, from a failed call or request with
+/// [`SessionError::request_dispatch_reason`]. Each reason names a fixed stage
+/// of the send and carries no addresses, URIs or header values, so it is
+/// safe to show to a user. [`RegisterDispatchReason`] is the narrower
+/// REGISTER-only form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RequestDispatchReason {
+    /// The request's next hop (target, proxy or route) did not resolve to an
+    /// address. Check the destination's host name.
+    DestinationUnresolved,
+    /// The request could not be built from the supplied URIs, options,
+    /// headers or body.
+    RequestBuildFailed,
+    /// The dialog the request belongs to does not exist or is in a state that
+    /// does not allow the request.
+    DialogUnavailable,
+    /// The SIP stack refused to admit the request: it is shutting down, at
+    /// capacity, or the request's owner is already taken.
+    AdmissionRefused,
+    /// The client transaction for the request could not be created.
+    TransactionCreateFailed,
+    /// The transport did not send the request.
+    SendFailed,
+    /// No final response arrived before the transaction timed out.
+    Timeout,
+    /// Any other failure while dispatching the request.
+    Other,
+}
+
+impl RequestDispatchReason {
+    const ALL: [Self; 8] = [
+        Self::DestinationUnresolved,
+        Self::RequestBuildFailed,
+        Self::DialogUnavailable,
+        Self::AdmissionRefused,
+        Self::TransactionCreateFailed,
+        Self::SendFailed,
+        Self::Timeout,
+        Self::Other,
+    ];
+
+    /// Methods whose dispatch failures carry a reason. Extension methods are
+    /// left out: their names are caller-controlled text.
+    const METHODS: [rvoip_sip_core::Method; 14] = [
+        rvoip_sip_core::Method::Invite,
+        rvoip_sip_core::Method::Ack,
+        rvoip_sip_core::Method::Bye,
+        rvoip_sip_core::Method::Cancel,
+        rvoip_sip_core::Method::Register,
+        rvoip_sip_core::Method::Options,
+        rvoip_sip_core::Method::Subscribe,
+        rvoip_sip_core::Method::Notify,
+        rvoip_sip_core::Method::Update,
+        rvoip_sip_core::Method::Refer,
+        rvoip_sip_core::Method::Info,
+        rvoip_sip_core::Method::Message,
+        rvoip_sip_core::Method::Prack,
+        rvoip_sip_core::Method::Publish,
+    ];
+
+    /// Stable lower-case label for logs and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationUnresolved => "destination-unresolved",
+            Self::RequestBuildFailed => "request-build-failed",
+            Self::DialogUnavailable => "dialog-unavailable",
+            Self::AdmissionRefused => "admission-refused",
+            Self::TransactionCreateFailed => "transaction-create-failed",
+            Self::SendFailed => "send-failed",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    pub(crate) fn from_dialog_kind(kind: rvoip_sip_dialog::RequestDispatchKind) -> Self {
+        use rvoip_sip_dialog::RequestDispatchKind as Kind;
+        match kind {
+            Kind::DestinationUnresolved => Self::DestinationUnresolved,
+            Kind::RequestBuildFailed => Self::RequestBuildFailed,
+            Kind::DialogUnavailable => Self::DialogUnavailable,
+            Kind::AdmissionRefused => Self::AdmissionRefused,
+            Kind::TransactionCreateFailed => Self::TransactionCreateFailed,
+            Kind::SendFailed => Self::SendFailed,
+            Kind::Timeout => Self::Timeout,
+            _ => Self::Other,
+        }
+    }
+
+    fn from_register_reason(reason: RegisterDispatchReason) -> Self {
+        match reason {
+            RegisterDispatchReason::DestinationUnresolved => Self::DestinationUnresolved,
+            RegisterDispatchReason::RequestBuildFailed => Self::RequestBuildFailed,
+            RegisterDispatchReason::TransactionCreateFailed => Self::TransactionCreateFailed,
+            RegisterDispatchReason::SendFailed => Self::SendFailed,
+            RegisterDispatchReason::Timeout => Self::Timeout,
+            RegisterDispatchReason::Other => Self::Other,
+        }
+    }
+
+    /// The fixed method name written into dispatch error text, or `None` for
+    /// an extension method.
+    fn method_label(method: &rvoip_sip_core::Method) -> Option<&'static str> {
+        use rvoip_sip_core::Method;
+        Some(match method {
+            Method::Invite => "INVITE",
+            Method::Ack => "ACK",
+            Method::Bye => "BYE",
+            Method::Cancel => "CANCEL",
+            Method::Register => "REGISTER",
+            Method::Options => "OPTIONS",
+            Method::Subscribe => "SUBSCRIBE",
+            Method::Notify => "NOTIFY",
+            Method::Update => "UPDATE",
+            Method::Refer => "REFER",
+            Method::Info => "INFO",
+            Method::Message => "MESSAGE",
+            Method::Prack => "PRACK",
+            Method::Publish => "PUBLISH",
+            Method::Extension(_) => return None,
+        })
+    }
+
+    /// The fixed, redaction-safe text that carries a method and reason. It
+    /// has the same shape as the REGISTER-only text, so REGISTER failures read
+    /// back through both accessors. `None` for an extension method.
+    fn dispatch_text(self, method: &rvoip_sip_core::Method) -> Option<String> {
+        Self::method_label(method).map(|label| {
+            format!(
+                "send {label} failed (class=dialog-dispatch, reason={})",
+                self.as_str()
+            )
+        })
+    }
+
+    /// Read a method and reason back from text written by
+    /// [`dispatch_text`](Self::dispatch_text), by exact match only.
+    fn parse_dispatch_text(text: &str) -> Option<(rvoip_sip_core::Method, Self)> {
+        let rest = text.strip_prefix("send ")?;
+        let (label, rest) = rest.split_once(" failed (class=dialog-dispatch, reason=")?;
+        let reason = rest.strip_suffix(')')?;
+        let method = Self::METHODS
+            .into_iter()
+            .find(|method| Self::method_label(method) == Some(label))?;
+        let reason = Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == reason)?;
+        Some((method, reason))
+    }
+
+    /// The `SessionError::DialogError` the dialog adapter returns for a
+    /// request that failed with this reason, or `fallback` when the method is
+    /// an extension method.
+    pub(crate) fn into_session_error(
+        self,
+        method: &rvoip_sip_core::Method,
+        fallback: impl FnOnce() -> SessionError,
+    ) -> SessionError {
+        match self.dispatch_text(method) {
+            Some(text) => SessionError::DialogError(text),
+            None => fallback(),
+        }
+    }
+
+    /// The `SessionError::InviteNotSent` for an initial INVITE that failed
+    /// with this reason before any byte reached the network.
+    pub(crate) fn into_invite_not_sent(self) -> SessionError {
+        SessionError::InviteNotSent(
+            self.dispatch_text(&rvoip_sip_core::Method::Invite)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+impl fmt::Display for RequestDispatchReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The final SIP response that rejected an outgoing call.
 ///
 /// Read it from the error a call wait returns with
@@ -849,6 +1031,34 @@ impl SessionError {
             .find(|reason| reason.dialog_error_text() == text)
     }
 
+    /// The method of the request that could not be dispatched and why, when
+    /// this error is a dispatch failure.
+    ///
+    /// Returned by calls and requests such as
+    /// [`UnifiedCoordinator::invite`](crate::api::unified::UnifiedCoordinator::invite),
+    /// [`UnifiedCoordinator::register`](crate::api::unified::UnifiedCoordinator::register)
+    /// and an out-of-dialog OPTIONS when the request never reached a final
+    /// response: for example `(Method::Invite,
+    /// RequestDispatchReason::DestinationUnresolved)` when the called host
+    /// does not resolve. `None` for every other error, including a peer's
+    /// error response. The error's `Display` and `Debug` text stay redacted.
+    pub fn request_dispatch_reason(
+        &self,
+    ) -> Option<(rvoip_sip_core::Method, RequestDispatchReason)> {
+        let (SessionError::DialogError(text) | SessionError::InviteNotSent(text)) = self else {
+            return None;
+        };
+        if let Some(parsed) = RequestDispatchReason::parse_dispatch_text(text) {
+            return Some(parsed);
+        }
+        self.register_dispatch_reason().map(|reason| {
+            (
+                rvoip_sip_core::Method::Register,
+                RequestDispatchReason::from_register_reason(reason),
+            )
+        })
+    }
+
     /// The final SIP response that rejected an outgoing call, when this error
     /// reports one.
     ///
@@ -1301,6 +1511,131 @@ mod register_dispatch_reason_tests {
             (RegisterDispatchKind::Other, RegisterDispatchReason::Other),
         ] {
             assert_eq!(RegisterDispatchReason::from_dialog_kind(kind), reason);
+            assert_eq!(kind.as_str(), reason.as_str());
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_dispatch_reason_tests {
+    use super::{RegisterDispatchReason, RequestDispatchReason, SessionError};
+    use rvoip_sip_core::Method;
+    use rvoip_sip_dialog::RequestDispatchKind;
+
+    #[test]
+    fn every_method_and_reason_round_trips_through_its_session_error() {
+        for method in RequestDispatchReason::METHODS {
+            for reason in RequestDispatchReason::ALL {
+                let error = reason.into_session_error(&method, || unreachable!());
+                assert_eq!(
+                    error.request_dispatch_reason(),
+                    Some((method.clone(), reason))
+                );
+                assert!(error
+                    .to_string()
+                    .starts_with("Dialog error: redacted(bytes="));
+                assert!(!format!("{error:?}").contains("dialog-dispatch"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_reason_round_trips_through_invite_not_sent() {
+        for reason in RequestDispatchReason::ALL {
+            let error = reason.into_invite_not_sent();
+            assert!(matches!(error, SessionError::InviteNotSent(_)));
+            assert_eq!(
+                error.request_dispatch_reason(),
+                Some((Method::Invite, reason))
+            );
+            assert!(error
+                .to_string()
+                .starts_with("INVITE not sent: redacted(bytes="));
+        }
+    }
+
+    #[test]
+    fn extension_methods_use_the_fallback_error() {
+        let method = Method::Extension(format!("X{:08x}", rand::random::<u32>()));
+        let error = RequestDispatchReason::Timeout.into_session_error(&method, || {
+            SessionError::DialogError("send failed (class=dialog-dispatch)".into())
+        });
+        assert_eq!(error.request_dispatch_reason(), None);
+    }
+
+    #[test]
+    fn register_dispatch_errors_read_back_as_request_dispatch_reasons() {
+        for reason in RegisterDispatchReason::ALL {
+            let error = reason.into_session_error();
+            let (method, request_reason) = error
+                .request_dispatch_reason()
+                .expect("REGISTER dispatch errors carry a request reason");
+            assert_eq!(method, Method::Register);
+            assert_eq!(request_reason.as_str(), reason.as_str());
+        }
+        let error =
+            RequestDispatchReason::Timeout.into_session_error(&Method::Register, || unreachable!());
+        assert_eq!(
+            error.register_dispatch_reason(),
+            Some(RegisterDispatchReason::Timeout)
+        );
+    }
+
+    #[test]
+    fn unrelated_errors_carry_no_dispatch_reason() {
+        for error in [
+            SessionError::DialogError("send INVITE failed (class=dialog-dispatch)".into()),
+            SessionError::DialogError(
+                "send INVITE failed (class=dialog-dispatch, reason=unknown)".into(),
+            ),
+            SessionError::DialogError(
+                "send extension failed (class=dialog-dispatch, reason=timeout)".into(),
+            ),
+            SessionError::DialogError(
+                "send INVITE failed (class=dialog-dispatch, reason=timeout) ".into(),
+            ),
+            SessionError::InternalError(
+                "send INVITE failed (class=dialog-dispatch, reason=timeout)".into(),
+            ),
+            SessionError::InviteNotSent("Failed to make call (class=invite-dispatch)".into()),
+            SessionError::Other("send OPTIONS failed (class=dialog-dispatch, reason=timeout)".into()),
+            SessionError::RegistrationFailed("403".into()),
+        ] {
+            assert_eq!(error.request_dispatch_reason(), None, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn dialog_kinds_map_to_matching_reasons() {
+        for (kind, reason) in [
+            (
+                RequestDispatchKind::DestinationUnresolved,
+                RequestDispatchReason::DestinationUnresolved,
+            ),
+            (
+                RequestDispatchKind::RequestBuildFailed,
+                RequestDispatchReason::RequestBuildFailed,
+            ),
+            (
+                RequestDispatchKind::DialogUnavailable,
+                RequestDispatchReason::DialogUnavailable,
+            ),
+            (
+                RequestDispatchKind::AdmissionRefused,
+                RequestDispatchReason::AdmissionRefused,
+            ),
+            (
+                RequestDispatchKind::TransactionCreateFailed,
+                RequestDispatchReason::TransactionCreateFailed,
+            ),
+            (
+                RequestDispatchKind::SendFailed,
+                RequestDispatchReason::SendFailed,
+            ),
+            (RequestDispatchKind::Timeout, RequestDispatchReason::Timeout),
+            (RequestDispatchKind::Other, RequestDispatchReason::Other),
+        ] {
+            assert_eq!(RequestDispatchReason::from_dialog_kind(kind), reason);
             assert_eq!(kind.as_str(), reason.as_str());
         }
     }
