@@ -493,6 +493,126 @@ impl VapiCallStatus {
     }
 }
 
+/// The most calls [`VapiCallQuery::with_limit`] accepts.
+pub const MAX_VAPI_CALL_QUERY_LIMIT: u32 = 1000;
+
+/// Filters for [`crate::VapiAdapter::list_calls`] (`GET /call`).
+///
+/// A plain query: it lists calls and reports what Vapi says about them. It
+/// cannot prove that a listed call is the one a crashed process created, so
+/// any reconciliation built on it can only call a match probable.
+///
+/// The assistant, creation window and limit are sent to Vapi. Vapi's list
+/// API has no metadata filter, so [`Self::with_metadata_marker`] is applied
+/// here to the page Vapi returns: combine it with a creation window or limit
+/// that keeps that page small.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct VapiCallQuery {
+    pub(crate) assistant_id: Option<String>,
+    pub(crate) created_at_or_after: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) created_before: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) limit: Option<u32>,
+    pub(crate) metadata_marker: Option<(String, Value)>,
+}
+
+impl VapiCallQuery {
+    /// A query with no filters: Vapi's default page of recent calls.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only calls of this saved assistant (`assistantId`).
+    pub fn with_assistant_id(mut self, assistant_id: impl Into<String>) -> Self {
+        self.assistant_id = Some(assistant_id.into());
+        self
+    }
+
+    /// Only calls created at or after this instant (`createdAtGe`).
+    pub fn with_created_at_or_after(mut self, at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.created_at_or_after = Some(at);
+        self
+    }
+
+    /// Only calls created before this instant (`createdAtLt`).
+    pub fn with_created_before(mut self, at: chrono::DateTime<chrono::Utc>) -> Self {
+        self.created_before = Some(at);
+        self
+    }
+
+    /// At most this many calls (`limit`), from 1 to
+    /// [`MAX_VAPI_CALL_QUERY_LIMIT`]. Vapi's default is 100.
+    pub fn with_limit(mut self, limit: u32) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    /// Keep only calls whose top-level `metadata[key]` equals `value`, such
+    /// as a marker set with [`VapiCallOptions::with_metadata`]. Applied to the
+    /// page Vapi returns, not sent to Vapi.
+    pub fn with_metadata_marker(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.metadata_marker = Some((key.into(), value.into()));
+        self
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self
+            .assistant_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty() || id.chars().any(char::is_control))
+        {
+            return Err(VapiError::InvalidCallOptions(
+                "the assistant ID filter is empty or has control characters",
+            ));
+        }
+        if self
+            .limit
+            .is_some_and(|limit| limit == 0 || limit > MAX_VAPI_CALL_QUERY_LIMIT)
+        {
+            return Err(VapiError::InvalidCallOptions(
+                "the call query limit is out of range",
+            ));
+        }
+        if let (Some(start), Some(end)) = (self.created_at_or_after, self.created_before) {
+            if start >= end {
+                return Err(VapiError::InvalidCallOptions(
+                    "the creation window is empty",
+                ));
+            }
+        }
+        if self
+            .metadata_marker
+            .as_ref()
+            .is_some_and(|(key, _)| key.is_empty())
+        {
+            return Err(VapiError::InvalidCallOptions(
+                "the metadata marker key is empty",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_metadata(&self, metadata: Option<&Value>) -> bool {
+        match &self.metadata_marker {
+            None => true,
+            Some((key, value)) => metadata.and_then(|m| m.get(key)) == Some(value),
+        }
+    }
+}
+
+impl fmt::Debug for VapiCallQuery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VapiCallQuery")
+            .field("assistant_id_present", &self.assistant_id.is_some())
+            .field("created_at_or_after", &self.created_at_or_after)
+            .field("created_before", &self.created_before)
+            .field("limit", &self.limit)
+            .field("metadata_marker_present", &self.metadata_marker.is_some())
+            .finish()
+    }
+}
+
 /// A Vapi call looked up by its provider reference.
 ///
 /// `Debug` shows only the status and which endpoints are present; the call
@@ -504,9 +624,15 @@ pub struct VapiCallInfo {
     pub(crate) ended_reason: Option<String>,
     pub(crate) websocket_url: Option<url::Url>,
     pub(crate) control_url: Option<url::Url>,
+    pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl VapiCallInfo {
+    /// When Vapi created the call (`createdAt`), when it reported one.
+    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.created_at
+    }
+
     /// The redacted provider reference of this call.
     pub fn reference(&self) -> &rvoip_core::adapter::ExternalConnectionReference {
         &self.reference
@@ -564,6 +690,7 @@ impl fmt::Debug for VapiCallInfo {
             .field("ended_reason_present", &self.ended_reason.is_some())
             .field("websocket_transport", &self.websocket_url.is_some())
             .field("control", &self.control_url.is_some())
+            .field("created_at", &self.created_at)
             .finish()
     }
 }

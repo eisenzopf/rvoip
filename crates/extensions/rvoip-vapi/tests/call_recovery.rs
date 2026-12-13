@@ -5,15 +5,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rvoip_core::adapter::ExternalConnectionReference;
 use rvoip_vapi::{
-    VapiAdapter, VapiApiKey, VapiAssistant, VapiCallOptions, VapiCallStatus, VapiConfig, VapiError,
-    VapiOperationKey, VapiTerminateOutcome, VAPI_CALL_REFERENCE_KIND,
+    VapiAdapter, VapiApiKey, VapiAssistant, VapiCallOptions, VapiCallQuery, VapiCallStatus,
+    VapiConfig, VapiError, VapiOperationKey, VapiTerminateOutcome, VAPI_CALL_REFERENCE_KIND,
 };
 use serde_json::{json, Value};
 use url::Url;
@@ -29,6 +29,8 @@ struct Mock {
     lookup_auth: Arc<Mutex<Vec<Option<String>>>>,
     controls: Arc<Mutex<Vec<(String, Value, Option<String>)>>>,
     calls: Arc<Mutex<HashMap<String, Value>>>,
+    list_queries: Arc<Mutex<Vec<(Option<String>, Option<String>)>>>,
+    list_body: Arc<Mutex<Option<Value>>>,
 }
 
 fn auth(headers: &HeaderMap) -> Option<String> {
@@ -50,6 +52,19 @@ async fn lookup(State(mock): State<Mock>, Path(id): Path<String>, headers: Heade
         Some(call) => Json(call.clone()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn list(State(mock): State<Mock>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
+    mock.list_queries
+        .lock()
+        .unwrap()
+        .push((query, auth(&headers)));
+    if let Some(body) = mock.list_body.lock().unwrap().clone() {
+        return Json(body).into_response();
+    }
+    let mut calls: Vec<Value> = mock.calls.lock().unwrap().values().cloned().collect();
+    calls.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Json(Value::Array(calls)).into_response()
 }
 
 async fn control(
@@ -74,7 +89,7 @@ async fn start() -> (Url, Mock) {
     let mock = Mock::default();
     *mock.base.lock().unwrap() = format!("http://{address}");
     let app = Router::new()
-        .route("/call", post(create))
+        .route("/call", post(create).get(list))
         .route("/call/{id}", get(lookup))
         .route("/control/{id}", post(control))
         .with_state(mock.clone());
@@ -266,4 +281,172 @@ fn idempotent_create_is_reported_unsupported() {
             .with_operation_key(VapiOperationKey::new("op-canary-1").unwrap());
         assert!(!format!("{options:?}").contains("op-canary-1"));
     });
+}
+
+fn query_pairs(raw: &Option<String>) -> Vec<(String, String)> {
+    let raw = raw.clone().unwrap_or_default();
+    url::form_urlencoded::parse(raw.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn list_calls_sends_provider_filters_and_never_creates() {
+    let (api_base, mock) = start().await;
+    let adapter = adapter(api_base);
+    insert_call(&mock, "call-a", "in-progress", true);
+    insert_call(&mock, "call-b", "ended", false);
+    mock.calls.lock().unwrap().get_mut("call-a").unwrap()["createdAt"] =
+        json!("2026-12-12T10:00:00.000Z");
+
+    // No filters: no query string at all.
+    let all = adapter.list_calls(&VapiCallQuery::new()).await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].reference().expose_secret(), "call-a");
+    assert_eq!(all[0].reference().kind(), VAPI_CALL_REFERENCE_KIND);
+    assert_eq!(all[0].status(), VapiCallStatus::InProgress);
+    assert!(all[0].has_control());
+    assert_eq!(
+        all[0].created_at(),
+        Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-12T10:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        )
+    );
+    assert_eq!(all[1].status(), VapiCallStatus::Ended);
+    assert_eq!(all[1].ended_reason(), Some("customer-ended-call"));
+    assert_eq!(all[1].created_at(), None);
+    assert_eq!(mock.list_queries.lock().unwrap()[0].0, None);
+    assert_eq!(
+        mock.list_queries.lock().unwrap()[0].1,
+        Some(format!("Bearer {KEY_CANARY}"))
+    );
+
+    let start_at = chrono::DateTime::parse_from_rfc3339("2026-12-12T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let end_at = start_at + chrono::Duration::minutes(5);
+    let query = VapiCallQuery::new()
+        .with_assistant_id("assistant-canary")
+        .with_created_at_or_after(start_at)
+        .with_created_before(end_at)
+        .with_limit(25);
+    assert!(!format!("{query:?}").contains("assistant-canary"));
+    adapter.list_calls(&query).await.unwrap();
+    let sent = query_pairs(&mock.list_queries.lock().unwrap()[1].0);
+    assert_eq!(
+        sent,
+        vec![
+            ("assistantId".to_owned(), "assistant-canary".to_owned()),
+            (
+                "createdAtGe".to_owned(),
+                "2026-12-12T09:00:00.000Z".to_owned()
+            ),
+            (
+                "createdAtLt".to_owned(),
+                "2026-12-12T09:05:00.000Z".to_owned()
+            ),
+            ("limit".to_owned(), "25".to_owned()),
+        ]
+    );
+
+    // A tenant credential is used instead of the adapter's.
+    adapter
+        .list_calls_with_api_key(
+            &VapiCallQuery::new(),
+            &VapiApiKey::new("tenant-key").unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.list_queries.lock().unwrap()[2].1,
+        Some("Bearer tenant-key".to_owned())
+    );
+    assert_eq!(mock.creates.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn list_calls_filters_by_metadata_marker_on_the_returned_page() {
+    let (api_base, mock) = start().await;
+    let adapter = adapter(api_base);
+    for (id, metadata) in [
+        ("call-1", json!({"rvoipOperation": "op-1", "other": 1})),
+        ("call-2", json!({"rvoipOperation": "op-2"})),
+        ("call-3", Value::Null),
+    ] {
+        insert_call(&mock, id, "in-progress", false);
+        mock.calls.lock().unwrap().get_mut(id).unwrap()["metadata"] = metadata;
+    }
+    insert_call(&mock, "call-4", "in-progress", false);
+
+    let query = VapiCallQuery::new().with_metadata_marker("rvoipOperation", "op-1");
+    let matched = adapter.list_calls(&query).await.unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].reference().expose_secret(), "call-1");
+    // The marker is not sent to Vapi, which has no metadata filter.
+    assert_eq!(mock.list_queries.lock().unwrap()[0].0, None);
+    assert!(!format!("{query:?}").contains("op-1"));
+
+    let none = adapter
+        .list_calls(&VapiCallQuery::new().with_metadata_marker("rvoipOperation", "op-9"))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+}
+
+#[tokio::test]
+async fn list_calls_rejects_bad_queries_before_any_request() {
+    let (api_base, mock) = start().await;
+    let adapter = adapter(api_base);
+    let at = chrono::Utc::now();
+    for query in [
+        VapiCallQuery::new().with_limit(0),
+        VapiCallQuery::new().with_limit(rvoip_vapi::MAX_VAPI_CALL_QUERY_LIMIT + 1),
+        VapiCallQuery::new().with_assistant_id(" "),
+        VapiCallQuery::new().with_assistant_id("a\nb"),
+        VapiCallQuery::new()
+            .with_created_at_or_after(at)
+            .with_created_before(at),
+        VapiCallQuery::new().with_metadata_marker("", "x"),
+    ] {
+        assert!(matches!(
+            adapter.list_calls(&query).await.unwrap_err(),
+            VapiError::InvalidCallOptions(_)
+        ));
+    }
+    assert!(adapter
+        .list_calls(&VapiCallQuery::new().with_limit(rvoip_vapi::MAX_VAPI_CALL_QUERY_LIMIT))
+        .await
+        .is_ok());
+    assert_eq!(mock.list_queries.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn list_calls_refuses_a_malformed_page_without_leaking_it() {
+    let (api_base, mock) = start().await;
+    let adapter = adapter(api_base);
+    *mock.list_body.lock().unwrap() = Some(json!({"results": [], "canary": CALL_CANARY}));
+    let error = adapter.list_calls(&VapiCallQuery::new()).await.unwrap_err();
+    assert!(matches!(error, VapiError::InvalidResponse(_)), "{error:?}");
+    assert!(!error.to_string().contains(CALL_CANARY));
+}
+
+#[tokio::test]
+async fn list_calls_skips_unusable_calls_and_keeps_the_rest() {
+    let (api_base, mock) = start().await;
+    let adapter = adapter(api_base);
+    *mock.list_body.lock().unwrap() = Some(json!([
+        {"id": "", "status": "queued"},
+        {"id": "bad\nid", "status": "queued"},
+        {"id": CALL_CANARY, "status": "in-progress",
+         "monitor": {"controlUrl": "http://control.example.invalid/c"}},
+        {"id": "ws-canary", "status": "in-progress",
+         "transport": {"websocketCallUrl": "ws://socket.example.invalid/t"}},
+        {"id": "good-call", "status": "ended", "endedReason": "customer-ended-call"},
+    ]));
+    let calls = adapter.list_calls(&VapiCallQuery::new()).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].reference().expose_secret(), "good-call");
+    assert_eq!(calls[0].status(), VapiCallStatus::Ended);
 }

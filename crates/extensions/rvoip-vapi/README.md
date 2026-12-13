@@ -87,6 +87,14 @@ after Vapi accepts the call but before `attach_agent` returns still leaves
 the outcome uncertain, because Vapi offers no caller-keyed lookup that
 would close that window.
 
+To look for such a call, `VapiAdapter::list_calls` takes a `VapiCallQuery`.
+The assistant, creation window and limit are sent to Vapi's `GET /call`. A
+metadata marker, such as one you set with `VapiCallOptions::with_metadata`, is
+matched on the page Vapi returns, because Vapi's list API cannot filter on
+metadata. It is a plain query, and the adapter does not reconcile. A listed
+call cannot be proven to be the one an interrupted create made, so an
+application should treat a match only as probable.
+
 Call events are available through `VapiAgentCall::subscribe_events` and
 `VapiAdapter::subscribe_vapi_events`. Unknown event types are preserved rather
 than closing the audio session. The first per-call subscriber also receives
