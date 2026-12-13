@@ -599,6 +599,7 @@ async fn spawn_peer_session<S>(
                             coordinator: Arc::clone(&coord_for_translator),
                             route_cancel: route_cancel.clone(),
                             hold_gate: hold_gate.clone(),
+                            transfer_request: rvoip_uctp::substrate::PeerTransferRequestSlot::new(),
                             #[cfg(feature = "media-webrtc")]
                             bridge: Arc::clone(&bridge_slot),
                             #[cfg(feature = "media-webrtc")]
@@ -904,6 +905,33 @@ async fn spawn_peer_session<S>(
                     UctpSessionEvent::PeerResume { connid, .. } => {
                         peer_hold_event(&wire_to_core, &routes, &connid, false)
                     }
+                    UctpSessionEvent::PeerTransferRequested {
+                        connid, request, ..
+                    } => wire_to_core
+                        .get(&connid)
+                        .cloned()
+                        .and_then(|connection_id| {
+                            routes.get(&connection_id)?.transfer_request.set(request);
+                            Some(AdapterEvent::Native {
+                                kind: "uctp.transfer_requested",
+                                detail: connection_id.to_string(),
+                            })
+                        }),
+                    UctpSessionEvent::PeerTransferStatus {
+                        connid,
+                        status_code,
+                        reason,
+                        ..
+                    } => wire_to_core.get(&connid).cloned().map(|connection_id| {
+                        AdapterEvent::TransferStatus {
+                            connection_id,
+                            attempt_id: None,
+                            status: rvoip_uctp::substrate::transfer_status_from_code(
+                                status_code,
+                                reason,
+                            ),
+                        }
+                    }),
                     UctpSessionEvent::ReachabilityChanged {
                         reachable,
                         participant_id,

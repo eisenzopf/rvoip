@@ -232,6 +232,25 @@ pub enum UctpSessionEvent {
         connid: ConnectionId,
     },
 
+    /// Peer sent `connection.update` with `action = "transfer"`
+    /// (CONVERSATION_PROTOCOL.md §7.4): it asks for the Connection to be
+    /// transferred. Identifiers in `request` are wire strings.
+    PeerTransferRequested {
+        sid: SessionId,
+        connid: ConnectionId,
+        request: crate::substrate::UctpTransferRequest,
+    },
+
+    /// Peer sent `connection.update` with `action = "transfer-status"`,
+    /// reporting progress on a transfer this side asked for. Codes follow
+    /// SIP: 1xx progress, 2xx success, 3xx and above failure.
+    PeerTransferStatus {
+        sid: SessionId,
+        connid: ConnectionId,
+        status_code: u16,
+        reason: String,
+    },
+
     /// The authenticated peer went silent for longer than
     /// `UctpCoordinatorCaps::keepalive_idle_timeout` (`reachable: false`) or
     /// was heard from again (`reachable: true`). Only emitted when that
@@ -328,6 +347,14 @@ impl fmt::Debug for UctpSessionEvent {
                 .finish(),
             Self::PeerHold { .. } => formatter.write_str("PeerHold"),
             Self::PeerResume { .. } => formatter.write_str("PeerResume"),
+            Self::PeerTransferRequested { request, .. } => formatter
+                .debug_struct("PeerTransferRequested")
+                .field("request", request)
+                .finish(),
+            Self::PeerTransferStatus { status_code, .. } => formatter
+                .debug_struct("PeerTransferStatus")
+                .field("status_code", status_code)
+                .finish(),
             Self::ReachabilityChanged { reachable, .. } => formatter
                 .debug_struct("ReachabilityChanged")
                 .field("reachable", reachable)

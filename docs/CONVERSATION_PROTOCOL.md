@@ -851,6 +851,20 @@ Mirrors `offer`; selects codecs from the offerer's preferences within the answer
 - Mute: `payload.action = "mute"` with `payload.streams = ["strm_..."]`.
 - Unmute: `payload.action = "unmute"`, the inverse of `mute`. A receiver that does not know an action acknowledges and ignores it.
 - Codec re-negotiation: `payload.action = "codec-renegotiate"` with new `codec_preferences`.
+- Transfer: `payload.action = "transfer"` asks the receiver to transfer the Connection named by `connid`. `payload.details.target` names exactly one target: `{ "uri": "sip:..." }`, `{ "session": "sess_..." }` or `{ "connection": "conn_..." }`. A Connection target is an attended transfer, and `payload.details.replaces` names the consult Connection the transferred party replaces; `replaces` is not valid with other targets. A malformed target is refused with `error` 400. The receiver acknowledges the request; acknowledgement does not mean the transfer succeeded.
+- Transfer status: `payload.action = "transfer-status"` reports progress on a transfer, with `payload.details = { "status_code": 202, "reason": "Accepted" }`. Codes follow SIP: 202 accepted, other 1xx progress, other 2xx success, 3xx and above failure.
+
+```json
+{
+  "type": "connection.update",
+  "sid": "sess_...",
+  "connid": "conn_...",
+  "payload": {
+    "action": "transfer",
+    "details": { "target": { "connection": "conn_consult" }, "replaces": "conn_consult" }
+  }
+}
+```
 
 #### `connection.end`
 ```json
