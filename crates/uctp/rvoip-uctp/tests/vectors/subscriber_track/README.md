@@ -9,9 +9,11 @@ the server's resulting `outcome`:
 
 - `added`: the track was announced after an applied SDP answer.
 - `removed`: a `removed: true` announcement followed an `inactive` re-offer.
-- `unsupported`: the re-offer was answered without SDP, so the server must
-  roll back and announce nothing.
-- `rejected`: the client refused the re-offer with an error.
+- `unsupported`: the re-offer was answered with `error 488` (what an rvoip
+  coordinator sends), `error 501` or a plain `ack`, so the server must roll
+  back, announce nothing and not re-offer on that Connection.
+- `rejected`: the client refused the re-offer with another error; the server
+  rolls back and may re-offer later.
 
 Invalid vectors name the broken rule in `violation` and give a stable `error`
 key; a conforming checker rejects them with exactly that key, so a vector
@@ -21,7 +23,8 @@ cannot pass by failing for an unrelated reason. Keys used by the vectors:
 |---|---|
 | `announce-before-answer` | `subscriber-track` follows the applied SDP answer |
 | `announce-without-offer` | `subscriber-track` follows a server re-offer |
-| `announce-after-unsupported` | nothing is announced after an ack or codec-only reply |
+| `announce-after-unsupported` | nothing is announced after an `ack`, `488` or `501` reply |
+| `answer-missing-setup` | a `renegotiate-media` answer carries a non-null `substrate_setup` |
 | `added-mline-not-sendonly` | an added track's m-line is `sendonly` |
 | `ssrc-not-in-offer` | that m-line carries `a=ssrc` for the announced SSRC |
 | `removed-mline-not-inactive` | a removed track's m-line is `inactive` |

@@ -95,9 +95,11 @@ fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
             None
         };
         let action = update.as_ref().map(|u| u.action.as_str());
+        // `null` counts as absent, as in the JavaScript checker.
         let setup = update
             .as_ref()
-            .and_then(|u| u.details.get("substrate_setup"));
+            .and_then(|u| u.details.get("substrate_setup"))
+            .filter(|setup| !setup.is_null());
         let reply_to = frame.in_reply_to.clone();
         if step["from"] == "server" {
             match action {
@@ -168,14 +170,18 @@ fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
             Some(to) if pending.as_deref() == Some(to.as_str()) => {
                 pending = None;
                 if frame.msg_type == MessageType::Error {
-                    let _: ErrorPayload = serde_json::from_value(frame.payload.clone())
+                    let error: ErrorPayload = serde_json::from_value(frame.payload.clone())
                         .map_err(|_| "malformed-payload")?;
-                    outcome = Some("rejected");
-                } else if let (Some("renegotiate-media"), Some(setup)) = (action, setup) {
-                    sdp_of(setup)?;
+                    if matches!(error.code, 488 | 501) {
+                        unsupported = true;
+                        outcome = Some("unsupported");
+                    } else {
+                        outcome = Some("rejected");
+                    }
+                } else if action == Some("renegotiate-media") {
+                    sdp_of(setup.ok_or("answer-missing-setup")?)?;
                     applied = offers.get(&to).cloned();
-                } else if frame.msg_type == MessageType::Ack || action == Some("renegotiate-media")
-                {
+                } else if frame.msg_type == MessageType::Ack {
                     unsupported = true;
                     outcome = Some("unsupported");
                 } else {
@@ -207,11 +213,7 @@ fn subscriber_track_vectors() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     files.sort();
-    assert!(
-        files.len() >= 30,
-        "vector files missing from {}",
-        dir.display()
-    );
+    assert_eq!(files.len(), 34, "vector file count in {}", dir.display());
     for file in files {
         let vector: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let name = vector["name"].as_str().unwrap();

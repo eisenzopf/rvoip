@@ -1,6 +1,6 @@
 {
   "name": "06_client_rejects",
-  "description": "A client that cannot accept the re-offer replies 488; nothing is announced.",
+  "description": "A client that supports server re-offers but cannot apply this one replies with an error other than 488 or 501. The server rolls back and may re-offer later; nothing is announced.",
   "valid": true,
   "steps": [
     {
@@ -34,9 +34,9 @@
         "connid": "conn_subscriber",
         "in_reply_to": "env_o1",
         "payload": {
-          "code": 488,
-          "category": "capability",
-          "reason": "incompatible-capabilities"
+          "code": 500,
+          "category": "transient",
+          "reason": "renegotiation-failed"
         }
       }
     }

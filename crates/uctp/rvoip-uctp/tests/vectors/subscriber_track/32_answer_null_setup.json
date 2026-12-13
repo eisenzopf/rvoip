@@ -1,7 +1,7 @@
 {
-  "name": "05_legacy_codec_reply",
-  "description": "A client that answers the re-offer with a codec-only renegotiate-media reply (no substrate_setup) does not support subscriber tracks either.",
-  "valid": true,
+  "name": "32_answer_null_setup",
+  "description": "Invalid: a renegotiate-media reply with substrate_setup null is not an answer.",
+  "valid": false,
   "steps": [
     {
       "from": "server",
@@ -28,22 +28,20 @@
       "envelope": {
         "v": 1,
         "type": "connection.update",
-        "id": "env_r1",
+        "id": "env_a1",
         "ts": "2026-01-01T00:00:00Z",
         "sid": "sess_vector",
         "connid": "conn_subscriber",
         "in_reply_to": "env_o1",
         "payload": {
           "action": "renegotiate-media",
-          "streams": [
-            "strm_audio"
-          ],
-          "codec_preferences": [
-            "opus"
-          ]
+          "details": {
+            "substrate_setup": null
+          }
         }
       }
     }
   ],
-  "outcome": "unsupported"
+  "violation": "a client answer carries substrate_setup",
+  "error": "answer-missing-setup"
 }

@@ -1125,8 +1125,11 @@ The offer is a complete §10.2.1 SDP. For an added track, its m-line carries
 
 **2. Client answer.** The client applies the offer and replies with a
 correlated `connection.update` with `action: "renegotiate-media"` and
-`details.substrate_setup` holding its complete SDP answer. A client that
-cannot accept the offer replies `error 488` `incompatible-capabilities`.
+`details.substrate_setup` holding its complete SDP answer; a
+`renegotiate-media` reply whose `substrate_setup` is absent or `null` is not an
+answer. A client that supports server re-offers but cannot apply this one
+replies with an `error` other than `488` or `501`, for example `500`
+`transient`; the server rolls back its offer and MAY re-offer later.
 
 **3. Announcement.** Only after the answer is applied does the server send:
 
@@ -1166,11 +1169,14 @@ negotiation completes, the client may send its change again under a new
 envelope id.
 
 **Backward compatibility.** A peer that does not implement server-initiated
-renegotiation replies to the re-offer with a plain `ack` and no SDP answer;
-rvoip's coordinator acks every `connection.update` it cannot act on in this
-way. The server then rolls back its offer, does not forward the Stream on that
-Connection, sends no `subscriber-track`, and SHOULD NOT re-offer there again.
-Clients never send `subscriber-track`.
+renegotiation sends no SDP answer. rvoip's coordinator treats
+`renegotiate-media` as a codec-only change; a re-offer carries no
+`codec_preferences`, so the coordinator replies `error 488`
+`incompatible-capabilities`. Other peers may reply `error 501` or a plain
+`ack`. Any of these three replies means the peer does not support subscriber
+tracks: the server rolls back its offer, does not forward the Stream on that
+Connection, sends no `subscriber-track`, and SHOULD NOT re-offer on that
+Connection again. Clients never send `subscriber-track`.
 
 Wire vectors for these exchanges, both valid and invalid, live in
 `crates/uctp/rvoip-uctp/tests/vectors/subscriber_track/`. The Rust tests and

@@ -46,7 +46,7 @@ function checkExchange(steps) {
   let pending = null, applied = null, unsupported = false, outcome = null;
   for (const { from, envelope: frame } of steps) {
     const update = frame.type === 'connection.update' ? frame.payload : null;
-    const setup = update?.details?.substrate_setup;
+    const setup = update?.details?.substrate_setup ?? null;
     if (from === 'server') {
       if (update?.action === 'renegotiate-media') {
         if (frame.in_reply_to) {
@@ -77,9 +77,12 @@ function checkExchange(steps) {
       sdpOf(setup ?? fail('client-offer-missing-setup')); clientOffers.set(frame.id, pending !== null);
     } else if (frame.in_reply_to === pending) {
       pending = null;
-      if (frame.type === 'error') outcome = 'rejected';
-      else if (update?.action === 'renegotiate-media' && setup) { sdpOf(setup); applied = offers.get(frame.in_reply_to); }
-      else if (frame.type === 'ack' || update?.action === 'renegotiate-media') { unsupported = true; outcome = 'unsupported'; }
+      if (frame.type === 'error') {
+        if ([488, 501].includes(frame.payload.code)) { unsupported = true; outcome = 'unsupported'; }
+        else outcome = 'rejected';
+      } else if (update?.action === 'renegotiate-media') {
+        sdpOf(setup ?? fail('answer-missing-setup')); applied = offers.get(frame.in_reply_to);
+      } else if (frame.type === 'ack') { unsupported = true; outcome = 'unsupported'; }
       else fail('unexpected-reoffer-reply');
     } else if (announced.has(frame.in_reply_to)) {
       if (frame.type !== 'ack') fail('announcement-not-acked');
@@ -89,7 +92,7 @@ function checkExchange(steps) {
   return outcome;
 }
 
-test('subscriber-track vector files are present', () => assert.ok(vectors.length >= 30));
+test('subscriber-track vector files are present', () => assert.equal(vectors.length, 34));
 
 for (const vector of vectors) {
   test(`subscriber-track vector ${vector.name}`, () => {
