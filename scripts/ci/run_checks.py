@@ -103,7 +103,15 @@ FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
             tests=("no_builtin_crypto_provider",),
         ),
     ),
-    "feature-targets-rtp-core": (FeatureRun("rvoip-rtp-core", "dtls-webrtc"),),
+    "feature-targets-rtp-core": (
+        FeatureRun("rvoip-rtp-core", "dtls-webrtc"),
+        # A counting global allocator replaces mimalloc for this one target.
+        FeatureRun(
+            "rvoip-rtp-core",
+            "alloc-counting-tests",
+            tests=("rtp_tap_allocations",),
+        ),
+    ),
     "feature-targets-sip-stack": (
         FeatureRun("rvoip-sip-core", "generated-validation,lenient_parsing"),
         FeatureRun("rvoip-sip-dialog", "generated-validation"),

@@ -3303,6 +3303,10 @@ pub struct Config {
     /// RTP transport event and receive buffer sizing for SIP media calls.
     pub rtp_transport_buffer_config: RtpTransportBufferConfig,
 
+    /// Per-packet RTP taps for each call, off by default; see
+    /// [`Config::with_rtp_tap_provider`].
+    pub rtp_tap_provider: Option<Arc<dyn crate::api::rtp_tap::RtpTapProvider>>,
+
     /// Media-core controller pool and capacity tuning for SIP media calls.
     pub media_session_controller_config: MediaSessionControllerConfig,
 
@@ -3920,6 +3924,7 @@ impl std::fmt::Debug for Config {
             .field("media_quality_interval", &self.media_quality_interval)
             .field("audio_send_timeout", &self.audio_send_timeout)
             .field("media_session_capacity", &self.media_session_capacity)
+            .field("rtp_tap_provider", &self.rtp_tap_provider.is_some())
             .field("stun_configured", &self.stun_server.is_some())
             .field("offered_codec_count", &self.offered_codecs.len())
             .field(
@@ -4186,6 +4191,7 @@ impl Config {
             media_session_capacity: None,
             rtp_session_buffer_config: RtpSessionBufferConfig::default(),
             rtp_transport_buffer_config: RtpTransportBufferConfig::default(),
+            rtp_tap_provider: None,
             media_session_controller_config: MediaSessionControllerConfig::default(),
             media_runtime: None,
             media_executor: None,
@@ -4345,6 +4351,7 @@ impl Config {
             media_session_capacity: None,
             rtp_session_buffer_config: RtpSessionBufferConfig::default(),
             rtp_transport_buffer_config: RtpTransportBufferConfig::default(),
+            rtp_tap_provider: None,
             media_session_controller_config: MediaSessionControllerConfig::default(),
             media_runtime: None,
             media_executor: None,
@@ -5557,6 +5564,21 @@ impl Config {
     /// Set RTP transport event and receive buffer sizing for SIP media calls.
     pub fn with_rtp_transport_buffer_config(mut self, config: RtpTransportBufferConfig) -> Self {
         self.rtp_transport_buffer_config = config;
+        self
+    }
+
+    /// Give each call per-packet RTP taps: `provider` is asked once per
+    /// call, when its media session is created and before media flows (see
+    /// [`crate::api::rtp_tap`]). The receive tap sees every received RTP
+    /// packet once, after SRTP decryption; the send interceptor sees every
+    /// sent RTP packet once, before SRTP encryption, and can drop, delay,
+    /// reorder or duplicate it. Off by default; calls without taps pay
+    /// nothing for them.
+    pub fn with_rtp_tap_provider(
+        mut self,
+        provider: impl crate::api::rtp_tap::RtpTapProvider,
+    ) -> Self {
+        self.rtp_tap_provider = Some(Arc::new(provider));
         self
     }
 
@@ -11941,6 +11963,7 @@ impl UnifiedCoordinator {
         media_adapter_inner.set_offer_rtcp_mux(config.offer_rtcp_mux);
         media_adapter_inner.set_rtcp_mux_required(config.rtcp_mux_required);
         media_adapter_inner.set_rtcp_non_mux(config.rtcp_non_mux);
+        media_adapter_inner.set_rtp_tap_provider(config.rtp_tap_provider.clone());
         #[cfg(all(feature = "test-hooks", feature = "dtls-srtp"))]
         media_adapter_inner.set_dtls_wrong_rtp_certificate_for_testing(
             config.dtls_present_unadvertised_rtp_certificate_for_testing,

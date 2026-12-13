@@ -8,6 +8,8 @@ mod receive_accounting;
 mod scheduling;
 mod send_accounting;
 mod stream;
+#[cfg(test)]
+mod tap_tests;
 
 pub use scheduling::{RtpScheduler, RtpSchedulerStats};
 pub use stream::{RtpStream, RtpStreamStats};
@@ -18,7 +20,9 @@ use rand::RngExt;
 use send_accounting::{SendAccounting, SendTotals};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -28,6 +32,9 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::error::Error;
 use crate::packet::{RtpHeader, RtpPacket};
+use crate::tap::{
+    RtpPacketTaps, RtpSendInterceptor, RtpSendVerdict, RtpTapPacket, MAX_DELAYED_SENDS,
+};
 use crate::transport::{
     RemotePeerAddrs, RtpTransport, RtpTransportBufferConfig, RtpTransportConfig,
     SymmetricRtpLatchPolicy, SymmetricRtpPolicy, TelephoneEventCursor, TelephoneEventPacket,
@@ -867,6 +874,38 @@ struct RtpPacketSender {
     /// RTP timestamp and wall time of the last media packet actually sent,
     /// the anchor a sender report extrapolates from (RFC 3550 §6.4.1).
     send_clock: parking_lot::Mutex<Option<SendClockAnchor>>,
+    /// The opt-in send interceptor (`crate::tap`), set at most once and read
+    /// once per packet.
+    send_tap: std::sync::OnceLock<SendTap>,
+}
+
+/// An installed [`RtpSendInterceptor`] and the packets it delayed.
+struct SendTap {
+    interceptor: Arc<dyn RtpSendInterceptor>,
+    delayed: Arc<DelayedSends>,
+}
+
+/// Packets held for [`RtpSendVerdict::Delay`]: how many wait, and whether
+/// the session closed (waiting packets are then dropped).
+#[derive(Default)]
+struct DelayedSends {
+    waiting: AtomicUsize,
+    closed: AtomicBool,
+}
+
+impl DelayedSends {
+    /// Hold one more packet, unless [`MAX_DELAYED_SENDS`] already wait.
+    fn try_hold(&self) -> bool {
+        self.waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+                (waiting < MAX_DELAYED_SENDS).then_some(waiting + 1)
+            })
+            .is_ok()
+    }
+
+    fn release(&self) {
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -923,6 +962,7 @@ impl RtpPacketSender {
             media_payload_type: AtomicU8::new(media_payload_type),
             clock_rate,
             send_clock: parking_lot::Mutex::new(None),
+            send_tap: std::sync::OnceLock::new(),
         }
     }
 
@@ -983,30 +1023,70 @@ impl RtpPacketSender {
             destination, packet.header.sequence_number, packet.header.timestamp
         );
 
-        let send_result =
-            if let Some(udp) = self.transport.as_any().downcast_ref::<UdpRtpTransport>() {
-                udp.send_rtp_with_buffer(&packet, destination, &mut state.send_buffer)
-                    .await
-            } else {
-                self.transport.send_rtp(&packet, destination).await
-            };
+        // The one send tap point: the sequence number is assigned, SRTP
+        // protection has not happened yet, and every session send (the
+        // synchronous path defers while a tap is installed) passes here.
+        let mut copies = 1;
+        if let Some(tap) = self.send_tap.get() {
+            let srtp = self
+                .transport
+                .as_any()
+                .downcast_ref::<UdpRtpTransport>()
+                .is_some_and(UdpRtpTransport::srtp_send_installed);
+            let verdict = tap
+                .interceptor
+                .on_send(&RtpTapPacket::sent(&packet, destination, srtp));
+            match verdict {
+                RtpSendVerdict::Pass => {}
+                RtpSendVerdict::Drop => {
+                    // Lost "on the wire": accounted as sent, like a datagram
+                    // the network dropped.
+                    self.record_sent(&mut state.sent, &packet);
+                    return Ok(());
+                }
+                RtpSendVerdict::Delay(delay) => {
+                    if tap.delayed.try_hold() {
+                        let delayed = tap.delayed.clone();
+                        let transport = self.transport.clone();
+                        let held = packet.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            if !delayed.closed.load(Ordering::Acquire) {
+                                if let Err(err) = transport.send_rtp(&held, destination).await {
+                                    debug!("Delayed RTP send failed: {}", err);
+                                }
+                            }
+                            delayed.release();
+                        });
+                    } else {
+                        trace!("Too many delayed RTP packets; dropping this one");
+                    }
+                    self.record_sent(&mut state.sent, &packet);
+                    return Ok(());
+                }
+                RtpSendVerdict::Duplicate => copies = 2,
+            }
+        }
+
+        let send_result = if let Some(udp) =
+            self.transport.as_any().downcast_ref::<UdpRtpTransport>()
+        {
+            udp.send_rtp_copies_with_buffer(&packet, destination, &mut state.send_buffer, copies)
+                .await
+        } else {
+            let mut result = Ok(());
+            for _ in 0..copies {
+                result = self.transport.send_rtp(&packet, destination).await;
+                if result.is_err() {
+                    break;
+                }
+            }
+            result
+        };
 
         match send_result {
             Ok(()) => {
-                if payload_type == self.media_payload_type.load(Ordering::Relaxed)
-                    || payload_type == COMFORT_NOISE_PAYLOAD_TYPE
-                {
-                    *self.send_clock.lock() = Some(SendClockAnchor {
-                        rtp_timestamp: timestamp,
-                        sent_at: Instant::now(),
-                        clock_rate: self.clock_rate.load(Ordering::Relaxed),
-                    });
-                }
-                // The state guard is held, so this is the only publisher.
-                state.sent.packets += 1;
-                state.sent.wire_bytes += packet.size() as u64;
-                state.sent.payload_octets += packet.payload.len() as u64;
-                self.send_accounting.publish(state.sent);
+                self.record_sent(&mut state.sent, &packet);
                 Ok(())
             }
             Err(err) => {
@@ -1015,6 +1095,26 @@ impl RtpPacketSender {
                 Err(err)
             }
         }
+    }
+
+    /// Account one packet that left (or was lost on purpose by the send
+    /// interceptor): the send-clock anchor and the published totals. The
+    /// caller holds the writer state guard, so this is the only publisher.
+    fn record_sent(&self, sent: &mut SendTotals, packet: &RtpPacket) {
+        let payload_type = packet.header.payload_type;
+        if payload_type == self.media_payload_type.load(Ordering::Relaxed)
+            || payload_type == COMFORT_NOISE_PAYLOAD_TYPE
+        {
+            *self.send_clock.lock() = Some(SendClockAnchor {
+                rtp_timestamp: packet.header.timestamp,
+                sent_at: Instant::now(),
+                clock_rate: self.clock_rate.load(Ordering::Relaxed),
+            });
+        }
+        sent.packets += 1;
+        sent.wire_bytes += packet.size() as u64;
+        sent.payload_octets += packet.payload.len() as u64;
+        self.send_accounting.publish(*sent);
     }
 
     /// [`Self::send_payload`] for `frames` without awaiting. Same closed
@@ -1026,6 +1126,11 @@ impl RtpPacketSender {
             return Err(Error::SessionError("RTP session is closed".to_string()));
         }
         let deferred = RtpSendNowReport::default();
+        // A send interceptor sees every packet at one point, in
+        // `send_payload`: the caller's async path sends these frames.
+        if self.send_tap.get().is_some() {
+            return Ok(deferred);
+        }
         let Some(udp) = self.transport.as_any().downcast_ref::<UdpRtpTransport>() else {
             return Ok(deferred);
         };
@@ -1132,6 +1237,9 @@ impl RtpPacketSender {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.slots.close();
+        if let Some(tap) = self.send_tap.get() {
+            tap.delayed.closed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -1916,6 +2024,58 @@ impl RtpSession {
             Some(slot) => slot.offer(sink),
             None => Err(sink),
         }
+    }
+
+    /// Install per-packet taps (see [`crate::tap`]).
+    ///
+    /// The receive tap sees every RTP packet this session accepts, once, in
+    /// plaintext (after SRTP); the send interceptor sees every packet it
+    /// sends, once, in plaintext (before SRTP), and decides whether it
+    /// leaves. Install before media flows so no packet is missed. A session
+    /// takes each tap once for its lifetime.
+    ///
+    /// Fails, installing nothing, when `taps` holds a tap this session
+    /// already has, or a receive tap on a transport that is not UDP.
+    pub fn install_packet_taps(&self, taps: RtpPacketTaps) -> Result<()> {
+        let RtpPacketTaps { receive, send } = taps;
+        let udp = self.transport.as_any().downcast_ref::<UdpRtpTransport>();
+        if receive.is_some() {
+            match udp {
+                None => {
+                    return Err(Error::UnsupportedFeature(
+                        "an RTP receive tap needs a UDP transport".to_string(),
+                    ))
+                }
+                Some(udp) if udp.has_receive_tap() => {
+                    return Err(Error::InvalidState(
+                        "an RTP receive tap is already installed".to_string(),
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        if send.is_some() && self.packet_sender.send_tap.get().is_some() {
+            return Err(Error::InvalidState(
+                "an RTP send interceptor is already installed".to_string(),
+            ));
+        }
+        if let (Some(tap), Some(udp)) = (receive, udp) {
+            udp.install_receive_tap(tap).map_err(|_| {
+                Error::InvalidState("an RTP receive tap is already installed".to_string())
+            })?;
+        }
+        if let Some(interceptor) = send {
+            self.packet_sender
+                .send_tap
+                .set(SendTap {
+                    interceptor,
+                    delayed: Arc::default(),
+                })
+                .map_err(|_| {
+                    Error::InvalidState("an RTP send interceptor is already installed".to_string())
+                })?;
+        }
+        Ok(())
     }
 
     /// Start the session tasks

@@ -1963,6 +1963,7 @@ pub struct EndpointBuilder {
     srtp_diagnostics: Option<bool>,
     rtp_diagnostics: Option<bool>,
     media_sdp_diagnostics: Option<bool>,
+    rtp_tap_provider: Option<Arc<dyn crate::api::rtp_tap::RtpTapProvider>>,
     account_username: Option<String>,
     auth_username: Option<String>,
     password: Option<String>,
@@ -2019,6 +2020,7 @@ impl EndpointBuilder {
             srtp_diagnostics: None,
             rtp_diagnostics: None,
             media_sdp_diagnostics: None,
+            rtp_tap_provider: None,
             account_username: None,
             auth_username: None,
             password: None,
@@ -2509,6 +2511,13 @@ impl EndpointBuilder {
         self
     }
 
+    /// Give each call per-packet RTP taps, off by default; see
+    /// [`Config::with_rtp_tap_provider`] and [`crate::api::rtp_tap`].
+    pub fn rtp_tap_provider(mut self, provider: impl crate::api::rtp_tap::RtpTapProvider) -> Self {
+        self.rtp_tap_provider = Some(Arc::new(provider));
+        self
+    }
+
     /// Enable or disable SDP media diagnostic log lines.
     pub fn media_sdp_diagnostics(mut self, enabled: bool) -> Self {
         self.media_sdp_diagnostics = Some(enabled);
@@ -2747,6 +2756,9 @@ impl EndpointBuilder {
         }
         if let Some(media_sdp_diagnostics) = self.media_sdp_diagnostics {
             config.media_sdp_diagnostics = media_sdp_diagnostics;
+        }
+        if let Some(provider) = self.rtp_tap_provider.clone() {
+            config.rtp_tap_provider = Some(provider);
         }
         if self.transport == EndpointTransport::Tls && config.sip_tls_mode == SipTlsMode::Disabled {
             config.sip_tls_mode = SipTlsMode::ClientOnly;

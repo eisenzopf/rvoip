@@ -1211,6 +1211,10 @@ pub struct UdpRtpTransport {
     /// sequence numbers (RFC 4733 §2.1). See [`TelephoneEventLedger`].
     telephone_events: Arc<TelephoneEventLedger>,
 
+    /// The opt-in receive tap (`crate::tap`), set at most once; the receive
+    /// loop reads it once per accepted RTP packet.
+    rx_tap: Arc<std::sync::OnceLock<Arc<dyn crate::tap::RtpReceiveTap>>>,
+
     /// Sender half of the channel a DTLS-SRTP handshake reads from, when
     /// one is in progress. `None` means datagrams classified as DTLS by
     /// [`classify_rtp_mux_packet`] are just dropped (the pre-DTLS-SRTP
@@ -1423,6 +1427,7 @@ impl UdpRtpTransport {
                 crate::session::PER_SESSION_MAP_SHARDS,
             )),
             telephone_events: Arc::new(TelephoneEventLedger::new()),
+            rx_tap: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "dtls-webrtc")]
             dtls_tx: Arc::new(parking_lot::Mutex::new(None)),
             #[cfg(feature = "dtls-webrtc")]
@@ -1525,6 +1530,7 @@ impl UdpRtpTransport {
             secure_media_required: self.secure_media_required.clone(),
             dtmf_seen: self.dtmf_seen.clone(),
             telephone_events: self.telephone_events.clone(),
+            rx_tap: self.rx_tap.clone(),
             symmetric_rtp_policy: self.symmetric_rtp_policy,
             symmetric_rtp_counters: self.symmetric_rtp_counters.clone(),
             symmetric_rtp_latched: self.symmetric_rtp_latched.clone(),
@@ -2541,6 +2547,28 @@ impl UdpRtpTransport {
         }
     }
 
+    /// Install the receive tap: from the next datagram on, every RTP packet
+    /// this transport accepts is shown to `tap` once, in plaintext (see
+    /// [`crate::tap`]). A transport takes one tap for its lifetime; a second
+    /// call returns the tap it was given.
+    pub fn install_receive_tap(
+        &self,
+        tap: Arc<dyn crate::tap::RtpReceiveTap>,
+    ) -> std::result::Result<(), Arc<dyn crate::tap::RtpReceiveTap>> {
+        self.rx_tap.set(tap)
+    }
+
+    /// Whether a receive tap is installed.
+    pub fn has_receive_tap(&self) -> bool {
+        self.rx_tap.get().is_some()
+    }
+
+    /// Whether outbound RTP is SRTP-protected now (a send context is
+    /// installed).
+    pub(crate) fn srtp_send_installed(&self) -> bool {
+        self.srtp_send.lock().is_some()
+    }
+
     /// Send an RTP packet using caller-provided scratch storage for
     /// serialization. Plain RTP writes directly into the scratch buffer;
     /// SRTP keeps crypto-owned output semantics but combines protected
@@ -2551,6 +2579,20 @@ impl UdpRtpTransport {
         dest: SocketAddr,
         buffer: &mut BytesMut,
     ) -> Result<()> {
+        self.send_rtp_copies_with_buffer(packet, dest, buffer, 1)
+            .await
+    }
+
+    /// [`Self::send_rtp_with_buffer`], putting the one protected datagram
+    /// on the wire `copies` times (a send interceptor's duplicate: SRTP
+    /// never protects one packet index twice).
+    pub(crate) async fn send_rtp_copies_with_buffer(
+        &self,
+        packet: &RtpPacket,
+        dest: SocketAddr,
+        buffer: &mut BytesMut,
+        copies: usize,
+    ) -> Result<()> {
         let protected = {
             let mut srtp_guard = self.srtp_send.lock();
             if let Some(ctx) = srtp_guard.as_mut() {
@@ -2560,18 +2602,20 @@ impl UdpRtpTransport {
             }
         };
 
-        if let Some(protected) = protected {
-            let data = protected.serialize_into(buffer)?;
-            self.send_rtp_wire_bytes_unchecked(&data, dest).await
+        let data = if let Some(protected) = protected {
+            protected.serialize_into(buffer)?
         } else if self.secure_media_required.load(Ordering::Acquire) {
-            Err(Error::InvalidState(
+            return Err(Error::InvalidState(
                 "SRTP is required but no send context is installed".to_string(),
-            ))
+            ));
         } else {
             buffer.clear();
-            let data = packet.serialize_into(buffer)?;
-            self.send_rtp_wire_bytes_unchecked(&data, dest).await
+            packet.serialize_into(buffer)?
+        };
+        for _ in 1..copies {
+            self.send_rtp_wire_bytes_unchecked(&data, dest).await?;
         }
+        self.send_rtp_wire_bytes_unchecked(&data, dest).await
     }
 }
 

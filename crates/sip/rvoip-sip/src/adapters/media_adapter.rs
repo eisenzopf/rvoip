@@ -1701,6 +1701,9 @@ pub struct MediaAdapter {
     /// Reserve RTP + 1 for a separate RTCP socket when the peer may decline
     /// mux. From [`Config::rtcp_non_mux`](crate::api::unified::Config::rtcp_non_mux).
     rtcp_non_mux: bool,
+    /// Chooses each call's per-packet RTP taps; `None` (the default) installs
+    /// none. From [`Config::rtp_tap_provider`](crate::api::unified::Config::rtp_tap_provider).
+    rtp_tap_provider: Option<Arc<dyn crate::api::rtp_tap::RtpTapProvider>>,
     /// Send RFC 3611 VoIP-metrics XR to peers whose SDP asks for it.
     rtcp_xr_voip_metrics: bool,
     /// Allow the RFC 3550 §6.2 reduced minimum RTCP interval.
@@ -1919,6 +1922,7 @@ impl MediaAdapter {
             offer_rtcp_mux: true,
             rtcp_mux_required: false,
             rtcp_non_mux: false,
+            rtp_tap_provider: None,
             rtcp_xr_voip_metrics: false,
             rtcp_reduced_minimum_interval: false,
             ice_policy: crate::adapters::ice_adapter::SipIcePolicy::Disabled,
@@ -2822,6 +2826,45 @@ impl MediaAdapter {
     /// `Config::rtcp_non_mux` at coordinator boot.
     pub(crate) fn set_rtcp_non_mux(&mut self, enabled: bool) {
         self.rtcp_non_mux = enabled;
+    }
+
+    /// Per-packet RTP taps for each call, wired from
+    /// `Config::rtp_tap_provider` at coordinator boot.
+    pub(crate) fn set_rtp_tap_provider(
+        &mut self,
+        provider: Option<Arc<dyn crate::api::rtp_tap::RtpTapProvider>>,
+    ) {
+        self.rtp_tap_provider = provider;
+    }
+
+    /// Install the provider's taps for `session_id` on the RTP session of
+    /// `dialog_id`, right after it is created and before its SDP leaves, so
+    /// no packet of the call is missed.
+    async fn install_rtp_taps(
+        &self,
+        session_id: &SessionId,
+        dialog_id: &DialogId,
+    ) -> std::result::Result<(), SessionError> {
+        let Some(provider) = self.rtp_tap_provider.as_ref() else {
+            return Ok(());
+        };
+        let Some(taps) = provider.taps_for_call(session_id) else {
+            return Ok(());
+        };
+        if taps.is_empty() {
+            return Ok(());
+        }
+        let session = self
+            .controller
+            .get_rtp_session(dialog_id)
+            .await
+            .ok_or_else(|| {
+                SessionError::MediaError("RTP session missing for RTP taps".to_string())
+            })?;
+        let installed = session.lock().await.install_packet_taps(taps);
+        installed.map_err(|error| {
+            SessionError::MediaError(format!("Failed to install RTP taps: {error}"))
+        })
     }
 
     /// Whether a new media session should reserve RTP + 1 for a separate
@@ -4845,6 +4888,7 @@ impl MediaAdapter {
             handle.key().resource_generation_suffix()
         ));
         let resource = MediaSessionResource::new(self, handle.clone(), dialog_id.clone());
+        let tap_session_id = session_id.clone();
         let authority = Arc::clone(self.store.authority());
         let adapter = self.clone();
         let operation_key = handle.key().clone();
@@ -4936,6 +4980,7 @@ impl MediaAdapter {
                                                 .to_string(),
                                         )
                                     })?;
+                                adapter.install_rtp_taps(&tap_session_id, &dialog_id).await?;
 
                                 #[cfg(test)]
                                 if adapter
@@ -6621,6 +6666,7 @@ impl Clone for MediaAdapter {
             offer_rtcp_mux: self.offer_rtcp_mux,
             rtcp_mux_required: self.rtcp_mux_required,
             rtcp_non_mux: self.rtcp_non_mux,
+            rtp_tap_provider: self.rtp_tap_provider.clone(),
             rtcp_xr_voip_metrics: self.rtcp_xr_voip_metrics,
             rtcp_reduced_minimum_interval: self.rtcp_reduced_minimum_interval,
             ice_policy: self.ice_policy,

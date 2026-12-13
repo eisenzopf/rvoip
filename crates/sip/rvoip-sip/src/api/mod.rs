@@ -306,6 +306,7 @@ mod options_keepalive; // Config::options_keepalive_targets pinger
 pub mod performance;
 pub mod proxy_coordinator; // Stateful SIP proxy entry point (Phase 6)
 pub mod respond; // Response builders (SIP_API_DESIGN_2 Phase D)
+pub mod rtp_tap; // Per-packet RTP taps for test tools
 pub mod send; // Outbound builders (SIP_API_DESIGN_2 Phase C)
 pub mod stream_peer; // StreamPeer, PeerControl, EventReceiver, StreamPeerBuilder
 pub mod trace_redactor; // SIP_API_DESIGN_2 §12.4 — pluggable trace-output redaction

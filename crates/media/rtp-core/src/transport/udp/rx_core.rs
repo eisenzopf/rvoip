@@ -32,6 +32,9 @@ pub(in crate::transport::udp) struct RxConfig {
     /// Telephone-event packets the broadcast path kept out of
     /// `MediaReceived`, for the session to account (see `telephone_events`).
     pub(in crate::transport::udp) telephone_events: Arc<TelephoneEventLedger>,
+    /// The opt-in receive tap, shown every accepted RTP packet once.
+    pub(in crate::transport::udp) rx_tap:
+        Arc<std::sync::OnceLock<Arc<dyn crate::tap::RtpReceiveTap>>>,
     pub(in crate::transport::udp) symmetric_rtp_policy: SymmetricRtpPolicy,
     pub(in crate::transport::udp) symmetric_rtp_counters: Arc<SymmetricRtpCounters>,
     pub(in crate::transport::udp) symmetric_rtp_latched: Arc<AtomicBool>,
@@ -178,6 +181,7 @@ impl RxCore {
             secure_media_required,
             dtmf_seen,
             telephone_events,
+            rx_tap,
             symmetric_rtp_counters,
             symmetric_rtp_latched,
             symmetric_rtp_generation,
@@ -462,6 +466,7 @@ impl RxCore {
             ) {
                 return;
             }
+            let srtp = replay_commit.is_some();
             if let Some(commit) = replay_commit {
                 // Cannot fail: the guard was held since the replay check.
                 if srtp_guard
@@ -473,6 +478,25 @@ impl RxCore {
             }
             drop(srtp_guard);
             let payload = &data[bounds.payload.clone()];
+            // The one receive tap point of the inline path: authenticated,
+            // decrypted and admitted, before the telephone-event split.
+            if let Some(tap) = rx_tap.get() {
+                tap.on_receive(&crate::tap::RtpTapPacket {
+                    direction: crate::tap::RtpTapDirection::Receive,
+                    at: now,
+                    peer: addr,
+                    ssrc: bounds.header.ssrc,
+                    sequence_number: bounds.header.sequence_number,
+                    timestamp: bounds.header.timestamp,
+                    payload_type: bounds.header.payload_type,
+                    marker: bounds.header.marker,
+                    padding_size: bounds.padding_size,
+                    payload,
+                    srtp,
+                    telephone_event: telephone_events
+                        .is_telephone_event(bounds.header.payload_type, payload.len()),
+                });
+            }
             let packet = InlineRtpPacket {
                 payload_type: bounds.header.payload_type,
                 sequence_number: bounds.header.sequence_number,
@@ -584,6 +608,7 @@ impl RxCore {
                 ) {
                     return;
                 }
+                let srtp = replay_commit.is_some();
                 if let Some(commit) = replay_commit {
                     // Cannot fail: the guard was held since the replay check.
                     if srtp_guard
@@ -594,6 +619,27 @@ impl RxCore {
                     }
                 }
                 drop(srtp_guard);
+
+                // The one receive tap point of the broadcast path:
+                // authenticated, decrypted and admitted, before the
+                // telephone-event split.
+                if let Some(tap) = rx_tap.get() {
+                    tap.on_receive(&crate::tap::RtpTapPacket {
+                        direction: crate::tap::RtpTapDirection::Receive,
+                        at: Instant::now(),
+                        peer: addr,
+                        ssrc: packet.header.ssrc,
+                        sequence_number: packet.header.sequence_number,
+                        timestamp: packet.header.timestamp,
+                        payload_type: packet.header.payload_type,
+                        marker: packet.header.marker,
+                        padding_size: packet.padding_size,
+                        payload: &packet.payload,
+                        srtp,
+                        telephone_event: telephone_events
+                            .is_telephone_event(packet.header.payload_type, packet.payload.len()),
+                    });
+                }
 
                 // Log packet reception at transport level (debug only)
                 debug!(
