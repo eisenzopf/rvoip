@@ -1601,8 +1601,9 @@ An application command profile lets a server host carry its own typed commands
 over the ordinary UCTP envelope (§3) without a new envelope type or wire
 version. This section specifies only the generic mechanism: advertisement,
 opt-in, the gates a profile command passes, how replies and errors are formed,
-and replay. It does **not** define any standard profile payload; each profile
-owns its command schema. The rvoip reference implementation is
+and replay. It defines no profile payloads: each profile owns its command
+schema. Mobile push, `rvoip.push/1` (§5.9), is one such profile. The rvoip
+reference implementation is
 `rvoip_uctp::application::ApplicationHandler`, installed on the coordinator.
 
 Shared wire vectors for everything in this section live in
@@ -1613,9 +1614,9 @@ coordinator tests and the `sdk/uctp-js` client tests both run them.
 
 A profile is named by an opaque string chosen by the host, for example
 `example/control-v1`. The server does not check the name; use a nonempty one,
-because the reference JavaScript client refuses an empty profile name. Put a version in the name: a changed command
-schema is a new profile name. A server serves at most one profile per
-connection in this revision.
+because the reference JavaScript client refuses an empty profile name. Put a
+version in the name: a changed command schema is a new profile name. A server
+serves at most one profile per connection in this revision.
 
 A server that serves a profile lists it in the `auth.challenge` it sends in
 reply to `auth.hello` (§5.2):
