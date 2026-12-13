@@ -143,6 +143,10 @@ wrappers = [
     "rvoip-harness",
     # Optional VCon/PostgreSQL integration consumes Orchestrator storage APIs.
     "rvoip-vcon-postgres",
+    # Unpublished dev-only test kit: its fake ConnectionAdapter registers with
+    # a real Orchestrator, and its conformance suites target core's store
+    # traits and in-memory stores.
+    "rvoip-testkit",
 ]
 reason = "Adapter crates should consume type/trait surface from `rvoip-core-traits`; the implementation crate `rvoip-core` is reserved for the facade. See GAP_PLAN.md V2.A.10."
 
