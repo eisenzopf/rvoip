@@ -235,6 +235,22 @@ pub struct QualitySnapshot {
     pub remote_jitter_ms: Option<f32>,
 }
 
+/// A request for a fresh keyframe (intra frame) from a media sender.
+///
+/// A receiver asks its sender for one when it cannot decode further without
+/// it. Across a bridge the egress leg's peer asks the bridge; the bridge has
+/// no encoder state of its own to answer from, so it forwards the request as
+/// a new, rate-limited request to the ingress leg's sender (see
+/// [`MediaStream::subscribe_keyframe_requests`]).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum KeyframeRequest {
+    /// Picture Loss Indication (RFC 4585 §6.3.1).
+    Pli,
+    /// Full Intra Request (RFC 5104 §4.3.1).
+    Fir,
+}
+
 /// RTCP feedback and RTP identity counters for one stream, or for one
 /// Connection when several streams are merged.
 ///
@@ -738,6 +754,28 @@ pub trait MediaStream: Send + Sync {
         None
     }
 
+    /// Ask the peer that sends this stream's inbound media for a keyframe.
+    ///
+    /// The default refuses with `NotImplemented`: the transport cannot send
+    /// keyframe requests (audio-only transports, or no RTCP).
+    fn request_keyframe(&self, request: KeyframeRequest) -> Result<()> {
+        let _ = request;
+        Err(crate::error::RvoipError::NotImplemented(
+            "keyframe requests on this stream",
+        ))
+    }
+
+    /// Keyframe requests the peer sends about media this stream sends.
+    ///
+    /// `None` (the default) means the transport does not surface them. A
+    /// bridge subscribes on its egress leg and forwards each request to the
+    /// ingress leg with [`Self::request_keyframe`], rate-limited.
+    fn subscribe_keyframe_requests(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<KeyframeRequest>> {
+        None
+    }
+
     async fn close(self: Arc<Self>) -> Result<()>;
 }
 
@@ -819,6 +857,11 @@ mod diagnostic_tests {
         let stream = Plain;
         assert!(stream.media_lane().is_none());
         assert!(stream.feedback_stats().is_none(), "feedback is opt-in");
+        assert!(stream.subscribe_keyframe_requests().is_none());
+        assert!(matches!(
+            stream.request_keyframe(KeyframeRequest::Pli),
+            Err(crate::error::RvoipError::NotImplemented(_))
+        ));
         assert!(stream.try_take_encoded_g711_writer().unwrap().is_none());
         let mut refused = stream
             .offer_inbound_frame_sink(Box::new(Counting(0)))

@@ -13574,6 +13574,21 @@ impl Orchestrator {
         );
         handle.peer_ticket = Some(peer_ticket);
         handle.peer_transport_fenced = peer_transport_fenced;
+        // A keyframe request from a leg's peer is about media that leg
+        // *sends*, which originates on the other leg: forward it there, only
+        // for directions that carry media. Inactive until the handle's media
+        // is activated at commit.
+        let mut keyframe_directions = Vec::with_capacity(2);
+        if media_plan.a_to_b() {
+            keyframe_directions.push((Arc::clone(&b_audio), Arc::clone(&a_audio)));
+        }
+        if media_plan.b_to_a() {
+            keyframe_directions.push((Arc::clone(&a_audio), Arc::clone(&b_audio)));
+        }
+        handle.keyframe_relay = crate::bridge::keyframe_relay::KeyframeRelay::start(
+            keyframe_directions,
+            crate::bridge::keyframe_relay::DEFAULT_KEYFRAME_REQUEST_INTERVAL,
+        );
         let media_statuses = handle.managed_media_route_statuses();
         debug_assert!(
             !media_statuses.is_empty(),

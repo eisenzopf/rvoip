@@ -29,8 +29,8 @@ use rvoip_core::orchestrator::DEFAULT_BRIDGED_DATA_MESSAGE_QUEUE_CAPACITY;
 use rvoip_core::orchestrator::{ReplacementPreparationBoundary, ReplacementPreparationTestGate};
 use rvoip_core::stream::{
     BridgedDataMessageDecision, DataMessageBridgePolicy, GatedFrameAdmission, GatedFrameInput,
-    MediaFeedbackStats, MediaFrame, MediaLanePlacement, MediaReceiverReservation, MediaStream,
-    QualitySnapshot, StreamKind,
+    KeyframeRequest, MediaFeedbackStats, MediaFrame, MediaLanePlacement, MediaReceiverReservation,
+    MediaStream, QualitySnapshot, StreamKind,
 };
 use rvoip_core::{
     Config, DataMessage, DataReliability, DirectionalMediaBridgePlan, Orchestrator, RvoipError,
@@ -74,6 +74,10 @@ struct MockMediaStream {
     quality: StdMutex<Option<QualitySnapshot>>,
     /// The leg's own RTCP feedback and SSRC identity, once "measured".
     feedback: StdMutex<Option<MediaFeedbackStats>>,
+    /// Keyframe requests this leg's peer sends about media the leg sends.
+    peer_keyframe_requests: tokio::sync::broadcast::Sender<KeyframeRequest>,
+    /// Keyframe requests issued on this leg (towards its sender).
+    keyframes_requested: StdMutex<Vec<KeyframeRequest>>,
 }
 
 impl MockMediaStream {
@@ -117,7 +121,18 @@ impl MockMediaStream {
             landing_probe: StdMutex::new(None),
             quality: StdMutex::new(None),
             feedback: StdMutex::new(None),
+            peer_keyframe_requests: tokio::sync::broadcast::channel(16).0,
+            keyframes_requested: StdMutex::new(Vec::new()),
         })
+    }
+
+    /// The leg's peer asks for a keyframe of the media this leg sends.
+    fn peer_requests_keyframe(&self, request: KeyframeRequest) {
+        let _ = self.peer_keyframe_requests.send(request);
+    }
+
+    fn keyframes_requested(&self) -> Vec<KeyframeRequest> {
+        self.keyframes_requested.lock().unwrap().clone()
     }
 
     fn set_measurements(&self, quality: QualitySnapshot, feedback: MediaFeedbackStats) {
@@ -250,6 +265,15 @@ impl MediaStream for MockMediaStream {
     }
     fn feedback_stats(&self) -> Option<MediaFeedbackStats> {
         self.feedback.lock().unwrap().clone()
+    }
+    fn request_keyframe(&self, request: KeyframeRequest) -> rvoip_core::error::Result<()> {
+        self.keyframes_requested.lock().unwrap().push(request);
+        Ok(())
+    }
+    fn subscribe_keyframe_requests(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<KeyframeRequest>> {
+        Some(self.peer_keyframe_requests.subscribe())
     }
     async fn close(self: Arc<Self>) -> rvoip_core::error::Result<()> {
         Ok(())
@@ -2528,6 +2552,99 @@ async fn feedback_and_quality_stay_per_leg_across_a_g711_transcoding_bridge() {
 #[tokio::test]
 async fn feedback_and_quality_stay_per_leg_across_a_pcmu_opus_bridge() {
     per_leg_feedback_across_transcoding_bridge("opus").await;
+}
+
+async fn wait_for_keyframe_requests(
+    stream: &MockMediaStream,
+    count: usize,
+) -> Vec<KeyframeRequest> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let requests = stream.keyframes_requested();
+            if requests.len() >= count {
+                return requests;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {count} keyframe requests"))
+}
+
+/// A keyframe request from the egress leg's peer is not answered by the
+/// bridge: it becomes one new, rate-limited request on the ingress leg, and
+/// only while the bridge is up.
+#[tokio::test]
+async fn transcoding_bridge_forwards_keyframe_requests_rate_limited() {
+    let (orch, stream_a, stream_b, conn_a, conn_b) =
+        setup_two_connection_orchestrator("PCMU", "PCMA").await;
+    let bridge = orch
+        .bridge_connections(conn_a, conn_b)
+        .await
+        .expect("transcoding bridge");
+
+    // A burst from B's peer about media B sends (which A's sender produces)
+    // collapses into one request on A; nothing is asked of B itself.
+    stream_b.peer_requests_keyframe(KeyframeRequest::Pli);
+    stream_b.peer_requests_keyframe(KeyframeRequest::Pli);
+    stream_b.peer_requests_keyframe(KeyframeRequest::Fir);
+    assert_eq!(
+        wait_for_keyframe_requests(&stream_a, 1).await,
+        vec![KeyframeRequest::Pli]
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stream_a.keyframes_requested().len(), 1, "burst suppressed");
+    assert!(
+        stream_b.keyframes_requested().is_empty(),
+        "never answered on the requesting leg"
+    );
+
+    // After the interval a new request goes through, in the other direction too.
+    tokio::time::sleep(rvoip_core::bridge::keyframe_relay::DEFAULT_KEYFRAME_REQUEST_INTERVAL).await;
+    stream_b.peer_requests_keyframe(KeyframeRequest::Fir);
+    stream_a.peer_requests_keyframe(KeyframeRequest::Pli);
+    assert_eq!(
+        wait_for_keyframe_requests(&stream_a, 2).await,
+        vec![KeyframeRequest::Pli, KeyframeRequest::Fir]
+    );
+    assert_eq!(
+        wait_for_keyframe_requests(&stream_b, 1).await,
+        vec![KeyframeRequest::Pli]
+    );
+
+    orch.unbridge_connections(bridge).await.expect("unbridge");
+    tokio::time::sleep(rvoip_core::bridge::keyframe_relay::DEFAULT_KEYFRAME_REQUEST_INTERVAL).await;
+    stream_b.peer_requests_keyframe(KeyframeRequest::Pli);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        stream_a.keyframes_requested().len(),
+        2,
+        "no forwarding after unbridge"
+    );
+}
+
+/// A one-way bridge forwards only for the direction that carries media.
+#[tokio::test]
+async fn one_way_bridge_forwards_keyframe_requests_only_for_its_direction() {
+    let (orch, stream_a, stream_b, conn_a, conn_b) =
+        setup_two_connection_orchestrator("PCMU", "PCMA").await;
+    let _bridge = orch
+        .bridge_connections_directional(
+            conn_a,
+            conn_b,
+            DirectionalMediaBridgePlan::new(true, false).expect("A-to-B plan"),
+        )
+        .await
+        .expect("one-way bridge");
+    // A sends nothing it received from B, so A's peer asking is not B's concern.
+    stream_a.peer_requests_keyframe(KeyframeRequest::Pli);
+    stream_b.peer_requests_keyframe(KeyframeRequest::Pli);
+    assert_eq!(
+        wait_for_keyframe_requests(&stream_a, 1).await,
+        vec![KeyframeRequest::Pli]
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(stream_b.keyframes_requested().is_empty());
 }
 
 #[cfg(feature = "opus")]
