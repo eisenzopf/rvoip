@@ -235,6 +235,76 @@ pub struct QualitySnapshot {
     pub remote_jitter_ms: Option<f32>,
 }
 
+/// RTCP feedback and RTP identity counters for one stream, or for one
+/// Connection when several streams are merged.
+///
+/// Counters are cumulative since the stream started. "Sent" counts feedback
+/// this endpoint asked its peer for about media it *receives*; "received"
+/// counts feedback the peer sent about media this endpoint *sends*.
+///
+/// The SSRC lists describe this leg only. A bridge that transcodes or
+/// repacketizes media terminates feedback at each leg: the egress leg sends
+/// under its own SSRCs and never carries the ingress leg's identity, so the
+/// stats of two bridged Connections are independent readings.
+///
+/// Construct with [`MediaFeedbackStats::default`] and set fields, or merge
+/// several readings with [`MediaFeedbackStats::merge`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MediaFeedbackStats {
+    /// Generic NACKs (RFC 4585) this endpoint sent.
+    pub nack_sent: u64,
+    /// Generic NACKs (RFC 4585) this endpoint received.
+    pub nack_received: u64,
+    /// Picture Loss Indications (RFC 4585) this endpoint sent.
+    pub pli_sent: u64,
+    /// Picture Loss Indications (RFC 4585) this endpoint received.
+    pub pli_received: u64,
+    /// Full Intra Requests (RFC 5104) this endpoint sent.
+    pub fir_sent: u64,
+    /// Full Intra Requests (RFC 5104) this endpoint received.
+    pub fir_received: u64,
+    /// SSRCs this endpoint sends under on this leg, sorted and unique.
+    pub local_ssrcs: Vec<u32>,
+    /// SSRCs this endpoint receives from the peer on this leg, sorted and
+    /// unique.
+    pub remote_ssrcs: Vec<u32>,
+}
+
+impl MediaFeedbackStats {
+    /// Number of distinct local SSRCs.
+    pub fn local_ssrc_count(&self) -> usize {
+        self.local_ssrcs.len()
+    }
+
+    /// Number of distinct remote SSRCs.
+    pub fn remote_ssrc_count(&self) -> usize {
+        self.remote_ssrcs.len()
+    }
+
+    /// Add another reading into this one: counters sum (saturating) and the
+    /// SSRC lists become the sorted union.
+    pub fn merge(&mut self, other: &MediaFeedbackStats) {
+        self.nack_sent = self.nack_sent.saturating_add(other.nack_sent);
+        self.nack_received = self.nack_received.saturating_add(other.nack_received);
+        self.pli_sent = self.pli_sent.saturating_add(other.pli_sent);
+        self.pli_received = self.pli_received.saturating_add(other.pli_received);
+        self.fir_sent = self.fir_sent.saturating_add(other.fir_sent);
+        self.fir_received = self.fir_received.saturating_add(other.fir_received);
+        self.local_ssrcs.extend_from_slice(&other.local_ssrcs);
+        self.remote_ssrcs.extend_from_slice(&other.remote_ssrcs);
+        self.normalize();
+    }
+
+    /// Sort and deduplicate the SSRC lists.
+    pub fn normalize(&mut self) {
+        self.local_ssrcs.sort_unstable();
+        self.local_ssrcs.dedup();
+        self.remote_ssrcs.sort_unstable();
+        self.remote_ssrcs.dedup();
+    }
+}
+
 /// Synchronous decision made for one application data message crossing a
 /// two-connection bridge.
 ///
@@ -659,6 +729,15 @@ pub trait MediaStream: Send + Sync {
         true
     }
 
+    /// RTCP feedback (NACK, PLI, FIR) and SSRC identity for this stream.
+    ///
+    /// `None` (the default) means the transport does not track feedback, or
+    /// has not yet measured any. Transports that terminate RTCP per leg
+    /// report only their own leg here; see [`MediaFeedbackStats`].
+    fn feedback_stats(&self) -> Option<MediaFeedbackStats> {
+        None
+    }
+
     async fn close(self: Arc<Self>) -> Result<()>;
 }
 
@@ -739,6 +818,7 @@ mod diagnostic_tests {
         }
         let stream = Plain;
         assert!(stream.media_lane().is_none());
+        assert!(stream.feedback_stats().is_none(), "feedback is opt-in");
         assert!(stream.try_take_encoded_g711_writer().unwrap().is_none());
         let mut refused = stream
             .offer_inbound_frame_sink(Box::new(Counting(0)))
@@ -752,6 +832,28 @@ mod diagnostic_tests {
         report.sent = 2;
         report.failure = Some(crate::error::RvoipError::InvalidState("closed"));
         assert_eq!(report.handled(), 3, "the failed frame was handled too");
+    }
+
+    #[test]
+    fn feedback_stats_merge_sums_counters_and_unions_ssrcs() {
+        let mut leg = MediaFeedbackStats::default();
+        leg.nack_sent = 2;
+        leg.pli_received = 1;
+        leg.local_ssrcs = vec![7, 3];
+        leg.remote_ssrcs = vec![9];
+        leg.normalize();
+        let mut other = MediaFeedbackStats::default();
+        other.nack_sent = u64::MAX;
+        other.fir_sent = 4;
+        other.local_ssrcs = vec![3, 5];
+        other.remote_ssrcs = vec![9, 11];
+        leg.merge(&other);
+        assert_eq!(leg.nack_sent, u64::MAX, "counters saturate");
+        assert_eq!(leg.pli_received, 1);
+        assert_eq!(leg.fir_sent, 4);
+        assert_eq!(leg.local_ssrcs, vec![3, 5, 7]);
+        assert_eq!(leg.remote_ssrcs, vec![9, 11]);
+        assert_eq!((leg.local_ssrc_count(), leg.remote_ssrc_count()), (3, 2));
     }
 
     #[tokio::test]

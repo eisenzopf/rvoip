@@ -225,8 +225,8 @@ pub use store::{
     MemoryVconStore, MessageFilter, MessagePage, MessageStore, PageCursor, VconStore,
 };
 pub use stream::{
-    MediaFrame, MediaReadiness, MediaReceiverReservation, MediaStream, MediaStreamHandle,
-    QualitySnapshot, StreamKind, StreamSelector, StreamWaitError,
+    MediaFeedbackStats, MediaFrame, MediaReadiness, MediaReceiverReservation, MediaStream,
+    MediaStreamHandle, QualitySnapshot, StreamKind, StreamSelector, StreamWaitError,
 };
 pub use vcon::{
     DefaultVconBuilder, VconAnalysis, VconAnalysisKind, VconAttachment, VconBuilderHandle,

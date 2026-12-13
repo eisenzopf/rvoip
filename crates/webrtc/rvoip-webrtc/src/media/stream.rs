@@ -15,7 +15,9 @@ use rvoip_core::capability::CodecInfo;
 use rvoip_core::connection::Direction;
 use rvoip_core::error::{Result as RvoipResult, RvoipError};
 use rvoip_core::ids::StreamId;
-use rvoip_core::stream::{MediaReceiverReservation, MediaStream, QualitySnapshot, StreamKind};
+use rvoip_core::stream::{
+    MediaFeedbackStats, MediaReceiverReservation, MediaStream, QualitySnapshot, StreamKind,
+};
 
 use crate::media::dtmf::{DecodedDtmfEvent, TelephoneEventCodec};
 use crate::media::outbound::OutboundAudioRtpWriter;
@@ -351,6 +353,13 @@ impl MediaStream for WebRtcMediaStream {
 
     fn quality_snapshot(&self) -> QualitySnapshot {
         self.inner.inbound_stats.snapshot()
+    }
+
+    /// NACK/PLI/FIR counters and SSRCs from webrtc-rs `get_stats`. `None`
+    /// until [`Self::enable_webrtc_stats`] (or the peer session's own
+    /// stats poll) has merged a report with an RTP stream.
+    fn feedback_stats(&self) -> Option<MediaFeedbackStats> {
+        self.inner.inbound_stats.feedback_snapshot()
     }
 
     async fn close(self: Arc<Self>) -> RvoipResult<()> {

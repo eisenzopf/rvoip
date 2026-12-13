@@ -20,7 +20,7 @@ use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 
 use rvoip_core::ids::StreamId;
-use rvoip_core::stream::{MediaFrame, QualitySnapshot};
+use rvoip_core::stream::{MediaFeedbackStats, MediaFrame, QualitySnapshot};
 
 use crate::media::audio_loss::OpusLossConcealment;
 use crate::media::dtmf::{DecodedDtmfEvent, DtmfDecoder, TelephoneEventCodec};
@@ -90,6 +90,42 @@ pub struct InboundStats {
     // G4 — selected candidate pair snapshot. Stored under a Mutex because
     // the fields are not all atomic-friendly.
     selected_pair: Mutex<Option<CandidatePairStats>>,
+    /// RTCP feedback and SSRC identity from the last stats report that
+    /// carried any RTP stream; `None` until then.
+    feedback: Mutex<Option<MediaFeedbackStats>>,
+}
+
+/// One RTP stream's feedback counters as read from a stats report:
+/// `(ssrc, nack, pli, fir)`.
+type FeedbackCounters = (u32, u64, u64, u64);
+
+/// Fold per-stream counters into one reading. W3C `inbound-rtp` counters
+/// are feedback this endpoint *sent* about media it receives (the stream's
+/// SSRC is the peer's); `outbound-rtp` counters are feedback it *received*
+/// about media it sends (the SSRC is its own). `None` when neither side has
+/// a stream yet.
+fn feedback_from_streams(
+    inbound: impl IntoIterator<Item = FeedbackCounters>,
+    outbound: impl IntoIterator<Item = FeedbackCounters>,
+) -> Option<MediaFeedbackStats> {
+    let mut stats = MediaFeedbackStats::default();
+    let mut any = false;
+    for (ssrc, nack, pli, fir) in inbound {
+        any = true;
+        stats.remote_ssrcs.push(ssrc);
+        stats.nack_sent = stats.nack_sent.saturating_add(nack);
+        stats.pli_sent = stats.pli_sent.saturating_add(pli);
+        stats.fir_sent = stats.fir_sent.saturating_add(fir);
+    }
+    for (ssrc, nack, pli, fir) in outbound {
+        any = true;
+        stats.local_ssrcs.push(ssrc);
+        stats.nack_received = stats.nack_received.saturating_add(nack);
+        stats.pli_received = stats.pli_received.saturating_add(pli);
+        stats.fir_received = stats.fir_received.saturating_add(fir);
+    }
+    stats.normalize();
+    any.then_some(stats)
 }
 
 /// Typed snapshot of webrtc-rs outbound RTP statistics. New in G4.
@@ -231,6 +267,28 @@ impl InboundStats {
             self.webrtc_fir_count.store(fir_count, Ordering::Relaxed);
         }
 
+        let feedback = feedback_from_streams(
+            report.inbound_rtp_streams().map(|inbound| {
+                (
+                    inbound.received_rtp_stream_stats.rtp_stream_stats.ssrc,
+                    u64::from(inbound.nack_count),
+                    u64::from(inbound.pli_count),
+                    u64::from(inbound.fir_count),
+                )
+            }),
+            report.outbound_rtp_streams().map(|outbound| {
+                (
+                    outbound.sent_rtp_stream_stats.rtp_stream_stats.ssrc,
+                    u64::from(outbound.nack_count),
+                    u64::from(outbound.pli_count),
+                    u64::from(outbound.fir_count),
+                )
+            }),
+        );
+        if feedback.is_some() {
+            *self.feedback.lock() = feedback;
+        }
+
         // G4 — selected (nominated) candidate pair. Build a small lookup
         // from candidate id → type so we can translate the pair's
         // local/remote ids.
@@ -294,6 +352,12 @@ impl InboundStats {
             };
             *self.selected_pair.lock() = Some(snap);
         }
+    }
+
+    /// RTCP feedback and SSRC identity from the latest stats report, or
+    /// `None` before a report with an RTP stream has been merged.
+    pub fn feedback_snapshot(&self) -> Option<MediaFeedbackStats> {
+        self.feedback.lock().clone()
     }
 
     pub fn snapshot(&self) -> QualitySnapshot {
@@ -700,6 +764,32 @@ pub fn silent_vp8_rtp_packet_for_ssrc(ssrc: u32, seq: u16, timestamp: u32) -> rt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_maps_inbound_to_sent_and_outbound_to_received() {
+        assert!(
+            feedback_from_streams([], []).is_none(),
+            "no stream, no reading"
+        );
+        let stats =
+            feedback_from_streams([(0xbbbb, 3, 1, 0), (0xaaaa, 1, 0, 2)], [(0x1111, 5, 4, 1)])
+                .expect("a reading");
+        assert_eq!((stats.nack_sent, stats.pli_sent, stats.fir_sent), (4, 1, 2));
+        assert_eq!(
+            (stats.nack_received, stats.pli_received, stats.fir_received),
+            (5, 4, 1)
+        );
+        assert_eq!(stats.remote_ssrcs, vec![0xaaaa, 0xbbbb]);
+        assert_eq!(stats.local_ssrcs, vec![0x1111]);
+
+        let inbound = InboundStats::default();
+        assert!(inbound.feedback_snapshot().is_none());
+        inbound.merge_webrtc_report(&RTCStatsReport::default());
+        assert!(
+            inbound.feedback_snapshot().is_none(),
+            "an empty report is not a measurement"
+        );
+    }
 
     /// This adversarial codec payload happens to parse as RTP. It remains
     /// codec payload because the outbound pump never attempts that parse.
