@@ -15967,6 +15967,18 @@ impl UnifiedCoordinator {
             })?,
         );
 
+        // Requests planned onto the WebSocket client transport carry its
+        // `.invalid` sent-by from the start, so retransmissions and ACKs
+        // reuse the stamped request instead of re-stamping it.
+        if let (Some(outbound), Some(host)) = (&config.websocket_outbound, websocket_sent_by_host) {
+            let transport = if outbound.is_secure() {
+                rvoip_sip_transport::transport::TransportType::Wss
+            } else {
+                rvoip_sip_transport::transport::TransportType::Ws
+            };
+            dialog_api.set_websocket_client_sent_by(transport, host);
+        }
+
         dialog_api.start().await.map_err(|e| {
             SessionError::InternalError(format!("Failed to start dialog API: {}", e))
         })?;

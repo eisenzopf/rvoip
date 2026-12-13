@@ -1147,8 +1147,17 @@ impl WebSocketTransport {
         for header in &mut request.headers {
             if let rvoip_sip_core::types::TypedHeader::Via(via) = header {
                 if let Some(top) = via.0.first_mut() {
-                    top.sent_protocol.transport = transport.to_string();
-                    top.sent_by_host = rvoip_sip_core::types::uri::Host::Domain(host.to_string());
+                    // The dialog layer normally stamps this already; only a
+                    // request that arrives unstamped allocates here.
+                    if top.sent_protocol.transport != transport {
+                        top.sent_protocol.transport = transport.to_owned();
+                    }
+                    if !matches!(&top.sent_by_host,
+                        rvoip_sip_core::types::uri::Host::Domain(current) if current == host)
+                    {
+                        top.sent_by_host =
+                            rvoip_sip_core::types::uri::Host::Domain(host.to_owned());
+                    }
                     top.sent_by_port = None;
                 }
                 break;
@@ -2156,8 +2165,12 @@ impl Transport for WebSocketTransport {
             destination
         );
         // Outbound-only mode stamps its sent-by host on pre-built requests
-        // too, so a retransmission matches the first send.
-        let bytes = if self.inner.client_sent_by_host.is_some() {
+        // too. Pre-built responses (`SIP/2.0 …`) and keep-alives (CRLF) are
+        // never stamped, so they skip the parse; the stack's own requests
+        // are stamped before serialization and never come through here.
+        let looks_like_request =
+            bytes.first().is_some_and(u8::is_ascii_alphabetic) && !bytes.starts_with(b"SIP/");
+        let bytes = if looks_like_request && self.inner.client_sent_by_host.is_some() {
             match rvoip_sip_core::parse_message(&bytes) {
                 Ok(message @ Message::Request(_)) => {
                     bytes::Bytes::from(self.stamp_client_via(message).to_bytes())
