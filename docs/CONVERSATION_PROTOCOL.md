@@ -881,7 +881,7 @@ Mirrors `offer`; selects codecs from the offerer's preferences within the answer
 - Resume: `payload.action = "resume"` — restores `sendrecv`.
 - Mute: `payload.action = "mute"` with `payload.streams = ["strm_..."]`.
 - Unmute: `payload.action = "unmute"`, the inverse of `mute`. A receiver that does not know an action acknowledges and ignores it.
-- Codec re-negotiation: `payload.action = "codec-renegotiate"` with new `codec_preferences`.
+- Codec re-negotiation: `payload.action = "renegotiate-media"` with new `codec_preferences`.
 - Transfer: `payload.action = "transfer"` asks the receiver to transfer the Connection named by `connid`. `payload.details.target` names exactly one target: `{ "uri": "sip:..." }`, `{ "session": "sess_..." }` or `{ "connection": "conn_..." }`. A Connection target is an attended transfer, and `payload.details.replaces` names the consult Connection the transferred party replaces; `replaces` is not valid with other targets. A malformed target is refused with `error` 400. The receiver acknowledges the request; acknowledgement does not mean the transfer succeeded. The target and `replaces` are untrusted input from the peer: the receiver must check that the peer may transfer this Connection to that target before acting on it.
 - Transfer status: `payload.action = "transfer-status"` reports progress on a transfer, with `payload.details = { "status_code": 202, "reason": "Accepted" }`. Codes follow SIP: 202 accepted, other 1xx progress, other 2xx success, 3xx and above failure. A final status (2xx other than 202, or 3xx and above) ends the transfer. A status for a Connection with no transfer outstanding is acknowledged and otherwise ignored.
 
@@ -1140,7 +1140,7 @@ At `connection.offer` / `connection.answer` exchange:
 
 ### 8.2 Mid-session re-negotiation
 
-`connection.update` with `action: "codec-renegotiate"` re-runs the algorithm. Used for: bandwidth adaptation, switching to a more efficient codec mid-call, transcoding fallback after detecting loss.
+`connection.update` with `action: "renegotiate-media"` re-runs the algorithm. Used for: bandwidth adaptation, switching to a more efficient codec mid-call, transcoding fallback after detecting loss.
 
 ### 8.3 Transcoding
 
@@ -1165,7 +1165,7 @@ A peer that gains, loses, or changes capabilities mid-Session uses `capability.a
 }
 ```
 
-Receivers compare the new descriptor to the negotiated set; if the intersection changes, the receiver MAY initiate `connection.update {action: codec-renegotiate}` (per §8.2) to apply the new agreement. `capability.advertise` is idempotent — latest wins per `(connid, by_participant)`.
+Receivers compare the new descriptor to the negotiated set; if the intersection changes, the receiver MAY initiate `connection.update {action: renegotiate-media}` (per §8.2) to apply the new agreement. `capability.advertise` is idempotent — latest wins per `(connid, by_participant)`.
 
 ---
 

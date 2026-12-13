@@ -37,7 +37,7 @@ pub struct ConnectionAnswer {
     pub substrate_setup: serde_json::Value,
 }
 
-/// `connection.update` (bidi) payload — hold, resume, mute, codec-renegotiate, etc.
+/// `connection.update` (bidi) payload — hold, resume, mute, renegotiate-media, etc.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionUpdate {
     pub action: String,
