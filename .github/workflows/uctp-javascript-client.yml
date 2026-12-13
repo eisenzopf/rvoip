@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - 'sdk/uctp-js/**'
+      - 'crates/uctp/rvoip-uctp/tests/vectors/**'
       - '.github/workflows/uctp-javascript-client.yml'
   push:
     branches: [main]
     paths:
       - 'sdk/uctp-js/**'
+      - 'crates/uctp/rvoip-uctp/tests/vectors/**'
       - '.github/workflows/uctp-javascript-client.yml'
 
 permissions:

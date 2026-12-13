@@ -1,0 +1,61 @@
+{
+  "name": "07_handler_error",
+  "description": "A handler error becomes an error envelope with category application and the handler's code and reason, correlated and carrying the request's ids.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": {
+        "error": {
+          "code": 422,
+          "reason": "invalid-command"
+        }
+      },
+      "replay": "default"
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec07a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "v": 1,
+        "type": "error",
+        "id": "env_vec07a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec07a",
+        "payload": {
+          "code": 422,
+          "category": "application",
+          "reason": "invalid-command"
+        }
+      }
+    }
+  ],
+  "handler_calls": {
+    "handle": 1,
+    "replay": 0
+  }
+}

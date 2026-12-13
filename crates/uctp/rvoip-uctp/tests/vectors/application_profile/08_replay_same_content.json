@@ -1,0 +1,93 @@
+{
+  "name": "08_replay_same_content",
+  "description": "A second delivery of the same envelope id inside the replay window goes to replay, not handle. A handler that stored the outcome returns it again without repeating the effect.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": {
+        "reply": {
+          "type": "ack",
+          "payload": {
+            "accepted": true
+          }
+        }
+      },
+      "replay": "compare-content"
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec08a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "v": 1,
+        "type": "ack",
+        "id": "env_vec08a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec08a",
+        "payload": {
+          "accepted": true
+        }
+      }
+    },
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec08a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "v": 1,
+        "type": "ack",
+        "id": "env_vec08a_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec08a",
+        "payload": {
+          "accepted": true
+        }
+      }
+    }
+  ],
+  "handler_calls": {
+    "handle": 1,
+    "replay": 1
+  }
+}

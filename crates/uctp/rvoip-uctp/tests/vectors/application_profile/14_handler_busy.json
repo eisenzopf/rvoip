@@ -1,0 +1,100 @@
+{
+  "name": "14_handler_busy",
+  "description": "With concurrent dispatch enabled, a command that arrives while every handler slot of the connection is taken is refused with 429 instead of being queued.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": "never-complete",
+      "replay": "default"
+    },
+    "caps": {
+      "application_handler_concurrency": 2,
+      "application_handler_timeout_ms": 30000
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec14a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": null
+    },
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec14b",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": null
+    },
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec14c",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "v": 1,
+        "type": "error",
+        "id": "env_vec14c_reply",
+        "ts": "2026-01-01T00:00:00Z",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "in_reply_to": "env_vec14c",
+        "payload": {
+          "code": 429,
+          "category": "transient",
+          "reason": "application-handler-busy",
+          "details": null
+        }
+      }
+    }
+  ],
+  "handler_calls": {
+    "handle": 2,
+    "replay": 0
+  }
+}
