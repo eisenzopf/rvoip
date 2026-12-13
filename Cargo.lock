@@ -7907,6 +7907,7 @@ dependencies = [
  "rvoip-auth-core",
  "rvoip-core-traits",
  "rvoip-moq",
+ "rvoip-saml",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",

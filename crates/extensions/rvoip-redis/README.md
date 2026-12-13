@@ -132,6 +132,32 @@ RVOIP_REDIS_URL=redis://127.0.0.1:6379 \
     --test moq_publication_authority_live
 ```
 
+## SAML replay store (`saml` feature)
+
+The optional `saml` feature adds `RedisSamlReplayStore`, an implementation of
+`rvoip_saml::SamlReplayStore` that lets several `SamlServiceProvider`
+instances share one record of consumed assertions. It writes through a
+`RedisAuthProvider`, so it uses the same connection mode (single node or
+cluster), TLS, timeouts and namespace:
+
+```rust
+let redis = RedisAuthProvider::new("redis://127.0.0.1:6379")?;
+let provider = provider.with_replay_store(Arc::new(RedisSamlReplayStore::new(redis)));
+```
+
+Each consume is one `SET NX PXAT` keyed by a SHA-256 digest of the issuer and
+assertion ID, expiring at the instant the service provider passes (the
+assertion's `NotOnOrAfter` plus its allowed clock skew). It needs Redis 6.2 or
+later. `PXAT` is an absolute time judged by the Redis server's clock, so keep
+the Redis server and the service-provider nodes in clock sync (NTP); a Redis
+clock running ahead expires records early. If Redis cannot be reached, the
+assertion is refused.
+
+```sh
+RVOIP_REDIS_URL=redis://127.0.0.1:6379 \
+    cargo test -p rvoip-redis --features saml --test saml_replay_live
+```
+
 ## Redis Cluster
 
 Single-node construction remains unchanged through `RedisAuthProvider::new`

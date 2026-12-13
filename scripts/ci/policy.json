@@ -350,7 +350,9 @@
       "gate": "feature-targets-users-core",
       "patterns": [
         "Cargo.lock",
-        "crates/identity/users-core/**"
+        "crates/identity/users-core/**",
+        "crates/extensions/rvoip-redis/**",
+        "crates/extensions/rvoip-saml/**"
       ]
     },
     {
