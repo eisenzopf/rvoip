@@ -645,8 +645,15 @@ impl Drop for FinalizeOnDrop<'_> {
 /// leak a provider stream. A drain waits for the tasks rather than aborting
 /// them, so every teardown still reports its terminal event.
 ///
-/// The tasks are plain detached `tokio::spawn`s; tracking costs each one an
-/// atomic increment and decrement, plus a wake-up only while a drain waits.
+/// It also counts admissions in flight (an `attach_ai` or
+/// `start_transcription` that passed its drain check but has not returned),
+/// so a drain that starts while one awaits its provider waits for it too:
+/// that admission either sees the drain and tears its stream down, or was
+/// listed by the drain.
+///
+/// The tasks are plain detached `tokio::spawn`s; tracking costs each task or
+/// admission an atomic increment and decrement, plus a wake-up only while a
+/// drain waits.
 #[derive(Default)]
 struct ProviderTeardownTasks {
     in_flight: Arc<ProviderTeardownCount>,
@@ -655,6 +662,7 @@ struct ProviderTeardownTasks {
 #[derive(Default)]
 struct ProviderTeardownCount {
     running: AtomicUsize,
+    admitting: AtomicUsize,
     /// Set while a drain waits, so a finishing task only wakes it then.
     waiting: AtomicBool,
     finished: Notify,
@@ -666,8 +674,25 @@ struct ProviderTeardownGuard(Arc<ProviderTeardownCount>);
 impl Drop for ProviderTeardownGuard {
     fn drop(&mut self) {
         self.0.running.fetch_sub(1, Ordering::SeqCst);
-        if self.0.waiting.load(Ordering::SeqCst) {
-            self.0.finished.notify_waiters();
+        self.0.wake_drain();
+    }
+}
+
+/// Counts an admission finished when its `attach_ai` / `start_transcription`
+/// returns, however it returns.
+struct ProviderAdmissionGuard<'a>(&'a ProviderTeardownCount);
+
+impl Drop for ProviderAdmissionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.admitting.fetch_sub(1, Ordering::SeqCst);
+        self.0.wake_drain();
+    }
+}
+
+impl ProviderTeardownCount {
+    fn wake_drain(&self) {
+        if self.waiting.load(Ordering::SeqCst) {
+            self.finished.notify_waiters();
         }
     }
 }
@@ -682,13 +707,29 @@ impl ProviderTeardownTasks {
         });
     }
 
+    /// Count an admission in flight until the guard drops. Take it before
+    /// the drain check: the drain sets its flag before it reads this count.
+    fn admit(&self) -> ProviderAdmissionGuard<'_> {
+        self.in_flight.admitting.fetch_add(1, Ordering::SeqCst);
+        ProviderAdmissionGuard(&self.in_flight)
+    }
+
     fn task_count(&self) -> usize {
         self.in_flight.running.load(Ordering::SeqCst)
     }
 
-    /// Wait until every teardown has finished or `deadline` passes. Tasks
-    /// still running at the deadline keep running (never aborted) and are
-    /// counted in the result.
+    /// Admissions still in flight plus teardowns still running. An
+    /// admission tears its stream down before its guard drops, so this
+    /// never reaches zero between the two.
+    fn outstanding(&self) -> usize {
+        let admitting = self.in_flight.admitting.load(Ordering::SeqCst);
+        admitting + self.task_count()
+    }
+
+    /// Wait until every admission in flight has returned and every teardown
+    /// has finished, or `deadline` passes. Tasks still running at the
+    /// deadline keep running (never aborted); they and admissions still in
+    /// flight are counted in the result.
     async fn join_until(&self, deadline: tokio::time::Instant) -> usize {
         let count = &self.in_flight;
         count.waiting.store(true, Ordering::SeqCst);
@@ -697,7 +738,7 @@ impl ProviderTeardownTasks {
             tokio::pin!(finished);
             // Register before re-reading the count so no wake-up is lost.
             finished.as_mut().enable();
-            let remaining = self.task_count();
+            let remaining = self.outstanding();
             if remaining == 0 || tokio::time::Instant::now() >= deadline {
                 break remaining;
             }
@@ -5799,7 +5840,7 @@ impl Orchestrator {
     }
 
     /// Number of AI-attachment teardowns still running (closing provider
-    /// streams), after reaping finished ones.
+    /// streams).
     #[must_use]
     pub fn ai_teardown_count(&self) -> usize {
         self.ai_teardown_tasks.task_count()
@@ -5811,8 +5852,7 @@ impl Orchestrator {
         self.transcriptions.len()
     }
 
-    /// Number of transcription teardowns still running, after reaping
-    /// finished ones.
+    /// Number of transcription teardowns still running.
     #[must_use]
     pub fn transcription_teardown_count(&self) -> usize {
         self.transcription_teardown_tasks.task_count()
@@ -5831,9 +5871,13 @@ impl Orchestrator {
     /// provider teardown timeout (see [`Self::set_provider_teardown_timeout`])
     /// plus a short margin.
     ///
+    /// An `attach_ai` already past its admission check when this begins
+    /// (awaiting its ASR provider, say) is waited for as well: it sees the
+    /// drain and tears its attachment down before returning.
+    ///
     /// Terminal: `attach_ai` is refused once this begins. Returns how many
-    /// teardowns were still running at the deadline; those keep running and
-    /// are not aborted.
+    /// teardowns (and attaches in flight) were still running at the
+    /// deadline; those keep running and are not aborted.
     pub async fn drain_ai_attachments(&self) -> usize {
         self.begin_ai_attachment_drain();
         self.ai_teardown_tasks
@@ -5845,8 +5889,12 @@ impl Orchestrator {
     /// stream under the bounded provider teardown) and join the teardowns
     /// within the provider teardown timeout plus a short margin.
     ///
+    /// A `start_transcription` already in flight is waited for as well, as
+    /// in [`Self::drain_ai_attachments`].
+    ///
     /// Terminal: `start_transcription` is refused once this begins. Returns
-    /// how many teardowns were still running at the deadline.
+    /// how many teardowns (and starts in flight) were still running at the
+    /// deadline.
     pub async fn drain_transcriptions(&self) -> usize {
         self.begin_transcription_drain();
         self.transcription_teardown_tasks
@@ -12373,6 +12421,7 @@ impl Orchestrator {
         provider_ref: impl Into<String>,
     ) -> Result<crate::ids::TranscriptionId> {
         use crate::commands::RecordingTarget;
+        let _admission = self.transcription_teardown_tasks.admit();
         if self.transcriptions_draining.load(Ordering::SeqCst) {
             return Err(RvoipError::InvalidState("transcriptions are draining"));
         }
@@ -12474,11 +12523,12 @@ impl Orchestrator {
             Ok(guards) => guards,
             Err(error) => {
                 // Lifecycle guards are not Send, so finish teardown off-task.
-                tokio::spawn(
-                    media
-                        .begin_cooperative_stop()
-                        .finish(self.provider_teardown_timeout()),
-                );
+                // Tracked, so a drain waits for this teardown as well.
+                let stop = media.begin_cooperative_stop();
+                let timeout = self.provider_teardown_timeout();
+                self.transcription_teardown_tasks.spawn(async move {
+                    let _ = stop.finish(timeout).await;
+                });
                 return Err(error);
             }
         };
@@ -12537,6 +12587,7 @@ impl Orchestrator {
         provider_ref: impl Into<String>,
         config: std::collections::HashMap<String, String>,
     ) -> Result<crate::ids::AiAttachmentId> {
+        let _admission = self.ai_teardown_tasks.admit();
         if self.ai_draining.load(Ordering::SeqCst) {
             return Err(RvoipError::InvalidState("AI attachments are draining"));
         }
@@ -12862,11 +12913,12 @@ impl Orchestrator {
             Ok(guards) => guards,
             Err(error) => {
                 // Lifecycle guards are not Send, so finish teardown off-task.
-                tokio::spawn(
-                    media
-                        .begin_cooperative_stop()
-                        .finish(self.provider_teardown_timeout()),
-                );
+                // Tracked, so a drain waits for this teardown as well.
+                let stop = media.begin_cooperative_stop();
+                let timeout = self.provider_teardown_timeout();
+                self.ai_teardown_tasks.spawn(async move {
+                    let _ = stop.finish(timeout).await;
+                });
                 return Err(error);
             }
         };
@@ -12883,11 +12935,12 @@ impl Orchestrator {
                 ) {
                     drop(lifecycle_guards);
                     // Lifecycle guards are not Send, so finish teardown off-task.
-                    tokio::spawn(
-                        media
-                            .begin_cooperative_stop()
-                            .finish(self.provider_teardown_timeout()),
-                    );
+                    // Tracked, so a drain waits for this teardown as well.
+                    let stop = media.begin_cooperative_stop();
+                    let timeout = self.provider_teardown_timeout();
+                    self.ai_teardown_tasks.spawn(async move {
+                        let _ = stop.finish(timeout).await;
+                    });
                     return Err(error);
                 }
                 Some((session_id, participant_id))

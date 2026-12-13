@@ -2122,3 +2122,121 @@ async fn a_hung_ai_teardown_cannot_leave_transcriptions_open() {
         "{seen:?}"
     );
 }
+
+/// An ASR provider whose `open_stream` waits until the test releases it.
+struct GatedAsr {
+    probe: Arc<TeardownProbe>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrProvider for GatedAsr {
+    async fn open_stream(
+        &self,
+        _: ConnectionId,
+        _: rvoip_harness::AsrConfig,
+    ) -> RvResult<Box<dyn rvoip_harness::AsrStream>> {
+        TeardownProbe::bump(&self.probe.opened);
+        self.release.acquire().await.expect("gate open").forget();
+        Ok(Box::new(BlockingAsrStream {
+            probe: self.probe.clone(),
+            block: BlockAt::Next,
+            close: CloseMode::Ok,
+            yielded: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+}
+
+async fn gated_fixture() -> (AiFixture, Arc<tokio::sync::Semaphore>) {
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    fx.orch.register_asr_provider(
+        "gated",
+        Arc::new(GatedAsr {
+            probe: fx.probe.clone(),
+            release: release.clone(),
+        }),
+    );
+    (fx, release)
+}
+
+#[tokio::test]
+async fn ai_drain_waits_for_an_attach_blocked_in_open_stream() {
+    let (fx, release) = gated_fixture().await;
+    let mut events = fx.orch.subscribe_events();
+    let config = HashMap::from([
+        ("asr".to_string(), "gated".to_string()),
+        ("dialog".to_string(), "blocking".to_string()),
+        ("tts".to_string(), "blocking".to_string()),
+    ]);
+    let attach = tokio::spawn({
+        let orch = fx.orch.clone();
+        let connid = fx.connid.clone();
+        async move { orch.attach_ai(connid, "gated", config).await }
+    });
+    let probe = fx.probe.clone();
+    wait_until("open_stream to start", || {
+        TeardownProbe::get(&probe.opened) == 1
+    })
+    .await;
+
+    // The drain lists no attachment yet, but must not report completion
+    // while the attach is still opening its provider stream.
+    let drain = tokio::spawn({
+        let orch = fx.orch.clone();
+        async move { orch.drain_ai_attachments().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!drain.is_finished(), "drain waits for the attach in flight");
+
+    release.add_permits(1);
+    assert!(matches!(
+        attach.await.unwrap(),
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert_eq!(drain.await.unwrap(), 0);
+    assert_eq!(fx.orch.ai_attachment_count(), 0);
+    assert_eq!(fx.orch.ai_teardown_count(), 0);
+    assert_eq!(TeardownProbe::get(&fx.probe.closed), 1, "stream closed");
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, Event::AiAttached { .. } | Event::AiDetached { .. }),
+            "a refused attach is never announced: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn transcription_drain_waits_for_a_start_blocked_in_open_stream() {
+    let (fx, release) = gated_fixture().await;
+    let start = tokio::spawn({
+        let orch = fx.orch.clone();
+        let connid = fx.connid.clone();
+        async move {
+            orch.start_transcription(RecordingTarget::Connection(connid), "gated")
+                .await
+        }
+    });
+    let probe = fx.probe.clone();
+    wait_until("open_stream to start", || {
+        TeardownProbe::get(&probe.opened) == 1
+    })
+    .await;
+
+    let drain = tokio::spawn({
+        let orch = fx.orch.clone();
+        async move { orch.drain_transcriptions().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!drain.is_finished(), "drain waits for the start in flight");
+
+    release.add_permits(1);
+    assert!(matches!(
+        start.await.unwrap(),
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert_eq!(drain.await.unwrap(), 0);
+    assert_eq!(fx.orch.transcription_count(), 0);
+    assert_eq!(fx.orch.transcription_teardown_count(), 0);
+    assert_eq!(TeardownProbe::get(&fx.probe.closed), 1, "stream closed");
+}
