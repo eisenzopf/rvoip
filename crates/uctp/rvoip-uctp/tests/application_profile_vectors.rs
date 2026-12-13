@@ -156,7 +156,10 @@ impl Peer {
             .unwrap(),
         )
         .with_in_reply_to(challenge.id.clone());
-        assert_eq!(self.exchange(response).await.msg_type, MessageType::AuthSession);
+        assert_eq!(
+            self.exchange(response).await.msg_type,
+            MessageType::AuthSession
+        );
         challenge.payload["server_capabilities"].clone()
     }
 }
@@ -192,7 +195,13 @@ fn start(server: &Value) -> (Peer, Option<Arc<VectorHandler>>) {
     );
     let handler = server["handler"].as_object().map(|spec| {
         let handler = Arc::new(VectorHandler {
-            profile: Box::leak(spec["profile"].as_str().unwrap().to_owned().into_boxed_str()),
+            profile: Box::leak(
+                spec["profile"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+                    .into_boxed_str(),
+            ),
             on_handle: spec["on_handle"].clone(),
             compare_replay: spec["replay"] == "compare-content",
             handles: AtomicUsize::new(0),
@@ -268,7 +277,10 @@ async fn run(path: PathBuf) {
         }
     }
     let calls = &vector["handler_calls"];
-    let (handles, replays) = (calls["handle"].as_u64().unwrap(), calls["replay"].as_u64().unwrap());
+    let (handles, replays) = (
+        calls["handle"].as_u64().unwrap(),
+        calls["replay"].as_u64().unwrap(),
+    );
     let counts = || {
         handler.as_ref().map_or((0, 0), |h| {
             (
@@ -297,7 +309,11 @@ async fn application_profile_vectors() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect();
     files.sort();
-    assert!(files.len() >= 14, "vector files missing from {}", dir.display());
+    assert!(
+        files.len() >= 14,
+        "vector files missing from {}",
+        dir.display()
+    );
     for file in files {
         run(file).await;
     }
