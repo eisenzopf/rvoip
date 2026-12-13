@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -223,6 +224,8 @@ pub struct VapiAdapter {
     vapi_events: broadcast::Sender<VapiEventEnvelope>,
     lifecycle: AdapterLifecycleSinkSlot,
     orchestrator: StdMutex<Option<Weak<Orchestrator>>>,
+    /// Set by [`VapiAdapter::begin_drain`]; new calls are refused afterwards.
+    draining: AtomicBool,
 }
 
 impl VapiAdapter {
@@ -240,7 +243,85 @@ impl VapiAdapter {
             vapi_events,
             lifecycle: AdapterLifecycleSinkSlot::default(),
             orchestrator: StdMutex::new(None),
+            draining: AtomicBool::new(false),
         }))
+    }
+
+    /// Stop admitting new calls. Returns `true` for the call that started
+    /// the drain. A call whose route was being prepared re-checks after it
+    /// publishes the route, so it is either refused or seen by a following
+    /// [`Self::drain`].
+    pub fn begin_drain(&self) -> bool {
+        !self.draining.swap(true, Ordering::SeqCst)
+    }
+
+    /// Whether [`Self::begin_drain`] has run.
+    #[must_use]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Number of calls this adapter still holds (prepared or live).
+    #[must_use]
+    pub fn call_count(&self) -> usize {
+        self.routes.len()
+    }
+
+    /// Refuse new calls and end every prepared or live call, all at once,
+    /// within one budget. Each live call gets the configured graceful
+    /// shutdown, bounded by `timeout` overall. Errors when the budget runs
+    /// out or a call is still held afterwards.
+    pub async fn drain(self: &Arc<Self>, timeout: Duration) -> RvoipResult<()> {
+        self.begin_drain();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let connection_ids = self
+            .routes
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect::<Vec<_>>();
+        let mut tasks = tokio::task::JoinSet::new();
+        for connection_id in connection_ids {
+            let adapter = Arc::clone(self);
+            tasks.spawn(async move {
+                match adapter.terminate(connection_id, EndReason::Cancelled).await {
+                    // Ended on its own in the meantime.
+                    Err(RvoipError::ConnectionNotFound(_)) => Ok(()),
+                    other => other,
+                }
+            });
+        }
+        // Let every terminate finish before reporting the first failure, so
+        // one failed call never leaves the others running.
+        let joined = tokio::time::timeout_at(deadline, async {
+            let mut first_error = None;
+            while let Some(result) = tasks.join_next().await {
+                let outcome = result
+                    .map_err(|error| {
+                        RvoipError::Adapter(format!("Vapi drain task failed: {error}"))
+                    })
+                    .and_then(|ended| ended);
+                if let Err(error) = outcome {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        })
+        .await;
+        match joined {
+            Ok(result) => result?,
+            Err(_) => {
+                tasks.abort_all();
+                return Err(RvoipError::Adapter("Vapi drain deadline expired".into()));
+            }
+        }
+        // A route task removes its route as it finishes; allow it to land.
+        while !self.routes.is_empty() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RvoipError::InvalidState("Vapi drain retained calls"));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
     }
 
     /// Live media health for one call.
@@ -651,6 +732,9 @@ impl ConnectionAdapter for VapiAdapter {
     }
 
     async fn originate(&self, request: OriginateRequest) -> RvoipResult<ConnectionHandle> {
+        if self.is_draining() {
+            return Err(RvoipError::AdmissionRejected("Vapi adapter is draining"));
+        }
         if request.direction != Direction::Outbound {
             return Err(RvoipError::AdmissionRejected(
                 "Vapi originate requires outbound direction",
@@ -707,6 +791,14 @@ impl ConnectionAdapter for VapiAdapter {
             return Err(RvoipError::AdmissionRejected(
                 "Vapi provisional connection ID collided",
             ));
+        }
+        // A drain sets its flag before it lists routes, and this call
+        // published its route before reading the flag; the map's shard lock
+        // orders the two, so either the drain sees this route or this call
+        // sees the flag and withdraws it. No lock on the call path.
+        if self.draining.load(Ordering::SeqCst) {
+            self.routes.remove(&connection.id);
+            return Err(RvoipError::AdmissionRejected("Vapi adapter is draining"));
         }
         Ok(ConnectionHandle::new(connection))
     }
