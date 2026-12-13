@@ -437,6 +437,25 @@ impl StreamLayerTable {
         })
     }
 
+    /// The layered source `stream` belongs to, live or retired, and every
+    /// Stream whose subscribers receive that source.
+    pub(crate) fn source_of_member(
+        &self,
+        sid: &SessionId,
+        publisher: &ConnectionId,
+        stream: &StreamId,
+    ) -> Option<(StreamId, Arc<Vec<StreamId>>)> {
+        if !self.has_layers() {
+            return None;
+        }
+        let inner = self.read();
+        inner.sources.iter().find_map(|(source, rows)| {
+            find(rows, sid, publisher)
+                .filter(|entry| entry.members.contains(stream))
+                .map(|entry| (source.clone(), Arc::clone(&entry.members)))
+        })
+    }
+
     pub(crate) fn set_choice(&self, subscriber: &ConnectionId, layer: Option<MediaLayer>) {
         match layer {
             Some(layer) => {

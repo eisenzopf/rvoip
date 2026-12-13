@@ -963,3 +963,87 @@ async fn layer_settings_for_a_connection_that_is_gone_are_refused() {
         Err(RvoipError::ConnectionNotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn remove_subscription_releases_the_cached_subscriber_stream() {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    let strm_id = StreamId::new();
+    let sub = ConnectionId::new();
+    let (stream, _rx) = StubMediaStream::new(StreamKind::Audio);
+    adapter.add_streams(sub.clone(), vec![stream]);
+    register_connection(&events_tx, fake_inbound(sub.clone())).await;
+
+    orch.add_subscription(sid.clone(), sub.clone(), publisher.clone(), strm_id.clone());
+    orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"1"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 1);
+
+    // Unsubscribing releases the cached stream, so subscribing again
+    // resolves a fresh one.
+    orch.remove_subscription(&sid, &sub, &publisher, &strm_id);
+    orch.add_subscription(sid.clone(), sub.clone(), publisher.clone(), strm_id.clone());
+    orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"2"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn unsubscribing_one_layer_keeps_the_stream_while_another_is_followed() {
+    use rvoip_core::subscriptions::MediaLayer;
+
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    register_connection(&events_tx, fake_inbound(publisher.clone())).await;
+    let low = StreamId::new();
+    let high = StreamId::new();
+    let viewer = ConnectionId::new();
+    let (stream, mut rx) = StubMediaStream::new(StreamKind::Video);
+    adapter.add_streams(viewer.clone(), vec![stream]);
+    register_connection(&events_tx, fake_inbound(viewer.clone())).await;
+    for layer_stream in [&low, &high] {
+        orch.add_subscription(
+            sid.clone(),
+            viewer.clone(),
+            publisher.clone(),
+            layer_stream.clone(),
+        );
+    }
+    orch.set_publisher_stream_layer(&sid, &publisher, &high, &low, MediaLayer::LOW)
+        .expect("low layer");
+    orch.set_publisher_stream_layer(&sid, &publisher, &high, &high, MediaLayer::HIGH)
+        .expect("high layer");
+    orch.set_subscriber_layer(&viewer, MediaLayer::LOW)
+        .expect("choice");
+    orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"a"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 1);
+
+    // Still following low: the source-keyed stream stays.
+    orch.remove_subscription(&sid, &viewer, &publisher, &high);
+    orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"b"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(&rx.recv().await.unwrap().payload[..], b"a");
+    assert_eq!(&rx.recv().await.unwrap().payload[..], b"b");
+
+    // Following nothing: the stream is released and no frame arrives.
+    orch.remove_subscription(&sid, &viewer, &publisher, &low);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"c"))
+            .await,
+        0
+    );
+    orch.add_subscription(sid.clone(), viewer.clone(), publisher.clone(), low.clone());
+    orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"d"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 2);
+}

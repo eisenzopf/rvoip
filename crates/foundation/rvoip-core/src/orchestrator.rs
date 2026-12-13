@@ -7990,8 +7990,37 @@ impl Orchestrator {
         publisher: &ConnectionId,
         strm_id: &StreamId,
     ) -> bool {
-        self.subscriptions
-            .remove_direct(sid, subscriber, publisher, strm_id)
+        let removed = self
+            .subscriptions
+            .remove_direct(sid, subscriber, publisher, strm_id);
+        // Release the subscriber-side stream this route used. A layered
+        // source shares one stream across its layers, keyed by the source,
+        // so it goes only once the subscriber follows none of them.
+        match self.stream_layers.source_of_member(sid, publisher, strm_id) {
+            None => {
+                self.subscriber_streams.remove(&(
+                    sid.clone(),
+                    subscriber.clone(),
+                    publisher.clone(),
+                    strm_id.clone(),
+                ));
+            }
+            Some((source, members)) => {
+                let still_follows = members.iter().any(|member| {
+                    self.subscribers_for(sid, publisher, member)
+                        .contains(subscriber)
+                });
+                if !still_follows {
+                    self.subscriber_streams.remove(&(
+                        sid.clone(),
+                        subscriber.clone(),
+                        publisher.clone(),
+                        source,
+                    ));
+                }
+            }
+        }
+        removed
     }
 
     /// Snapshot the set of Connections subscribed to `(publisher,
