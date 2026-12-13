@@ -1071,14 +1071,12 @@ impl UctpCoordinator {
                     }
                     return;
                 }
+                // Disabled (not polled at all) unless the idle check is on.
                 _ = async {
-                    match idle_check.as_mut() {
-                        Some(interval) => {
-                            interval.tick().await;
-                        }
-                        None => std::future::pending::<()>().await,
+                    if let Some(interval) = idle_check.as_mut() {
+                        interval.tick().await;
                     }
-                } => {
+                }, if idle_check.is_some() => {
                     if let Err(e) = self.check_reachability().await {
                         warn!(error = %e, "uctp.coordinator: reachability event not delivered");
                     }
@@ -1829,9 +1827,12 @@ impl UctpCoordinator {
         }
     }
 
-    /// When the authenticated peer was last heard from: its latest
-    /// authenticated envelope or valid `auth.keepalive`. `None` before
-    /// authentication.
+    /// When the authenticated peer was last heard from: authentication, its
+    /// latest valid `auth.keepalive`, and, when
+    /// [`UctpCoordinatorCaps::keepalive_idle_timeout`] is set, its latest
+    /// authenticated envelope of any kind. Without the idle check, ordinary
+    /// envelopes are not timestamped, so they cost nothing extra. `None`
+    /// before authentication.
     pub fn last_seen(&self) -> Option<Instant> {
         self.reachability.lock().last_seen
     }
@@ -1851,9 +1852,19 @@ impl UctpCoordinator {
         }
     }
 
+    /// Per-envelope liveness: refreshes [`Self::last_seen`] only while the
+    /// idle check is on, so the default path does no clock read or lock.
+    #[inline]
+    async fn peer_seen(&self) -> Result<()> {
+        if self.caps.keepalive_idle_timeout.is_none() {
+            return Ok(());
+        }
+        self.record_seen().await
+    }
+
     /// Refresh liveness for an authenticated peer and report a return from
     /// unreachable.
-    async fn peer_seen(&self) -> Result<()> {
+    async fn record_seen(&self) -> Result<()> {
         let now = Instant::now();
         let returned = {
             let mut reachability = self.reachability.lock();
@@ -1925,7 +1936,7 @@ impl UctpCoordinator {
                 .emit_error(env.id, 401, "auth", "invalid-session-token")
                 .await;
         }
-        self.peer_seen().await?;
+        self.record_seen().await?;
         let ack =
             UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null).with_in_reply_to(env.id);
         self.send_out(ack).await

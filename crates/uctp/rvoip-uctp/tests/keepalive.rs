@@ -271,3 +271,27 @@ async fn application_profile_traffic_keeps_the_peer_reachable() {
     .expect("unreachable event");
     assert!(lost.is_some());
 }
+
+/// Without the idle check, ordinary envelopes are not timestamped: the
+/// per-message path does no clock read or lock for reachability.
+#[tokio::test]
+async fn ordinary_envelopes_are_not_tracked_without_the_idle_check() {
+    let mut peer = authenticated_peer(UctpCoordinatorCaps::default()).await;
+    peer.coord.set_application_handler(Arc::new(AckProfile));
+    let after_auth = peer.coord.last_seen().expect("auth counts as seen");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let mut command = UctpEnvelope::new(
+        MessageType::MessageSend,
+        serde_json::json!({ "profile": "example/control-v1", "body": "ping" }),
+    );
+    command.cid = Some("conv_profile".into());
+    peer.in_tx.send(command).await.unwrap();
+    next_out(&mut peer.out_rx, MessageType::Ack).await;
+    assert_eq!(peer.coord.last_seen(), Some(after_auth));
+
+    // A valid keepalive still refreshes it.
+    peer.in_tx.send(keepalive(&peer.token)).await.unwrap();
+    next_out(&mut peer.out_rx, MessageType::Ack).await;
+    assert!(peer.coord.last_seen().unwrap() > after_auth);
+}
