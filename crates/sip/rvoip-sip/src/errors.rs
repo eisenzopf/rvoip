@@ -1598,7 +1598,9 @@ mod request_dispatch_reason_tests {
                 "send INVITE failed (class=dialog-dispatch, reason=timeout)".into(),
             ),
             SessionError::InviteNotSent("Failed to make call (class=invite-dispatch)".into()),
-            SessionError::Other("send OPTIONS failed (class=dialog-dispatch, reason=timeout)".into()),
+            SessionError::Other(
+                "send OPTIONS failed (class=dialog-dispatch, reason=timeout)".into(),
+            ),
             SessionError::RegistrationFailed("403".into()),
         ] {
             assert_eq!(error.request_dispatch_reason(), None, "{error:?}");

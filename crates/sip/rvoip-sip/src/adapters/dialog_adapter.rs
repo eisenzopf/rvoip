@@ -1316,10 +1316,10 @@ fn classified_invite_dispatch_error(
     failure: InviteDispatchFailure,
     kind: rvoip_sip_dialog::RequestDispatchKind,
 ) -> SessionError {
-    crate::errors::RequestDispatchReason::from_dialog_kind(kind).into_session_error(
-        &rvoip_sip_core::Method::Invite,
-        || redacted_invite_dispatch_error(failure, ()),
-    )
+    crate::errors::RequestDispatchReason::from_dialog_kind(kind)
+        .into_session_error(&rvoip_sip_core::Method::Invite, || {
+            redacted_invite_dispatch_error(failure, ())
+        })
 }
 
 fn redacted_dialog_operation_error<E>(operation: &'static str, _source: E) -> SessionError {

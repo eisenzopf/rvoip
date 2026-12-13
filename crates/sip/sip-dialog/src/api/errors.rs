@@ -713,6 +713,117 @@ impl From<RequestDispatchError> for ApiError {
 }
 
 #[cfg(test)]
+mod request_dispatch_kind_tests {
+    use super::*;
+    use rvoip_sip_core::Method;
+
+    #[test]
+    fn dialog_errors_classify_by_fixed_stage() {
+        for (error, kind) in [
+            (
+                DialogError::routing_error(
+                    "No address candidates for the exact initial-INVITE next hop",
+                ),
+                RequestDispatchKind::DestinationUnresolved,
+            ),
+            (
+                DialogError::routing_error("No address candidates for the exact request next hop"),
+                RequestDispatchKind::DestinationUnresolved,
+            ),
+            (
+                DialogError::routing_error("Initial INVITE contains an unusable Route header"),
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::routing_error(
+                    "TLS proxy flow preparation failed before request submission",
+                ),
+                RequestDispatchKind::SendFailed,
+            ),
+            (
+                DialogError::routing_error("INVITE candidate missing"),
+                RequestDispatchKind::Other,
+            ),
+            (
+                DialogError::protocol_error("BYE requires remote tag in established dialog"),
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::DialogNotFound { id: "d".into() },
+                RequestDispatchKind::DialogUnavailable,
+            ),
+            (
+                DialogError::TransactionError {
+                    message: "operation=candidate_transaction_create; method=INVITE; error_class=transaction_error".into(),
+                },
+                RequestDispatchKind::TransactionCreateFailed,
+            ),
+            (
+                DialogError::TransactionError {
+                    message: "operation=candidate_request_send; method=INFO; error_class=transport_error".into(),
+                },
+                RequestDispatchKind::SendFailed,
+            ),
+            (
+                DialogError::TransactionError {
+                    message: "operation=invite_failover_admission; error_class=capacity".into(),
+                },
+                RequestDispatchKind::AdmissionRefused,
+            ),
+            (
+                DialogError::TimeoutError {
+                    operation: "operation=x; error_class=setup_deadline".into(),
+                },
+                RequestDispatchKind::Timeout,
+            ),
+            (
+                DialogError::NetworkError {
+                    message: "n".into(),
+                },
+                RequestDispatchKind::SendFailed,
+            ),
+        ] {
+            assert_eq!(RequestDispatchKind::from_dialog_error(&error), kind, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn request_dispatch_error_text_is_redacted() {
+        let secret = format!("dispatch-secret-{:016x}", rand::random::<u64>());
+        let error = RequestDispatchError::from_dialog_error(
+            Method::Extension(secret.clone()),
+            DialogError::routing_error(&format!("No address candidates for sip:{secret}")),
+        );
+        assert_eq!(error.kind(), RequestDispatchKind::DestinationUnresolved);
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(!rendered.contains(&secret), "{rendered}");
+        }
+        assert_eq!(
+            error.to_string(),
+            "extension dispatch failed (reason=destination-unresolved, class=protocol)"
+        );
+        assert_eq!(ApiError::from(error).diagnostic_class(), "protocol");
+    }
+
+    #[test]
+    fn register_kinds_map_to_matching_request_kinds() {
+        for kind in [
+            RegisterDispatchKind::DestinationUnresolved,
+            RegisterDispatchKind::RequestBuildFailed,
+            RegisterDispatchKind::TransactionCreateFailed,
+            RegisterDispatchKind::SendFailed,
+            RegisterDispatchKind::Timeout,
+            RegisterDispatchKind::Other,
+        ] {
+            assert_eq!(
+                RequestDispatchKind::from_register_kind(kind).as_str(),
+                kind.as_str()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

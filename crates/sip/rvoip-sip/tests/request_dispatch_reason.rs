@@ -25,11 +25,10 @@ fn assert_redacted(error: &SessionError) {
 
 #[tokio::test]
 async fn unresolvable_invite_target_reports_destination_unresolved() {
-    let (coordinator, _port) =
-        coordinator_on_free_udp_port("start calling coordinator", |port| {
-            Config::local("invite-dispatch-reason", port)
-        })
-        .await;
+    let (coordinator, _port) = coordinator_on_free_udp_port("start calling coordinator", |port| {
+        Config::local("invite-dispatch-reason", port)
+    })
+    .await;
 
     let error = timeout(
         Duration::from_secs(30),
@@ -62,11 +61,10 @@ async fn unresolvable_invite_target_reports_destination_unresolved() {
 
 #[tokio::test]
 async fn unresolvable_options_target_reports_destination_unresolved() {
-    let (coordinator, _port) =
-        coordinator_on_free_udp_port("start probing coordinator", |port| {
-            Config::local("options-dispatch-reason", port)
-        })
-        .await;
+    let (coordinator, _port) = coordinator_on_free_udp_port("start probing coordinator", |port| {
+        Config::local("options-dispatch-reason", port)
+    })
+    .await;
 
     let error = timeout(
         Duration::from_secs(30),
@@ -80,7 +78,10 @@ async fn unresolvable_options_target_reports_destination_unresolved() {
 
     assert_eq!(
         error.request_dispatch_reason(),
-        Some((Method::Options, RequestDispatchReason::DestinationUnresolved)),
+        Some((
+            Method::Options,
+            RequestDispatchReason::DestinationUnresolved
+        )),
         "unexpected error: {error:?}"
     );
     assert!(
