@@ -7,12 +7,11 @@
 //! [`SamlAssertionVerifier`] so deployments can use a reviewed SAML/XML
 //! security implementation or a corporate SSO gateway.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use users_core::{
@@ -20,6 +19,10 @@ use users_core::{
     Error as UsersError, TokenIssueContext, UpdateUserRequest, UpsertExternalIdentityRequest, User,
 };
 use uuid::Uuid;
+
+mod replay;
+
+pub use replay::{InMemorySamlReplayStore, SamlReplayStore, DEFAULT_SAML_REPLAY_STORE_CAPACITY};
 
 /// SAML adapter errors.
 #[derive(Debug, Error)]
@@ -122,7 +125,7 @@ pub struct SamlServiceProvider {
     config: SamlServiceProviderConfig,
     auth_service: Arc<AuthenticationService>,
     verifier: Arc<dyn SamlAssertionVerifier>,
-    replayed_assertions: Arc<Mutex<HashSet<String>>>,
+    replay_store: Arc<dyn SamlReplayStore>,
 }
 
 impl SamlServiceProvider {
@@ -150,8 +153,19 @@ impl SamlServiceProvider {
             config,
             auth_service,
             verifier,
-            replayed_assertions: Arc::new(Mutex::new(HashSet::new())),
+            replay_store: Arc::new(InMemorySamlReplayStore::new()),
         })
+    }
+
+    /// Use `store` to track consumed assertion IDs instead of the default
+    /// [`InMemorySamlReplayStore`].
+    ///
+    /// The default store is process-local. Deployments that run several
+    /// service-provider instances should pass a store shared between them so
+    /// an assertion accepted by one instance is refused by the others.
+    pub fn with_replay_store(mut self, store: Arc<dyn SamlReplayStore>) -> Self {
+        self.replay_store = store;
+        self
     }
 
     /// Minimal SP metadata document for IdP setup.
@@ -183,7 +197,7 @@ impl SamlServiceProvider {
     pub async fn consume_assertion(&self, saml_response: &str) -> Result<AuthenticationResult> {
         let identity = self.verifier.verify_assertion(saml_response).await?;
         self.validate_verified_identity(&identity)?;
-        self.mark_assertion_used(&identity.assertion_id)?;
+        self.mark_assertion_used(&identity).await?;
         let user = self.link_or_create_user(&identity).await?;
         Ok(self
             .auth_service
@@ -225,9 +239,18 @@ impl SamlServiceProvider {
         Ok(())
     }
 
-    fn mark_assertion_used(&self, assertion_id: &str) -> Result<()> {
-        let mut used = self.replayed_assertions.lock();
-        if !used.insert(assertion_id.to_string()) {
+    async fn mark_assertion_used(&self, identity: &VerifiedSamlIdentity) -> Result<()> {
+        // The assertion stays acceptable until NotOnOrAfter plus the allowed
+        // skew, so the replay record must live at least that long.
+        let remember_until = identity
+            .not_on_or_after
+            .checked_add_signed(self.config.allowed_clock_skew)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        if !self
+            .replay_store
+            .consume_once(&identity.assertion_id, &identity.issuer, remember_until)
+            .await?
+        {
             return Err(SamlError::Rejected("assertion replay detected".to_string()));
         }
         Ok(())
@@ -468,6 +491,76 @@ mod tests {
         service.consume_assertion("<signed/>").await.unwrap();
         let replay = service.consume_assertion("<signed/>").await;
         assert!(matches!(replay, Err(SamlError::Rejected(ref msg)) if msg.contains("replay")));
+    }
+
+    #[derive(Default)]
+    struct RecordingReplayStore {
+        calls: parking_lot::Mutex<Vec<(String, String, DateTime<Utc>)>>,
+    }
+
+    #[async_trait]
+    impl SamlReplayStore for RecordingReplayStore {
+        async fn consume_once(
+            &self,
+            assertion_id: &str,
+            issuer: &str,
+            not_on_or_after: DateTime<Utc>,
+        ) -> Result<bool> {
+            let mut calls = self.calls.lock();
+            let first = !calls
+                .iter()
+                .any(|(id, iss, _)| id == assertion_id && iss == issuer);
+            calls.push((
+                assertion_id.to_string(),
+                issuer.to_string(),
+                not_on_or_after,
+            ));
+            Ok(first)
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_replay_store_is_used_and_keeps_entries_through_skew() {
+        let identity = valid_identity("assertion-custom-store");
+        let not_on_or_after = identity.not_on_or_after;
+        let (_temp, service) = test_service(identity).await;
+        let store = Arc::new(RecordingReplayStore::default());
+        let service = service.with_replay_store(store.clone());
+
+        service.consume_assertion("<signed/>").await.unwrap();
+        let replay = service.consume_assertion("<signed/>").await;
+        assert!(matches!(replay, Err(SamlError::Rejected(ref msg)) if msg.contains("replay")));
+
+        let calls = store.calls.lock();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "assertion-custom-store");
+        assert_eq!(calls[0].1, "https://idp.example.test");
+        assert_eq!(
+            calls[0].2,
+            not_on_or_after + service.config().allowed_clock_skew
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_store_error_refuses_assertion() {
+        struct FailingStore;
+        #[async_trait]
+        impl SamlReplayStore for FailingStore {
+            async fn consume_once(
+                &self,
+                _assertion_id: &str,
+                _issuer: &str,
+                _not_on_or_after: DateTime<Utc>,
+            ) -> Result<bool> {
+                Err(SamlError::Config("store unavailable".to_string()))
+            }
+        }
+        let (_temp, service) = test_service(valid_identity("assertion-store-error")).await;
+        let service = service.with_replay_store(Arc::new(FailingStore));
+        assert!(matches!(
+            service.consume_assertion("<signed/>").await,
+            Err(SamlError::Config(_))
+        ));
     }
 
     #[tokio::test]
