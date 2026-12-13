@@ -2068,6 +2068,17 @@ impl QualityAggregator {
     }
 }
 
+/// Provider state an AI attachment task records for its teardown, in one
+/// allocation shared between the task and the attachment handle.
+#[derive(Default)]
+pub(crate) struct AiProviderStatus {
+    /// Set when `AsrStream::close` returns an error.
+    close_failed: AtomicBool,
+    /// Set when a provider fails on its own (not during teardown); read for
+    /// [`Event::AiTerminated`].
+    failure: OnceLock<AiTerminalFailure>,
+}
+
 pub(crate) struct AiAttachmentHandle {
     pub media: MediaTapHandle,
     pub connection_id: ConnectionId,
@@ -2087,11 +2098,9 @@ pub(crate) struct AiAttachmentHandle {
     pub speak_cancel: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// V2.B — admission permit; released once provider teardown finishes.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    /// Set by the attachment task when `AsrStream::close` returns an error.
-    pub close_failed: Arc<AtomicBool>,
-    /// Set by the attachment task when a provider fails on its own (not
-    /// during teardown); read for [`Event::AiTerminated`].
-    pub provider_failure: Arc<OnceLock<AiTerminalFailure>>,
+    /// What the attachment task observed about its provider, read at
+    /// teardown.
+    pub status: Arc<AiProviderStatus>,
     /// The Session and the AI Participant this attachment joined to it. The
     /// Participant leaves the Session when the attachment is removed.
     pub participant: Option<(SessionId, ParticipantId)>,
@@ -5444,14 +5453,13 @@ impl Orchestrator {
         cross_crate_publisher: Option<&CrossCrateEventPublisher>,
         attachment_id: crate::ids::AiAttachmentId,
         stop: CooperativeStop,
-        close_failed: Arc<AtomicBool>,
-        provider_failure: Arc<OnceLock<AiTerminalFailure>>,
+        status: Arc<AiProviderStatus>,
         trigger: AiTerminalOutcome,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
         timeout: Duration,
     ) {
         let outcome = stop.finish(timeout).await.and_then(|()| {
-            if close_failed.load(Ordering::Acquire) {
+            if status.close_failed.load(Ordering::Acquire) {
                 Err(ProviderTeardownFailure::CloseFailed)
             } else {
                 Ok(())
@@ -5469,22 +5477,26 @@ impl Orchestrator {
                 },
             );
         }
-        // A provider that failed on its own decides the outcome; otherwise
-        // whatever ended the attachment does.
-        let outcome = provider_failure
-            .get()
-            .copied()
-            .map(AiTerminalOutcome::Failed)
-            .unwrap_or(trigger);
-        let _ = Self::emit_to_channels(
-            events,
-            cross_crate_publisher,
-            Event::AiTerminated {
-                attachment_id: attachment_id.clone(),
-                outcome,
-                at: Utc::now(),
-            },
-        );
+        // Built only when someone can receive it. A provider that failed on
+        // its own decides the outcome; otherwise whatever ended the
+        // attachment does.
+        if cross_crate_publisher.is_some() || events.receiver_count() > 0 {
+            let outcome = status
+                .failure
+                .get()
+                .copied()
+                .map(AiTerminalOutcome::Failed)
+                .unwrap_or(trigger);
+            let _ = Self::emit_to_channels(
+                events,
+                cross_crate_publisher,
+                Event::AiTerminated {
+                    attachment_id: attachment_id.clone(),
+                    outcome,
+                    at: Utc::now(),
+                },
+            );
+        }
         let _ = Self::emit_to_channels(
             events,
             cross_crate_publisher,
@@ -5535,8 +5547,7 @@ impl Orchestrator {
         // path runs from synchronous Connection cleanup.
         let stop = handle.media.begin_cooperative_stop();
         let permit = handle._permit.take();
-        let close_failed = Arc::clone(&handle.close_failed);
-        let provider_failure = Arc::clone(&handle.provider_failure);
+        let status = Arc::clone(&handle.status);
         drop(handle);
         let events = self.events.clone();
         let cross_crate_publisher = self.cross_crate_publisher.clone();
@@ -5548,8 +5559,7 @@ impl Orchestrator {
                 cross_crate_publisher.as_deref(),
                 attachment_id,
                 stop,
-                close_failed,
-                provider_failure,
+                status,
                 trigger,
                 permit,
                 timeout,
@@ -11877,11 +11887,10 @@ impl Orchestrator {
         // `stop` fires on detach/Connection teardown (parent token) or when
         // either loop below ends on its own (local cancel).
         let stop = media.shutdown_token().child_token();
-        let close_failed = Arc::new(AtomicBool::new(false));
-        let close_failed_for_task = Arc::clone(&close_failed);
-        let provider_failure: Arc<OnceLock<AiTerminalFailure>> = Arc::new(OnceLock::new());
-        let push_failure = Arc::clone(&provider_failure);
-        let dialog_failure = Arc::clone(&provider_failure);
+        let status = Arc::new(AiProviderStatus::default());
+        let close_failed_for_task = Arc::clone(&status);
+        let push_failure = Arc::clone(&status);
+        let dialog_failure = Arc::clone(&status);
         // Half of the teardown budget lets an in-flight TTS playback cancel;
         // the ASR close is always attempted afterwards.
         let loop_grace = self.provider_teardown_timeout() / 2;
@@ -11904,7 +11913,7 @@ impl Orchestrator {
                         // A failure while tearing down is not the reason the
                         // attachment ended.
                         if !stop_for_push.is_cancelled() {
-                            let _ = push_failure.set(AiTerminalFailure::Provider);
+                            let _ = push_failure.failure.set(AiTerminalFailure::Provider);
                         }
                         break;
                     }
@@ -11941,7 +11950,7 @@ impl Orchestrator {
                         Ok(a) => a,
                         Err(_) => {
                             if !stop.is_cancelled() {
-                                let _ = dialog_failure.set(AiTerminalFailure::Provider);
+                                let _ = dialog_failure.failure.set(AiTerminalFailure::Provider);
                             }
                             break;
                         }
@@ -12064,7 +12073,9 @@ impl Orchestrator {
             // Exactly one close attempt per opened stream. Teardown awaits
             // this under its deadline; abort is only the timeout fallback.
             if stream.close().await.is_err() {
-                close_failed_for_task.store(true, Ordering::Release);
+                close_failed_for_task
+                    .close_failed
+                    .store(true, Ordering::Release);
             }
         });
         media.push(route, task);
@@ -12126,8 +12137,7 @@ impl Orchestrator {
                 speaking,
                 speak_cancel,
                 _permit: ai_permit,
-                close_failed,
-                provider_failure,
+                status,
                 participant,
             },
         );
@@ -12282,16 +12292,14 @@ impl Orchestrator {
                     self.leave_ai_participant(handle.participant.take());
                     let stop = handle.media.begin_cooperative_stop();
                     let permit = handle._permit.take();
-                    let close_failed = Arc::clone(&handle.close_failed);
-                    let provider_failure = Arc::clone(&handle.provider_failure);
+                    let status = Arc::clone(&handle.status);
                     drop(handle);
                     Self::complete_ai_teardown(
                         &self.events,
                         self.cross_crate_publisher.as_deref(),
                         id,
                         stop,
-                        close_failed,
-                        provider_failure,
+                        status,
                         AiTerminalOutcome::Ended,
                         permit,
                         self.provider_teardown_timeout(),

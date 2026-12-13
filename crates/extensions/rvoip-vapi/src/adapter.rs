@@ -87,6 +87,9 @@ struct Route {
     /// receiver is taken once by the consumer.
     ordered_events_tx: Mutex<Option<mpsc::Sender<VapiOrderedEvent>>>,
     ordered_events_rx: Mutex<Option<mpsc::Receiver<VapiOrderedEvent>>>,
+    /// Set only for a call that opted in to AI activity events; the reader
+    /// maps each event in place. Unset, a message costs one load.
+    ai_activity: std::sync::OnceLock<crate::activity::AiActivityForward>,
 }
 
 impl Route {
@@ -157,6 +160,7 @@ impl Route {
             health: crate::health::MediaHealthState::default(),
             ordered_events_tx: Mutex::new(ordered_events_tx),
             ordered_events_rx: Mutex::new(ordered_events_rx),
+            ai_activity: std::sync::OnceLock::new(),
         })
     }
 
@@ -284,6 +288,27 @@ impl VapiAdapter {
         receiver.ok_or(VapiError::InvalidCallOptions(
             "the call does not use ordered media delivery or its events were already taken",
         ))
+    }
+
+    /// Map this call's speech, transcript and tool-call messages to core AI
+    /// activity events from now on. Set once, before the bridge.
+    pub(crate) fn forward_ai_activity(
+        &self,
+        connection_id: &ConnectionId,
+        orchestrator: Weak<Orchestrator>,
+        caller: ConnectionId,
+    ) -> RvoipResult<()> {
+        let route = self
+            .routes
+            .get(connection_id)
+            .ok_or_else(|| RvoipError::ConnectionNotFound(connection_id.clone()))?;
+        route
+            .ai_activity
+            .set(crate::activity::AiActivityForward::new(
+                orchestrator,
+                caller,
+            ))
+            .map_err(|_| RvoipError::InvalidState("Vapi AI activity is already forwarded"))
     }
 
     pub(crate) fn call_event_sender(
@@ -1112,6 +1137,33 @@ fn websocket_write_error_class(error: &tokio_tungstenite::tungstenite::Error) ->
         Error::Capacity(_) => "capacity",
         Error::Tls(_) => "tls",
         _ => "other",
+    }
+}
+
+#[cfg(test)]
+mod ai_activity_default_tests {
+    use super::*;
+    use crate::types::VapiAssistant;
+
+    /// A call that did not opt in gets no AI activity forwarder and no extra
+    /// event receiver, and publishing its events is unchanged.
+    #[test]
+    fn a_call_without_opt_in_has_no_forwarder_or_extra_receiver() {
+        let config = VapiConfig::new(VapiApiKey::new("test-key").expect("key"));
+        let options = VapiCallOptions::new(VapiAssistant::saved("assistant"));
+        assert!(!options.ai_activity_events());
+        let route = Route::new(ConnectionId::new(), options, None, &config);
+        assert!(route.ai_activity.get().is_none());
+        // Only the receiver held for the application's first subscribe.
+        assert_eq!(route.events.receiver_count(), 1);
+        let (global, _global_rx) = broadcast::channel(4);
+        publish_vapi_event(
+            &global,
+            &route,
+            VapiEvent::parse(r#"{"type":"speech-update","status":"started","role":"user"}"#),
+        );
+        assert_eq!(route.events.receiver_count(), 1);
+        assert!(route.ai_activity.get().is_none());
     }
 }
 
@@ -1949,6 +2001,9 @@ fn publish_vapi_event(
     }
     if matches!(event, VapiEvent::Malformed { .. }) {
         metrics::counter!("rvoip_vapi_malformed_events_total").increment(1);
+    }
+    if let Some(forward) = route.ai_activity.get() {
+        forward.forward(&route.connection_id, &event);
     }
     let _ = global_events.send(VapiEventEnvelope {
         connection_id: route.connection_id.clone(),

@@ -2255,6 +2255,19 @@ async fn attach_interactive_agent() -> (
     Arc<Orchestrator>,
     rvoip_vapi::VapiAgentCall,
 ) {
+    attach_interactive_agent_with(VapiCallOptions::new(VapiAssistant::saved("assistant-mock")))
+        .await
+}
+
+/// [`attach_interactive_agent`] with the given call options.
+async fn attach_interactive_agent_with(
+    options: VapiCallOptions,
+) -> (
+    MockState,
+    tokio::task::JoinHandle<()>,
+    Arc<Orchestrator>,
+    rvoip_vapi::VapiAgentCall,
+) {
     let (api_base, state, _observed, server) =
         start_mock_with_behavior(Duration::ZERO, SocketBehavior::Interactive, Vec::new()).await;
     let mut config = VapiConfig::new(random_test_api_key())
@@ -2265,11 +2278,7 @@ async fn attach_interactive_agent() -> (
     let adapter = VapiAdapter::new(config).expect("adapter");
     let (orchestrator, caller) = setup_caller().await;
     let call = adapter
-        .attach_agent(
-            &orchestrator,
-            caller,
-            VapiCallOptions::new(VapiAssistant::saved("assistant-mock")),
-        )
+        .attach_agent(&orchestrator, caller, options)
         .await
         .expect("attach Vapi agent");
     (state, server, orchestrator, call)
@@ -2488,13 +2497,67 @@ fn participant_of(orchestrator: &Orchestrator, connection: &ConnectionId) -> Par
     session.connections[connection].participant_id.clone()
 }
 
+/// Call options that opt in to AI activity events.
+fn activity_options() -> VapiCallOptions {
+    VapiCallOptions::new(VapiAssistant::saved("assistant-mock")).with_ai_activity_events(true)
+}
+
+/// AI activity events are opt-in: by default a call publishes none, even
+/// with content enabled, and its provider events still reach the
+/// application.
+#[tokio::test]
+async fn vapi_activity_is_off_by_default() {
+    use rvoip_core::events::Event;
+    assert!(!VapiCallOptions::new(VapiAssistant::saved("assistant-mock")).ai_activity_events());
+    let (state, server, orchestrator, call) = attach_interactive_agent().await;
+    orchestrator.set_ai_activity_content(true);
+    let mut events = orchestrator.subscribe_events();
+    let mut vapi_events = call.subscribe_events();
+    for message in [
+        json!({"type": "speech-update", "status": "started", "role": "user"}),
+        json!({"type": "transcript", "role": "user", "transcriptType": "final", "transcript": "hello"}),
+        json!({"type": "function-call", "functionCall": {"name": "lookup_order"}}),
+        json!({"type": "speech-update", "status": "stopped", "role": "assistant"}),
+    ] {
+        state
+            .injected
+            .send(Injected::Text(message.to_string()))
+            .expect("inject Vapi event");
+    }
+    // The last message reached the application, so every earlier one was
+    // read and none produced an AI activity event.
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), vapi_events.recv())
+            .await
+            .expect("Vapi event")
+            .expect("Vapi event channel open");
+        if matches!(&event, VapiEvent::SpeechUpdate { status, .. } if status == "stopped") {
+            break;
+        }
+    }
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                Event::AiSpeechStarted { .. }
+                    | Event::AiSpeechStopped { .. }
+                    | Event::AiTranscript { .. }
+                    | Event::AiToolIntent { .. }
+            ),
+            "{event:?}"
+        );
+    }
+    server.abort();
+}
+
 /// Vapi speech, transcript and tool-call events become core AI activity
 /// events attributed to the caller or the AI Participant, without content by
 /// default.
 #[tokio::test]
 async fn vapi_activity_is_published_as_attributed_core_events() {
     use rvoip_core::events::Event;
-    let (state, server, orchestrator, call) = attach_interactive_agent().await;
+    let (state, server, orchestrator, call) =
+        attach_interactive_agent_with(activity_options()).await;
     let mut events = orchestrator.subscribe_events();
     let caller_participant = participant_of(&orchestrator, call.caller_connection_id());
     assert_eq!(
@@ -2573,7 +2636,8 @@ async fn vapi_activity_is_published_as_attributed_core_events() {
 #[tokio::test]
 async fn vapi_activity_content_is_carried_after_opting_in() {
     use rvoip_core::events::Event;
-    let (state, server, orchestrator, _call) = attach_interactive_agent().await;
+    let (state, server, orchestrator, _call) =
+        attach_interactive_agent_with(activity_options()).await;
     orchestrator.set_ai_activity_content(true);
     let mut events = orchestrator.subscribe_events();
     for message in [

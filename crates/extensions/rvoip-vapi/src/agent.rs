@@ -11,7 +11,7 @@ use rvoip_core::error::{Result as RvoipResult, RvoipError};
 use rvoip_core::events::Event;
 use rvoip_core::ids::{BridgeId, ConnectionId, ParticipantId};
 use rvoip_core::participant::{ParticipantKind, ParticipantRole};
-use rvoip_core::{AiActivityReport, Orchestrator};
+use rvoip_core::Orchestrator;
 use tokio::sync::{broadcast, watch};
 
 use crate::adapter::VapiAdapter;
@@ -400,9 +400,16 @@ impl VapiAdapter {
         // The supervisor's own receiver, so the provider's `endedReason` is
         // seen regardless of whether the application reads events.
         let supervisor_provider_events = call_events.subscribe();
-        // Subscribed before the bridge, like `initial_events`, so the first
-        // message's activity (often the greeting's speech start) is kept.
-        let activity_events = call_events.subscribe();
+        // Opt-in AI activity is mapped inline by the call's reader, set before
+        // the bridge so the first message's activity (often the greeting's
+        // speech start) is kept. Off, nothing is added to the call.
+        if options.ai_activity_events() {
+            self.forward_ai_activity(
+                &vapi_connection_id,
+                Arc::downgrade(orchestrator),
+                caller_connection_id.clone(),
+            )?;
+        }
 
         let bridge_id = match orchestrator
             .bridge_connections(caller_connection_id.clone(), vapi_connection_id.clone())
@@ -423,15 +430,6 @@ impl VapiAdapter {
         };
 
         let (completion_tx, completion) = watch::channel(None);
-        // Publish what Vapi reports (speech, transcripts, tool intents) as
-        // core AI activity events until the pair ends.
-        tokio::spawn(forward_ai_activity(
-            Arc::downgrade(orchestrator),
-            activity_events,
-            completion.clone(),
-            caller_connection_id.clone(),
-            vapi_connection_id.clone(),
-        ));
         let supervisor_orchestrator = Arc::clone(orchestrator);
         let supervisor_adapter = Arc::clone(self);
         let supervisor_caller = caller_connection_id.clone();
@@ -485,153 +483,6 @@ impl VapiAdapter {
         };
         registration?;
         self.bind_orchestrator(orchestrator)
-    }
-}
-
-/// Forward Vapi's speech, transcript and tool-call events to
-/// [`Orchestrator::report_ai_activity`], in the order Vapi sent them, until
-/// the pair ends. Events lost to a lagging receiver are skipped.
-async fn forward_ai_activity(
-    orchestrator: Weak<Orchestrator>,
-    mut events: broadcast::Receiver<VapiEvent>,
-    mut completion: watch::Receiver<Option<VapiAgentOutcome>>,
-    caller: ConnectionId,
-    vapi: ConnectionId,
-) {
-    loop {
-        let event = tokio::select! {
-            biased;
-            event = events.recv() => match event {
-                Ok(event) => event,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return,
-            },
-            _ = completion.wait_for(Option::is_some) => return,
-        };
-        let reports = ai_activity_reports(&event, &caller, &vapi);
-        if reports.is_empty() {
-            continue;
-        }
-        let Some(orchestrator) = orchestrator.upgrade() else {
-            return;
-        };
-        for report in reports {
-            // A leg that already left its Session has nothing to attribute.
-            let _ = orchestrator.report_ai_activity(report);
-        }
-    }
-}
-
-/// The Connection whose Participant a Vapi `role` names: the assistant is
-/// the Vapi leg, the user is the caller.
-fn speaker_for<'a>(
-    role: Option<&str>,
-    caller: &'a ConnectionId,
-    vapi: &'a ConnectionId,
-) -> Option<&'a ConnectionId> {
-    let role = role?;
-    if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("bot") {
-        Some(vapi)
-    } else if role.eq_ignore_ascii_case("user") || role.eq_ignore_ascii_case("customer") {
-        Some(caller)
-    } else {
-        None
-    }
-}
-
-/// Map one Vapi event to core AI activity reports. Unknown roles, statuses
-/// and event types map to nothing.
-fn ai_activity_reports(
-    event: &VapiEvent,
-    caller: &ConnectionId,
-    vapi: &ConnectionId,
-) -> Vec<AiActivityReport> {
-    match event {
-        VapiEvent::SpeechUpdate { status, role, .. } => {
-            let Some(speaker) = speaker_for(role.as_deref(), caller, vapi) else {
-                return Vec::new();
-            };
-            if status.eq_ignore_ascii_case("started") {
-                vec![AiActivityReport::speech_started(
-                    vapi.clone(),
-                    speaker.clone(),
-                )]
-            } else if status.eq_ignore_ascii_case("stopped") {
-                vec![AiActivityReport::speech_stopped(
-                    vapi.clone(),
-                    speaker.clone(),
-                )]
-            } else {
-                Vec::new()
-            }
-        }
-        VapiEvent::Transcript {
-            role,
-            transcript_type,
-            transcript: Some(text),
-        } => {
-            let Some(speaker) = speaker_for(role.as_deref(), caller, vapi) else {
-                return Vec::new();
-            };
-            let is_final = transcript_type
-                .as_deref()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("final"));
-            vec![AiActivityReport::transcript(
-                vapi.clone(),
-                speaker.clone(),
-                is_final,
-                text.clone(),
-            )]
-        }
-        VapiEvent::ToolCall {
-            event_type,
-            payload,
-        } => tool_intents(event_type, payload)
-            .into_iter()
-            .map(|(name, arguments)| AiActivityReport::tool_intent(vapi.clone(), name, arguments))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// The tool requests in a Vapi tool-call message, as (name, arguments).
-/// Results (`*-result`) are not requests and map to nothing.
-fn tool_intents(
-    event_type: &str,
-    payload: &serde_json::Value,
-) -> Vec<(Option<String>, Option<String>)> {
-    fn arguments(value: Option<&serde_json::Value>) -> Option<String> {
-        match value? {
-            serde_json::Value::Null => None,
-            serde_json::Value::String(text) => Some(text.clone()),
-            other => Some(other.to_string()),
-        }
-    }
-    fn name(value: Option<&serde_json::Value>) -> Option<String> {
-        value.and_then(serde_json::Value::as_str).map(str::to_owned)
-    }
-    match event_type {
-        "tool-calls" => payload
-            .get("toolCallList")
-            .and_then(serde_json::Value::as_array)
-            .map(|calls| {
-                calls
-                    .iter()
-                    .map(|call| {
-                        let function = call.get("function");
-                        (
-                            name(function.and_then(|f| f.get("name"))),
-                            arguments(function.and_then(|f| f.get("arguments"))),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        "function-call" => payload
-            .get("functionCall")
-            .map(|call| vec![(name(call.get("name")), arguments(call.get("parameters")))])
-            .unwrap_or_default(),
-        _ => Vec::new(),
     }
 }
 
