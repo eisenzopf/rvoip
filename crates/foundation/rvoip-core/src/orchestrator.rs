@@ -84,6 +84,10 @@ const CROSS_CRATE_EVENT_QUEUE_CAPACITY: usize = 256;
 const INBOUND_ADMISSION_ADAPTER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const INBOUND_ADMISSION_ADAPTER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 const STAGED_INBOUND_DATA_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// The least time a handoff's retired source gets to end, however little
+/// of the commit timeout is left, so its hangup is sent rather than
+/// cancelled and the leg is not left up.
+const HANDOFF_SOURCE_END_MIN: Duration = Duration::from_secs(5);
 const PREPARED_OUTBOUND_PENDING: u8 = 0;
 const PREPARED_OUTBOUND_COMMITTING: u8 = 1;
 const PREPARED_OUTBOUND_ABORTING: u8 = 2;
@@ -15200,8 +15204,9 @@ impl Orchestrator {
     /// With [`HandoffSourceDisposition::End`] the source is ended only after
     /// the replacement bridge is published, so the retained Connection hears
     /// the target with no gap. The end runs under the lifecycle supervisor
-    /// and is requested exactly once. `timeout` bounds the commit and the
-    /// end together: the end gets whatever the commit left of it. The
+    /// and is requested exactly once. The end gets whatever the commit left
+    /// of `timeout`, and never less than a few seconds, so the source's
+    /// hangup is sent rather than cut off. The
     /// receipt is normally returned as soon as the bridge is published; only
     /// if the lifecycle supervisor is at capacity or draining does the end
     /// run before this returns. Cancelling this future after commit cannot
@@ -15224,8 +15229,9 @@ impl Orchestrator {
     }
 
     /// End a handoff's retired source under the lifecycle supervisor, by
-    /// `deadline`. If the supervisor is at capacity or draining, the end
-    /// runs inline instead, so it is never silently skipped.
+    /// `deadline` or [`HANDOFF_SOURCE_END_MIN`] from now, whichever is later.
+    /// If the supervisor is at capacity or draining, the end runs inline
+    /// instead, so it is never silently skipped.
     async fn end_handoff_source(
         &self,
         source: ConnectionId,
@@ -15239,9 +15245,9 @@ impl Orchestrator {
                 return;
             }
         };
+        let deadline = deadline.max(tokio::time::Instant::now() + HANDOFF_SOURCE_END_MIN);
         let task_source = source.clone();
         let end = async move {
-            // `timeout_at` polls the end once even if the deadline has passed.
             match tokio::time::timeout_at(deadline, adapter.end(task_source.clone(), reason)).await
             {
                 Ok(Ok(())) => {}
@@ -15250,7 +15256,7 @@ impl Orchestrator {
                 }
                 Err(_) => warn!(
                     source = %task_source,
-                    "ending the handoff source did not finish within the commit timeout"
+                    "ending the handoff source did not finish in time"
                 ),
             }
         };
