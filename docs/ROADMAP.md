@@ -94,6 +94,8 @@ leg is ended with a failure or timeout (0.5.8).
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** Add a separate additive `Event::AiTerminated { attachment_id, outcome }` with a `#[non_exhaustive]` outcome type in 0.5.x, instead of waiting to put the outcome on `AiDetached`. A `Cancelled` outcome for an application's own `end()` changes what callers receive today, so it waits for 0.6.
+
 **Target:** 0.6 (breaking) for the shared outcome type; the Vapi slice can land
 earlier if it is additive.
 
@@ -170,6 +172,8 @@ idempotent create, so `VapiCallOptions::with_operation_key` fails with
 **Depends on:** Vapi adding a create idempotency or caller-key lookup;
 durable orchestration contracts for the receipts.
 
+**Decision (2026-12-12):** Add `VapiAdapter::list_calls` as a plain query helper and leave any reconcile to the application, which can report a match only as probable. Ask Vapi for an idempotency key on call creation; exactly-once stays open until Vapi offers one.
+
 **Target:** needs design.
 
 ### Distinct AI Participant and media provenance (was #98)
@@ -232,6 +236,8 @@ transcript and tool-call messages stay inside the Vapi adapter.
 **Depends on:** AI participant provenance; stateful Harness dialog sessions (for
 tool intent).
 
+**Decision (2026-12-12):** New `Event` variants for AI speech start and stop, transcript and tool intent, attributed by `ParticipantId`, which both Vapi agents and Harness attachments have. Vapi maps its parsed events first; Harness tool intent follows #81.
+
 **Target:** needs design.
 
 ---
@@ -255,6 +261,8 @@ the `PeerHandoffCommitted` event.
 
 **Depends on:** loss-observable recording (for continuity guarantees).
 
+**Decision (2026-12-12):** Connection-targeted recordings, transcriptions and listeners move to the new Connection when the same participant replaces its Connection. Session-targeted ones follow because recordings cover late joiners (#99).
+
 **Target:** later.
 
 ### Different-participant handoff (was #92)
@@ -274,6 +282,8 @@ AI, human to human) with no unbridge and rebridge gap.
 
 **Depends on:** same-participant Connection replacement (shared plumbing);
 loss-observable recording.
+
+**Decision (2026-12-12):** Connection-targeted recordings and listeners do not move to a different participant. The "stay on as observer" disposition waits for the 0.6 observer mode (#97).
 
 **Target:** later.
 
@@ -319,6 +329,8 @@ Connections and the same vCon handle. The cross-crate stream carries it as
 **Depends on:** loss-observable recording and vCon; bounded Session shutdown
 (for the automatic-end case).
 
+**Decision (2026-12-12):** Participant-level provenance ships as a new additive event in 0.5.x rather than as fields on `RecordingVconLinked`. Redaction lineage waits until core has a redaction API.
+
 **Target:** later; 0.6 (breaking) for `RecordingComplete.vcon_ref`.
 
 ### Quota reporting and process drain (was #111)
@@ -362,6 +374,8 @@ each Connection themselves first.
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** `end_session` keeps its current behaviour in 0.5.x; `end_session_bounded` is the opt-in path. Making `end_session` end transport Connections by default is a 0.6 change.
+
 **Target:** needs design.
 
 ---
@@ -385,6 +399,8 @@ token is not kept, and `AuthKeepalive` is not dispatched.
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** A reconnecting client presents its token as `AuthResponse { method: "session-resume", credential }`, with no wire change. Tokens live behind a `SessionTokenStore` trait shared across connections, with an in-memory default. A core Session can outlive its last Connection for an opt-in grace window, off by default.
+
 **Target:** later.
 
 ### UCTP call control and attended transfer (was #84)
@@ -404,6 +420,8 @@ resume, transfer), and attended transfer works across UCTP and SIP legs.
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** Transfer uses `connection.update` with action `transfer` and a details object naming the target through the existing `TransferTarget` variants. An attended transfer names the consult Connection it replaces in those details.
+
 **Target:** later.
 
 ### UCTP mobile push (was #89)
@@ -419,6 +437,8 @@ open item.
 - [ ] Wake, reconnect and answer flow.
 
 **Depends on:** UCTP reconnect.
+
+**Decision (2026-12-12):** Push is an application profile, `rvoip.push/1`, with a `PushDeliveryHook` trait for vendor delivery. It builds on #83 resume.
 
 **Target:** later.
 
@@ -436,6 +456,8 @@ experimental payloads.
 - [ ] Test vectors in Rust and JavaScript.
 
 **Depends on:** nothing.
+
+**Decision (2026-12-12):** The existing experimental conversation payloads are frozen as the versioned standard profile `conversation-control/1`, with a migration table from the experimental names.
 
 **Target:** needs design.
 
@@ -471,6 +493,8 @@ own.
 
 **Depends on:** UCTP application profile (for its payloads).
 
+**Decision (2026-12-12):** Publishing waits for an `@rvoip` npm organisation and token, which the owner sets up. The WebRTC browser client follows `conversation-control/1` (#266).
+
 **Target:** later.
 
 ---
@@ -490,6 +514,8 @@ WebSocket and WebRTC fallback has a known gap in `rvoip-websocket`.
 
 **Depends on:** the webrtc-rs media plane work.
 
+**Decision (2026-12-12):** A renegotiated WebRTC track is announced with `connection.update` action `subscriber-track`, whose details carry the mid, the SSRC and the UCTP `stream_local_id`. The spec defines this before code uses it.
+
 **Target:** later.
 
 ### Multi-party SFU (was #91)
@@ -505,6 +531,8 @@ through a selective forwarding unit.
 - [ ] Scale and quality tests.
 
 **Depends on:** WebSocket/WebRTC multi-publisher subscriber streams.
+
+**Decision (2026-12-12):** Layer choice lives per subscriber in core fan-out, set through a `set_subscriber_layer` call. Browser simulcast follows #90.
 
 **Target:** later.
 
@@ -523,6 +551,8 @@ thing when a bridge changes SSRC, sequence numbers, timestamps or payload.
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** A bridge forwards a keyframe request from the outgoing leg as a new, rate-limited request on the incoming leg; it does not answer it locally.
+
 **Target:** needs design.
 
 ### Managed broadcast and publication authority (was #110)
@@ -539,6 +569,8 @@ publishers, and a read-only MoQ publication authority.
 - [ ] Failover tests.
 
 **Depends on:** durable orchestration contracts (for the shared authority).
+
+**Decision (2026-12-12):** Mixed broadcasts compose the existing mixer with `attach_broadcast_publisher`, so a mix is one source to the publisher.
 
 **Target:** needs design.
 
@@ -562,6 +594,8 @@ can survive a process restart and be recovered.
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** Revisions live in a new `#[non_exhaustive]` `ConversationRecord { conversation, revision }` with compare-and-swap methods on a `VersionedConversationStore` trait, since `Conversation` cannot take fields in 0.5.x. On start-up, Conversations are restored and Sessions that were live are marked failed; media is not revived.
+
 **Target:** needs design.
 
 ### Resumable Conversation journal subscriptions (was #267)
@@ -577,6 +611,8 @@ and pick up where they left off after a reconnect.
 - [ ] Cancel on peer close.
 
 **Depends on:** durable orchestration contracts.
+
+**Decision (2026-12-12):** A journal entry is a per-Conversation sequence number, kind and payload; the cursor is that sequence number. An in-process `ConversationJournal` trait with a memory implementation lands in 0.5.x; UCTP subscribe and resume messages need 0.6 wire types.
 
 **Target:** needs design.
 
@@ -594,6 +630,8 @@ any voice Session.
       and inbound messages, and restart reconciliation.
 
 **Depends on:** durable orchestration contracts.
+
+**Decision (2026-12-12):** Out of scope for rvoip: durable messaging connectors belong in applications, built on #112 and #267.
 
 **Target:** needs design.
 
@@ -644,6 +682,8 @@ workers run the calls, can treat a remote leg as a normal `ConnectionAdapter`.
 
 **Depends on:** UCTP reconnect.
 
+**Decision (2026-12-12):** Mutual TLS on the UCTP transports comes first, as additive configuration. The edge-to-worker control protocol is designed after #83 resume lands.
+
 **Target:** needs design.
 
 ---
@@ -664,6 +704,8 @@ directly, not only behind an external identity gateway.
 - [ ] WebAuthn credential storage.
 
 **Depends on:** nothing.
+
+**Decision (2026-12-12):** SCIM groups get a store trait with SQLite and Postgres implementations in users-core. A Redis SAML replay store lives in `rvoip-redis` behind a feature. WebAuthn ceremonies stay single-node, with sticky routing documented; webauthn-rs state serialisation stays off.
 
 **Target:** later.
 
@@ -756,6 +798,8 @@ aggregate `media_quality()`, and `rtp_diagnostics(true)` log lines.
 
 **Depends on:** nothing.
 
+**Decision (2026-12-12):** One tap per direction on plaintext RTP: after SRTP decryption on receive and before encryption on send, in the RTP session layer. It is opt-in through `Config`, held as an `Option` checked once per packet, so it costs nothing when off.
+
 **Target:** needs design.
 
 ### Outbound SIP over WebSocket on `Endpoint` (was #370)
@@ -778,6 +822,8 @@ Media stays plain RTP or SRTP; DTLS-SRTP and ICE are a separate question.
 
 **Depends on:** nothing. Adding `EndpointTransport` variants is breaking
 unless the enum becomes `#[non_exhaustive]` first.
+
+**Decision (2026-12-12):** The `ws://` or `wss://` URL is an outbound proxy: the registrar and request URIs stay SIP URIs, the URL becomes the first route, and the pool key is the URL authority and path. It ships as an `EndpointBuilder` method with a client-only WebSocket transport, without a new `EndpointTransport` variant.
 
 **Target:** 0.6 (breaking).
 
