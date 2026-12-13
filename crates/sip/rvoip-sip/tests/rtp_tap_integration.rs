@@ -115,7 +115,7 @@ async fn run(srtp: bool, base: u16) {
 
     assert_eq!(
         alice_taps.calls.lock().unwrap().as_slice(),
-        &[call_id.clone()]
+        std::slice::from_ref(&call_id)
     );
     assert_eq!(bob_taps.calls.lock().unwrap().len(), 1);
 
