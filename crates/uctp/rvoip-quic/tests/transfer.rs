@@ -291,6 +291,35 @@ async fn transfer_round_trip_over_quic() {
         assert_eq!(status, want);
     }
 
+    // The final status ended the transfer: a further report is acked but
+    // unsolicited, so no event reaches subscribers.
+    let stray = transfer_status_envelope(SID, WIRE_CONNID, 200, "OK");
+    client.send(stray).await.expect("send stray transfer-status");
+    recv_type(&mut inbound, MessageType::Ack).await;
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+        loop {
+            match events.recv().await {
+                Some(AdapterEvent::TransferStatus { .. }) => break true,
+                Some(_) => continue,
+                None => break false,
+            }
+        }
+    })
+    .await;
+    assert!(
+        !matches!(quiet, Ok(true)),
+        "an unsolicited transfer-status reached subscribers"
+    );
+
+    // An attended transfer to a consult leg this adapter does not carry is
+    // refused instead of leaking a core ID to the peer.
+    assert!(matches!(
+        adapter
+            .transfer(core.clone(), TransferTarget::Connection(ConnectionId::new()))
+            .await,
+        Err(rvoip_core::error::RvoipError::ConnectionNotFound(_))
+    ));
+
     // A peer transfer request → ack + native event; the request is kept
     // until the application takes it.
     let asked = UctpTransferRequest::blind(UctpTransferTarget::Uri("sip:dave@example.com".into()));

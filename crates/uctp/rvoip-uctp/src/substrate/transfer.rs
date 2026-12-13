@@ -236,8 +236,13 @@ pub async fn send_transfer_request(
         .map_err(|_| RvoipError::Adapter("peer signaling channel closed".into()))
 }
 
-/// The latest transfer request a peer made on one route, kept until the
-/// application takes it.
+/// Transfer state of one route: the latest transfer request the peer made,
+/// kept until the application takes it, and whether a transfer this side
+/// asked for is still outstanding.
+///
+/// A peer-supplied request is untrusted input: its target and `replaces`
+/// come straight from the wire. The application must check that the peer
+/// may transfer this Connection to that target before acting on it.
 ///
 /// An empty slot is a small inline lock and allocates nothing; a request is
 /// boxed only when a peer actually asks for a transfer, so routes that never
@@ -246,6 +251,7 @@ pub async fn send_transfer_request(
 #[derive(Default)]
 pub struct PeerTransferRequestSlot {
     slot: parking_lot::Mutex<Option<Box<UctpTransferRequest>>>,
+    outbound: std::sync::atomic::AtomicBool,
 }
 
 impl Clone for PeerTransferRequestSlot {
@@ -275,9 +281,35 @@ impl PeerTransferRequestSlot {
         *self.slot.lock() = Some(Box::new(request));
     }
 
-    /// Take the stored request, leaving the slot empty.
+    /// Take the stored request, leaving the slot empty. The request is
+    /// untrusted: authorize it before acting on it.
     pub fn take(&self) -> Option<UctpTransferRequest> {
         self.slot.lock().take().map(|request| *request)
+    }
+
+    /// Record that this side sent a transfer request on the route.
+    pub fn begin_outbound(&self) {
+        self.outbound
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Forget an outbound transfer, for example after a failed send.
+    pub fn end_outbound(&self) {
+        self.outbound
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a `transfer-status` with `status_code` answers an outstanding
+    /// transfer. A final status (anything but `1xx` and `202 Accepted`) ends
+    /// it. Returns `false` for an unsolicited status, which callers drop.
+    pub fn observe_outbound_status(&self, status_code: u16) -> bool {
+        use std::sync::atomic::Ordering;
+        let interim = status_code == 202 || (100..200).contains(&status_code);
+        if interim {
+            self.outbound.load(Ordering::Acquire)
+        } else {
+            self.outbound.swap(false, Ordering::AcqRel)
+        }
     }
 }
 
@@ -341,9 +373,9 @@ mod tests {
 
     #[test]
     fn empty_transfer_slot_is_inline_and_lazy() {
-        // One lock word plus one pointer: nothing allocated until a peer
+        // A lock word, a pointer and a flag: nothing allocated until a peer
         // asks for a transfer.
-        assert!(std::mem::size_of::<PeerTransferRequestSlot>() <= 2 * std::mem::size_of::<usize>());
+        assert!(std::mem::size_of::<PeerTransferRequestSlot>() <= 3 * std::mem::size_of::<usize>());
         let slot = PeerTransferRequestSlot::new();
         assert!(slot.take().is_none());
         let request = UctpTransferRequest::blind(UctpTransferTarget::Uri("sip:bob@example.com".into()));
@@ -351,6 +383,20 @@ mod tests {
         assert!(slot.clone().take().is_none(), "a clone starts empty");
         assert_eq!(slot.take(), Some(request));
         assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn transfer_status_needs_an_outstanding_transfer() {
+        let slot = PeerTransferRequestSlot::new();
+        assert!(!slot.observe_outbound_status(200), "unsolicited status");
+        slot.begin_outbound();
+        assert!(slot.observe_outbound_status(202));
+        assert!(slot.observe_outbound_status(180));
+        assert!(slot.observe_outbound_status(200), "final status ends it");
+        assert!(!slot.observe_outbound_status(200));
+        slot.begin_outbound();
+        slot.end_outbound();
+        assert!(!slot.observe_outbound_status(486));
     }
 
     #[test]
