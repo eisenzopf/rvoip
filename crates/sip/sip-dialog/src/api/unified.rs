@@ -2805,6 +2805,20 @@ impl UnifiedDialogApi {
         self.manager.core().discovered_public_addr().await
     }
 
+    /// Record the RFC 7118 §5 sent-by host of the outbound-only WebSocket
+    /// client transport, so requests planned onto it carry that host in
+    /// their top Via from the start. Set once at startup.
+    #[doc(hidden)]
+    pub fn set_websocket_client_sent_by(
+        &self,
+        transport: rvoip_sip_transport::transport::TransportType,
+        host: &str,
+    ) -> bool {
+        self.manager
+            .core()
+            .set_websocket_client_sent_by(transport, host)
+    }
+
     /// Snapshot of the registrar-provided Service-Route (RFC 3608) for
     /// the given AoR, learned from a previous REGISTER 2xx. Callers
     /// that originate out-of-dialog requests within the registration

@@ -1514,7 +1514,7 @@ pub(crate) fn apply_observed_source(
     }
 }
 
-fn finalize_request_for_candidate(
+pub(super) fn finalize_request_for_candidate(
     manager: &DialogManager,
     request: &Request,
     target: &rvoip_sip_transport::resolver::ResolvedTarget,
@@ -1546,9 +1546,20 @@ fn finalize_request_for_candidate(
                 "outbound request has an empty Via header",
             ));
         };
-        top_via.sent_protocol.transport = candidate_transport_token(target.transport).to_string();
-        top_via.sent_by_host = Host::Address(local_address.ip());
-        top_via.sent_by_port = Some(local_address.port());
+        let transport_token = candidate_transport_token(target.transport);
+        if top_via.sent_protocol.transport != transport_token {
+            top_via.sent_protocol.transport = transport_token.to_string();
+        }
+        if let Some(host) = manager.websocket_client_sent_by(target.transport) {
+            // RFC 7118 §5: the WebSocket client's `.invalid` host, port-less.
+            if !matches!(&top_via.sent_by_host, Host::Domain(current) if current == host) {
+                top_via.sent_by_host = Host::Domain(host.to_owned());
+            }
+            top_via.sent_by_port = None;
+        } else {
+            top_via.sent_by_host = Host::Address(local_address.ip());
+            top_via.sent_by_port = Some(local_address.port());
+        }
         if let Some(branch) = branch.as_ref() {
             top_via
                 .params

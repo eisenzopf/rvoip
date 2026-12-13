@@ -811,6 +811,13 @@ pub struct DialogManager {
     /// by real-world traffic.)
     pub(crate) nat_discovered_addr: Arc<tokio::sync::RwLock<Option<SocketAddr>>>,
 
+    /// RFC 7118 §5 `.invalid` sent-by host of the outbound-only WebSocket
+    /// client transport, with that transport's type. Set once at startup;
+    /// requests planned onto that transport carry it in their top Via from
+    /// the start, so the transaction stores, retransmits and ACKs an
+    /// already-stamped request.
+    pub(crate) websocket_client_sent_by: Arc<std::sync::OnceLock<(TransportType, String)>>,
+
     /// Registrar-returned Service-Route (RFC 3608) keyed by AoR.
     ///
     /// Populated on successful REGISTER 2xx responses: the registrar
@@ -1188,6 +1195,7 @@ impl DialogManager {
             bye_cleanup_tasks:
                 crate::protocol::bye_handler::ByeCleanupTaskRegistry::with_capacity(index_capacity),
             nat_discovered_addr: Arc::new(tokio::sync::RwLock::new(None)),
+            websocket_client_sent_by: Arc::new(std::sync::OnceLock::new()),
             service_route_by_aor: Arc::new(tokio::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),
@@ -1954,6 +1962,7 @@ impl DialogManager {
             bye_cleanup_tasks:
                 crate::protocol::bye_handler::ByeCleanupTaskRegistry::with_capacity(index_capacity),
             nat_discovered_addr: Arc::new(tokio::sync::RwLock::new(None)),
+            websocket_client_sent_by: Arc::new(std::sync::OnceLock::new()),
             service_route_by_aor: Arc::new(tokio::sync::RwLock::new(
                 std::collections::HashMap::new(),
             )),
@@ -4542,6 +4551,31 @@ impl DialogManager {
     /// private bind address.
     pub async fn discovered_public_addr(&self) -> Option<SocketAddr> {
         *self.nat_discovered_addr.read().await
+    }
+
+    /// Record the RFC 7118 §5 sent-by host of the outbound-only WebSocket
+    /// client transport of `transport` (`Ws` or `Wss`). Set once, before
+    /// requests are sent; returns `false` if one was already set or the
+    /// transport is not WebSocket.
+    #[doc(hidden)]
+    pub fn set_websocket_client_sent_by(&self, transport: TransportType, host: &str) -> bool {
+        matches!(transport, TransportType::Ws | TransportType::Wss)
+            && self
+                .websocket_client_sent_by
+                .set((transport, host.to_owned()))
+                .is_ok()
+    }
+
+    /// The WebSocket client's sent-by host for a request planned onto
+    /// `transport`. Other transports return `None` before touching it.
+    pub(crate) fn websocket_client_sent_by(&self, transport: TransportType) -> Option<&str> {
+        if !matches!(transport, TransportType::Ws | TransportType::Wss) {
+            return None;
+        }
+        self.websocket_client_sent_by
+            .get()
+            .filter(|(client_transport, _)| *client_transport == transport)
+            .map(|(_, host)| host.as_str())
     }
 
     /// Returns the registrar-provided Service-Route (RFC 3608) for the
@@ -9587,5 +9621,78 @@ mod outbound_flow_handler_tests {
                 .with_transport_type(rvoip_sip_transport::transport::TransportType::Tcp),
         ));
         assert!(!manager.outbound_flows.contains_key(&key));
+    }
+
+    /// RFC 7118 §5: requests planned onto the WebSocket client transport
+    /// get the `.invalid` sent-by when the dialog layer plans them, so the
+    /// transaction stores (and ACKs, CANCELs) an already-stamped request.
+    /// Other transports keep the bind address.
+    #[tokio::test]
+    async fn websocket_client_sent_by_is_stamped_when_planning_the_candidate() {
+        use crate::manager::transaction_integration::{
+            finalize_request_for_candidate, CandidateWirePlan,
+        };
+        use rvoip_sip_core::types::uri::Host;
+        use rvoip_sip_core::{builder::SimpleRequestBuilder, Method};
+        use rvoip_sip_transport::transport::TransportType;
+
+        let (manager, _events) = make_manager().await;
+        assert!(manager
+            .websocket_client_sent_by(TransportType::Ws)
+            .is_none());
+        assert!(!manager.set_websocket_client_sent_by(TransportType::Udp, "x.invalid"));
+        assert!(manager.set_websocket_client_sent_by(TransportType::Ws, "df7jal23ls0d.invalid"));
+        assert!(!manager.set_websocket_client_sent_by(TransportType::Ws, "other.invalid"));
+        assert_eq!(
+            manager.websocket_client_sent_by(TransportType::Ws),
+            Some("df7jal23ls0d.invalid")
+        );
+        assert_eq!(manager.websocket_client_sent_by(TransportType::Wss), None);
+        assert_eq!(manager.websocket_client_sent_by(TransportType::Udp), None);
+
+        let request = SimpleRequestBuilder::new(Method::Invite, "sip:bob@example.com")
+            .expect("request builder")
+            .from("Alice", "sip:alice@example.com", Some("ws-sent-by"))
+            .to("Bob", "sip:bob@example.com", None)
+            .call_id("ws-sent-by")
+            .cseq(1)
+            .via("127.0.0.1:5060", "UDP", Some("z9hG4bK-ws-sent-by"))
+            .max_forwards(70)
+            .build();
+        let plan = || CandidateWirePlan {
+            regenerate_stack_default_contact: false,
+        };
+        let top_via = |request: &Request| {
+            request
+                .first_via()
+                .and_then(|via| via.0.first().cloned())
+                .expect("top Via")
+        };
+
+        let ws = rvoip_sip_transport::ResolvedTarget::immediate(
+            "192.0.2.30:443".parse().unwrap(),
+            TransportType::Ws,
+        );
+        let stamped = finalize_request_for_candidate(&manager, &request, &ws, plan()).unwrap();
+        let via = top_via(&stamped);
+        assert_eq!(via.sent_protocol.transport, "WS");
+        assert_eq!(
+            via.sent_by_host,
+            Host::Domain("df7jal23ls0d.invalid".into())
+        );
+        assert_eq!(via.sent_by_port, None);
+
+        let udp = rvoip_sip_transport::ResolvedTarget::immediate(
+            "192.0.2.30:5060".parse().unwrap(),
+            TransportType::Udp,
+        );
+        let plain = finalize_request_for_candidate(&manager, &request, &udp, plan()).unwrap();
+        let via = top_via(&plain);
+        assert_eq!(via.sent_protocol.transport, "UDP");
+        assert_eq!(
+            via.sent_by_host,
+            Host::Address("127.0.0.1".parse().unwrap())
+        );
+        assert_eq!(via.sent_by_port, Some(5060));
     }
 }
