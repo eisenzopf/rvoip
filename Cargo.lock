@@ -8015,6 +8015,7 @@ dependencies = [
 name = "rvoip-scim"
 version = "0.5.9"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
  "chrono",
