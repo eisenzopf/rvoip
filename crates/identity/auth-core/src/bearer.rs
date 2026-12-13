@@ -38,11 +38,12 @@ pub const MAX_BEARER_AUTHORIZATION_BYTES: usize = 8 * 1_024;
 /// Strictly parse an HTTP `Authorization` header value carrying a Bearer
 /// credential (RFC 6750 section 2.1) and return the token.
 ///
-/// The accepted form is exactly `<scheme> SP <token68>`:
+/// The accepted form is `<scheme> 1*SP <token68>` (RFC 6750 section 2.1,
+/// RFC 9110 section 11.4):
 ///
 /// - the scheme is `Bearer`, compared ASCII case-insensitively;
-/// - exactly one space separates the scheme from the token (no tabs, no
-///   repeated spaces, no leading or trailing whitespace);
+/// - one or more spaces separate the scheme from the token; tabs and other
+///   whitespace are rejected, as is leading or trailing whitespace;
 /// - the token uses the token68 character set (`A-Z a-z 0-9 - . _ ~ + /`)
 ///   followed by optional trailing `=` padding;
 /// - nothing follows the token: commas, auth-params and extra words are
@@ -57,7 +58,8 @@ pub const MAX_BEARER_AUTHORIZATION_BYTES: usize = 8 * 1_024;
 /// use rvoip_auth_core::bearer::parse_bearer_authorization;
 ///
 /// assert_eq!(parse_bearer_authorization("bearer abc.def").unwrap(), "abc.def");
-/// assert!(parse_bearer_authorization("Bearer  abc").is_err());
+/// assert_eq!(parse_bearer_authorization("Bearer  abc").unwrap(), "abc");
+/// assert!(parse_bearer_authorization("Bearer\tabc").is_err());
 /// ```
 pub fn parse_bearer_authorization(value: &str) -> Result<&str, BearerAuthError> {
     if value.len() > MAX_BEARER_AUTHORIZATION_BYTES {
@@ -69,7 +71,7 @@ pub fn parse_bearer_authorization(value: &str) -> Result<&str, BearerAuthError> 
         return Err(BearerAuthError::Empty);
     }
     let (scheme, token) = match value.split_once(' ') {
-        Some((scheme, token)) => (scheme, token),
+        Some((scheme, token)) => (scheme, token.trim_start_matches(' ')),
         None => (value, ""),
     };
     if !scheme.eq_ignore_ascii_case("Bearer") {
@@ -385,7 +387,11 @@ mod tests {
             ("", Err("empty")),
             ("Bearer", Err("empty")),
             ("bearer ", Err("empty")),
-            ("Bearer  abc", Err("invalid")),
+            ("Bearer  abc", Ok("abc")),
+            ("Bearer     abc", Ok("abc")),
+            ("Bearer   ", Err("empty")),
+            ("Bearer \tabc", Err("invalid")),
+            ("Bearer  abc def", Err("invalid")),
             ("Bearer\tabc", Err("invalid")),
             ("Bearer abc ", Err("invalid")),
             (" Bearer abc", Err("invalid")),
