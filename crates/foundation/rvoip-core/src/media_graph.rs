@@ -2514,6 +2514,10 @@ struct CodecGroup {
     /// `rvoip_media_graph_transcodes_total` for this target payload type,
     /// resolved once rather than formatting its label for every frame.
     transcodes_counter: metrics::Counter,
+    /// Reused per-frame buffer for what this group emits, so routing a frame
+    /// allocates no vector once it has reached its steady-state capacity.
+    /// Always empty between frames.
+    emitted: Vec<MediaFrame>,
 }
 
 impl CodecGroup {
@@ -2534,6 +2538,7 @@ impl CodecGroup {
             sinks: HashSet::new(),
             source_frames_routed: 0,
             transcode_operations: 0,
+            emitted: Vec::new(),
         }
     }
 }
@@ -3740,8 +3745,12 @@ fn route_source_frame(
     // leg's telephone-event payload type only: a frame on any other payload
     // type, 101 included, is the source codec's media.
     let is_telephone_event = is_telephone_event_frame(&frame, telephone_event_pt);
+    // The input frame moves into the last group that uses it; earlier groups
+    // take a clone. With one group (the common bridge) nothing is cloned.
+    let group_count = groups.len();
+    let mut frame = Some(frame);
 
-    for group in groups.values_mut() {
+    for (group_index, group) in groups.values_mut().enumerate() {
         // Skip before transcoding, not merely before enqueueing the output.
         // Otherwise a partial packet received while staged could be emitted
         // after activation. Peer groups are isolated from observer groups.
@@ -3757,19 +3766,48 @@ fn route_source_frame(
         }
         group.source_frames_routed = group.source_frames_routed.saturating_add(1);
 
+        let Some(input) = frame.as_ref() else {
+            // Unreachable: the frame is only moved out for the last group.
+            continue;
+        };
+        let last_group = group_index + 1 == group_count;
+        // The input for this group's output: moved for the last group,
+        // cloned otherwise.
+        let take_input = |frame: &mut Option<MediaFrame>| -> MediaFrame {
+            if last_group {
+                frame
+                    .take()
+                    .expect("input frame present for the last group")
+            } else {
+                frame
+                    .as_ref()
+                    .expect("input frame present until the last group")
+                    .clone()
+            }
+        };
+
         // What this group emits for this input. Usually one frame; a
         // fixed-frame target fed a different packet time can yield none (the
         // audio is held until a frame is full) or several.
-        let mut grouped = Vec::with_capacity(1);
+        let mut grouped = std::mem::take(&mut group.emitted);
+        debug_assert!(grouped.is_empty());
         if !is_telephone_event {
             if let Some(transcoder) = group.transcoder.as_mut() {
                 group.transcode_operations = group.transcode_operations.saturating_add(1);
                 stats.transcode_operations = stats.transcode_operations.saturating_add(1);
                 group.transcodes_counter.increment(1);
-                match transcoder.transcode(&frame.payload, frame.timestamp_rtp) {
+                match transcoder.transcode(&input.payload, input.timestamp_rtp) {
                     Ok(transcoded) => {
-                        for produced in transcoded {
-                            let mut out = frame.clone();
+                        let produced_count = transcoded.len();
+                        for (produced_index, produced) in transcoded.into_iter().enumerate() {
+                            let mut out = if produced_index + 1 == produced_count {
+                                take_input(&mut frame)
+                            } else {
+                                frame
+                                    .as_ref()
+                                    .expect("input frame present while transcoding")
+                                    .clone()
+                            };
                             out.payload = produced.payload.into();
                             out.payload_type = Some(group.target_pt);
                             out.timestamp_rtp = produced.timestamp_rtp;
@@ -3785,6 +3823,7 @@ fn route_source_frame(
                             "media graph transcode failed"
                         );
                         metrics::counter!("rvoip_media_graph_transcode_errors_total").increment(1);
+                        group.emitted = grouped;
                         continue;
                     }
                 }
@@ -3793,83 +3832,67 @@ fn route_source_frame(
                 // target PT so a bypassed opus↔opus bridge whose legs
                 // negotiated different numbers delivers what the sink's SDP
                 // promised. Same bytes, correct header.
-                let mut out = frame.clone();
+                let mut out = take_input(&mut frame);
                 out.payload_type = Some(group.target_pt);
                 grouped.push(out);
             }
         } else {
-            grouped.push(frame.clone());
+            grouped.push(take_input(&mut frame));
         }
 
-        for route_id in &group.sinks {
+        // The last sink that takes this group's output gets the frames moved
+        // into it; earlier sinks get clones. Same sinks, same order: with one
+        // sink nothing is cloned.
+        let receives = |route_id: &MediaRouteId| {
+            sinks.get(route_id).is_some_and(|sink| {
+                sink.forwarding.is_enabled() || sink.forwarding.accepts_while_disabled()
+            })
+        };
+        let last_receiver = group
+            .sinks
+            .iter()
+            .enumerate()
+            .filter(|(_, route_id)| receives(route_id))
+            .last()
+            .map(|(index, _)| index);
+
+        for (sink_index, route_id) in group.sinks.iter().enumerate() {
             let Some(sink) = sinks.get_mut(route_id) else {
                 continue;
             };
             if !sink.forwarding.is_enabled() && !sink.forwarding.accepts_while_disabled() {
                 continue;
             }
-            for produced in &grouped {
-                let mut routed = produced.clone();
-                if !is_telephone_event {
-                    // Translated from the produced frame's own timestamp, not
-                    // the input's: a re-framed run emits several, and they
-                    // must not all land on one instant.
-                    routed.timestamp_rtp = sink.clock.translate(produced.timestamp_rtp);
-                }
-                // A lane-inline route takes the frame directly while its queue
-                // is idle (the delivery task holds nothing, so the order is
-                // the queue's); a full target hands it back to the queue.
-                let mut delivered_inline = false;
-                let offer = match sink.queue.inline_target.as_ref() {
-                    Some(target) if sink.forwarding.is_enabled() && sink.queue.is_idle() => {
-                        match target.try_send_now(
-                            routed,
-                            sink.queue.peer_ticket.as_ref(),
-                            &sink.forwarding,
-                        ) {
-                            InlineSend::Delivered(delivered) => {
-                                stats.inline_deliveries = stats.inline_deliveries.saturating_add(1);
-                                delivered_inline = delivered;
-                                OfferResult::Enqueued
-                            }
-                            InlineSend::Suppressed => OfferResult::Suppressed,
-                            InlineSend::Full(frame) => {
-                                stats.inline_fallbacks = stats.inline_fallbacks.saturating_add(1);
-                                sink.queue.offer(frame)
-                            }
-                            InlineSend::Closed => OfferResult::Closed,
-                        }
+            let mut offer = |routed: MediaFrame| {
+                offer_routed_frame(
+                    routed,
+                    is_telephone_event,
+                    route_id,
+                    sink,
+                    now,
+                    policy,
+                    stats,
+                    counters,
+                    &mut closed,
+                    &mut evict,
+                )
+            };
+            if Some(sink_index) == last_receiver {
+                for routed in grouped.drain(..) {
+                    if !offer(routed) {
+                        break;
                     }
-                    _ => sink.queue.offer(routed),
-                };
-                if offer == OfferResult::Suppressed {
-                    continue;
                 }
-                if offer == OfferResult::Closed {
-                    closed.push(route_id.clone());
-                    break;
-                }
-                let dropped = offer == OfferResult::DroppedOldest;
-                stats.sink_offers = stats.sink_offers.saturating_add(1);
-                counters.sink_offers.increment(1);
-                if dropped {
-                    stats.dropped_frames = stats.dropped_frames.saturating_add(1);
-                    metrics::counter!(
-                        "rvoip_media_graph_drops_total",
-                        "reason" => "queue-full"
-                    )
-                    .increment(1);
-                }
-                if sink.record_offer(now, dropped, policy) {
-                    evict.push(route_id.clone());
-                }
-                if delivered_inline {
-                    // After the offer is counted, as a delivery task records
-                    // a delivery only after the actor's offer.
-                    sink.delivery.record_delivery();
+            } else {
+                for produced in &grouped {
+                    if !offer(produced.clone()) {
+                        break;
+                    }
                 }
             }
         }
+        grouped.clear();
+        group.emitted = grouped;
     }
 
     closed.sort();
@@ -3896,6 +3919,79 @@ fn route_source_frame(
         }
     }
     terminal
+}
+
+/// Offer one routed frame to one sink. Returns `false` when the sink is
+/// closed and must take no more of this input's frames.
+#[allow(clippy::too_many_arguments)]
+fn offer_routed_frame(
+    mut routed: MediaFrame,
+    is_telephone_event: bool,
+    route_id: &MediaRouteId,
+    sink: &mut SinkRuntime,
+    now: Instant,
+    policy: &MediaGraphPolicy,
+    stats: &mut GraphStats,
+    counters: &GraphCounters,
+    closed: &mut Vec<MediaRouteId>,
+    evict: &mut Vec<MediaRouteId>,
+) -> bool {
+    let produced_timestamp = routed.timestamp_rtp;
+    if !is_telephone_event {
+        // Translated from the produced frame's own timestamp, not
+        // the input's: a re-framed run emits several, and they
+        // must not all land on one instant.
+        routed.timestamp_rtp = sink.clock.translate(produced_timestamp);
+    }
+    // A lane-inline route takes the frame directly while its queue
+    // is idle (the delivery task holds nothing, so the order is
+    // the queue's); a full target hands it back to the queue.
+    let mut delivered_inline = false;
+    let offer = match sink.queue.inline_target.as_ref() {
+        Some(target) if sink.forwarding.is_enabled() && sink.queue.is_idle() => {
+            match target.try_send_now(routed, sink.queue.peer_ticket.as_ref(), &sink.forwarding) {
+                InlineSend::Delivered(delivered) => {
+                    stats.inline_deliveries = stats.inline_deliveries.saturating_add(1);
+                    delivered_inline = delivered;
+                    OfferResult::Enqueued
+                }
+                InlineSend::Suppressed => OfferResult::Suppressed,
+                InlineSend::Full(frame) => {
+                    stats.inline_fallbacks = stats.inline_fallbacks.saturating_add(1);
+                    sink.queue.offer(frame)
+                }
+                InlineSend::Closed => OfferResult::Closed,
+            }
+        }
+        _ => sink.queue.offer(routed),
+    };
+    if offer == OfferResult::Suppressed {
+        return true;
+    }
+    if offer == OfferResult::Closed {
+        closed.push(route_id.clone());
+        return false;
+    }
+    let dropped = offer == OfferResult::DroppedOldest;
+    stats.sink_offers = stats.sink_offers.saturating_add(1);
+    counters.sink_offers.increment(1);
+    if dropped {
+        stats.dropped_frames = stats.dropped_frames.saturating_add(1);
+        metrics::counter!(
+            "rvoip_media_graph_drops_total",
+            "reason" => "queue-full"
+        )
+        .increment(1);
+    }
+    if sink.record_offer(now, dropped, policy) {
+        evict.push(route_id.clone());
+    }
+    if delivered_inline {
+        // After the offer is counted, as a delivery task records
+        // a delivery only after the actor's offer.
+        sink.delivery.record_delivery();
+    }
+    true
 }
 
 fn update_sink_group(
@@ -4151,6 +4247,51 @@ mod tests {
             fmtp: None,
             payload_type: None,
         }
+    }
+
+    #[tokio::test]
+    async fn every_sink_receives_every_frame_when_the_last_one_takes_ownership() {
+        // Three same-codec sinks share one group (two get clones, one gets
+        // the moved frame) and a transcoding group gets its own output.
+        let (source_tx, source_rx) = mpsc::channel(8);
+        let graph = start_media_graph(source_rx, codec("pcmu", 8_000), Default::default()).unwrap();
+        let mut same = Vec::new();
+        let mut routes = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel(8);
+            let route = graph.add_managed_sink(codec("pcmu", 8_000), tx).unwrap();
+            wait_for_route_state(&route.status(), MediaGraphRouteState::Active).await;
+            routes.push(route);
+            same.push(rx);
+        }
+        let (tx, mut transcoded) = mpsc::channel(8);
+        let route = graph.add_managed_sink(codec("pcma", 8_000), tx).unwrap();
+        wait_for_route_state(&route.status(), MediaGraphRouteState::Active).await;
+        routes.push(route);
+
+        for value in 1..=4u8 {
+            let input = frame(value);
+            source_tx.send(input.clone()).await.unwrap();
+            for rx in &mut same {
+                let out = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(out.payload, input.payload);
+                assert_eq!(out.stream_id, input.stream_id);
+                assert_eq!(out.payload_type, Some(0));
+            }
+            let out = tokio::time::timeout(Duration::from_secs(2), transcoded.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(out.payload.len(), 160);
+            assert_ne!(out.payload, input.payload);
+            assert_eq!(out.stream_id, input.stream_id);
+            assert_eq!(out.payload_type, Some(8));
+        }
+        drop(routes);
+        graph.shutdown_and_wait().await.unwrap();
     }
 
     #[test]
