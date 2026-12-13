@@ -1672,7 +1672,8 @@ to the profile unchanged.
 Types this server does not recognise are eligible. Without a served profile, an
 unknown type is ignored as §3.2 says, profile field or not. With a served
 profile, an unknown type carrying `payload.profile` is a profile command, so a
-profile can define its own operation types. A profile command passes the authentication
+profile can define its own operation types (for example
+`conversation.subscribe` in §18). A profile command passes the authentication
 gate (§17.3), so in practice only an authenticated peer's commands reach the
 profile.
 
