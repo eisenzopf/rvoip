@@ -37,8 +37,8 @@ use crate::events::{VapiEvent, VapiEventEnvelope, VapiOrderedEvent};
 use crate::health::VapiMediaHealth;
 use crate::media::{AudioFramer, VapiMediaStream};
 use crate::types::{
-    AddedMessage, VapiCallInfo, VapiCallOptions, VapiCommand, VapiExistingCall, VapiMediaDelivery,
-    VapiTerminateOutcome,
+    AddedMessage, VapiCallInfo, VapiCallOptions, VapiCallQuery, VapiCommand, VapiExistingCall,
+    VapiMediaDelivery, VapiTerminateOutcome,
 };
 
 pub const ADAPTER_EVENT_CAPACITY: usize = 256;
@@ -380,6 +380,29 @@ impl VapiAdapter {
     ) -> Result<VapiCallInfo> {
         let config = self.config_with_key(api_key);
         self.http.get_call(&config, reference).await
+    }
+
+    /// List Vapi calls (`GET /call`) with the adapter's credential. Never
+    /// creates a call.
+    ///
+    /// A plain query helper: filter by assistant, creation window and limit
+    /// on Vapi's side, and by a metadata marker on the returned page. Vapi
+    /// has no idempotent create, so a listed call cannot be proven to be the
+    /// one an interrupted create made; treat any match as probable. Recover a
+    /// match with [`VapiCallInfo::existing_call`] or end it with
+    /// [`VapiAdapter::terminate_call`].
+    pub async fn list_calls(&self, query: &VapiCallQuery) -> Result<Vec<VapiCallInfo>> {
+        self.http.list_calls(&self.config, query).await
+    }
+
+    /// [`Self::list_calls`] with a tenant credential instead of the adapter's.
+    pub async fn list_calls_with_api_key(
+        &self,
+        query: &VapiCallQuery,
+        api_key: &VapiApiKey,
+    ) -> Result<Vec<VapiCallInfo>> {
+        let config = self.config_with_key(api_key);
+        self.http.list_calls(&config, query).await
     }
 
     /// End an existing Vapi call, including one this process did not create
