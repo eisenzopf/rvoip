@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 #![doc = include_str!("../README.md")]
 
+mod activity;
 mod client;
 mod media;
 

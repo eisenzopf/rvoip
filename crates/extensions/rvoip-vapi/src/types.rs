@@ -280,6 +280,7 @@ pub struct VapiCallOptions {
     /// Paced RTP-style delivery (the default) or ordered, unpaced delivery.
     pub media_delivery: VapiMediaDelivery,
     pub(crate) operation_key: Option<VapiOperationKey>,
+    pub(crate) ai_activity_events: bool,
 }
 
 impl VapiCallOptions {
@@ -293,7 +294,26 @@ impl VapiCallOptions {
             peer_failure_policy: VapiPeerFailurePolicy::default(),
             media_delivery: VapiMediaDelivery::default(),
             operation_key: None,
+            ai_activity_events: false,
         }
+    }
+
+    /// Publish this call's speech, transcript and tool-call messages as core
+    /// AI activity events (`Event::AiSpeechStarted`, `AiSpeechStopped`,
+    /// `AiTranscript`, `AiToolIntent`) when it is attached as an agent with
+    /// [`crate::VapiAdapter::attach_agent`] or its variants. Off by default: a call that does
+    /// not ask costs nothing extra. Transcript text and tool arguments are
+    /// carried only when [`rvoip_core::Orchestrator::set_ai_activity_content`]
+    /// is also on.
+    pub fn with_ai_activity_events(mut self, enabled: bool) -> Self {
+        self.ai_activity_events = enabled;
+        self
+    }
+
+    /// Whether this call publishes AI activity events; see
+    /// [`Self::with_ai_activity_events`].
+    pub fn ai_activity_events(&self) -> bool {
+        self.ai_activity_events
     }
 
     /// Ask for idempotent call creation under a caller-chosen operation key.
@@ -415,6 +435,7 @@ impl fmt::Debug for VapiCallOptions {
             .field("peer_failure_policy", &self.peer_failure_policy)
             .field("media_delivery", &self.media_delivery)
             .field("operation_key_present", &self.operation_key.is_some())
+            .field("ai_activity_events", &self.ai_activity_events)
             .finish()
     }
 }
