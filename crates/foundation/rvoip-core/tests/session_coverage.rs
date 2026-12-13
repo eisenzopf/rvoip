@@ -241,6 +241,25 @@ impl Call {
         connection_id
     }
 
+    /// The Connection hangs up.
+    async fn leave(&self, connection_id: &ConnectionId) {
+        self.events
+            .send(AdapterEvent::Ended {
+                connection_id: connection_id.clone(),
+                reason: EndReason::Normal,
+            })
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while self.orch.session_of(connection_id).is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Connection never left the Session"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn send(&self, connection_id: &ConnectionId, byte: u8) {
         let (stream, sender) = self.adapter.stream(connection_id);
         sender
@@ -457,4 +476,87 @@ async fn no_frame_reaches_the_sink_after_pause_returns() {
     call.send(&connection_id, 3).await;
     eventually(|| sink.written().contains(&3), "resumed recording writes").await;
     call.orch.stop_recording(recording_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_recording_keeps_running_when_a_late_joiner_hangs_up() {
+    let call = Call::new().await;
+    let a = call.join().await;
+    let b = call.join().await;
+    let sink = Arc::new(TaggedSink::default());
+    call.orch.register_recording_sink("tagged", sink.clone());
+    let mut events = call.orch.subscribe_events();
+    let recording_id = call
+        .orch
+        .start_recording(RecordingTarget::Session(call.session_id.clone()), "tagged")
+        .await
+        .unwrap();
+
+    let c = call.join().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !sink.written().contains(&3) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "late joiner was never recorded"
+        );
+        call.send(&c, 3).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    call.leave(&c).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.send(&a, 1).await;
+    call.send(&b, 2).await;
+    eventually(
+        || {
+            let written = sink.written();
+            written.contains(&1) && written.contains(&2)
+        },
+        "the remaining members are still recorded",
+    )
+    .await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                &event,
+                rvoip_core::events::Event::RecordingStopped { recording_id: id, .. }
+                    if *id == recording_id
+            ),
+            "the recording stopped when a member hung up"
+        );
+    }
+
+    call.orch.stop_recording(recording_id).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_transcription_keeps_running_when_a_member_hangs_up() {
+    let call = Call::new().await;
+    let a = call.join().await;
+    let b = call.join().await;
+    let asr = Arc::new(CountingAsr::default());
+    call.orch.register_asr_provider("counting", asr.clone());
+    let transcription_id = call
+        .orch
+        .start_transcription(
+            RecordingTarget::Session(call.session_id.clone()),
+            "counting",
+        )
+        .await
+        .unwrap();
+
+    call.leave(&a).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.send(&b, 2).await;
+    let pushed = Arc::clone(&asr.pushed);
+    eventually(
+        || pushed.lock().unwrap().contains_key(&b),
+        "the remaining member is still transcribed",
+    )
+    .await;
+
+    call.orch
+        .stop_transcription(transcription_id)
+        .await
+        .expect("the transcription is still running");
 }

@@ -1927,6 +1927,9 @@ pub struct Orchestrator {
     /// Transcriptions whose target is a whole Session, so Connections that
     /// join later get their own ASR stream.
     session_transcriptions: Arc<DashMap<SessionId, Vec<crate::ids::TranscriptionId>>>,
+    /// Observer routes retired on purpose while their attachment keeps
+    /// running. Their terminal state must not tear the attachment down.
+    retired_tap_routes: Arc<dashmap::DashSet<MediaRouteId>>,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -1971,6 +1974,8 @@ pub(crate) struct TranscriptionHandle {
     pub provider_name: String,
     /// Connections transcribed, or being attached, by this transcription.
     pub covered: Arc<Mutex<HashSet<ConnectionId>>>,
+    /// Each leg's own stop token, a child of the transcription's.
+    pub leg_stops: HashMap<ConnectionId, CancellationToken>,
 }
 
 /// Bound on waiting for every recording pump to acknowledge a pause.
@@ -2101,6 +2106,9 @@ impl Drop for MediaTapRoute {
 pub(crate) struct MediaTapHandle {
     routes: Vec<MediaTapRoute>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The source Connection of each route, where the owner recorded it;
+    /// parallel to `routes` and `tasks`.
+    connections: Vec<Option<ConnectionId>>,
     /// Cooperative stop signal for tasks that own provider resources and
     /// must release them (for example `AsrStream::close`) before exiting.
     shutdown: tokio_util::sync::CancellationToken,
@@ -2149,6 +2157,48 @@ impl MediaTapHandle {
     fn push(&mut self, route: MediaTapRoute, task: tokio::task::JoinHandle<()>) {
         self.routes.push(route);
         self.tasks.push(task);
+        self.connections.push(None);
+    }
+
+    /// Like [`Self::push`], recording which Connection the route taps so
+    /// that one leg can later be retired on its own.
+    fn push_for(
+        &mut self,
+        connection_id: ConnectionId,
+        route: MediaTapRoute,
+        task: tokio::task::JoinHandle<()>,
+    ) {
+        self.routes.push(route);
+        self.tasks.push(task);
+        self.connections.push(Some(connection_id));
+    }
+
+    /// Graph route ids of the routes tapping `connection_id`.
+    fn route_ids_for(&self, connection_id: &ConnectionId) -> Vec<MediaRouteId> {
+        self.routes
+            .iter()
+            .zip(&self.connections)
+            .filter(|(_, tapped)| tapped.as_ref() == Some(connection_id))
+            .filter_map(|(route, _)| route.status().map(|status| status.id().clone()))
+            .collect()
+    }
+
+    /// Take the routes and tasks tapping `connection_id` out of this handle.
+    fn take_for(
+        &mut self,
+        connection_id: &ConnectionId,
+    ) -> Vec<(MediaTapRoute, tokio::task::JoinHandle<()>)> {
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < self.connections.len() {
+            if self.connections[index].as_ref() == Some(connection_id) {
+                self.connections.remove(index);
+                taken.push((self.routes.remove(index), self.tasks.remove(index)));
+            } else {
+                index += 1;
+            }
+        }
+        taken
     }
 
     /// A token that is cancelled when this handle begins a cooperative stop.
@@ -2161,6 +2211,7 @@ impl MediaTapHandle {
     /// cleanup. Dropping the handle afterwards is a no-op.
     fn begin_cooperative_stop(&mut self) -> CooperativeStop {
         self.shutdown.cancel();
+        self.connections.clear();
         CooperativeStop {
             routes: self
                 .routes
@@ -2183,6 +2234,7 @@ impl MediaTapHandle {
     }
 
     fn begin_stop(&mut self) -> Vec<ManagedMediaRoute> {
+        self.connections.clear();
         for task in self.tasks.drain(..) {
             task.abort();
         }
@@ -2204,6 +2256,7 @@ impl MediaTapHandle {
     /// is closed. A bounded wait prevents a misbehaving external sink from
     /// stalling recording teardown forever.
     async fn drain_and_wait(&mut self) -> bool {
+        self.connections.clear();
         let routes = self
             .routes
             .drain(..)
@@ -2619,6 +2672,7 @@ impl Orchestrator {
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
             session_transcriptions: Arc::new(DashMap::new()),
+            retired_tap_routes: Arc::new(dashmap::DashSet::new()),
         });
         orchestrator
             .self_weak
@@ -2734,6 +2788,7 @@ impl Orchestrator {
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
             session_transcriptions: Arc::new(DashMap::new()),
+            retired_tap_routes: Arc::new(dashmap::DashSet::new()),
         });
         orchestrator
             .self_weak
@@ -5846,6 +5901,94 @@ impl Orchestrator {
         true
     }
 
+    /// Stop tapping `connection_id` for a running recording, letting its
+    /// queued frames reach the sink, and keep the recording going.
+    fn retire_recording_leg(
+        &self,
+        recording_id: &crate::ids::RecordingId,
+        connection_id: &ConnectionId,
+    ) {
+        let Some(mut entry) = self.recordings.get_mut(recording_id) else {
+            return;
+        };
+        let handle = entry.value_mut();
+        for route_id in handle.media.route_ids_for(connection_id) {
+            self.retired_tap_routes.insert(route_id);
+        }
+        let legs = handle.media.take_for(connection_id);
+        handle.connection_ids.retain(|id| id != connection_id);
+        Self::release_coverage(&handle.covered, connection_id);
+        drop(entry);
+        if legs.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            for (mut route, mut task) in legs {
+                if let Some(route) = route.take() {
+                    let _ = route.drain().await;
+                }
+                if tokio::time::timeout(Duration::from_secs(3), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
+            }
+        });
+    }
+
+    /// Close `connection_id`'s ASR stream in a running transcription and
+    /// keep the transcription going.
+    fn retire_transcription_leg(
+        &self,
+        transcription_id: &crate::ids::TranscriptionId,
+        connection_id: &ConnectionId,
+    ) {
+        let Some(mut entry) = self.transcriptions.get_mut(transcription_id) else {
+            return;
+        };
+        let handle = entry.value_mut();
+        for route_id in handle.media.route_ids_for(connection_id) {
+            self.retired_tap_routes.insert(route_id);
+        }
+        let legs = handle.media.take_for(connection_id);
+        if let Some(stop) = handle.leg_stops.remove(connection_id) {
+            // Signal rather than abort, so the task closes its ASR stream.
+            stop.cancel();
+        }
+        handle.connection_ids.retain(|id| id != connection_id);
+        Self::release_coverage(&handle.covered, connection_id);
+        drop(entry);
+        if legs.is_empty() {
+            return;
+        }
+        let timeout = self.provider_teardown_timeout();
+        let transcription_id = transcription_id.clone();
+        let events = self.events.clone();
+        let cross_crate_publisher = self.cross_crate_publisher.clone();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut timed_out = false;
+            for (mut route, mut task) in legs {
+                if let Some(route) = route.take() {
+                    let _ = route.remove().await;
+                }
+                if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                    task.abort();
+                    timed_out = true;
+                }
+            }
+            if timed_out {
+                Self::report_transcription_teardown(
+                    &events,
+                    cross_crate_publisher.as_deref(),
+                    transcription_id,
+                    Err(ProviderTeardownFailure::TimedOut),
+                );
+            }
+        });
+    }
+
     fn remove_transcription_owner(&self, id: &crate::ids::TranscriptionId) -> bool {
         let Some((_, mut handle)) = self.transcriptions.remove(id) else {
             return false;
@@ -6193,6 +6336,13 @@ impl Orchestrator {
             tokio::spawn(async move {
                 let _ = status.wait_terminal().await;
                 if let Some(orchestrator) = weak.upgrade() {
+                    if orchestrator
+                        .retired_tap_routes
+                        .remove(status.id())
+                        .is_some()
+                    {
+                        return;
+                    }
                     orchestrator.remove_recording_owner(&recording_id);
                 }
             });
@@ -6210,6 +6360,13 @@ impl Orchestrator {
             tokio::spawn(async move {
                 let _ = status.wait_terminal().await;
                 if let Some(orchestrator) = weak.upgrade() {
+                    if orchestrator
+                        .retired_tap_routes
+                        .remove(status.id())
+                        .is_some()
+                    {
+                        return;
+                    }
                     orchestrator.remove_transcription_owner(&transcription_id);
                 }
             });
@@ -6249,6 +6406,13 @@ impl Orchestrator {
         tokio::spawn(async move {
             let _ = status.wait_terminal().await;
             if let Some(orchestrator) = weak.upgrade() {
+                if orchestrator
+                    .retired_tap_routes
+                    .remove(status.id())
+                    .is_some()
+                {
+                    return;
+                }
                 orchestrator.remove_listener_owner(&listener_id);
             }
         });
@@ -6271,24 +6435,35 @@ impl Orchestrator {
     fn cleanup_media_attachments_for_connection(&self, conn: &ConnectionId) {
         self.cancel_connection_playbacks(conn);
 
+        // A Session recording or transcription outlives any one member: it
+        // retires the leaving Connection's leg and keeps running. One aimed
+        // at this Connection stops.
         let recording_ids: Vec<_> = self
             .recordings
             .iter()
             .filter(|entry| entry.value().connection_ids.contains(conn))
-            .map(|entry| entry.key().clone())
+            .map(|entry| (entry.key().clone(), entry.value().session_id.is_some()))
             .collect();
-        for recording_id in recording_ids {
-            self.remove_recording_owner(&recording_id);
+        for (recording_id, session_scoped) in recording_ids {
+            if session_scoped {
+                self.retire_recording_leg(&recording_id, conn);
+            } else {
+                self.remove_recording_owner(&recording_id);
+            }
         }
 
         let transcription_ids: Vec<_> = self
             .transcriptions
             .iter()
             .filter(|entry| entry.value().connection_ids.contains(conn))
-            .map(|entry| entry.key().clone())
+            .map(|entry| (entry.key().clone(), entry.value().session_id.is_some()))
             .collect();
-        for transcription_id in transcription_ids {
-            self.remove_transcription_owner(&transcription_id);
+        for (transcription_id, session_scoped) in transcription_ids {
+            if session_scoped {
+                self.retire_transcription_leg(&transcription_id, conn);
+            } else {
+                self.remove_transcription_owner(&transcription_id);
+            }
         }
 
         self.remove_ai_owners_for_connection(conn);
@@ -12835,8 +13010,8 @@ impl Orchestrator {
                 Arc::clone(&pause),
                 Arc::clone(&write_failed),
             );
-            covered.insert(connection_id);
-            media.push(route, task);
+            covered.insert(connection_id.clone());
+            media.push_for(connection_id, route, task);
         }
 
         let statuses = media.statuses();
@@ -13055,21 +13230,24 @@ impl Orchestrator {
         let mut media = MediaTapHandle::default();
         let stop = media.shutdown_token();
         let mut covered = HashSet::new();
+        let mut leg_stops = HashMap::new();
         let mut unattached = None;
         for connection_id in &conns {
+            let leg_stop = stop.child_token();
             match self
                 .open_transcription_leg(
                     &tid,
                     connection_id.clone(),
                     &provider,
                     &provider_name,
-                    stop.clone(),
+                    leg_stop.clone(),
                 )
                 .await
             {
                 Ok((route, task)) => {
-                    media.push(route, task);
+                    media.push_for(connection_id.clone(), route, task);
                     covered.insert(connection_id.clone());
+                    leg_stops.insert(connection_id.clone(), leg_stop);
                 }
                 // A Session member without media yet is attached once it
                 // publishes its audio stream.
@@ -13122,6 +13300,7 @@ impl Orchestrator {
                 provider,
                 provider_name,
                 covered: Arc::new(Mutex::new(covered)),
+                leg_stops,
             },
         );
         if let Some(session_id) = &covered_session {
@@ -13329,30 +13508,49 @@ impl Orchestrator {
                 .recording_tap_for_connection(connection_id.clone(), 64)
                 .await
                 .ok()?;
-            let current = self.validate_connection_lifecycles(&tickets).is_ok()
-                && self.session_of(connection_id).as_ref() == Some(session_id);
-            current.then_some((route, receiver))
+            Some((tickets, route, receiver))
         }
         .await;
-        let Some((route, receiver)) = tapped else {
+        let Some((tickets, route, receiver)) = tapped else {
             Self::release_coverage(&covered, connection_id);
             return;
         };
-        let Some(mut entry) = self.recordings.get_mut(recording_id) else {
-            // Stopped meanwhile; dropping the route removes the tap.
-            return;
+        // Hold the Connection's lifecycle lock from the check until the leg
+        // is in the handle, so a teardown either fails the check or finds
+        // the leg and retires it.
+        let statuses = {
+            let Ok(lifecycle_guards) = self.lock_connection_lifecycles(&tickets) else {
+                Self::release_coverage(&covered, connection_id);
+                return;
+            };
+            if self.session_of(connection_id).as_ref() != Some(session_id) {
+                drop(lifecycle_guards);
+                Self::release_coverage(&covered, connection_id);
+                return;
+            }
+            let Some(mut entry) = self.recordings.get_mut(recording_id) else {
+                // Stopped meanwhile; dropping the route removes the tap.
+                return;
+            };
+            let task = self.spawn_recording_pump(
+                recording_id.clone(),
+                receiver,
+                sink,
+                pause,
+                write_failed,
+            );
+            let statuses = route.status().into_iter().collect::<Vec<_>>();
+            let handle = entry.value_mut();
+            handle.media.push_for(connection_id.clone(), route, task);
+            if !handle.connection_ids.contains(connection_id) {
+                handle.connection_ids.push(connection_id.clone());
+            }
+            drop(entry);
+            drop(lifecycle_guards);
+            statuses
         };
-        let task =
-            self.spawn_recording_pump(recording_id.clone(), receiver, sink, pause, write_failed);
-        let statuses = route.status().into_iter().collect();
-        let handle = entry.value_mut();
-        handle.media.push(route, task);
-        if !handle.connection_ids.contains(connection_id) {
-            handle.connection_ids.push(connection_id.clone());
-        }
-        drop(entry);
-        // Same policy as the Connections tapped at start: a source that
-        // ends stops the whole recording.
+        // Same policy as the Connections tapped at start: a route that ends
+        // while its Connection is still in the Session stops the recording.
         self.supervise_recording_routes(recording_id.clone(), statuses);
         if let Some(mut recordings) = self.session_recordings.get_mut(session_id) {
             if let Some((_, connection_ids)) =
@@ -13412,29 +13610,39 @@ impl Orchestrator {
             Self::release_coverage(&covered, connection_id);
             return;
         };
-        let current = self.validate_connection_lifecycles(&tickets).is_ok()
-            && self.session_of(connection_id).as_ref() == Some(session_id);
-        let entry = if current {
-            self.transcriptions.get_mut(transcription_id)
-        } else {
-            None
+        // Hold the Connection's lifecycle lock from the check until the leg
+        // is in the handle, so a teardown either fails the check or finds
+        // the leg and retires it.
+        let statuses = {
+            let lifecycle_guards = self.lock_connection_lifecycles(&tickets).ok();
+            let entry = if lifecycle_guards.is_some()
+                && self.session_of(connection_id).as_ref() == Some(session_id)
+            {
+                self.transcriptions.get_mut(transcription_id)
+            } else {
+                None
+            };
+            let Some(mut entry) = entry else {
+                drop(lifecycle_guards);
+                // Stopped meanwhile, or the Connection left: stop this leg
+                // alone. The task closes its own ASR stream once signalled.
+                Self::release_coverage(&covered, connection_id);
+                leg_stop.cancel();
+                drop(route);
+                drop(task);
+                return;
+            };
+            let statuses = route.status().into_iter().collect::<Vec<_>>();
+            let handle = entry.value_mut();
+            handle.media.push_for(connection_id.clone(), route, task);
+            handle.leg_stops.insert(connection_id.clone(), leg_stop);
+            if !handle.connection_ids.contains(connection_id) {
+                handle.connection_ids.push(connection_id.clone());
+            }
+            drop(entry);
+            drop(lifecycle_guards);
+            statuses
         };
-        let Some(mut entry) = entry else {
-            // Stopped meanwhile, or the Connection left: stop this leg alone.
-            // The task closes its own ASR stream once signalled.
-            Self::release_coverage(&covered, connection_id);
-            leg_stop.cancel();
-            drop(route);
-            drop(task);
-            return;
-        };
-        let statuses = route.status().into_iter().collect();
-        let handle = entry.value_mut();
-        handle.media.push(route, task);
-        if !handle.connection_ids.contains(connection_id) {
-            handle.connection_ids.push(connection_id.clone());
-        }
-        drop(entry);
         self.supervise_transcription_routes(transcription_id.clone(), statuses);
     }
 
