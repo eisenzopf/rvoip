@@ -2240,3 +2240,96 @@ async fn transcription_drain_waits_for_a_start_blocked_in_open_stream() {
     assert_eq!(fx.orch.transcription_teardown_count(), 0);
     assert_eq!(TeardownProbe::get(&fx.probe.closed), 1, "stream closed");
 }
+
+#[cfg(feature = "vcon")]
+#[tokio::test]
+async fn recording_participant_provenance_follows_each_vcon_link() {
+    let (orch, _tx, _stream, connid) = setup().await;
+    let sid = orch
+        .session_of(&connid)
+        .expect("connection joined a session");
+    let participant = orch
+        .session(&sid)
+        .expect("session")
+        .read()
+        .unwrap()
+        .connections
+        .get(&connid)
+        .expect("connection in session")
+        .participant_id
+        .clone();
+    orch.register_recording_sink(
+        "provenance",
+        Arc::new(VecRecordingSink::new("memory:rec/provenance")),
+    );
+    let mut events = orch.subscribe_events();
+
+    let stopped = orch
+        .start_recording(RecordingTarget::Connection(connid.clone()), "provenance")
+        .await
+        .unwrap();
+    orch.stop_recording(stopped.clone()).await.unwrap();
+    let running = orch
+        .start_recording(RecordingTarget::Session(sid.clone()), "provenance")
+        .await
+        .unwrap();
+
+    orch.end_session(sid.clone(), rvoip_core::adapter::EndReason::Normal)
+        .await
+        .unwrap();
+
+    let mut linked = Vec::new();
+    let mut spans = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while spans.len() < 2 {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("links and provenance arrive")
+            .expect("event channel open");
+        match event {
+            Event::RecordingVconLinked {
+                recording_id,
+                handle,
+                ..
+            } => linked.push((recording_id, handle)),
+            Event::RecordingParticipantProvenance {
+                recording_id,
+                session_id,
+                handle,
+                participant_id,
+                connection_id,
+                started_at,
+                ended_at,
+                ..
+            } => {
+                let (_, link) = linked
+                    .iter()
+                    .find(|(id, _)| *id == recording_id)
+                    .expect("provenance follows its recording's link");
+                assert_eq!(session_id, sid);
+                assert_eq!(handle.url, link.url);
+                assert_eq!(participant_id, participant);
+                assert_eq!(connection_id, connid);
+                if let Some(ended_at) = ended_at {
+                    assert!(ended_at >= started_at);
+                }
+                spans.push((recording_id, ended_at.is_some()));
+            }
+            _ => {}
+        }
+    }
+    spans.sort_by_key(|(id, _)| id.to_string());
+    let mut expected = vec![(stopped, true), (running, false)];
+    expected.sort_by_key(|(id, _)| id.to_string());
+    assert_eq!(
+        spans, expected,
+        "one span per recording; only the stopped one has ended"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, Event::RecordingParticipantProvenance { .. }),
+            "no duplicate provenance"
+        );
+    }
+}

@@ -1995,6 +1995,9 @@ pub struct Orchestrator {
     /// taps. Drained when the Session's vCon is finalized so every recording
     /// can be linked to it with `Event::RecordingVconLinked`.
     session_recordings: Arc<DashMap<SessionId, Vec<(crate::ids::RecordingId, Vec<ConnectionId>)>>>,
+    /// Who each Session recording tapped, through which Connection and
+    /// when; reported as `RecordingParticipantProvenance` with the vCon.
+    recording_spans: Arc<DashMap<crate::ids::RecordingId, Vec<RecordingTapSpan>>>,
     /// Transcriptions whose target is a whole Session, so Connections that
     /// join later get their own ASR stream.
     session_transcriptions: Arc<DashMap<SessionId, Vec<crate::ids::TranscriptionId>>>,
@@ -2076,6 +2079,15 @@ impl Drop for ObserverCount {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// One Connection's stretch in a recording, for participant provenance.
+#[derive(Clone)]
+pub(crate) struct RecordingTapSpan {
+    connection_id: ConnectionId,
+    participant_id: ParticipantId,
+    started_at: chrono::DateTime<Utc>,
+    ended_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// Bound on waiting for every recording pump to acknowledge a pause.
@@ -2827,6 +2839,7 @@ impl Orchestrator {
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
+            recording_spans: Arc::new(DashMap::new()),
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
             session_observers: Arc::new(AtomicUsize::new(0)),
@@ -2945,6 +2958,7 @@ impl Orchestrator {
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
+            recording_spans: Arc::new(DashMap::new()),
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
             session_observers: Arc::new(AtomicUsize::new(0)),
@@ -6034,6 +6048,7 @@ impl Orchestrator {
         let Some((_, mut handle)) = self.recordings.remove(recording_id) else {
             return false;
         };
+        self.close_recording_spans(recording_id, None);
         drop(handle._permit.take());
         let mut media = std::mem::take(&mut handle.media);
         let sink = Arc::clone(&handle.sink);
@@ -6091,6 +6106,7 @@ impl Orchestrator {
         handle.connection_ids.retain(|id| id != connection_id);
         Self::release_coverage(&handle.covered, connection_id);
         drop(entry);
+        self.close_recording_spans(recording_id, Some(connection_id));
         if legs.is_empty() {
             return;
         }
@@ -7850,7 +7866,11 @@ impl Orchestrator {
             self.session_quality.remove(sid);
             self.sessions.remove(sid);
             self.release_session_admission(sid);
-            self.session_recordings.remove(sid);
+            if let Some((_, recordings)) = self.session_recordings.remove(sid) {
+                for (recording_id, _) in recordings {
+                    self.recording_spans.remove(&recording_id);
+                }
+            }
             self.session_transcriptions.remove(sid);
         }
         if let Some(index) = self.conversations_by_tenant.get(&conv.tenant_id) {
@@ -8391,8 +8411,17 @@ impl Orchestrator {
             .remove(&session_id)
             .map(|(_, recordings)| recordings)
             .unwrap_or_default();
+        let recording_spans = session_recordings
+            .iter()
+            .map(|(recording_id, _)| {
+                self.recording_spans
+                    .remove(recording_id)
+                    .map(|(_, spans)| spans)
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
         #[cfg(not(feature = "vcon"))]
-        drop(session_recordings);
+        drop((session_recordings, recording_spans));
 
         // P3 — finalize the Session's vCon: convert into the canonical
         // model, validate, serialize, persist, then emit VconReady.
@@ -8433,18 +8462,36 @@ impl Orchestrator {
                                         cross_crate_publisher.as_deref(),
                                         ev,
                                     );
-                                    for (recording_id, connection_ids) in session_recordings {
+                                    for ((recording_id, connection_ids), spans) in
+                                        session_recordings.into_iter().zip(recording_spans)
+                                    {
                                         let _ = Self::emit_to_channels(
                                             &events_tx,
                                             cross_crate_publisher.as_deref(),
                                             Event::RecordingVconLinked {
-                                                recording_id,
+                                                recording_id: recording_id.clone(),
                                                 session_id: sid_clone.clone(),
                                                 connection_ids,
                                                 handle: handle.clone(),
                                                 at: Utc::now(),
                                             },
                                         );
+                                        for span in spans {
+                                            let _ = Self::emit_to_channels(
+                                                &events_tx,
+                                                cross_crate_publisher.as_deref(),
+                                                Event::RecordingParticipantProvenance {
+                                                    recording_id: recording_id.clone(),
+                                                    session_id: sid_clone.clone(),
+                                                    handle: handle.clone(),
+                                                    participant_id: span.participant_id,
+                                                    connection_id: span.connection_id,
+                                                    started_at: span.started_at,
+                                                    ended_at: span.ended_at,
+                                                    at: Utc::now(),
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                                 Err(e) => {
@@ -13198,6 +13245,7 @@ impl Orchestrator {
             return Err(error);
         }
         let lifecycle_guards = self.lock_connection_lifecycles(&lifecycle_tickets)?;
+        let tapped = covered.iter().cloned().collect::<Vec<_>>();
         // V2.B — the permit (if any) is stored in the handle and drops
         // alongside it on stop_recording or terminal route cleanup.
         let _ = tenant_id;
@@ -13224,6 +13272,9 @@ impl Orchestrator {
                 .entry(session_id)
                 .or_default()
                 .push((rid.clone(), connection_ids.clone()));
+            for connection_id in &tapped {
+                self.open_recording_span(&rid, connection_id);
+            }
         }
         self.emit(Event::RecordingStarted {
             recording_id: rid.clone(),
@@ -13237,6 +13288,56 @@ impl Orchestrator {
             self.schedule_session_coverage(session_id, None);
         }
         Ok(rid)
+    }
+
+    /// Start a provenance span for a Session recording tapping
+    /// `connection_id`, attributed to the Connection's current participant.
+    fn open_recording_span(
+        &self,
+        recording_id: &crate::ids::RecordingId,
+        connection_id: &ConnectionId,
+    ) {
+        let Some(participant_id) = self.session_of(connection_id).and_then(|session_id| {
+            self.sessions.get(&session_id).and_then(|entry| {
+                entry
+                    .value()
+                    .read()
+                    .expect("sess lock poisoned")
+                    .connections
+                    .get(connection_id)
+                    .map(|connection| connection.participant_id.clone())
+            })
+        }) else {
+            return;
+        };
+        self.recording_spans
+            .entry(recording_id.clone())
+            .or_default()
+            .push(RecordingTapSpan {
+                connection_id: connection_id.clone(),
+                participant_id,
+                started_at: Utc::now(),
+                ended_at: None,
+            });
+    }
+
+    /// End the open provenance spans of a recording: those of
+    /// `connection_id` only, or all of them.
+    fn close_recording_spans(
+        &self,
+        recording_id: &crate::ids::RecordingId,
+        connection_id: Option<&ConnectionId>,
+    ) {
+        if let Some(mut spans) = self.recording_spans.get_mut(recording_id) {
+            let now = Utc::now();
+            for span in spans.iter_mut() {
+                if span.ended_at.is_none()
+                    && connection_id.is_none_or(|id| &span.connection_id == id)
+                {
+                    span.ended_at = Some(now);
+                }
+            }
+        }
     }
 
     /// Spawn the task that writes one Connection's tapped frames into a
@@ -13292,6 +13393,7 @@ impl Orchestrator {
             .recordings
             .remove(&recording_id)
             .ok_or_else(|| RvoipError::AdmissionRejected("recording not found"))?;
+        self.close_recording_spans(&recording_id, None);
         drop(handle._permit.take());
         let _ = handle.media.drain_and_wait().await;
         // V2.B — permit drops with the handle struct, releasing the
@@ -13785,6 +13887,7 @@ impl Orchestrator {
         // Same policy as the Connections tapped at start: a route that ends
         // while its Connection is still in the Session stops the recording.
         self.supervise_recording_routes(recording_id.clone(), statuses);
+        self.open_recording_span(recording_id, connection_id);
         if let Some(mut recordings) = self.session_recordings.get_mut(session_id) {
             if let Some((_, connection_ids)) =
                 recordings.iter_mut().find(|(id, _)| id == recording_id)
@@ -16036,6 +16139,7 @@ impl Orchestrator {
             if !handle.connection_ids.contains(target) {
                 handle.connection_ids.push(target.clone());
             }
+            self.close_recording_spans(entry.key(), Some(source));
             recordings.push(entry.key().clone());
         }
         let mut transcriptions = Vec::new();
@@ -16141,6 +16245,7 @@ impl Orchestrator {
                     .value_mut()
                     .media
                     .push_for(target.clone(), route, task);
+                self.open_recording_span(recording_id, target);
             }
             Err(error) => warn!(
                 recording_id = %recording_id,

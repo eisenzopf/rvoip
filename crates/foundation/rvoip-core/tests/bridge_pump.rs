@@ -5496,3 +5496,80 @@ async fn a_listener_attached_just_before_a_handoff_commit_still_follows() {
         .expect("cleanup");
     orch.drain_connection_lifecycle_tasks().await;
 }
+
+#[cfg(feature = "vcon")]
+#[tokio::test]
+async fn provenance_shows_one_span_per_device_after_a_same_participant_handoff() {
+    let (orch, _streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let session_id = orch.session_of(cb).expect("session");
+    let participant = orch
+        .session(&session_id)
+        .expect("session")
+        .read()
+        .unwrap()
+        .connections
+        .get(cb)
+        .expect("source in session")
+        .participant_id
+        .clone();
+    orch.register_recording_sink(
+        "provenance",
+        Arc::new(VecRecordingSink::new("memory:rec/provenance")),
+    );
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let recording_id = orch
+        .start_recording(RecordingTarget::Connection(cb.clone()), "provenance")
+        .await
+        .expect("record the source");
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    orch.commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut events = orch.subscribe_events();
+    orch.end_session(session_id.clone(), AdapterEndReason::Normal)
+        .await
+        .expect("end session");
+    let mut spans = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while spans.len() < 2 {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("both spans arrive")
+            .expect("event channel open");
+        if let Event::RecordingParticipantProvenance {
+            recording_id: id,
+            participant_id,
+            connection_id,
+            started_at,
+            ended_at,
+            ..
+        } = event
+        {
+            assert_eq!(id, recording_id);
+            assert_eq!(participant_id, participant, "same participant throughout");
+            spans.push((connection_id, started_at, ended_at));
+        }
+    }
+    spans.sort_by_key(|(_, started_at, _)| *started_at);
+    assert_eq!(spans[0].0, *cb, "the old device first");
+    let source_ended = spans[0].2.expect("the old device's span ended");
+    assert_eq!(spans[1].0, *cc, "then the new device");
+    assert!(spans[1].1 >= source_ended, "spans do not overlap");
+    assert!(spans[1].2.is_none(), "the recording was still running");
+}

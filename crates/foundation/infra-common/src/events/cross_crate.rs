@@ -2983,6 +2983,18 @@ pub enum RvoipCoreCrossCrateEvent {
         handle_url: String,
         content_hash: String,
     },
+    /// One participant/Connection stretch of a recording; follows that
+    /// recording's `RecordingVconLinked`. Times are RFC 3339.
+    RecordingParticipantProvenance {
+        recording_id: String,
+        session_id: String,
+        handle_url: String,
+        content_hash: String,
+        participant_id: String,
+        connection_id: String,
+        started_at: String,
+        ended_at: Option<String>,
+    },
     VconRedacted {
         session_id: String,
         old_url: String,
@@ -3142,6 +3154,9 @@ impl RvoipCoreCrossCrateEvent {
             Self::TranscriptionFailed { .. } => "rvoip_core.transcription_failed",
             Self::VconReady { .. } => "rvoip_core.vcon_ready",
             Self::RecordingVconLinked { .. } => "rvoip_core.recording_vcon_linked",
+            Self::RecordingParticipantProvenance { .. } => {
+                "rvoip_core.recording_participant_provenance"
+            }
             Self::VconRedacted { .. } => "rvoip_core.vcon_redacted",
             Self::VconFailed { .. } => "rvoip_core.vcon_failed",
             Self::IdentityAssuranceChanged { .. } => "rvoip_core.identity_assurance_changed",
@@ -3213,6 +3228,7 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.transcription_failed",
         "rvoip_core.vcon_ready",
         "rvoip_core.recording_vcon_linked",
+        "rvoip_core.recording_participant_provenance",
         "rvoip_core.vcon_redacted",
         "rvoip_core.vcon_failed",
         "rvoip_core.identity_assurance_changed",
@@ -3367,6 +3383,16 @@ mod tests {
                 connection_ids: vec!["conn-1".into()],
                 handle_url: "memory:vcon/1".into(),
                 content_hash: "hash".into(),
+            },
+            RvoipCoreCrossCrateEvent::RecordingParticipantProvenance {
+                recording_id: "rec-1".into(),
+                session_id: "session-1".into(),
+                handle_url: "memory:vcon/1".into(),
+                content_hash: "hash".into(),
+                participant_id: "part-1".into(),
+                connection_id: "conn-1".into(),
+                started_at: "2026-12-12T00:00:00+00:00".into(),
+                ended_at: None,
             },
             RvoipCoreCrossCrateEvent::ParticipantRoleChanged {
                 conversation_id: "conv-1".into(),
