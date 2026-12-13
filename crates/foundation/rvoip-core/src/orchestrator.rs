@@ -5242,11 +5242,7 @@ impl Orchestrator {
             && session_guard.state == SessionState::Active
             && session_guard.connections.is_empty()
         {
-            if let Some(grace) = self
-                .config
-                .session_grace_period
-                .filter(|grace| !grace.is_zero())
-            {
+            if let Some(grace) = self.session_grace_period() {
                 let generation = self
                     .session_grace_generation
                     .fetch_add(1, Ordering::Relaxed);
@@ -5356,7 +5352,8 @@ impl Orchestrator {
     /// reporting `SessionGraceRejoined`. Called under the Session's lock
     /// right after the bind. Returns whether a window was open.
     fn resume_session_grace(&self, session_id: &SessionId, connection_id: &ConnectionId) -> bool {
-        if self.session_grace.remove(session_id).is_none() {
+        if self.session_grace_period().is_none() || self.session_grace.remove(session_id).is_none()
+        {
             return false;
         }
         self.emit(Event::SessionGraceRejoined {
@@ -7878,7 +7875,9 @@ impl Orchestrator {
     ) {
         // An explicit end during a grace window closes the window; its timer
         // then finds nothing to do.
-        self.session_grace.remove(&session_id);
+        if self.session_grace_period().is_some() {
+            self.session_grace.remove(&session_id);
+        }
         // Recordings started under this Session; linked to its vCon below.
         let session_recordings = self
             .session_recordings
@@ -8389,10 +8388,7 @@ impl Orchestrator {
             return;
         };
         let now = Utc::now();
-        let grace = self
-            .config
-            .session_grace_period
-            .filter(|grace| !grace.is_zero());
+        let grace = self.session_grace_period();
         let (auto_end, grace_generation, conv_id) = {
             let mut sess = sess_arc.write().expect("session lock poisoned");
             sess.connections.remove(conn);
@@ -8439,6 +8435,14 @@ impl Orchestrator {
 
     /// When a grace window opened at `now` closes. Saturates at the latest
     /// representable time, so a huge period never overflows.
+    /// `Config::session_grace_period`, or `None` when grace windows are off.
+    /// With it off, no call touches the grace bookkeeping.
+    fn session_grace_period(&self) -> Option<Duration> {
+        self.config
+            .session_grace_period
+            .filter(|grace| !grace.is_zero())
+    }
+
     fn grace_expiry(now: chrono::DateTime<Utc>, grace: Duration) -> chrono::DateTime<Utc> {
         chrono::Duration::from_std(grace)
             .ok()

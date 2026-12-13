@@ -7554,6 +7554,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "criterion",
  "dashmap",
  "metrics",
  "parking_lot 0.13.0",
