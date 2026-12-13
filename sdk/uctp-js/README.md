@@ -38,6 +38,22 @@ was introduced in rvoip 0.4.0 (PR #262); a host advertises a profile only when
 it installs an application handler.
 QUIC and WebTransport are separate clients, outside this package.
 
+## Wire vectors
+
+`npm test` also runs the shared wire vectors under
+`crates/uctp/rvoip-uctp/tests/vectors/`, the same files the Rust tests use.
+Each vector directory has a README naming the section of
+`docs/CONVERSATION_PROTOCOL.md` it covers.
+
+## Packaging
+
+The manifest is ready for npm but stays `"private": true`, so `npm publish`
+refuses it. `npm run pack:check` runs `npm pack --dry-run` and fails unless the
+tarball holds exactly `client.mjs`, `index.d.ts`, `README.md`, `LICENSE` and
+`package.json`; CI runs it on every change here. Publishing needs an npm
+organisation for the `@rvoip` scope, a token or trusted publisher in the
+release workflow, and the release train wiring; none of that exists yet.
+
 ## Recover a lost response
 
 `UctpError.requestId` identifies the affected command. `outcomeUnknown` is true

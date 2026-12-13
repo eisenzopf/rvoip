@@ -26,5 +26,12 @@ jobs:
         with:
           node-version: '22'
       - run: npm --prefix sdk/uctp-js ci
-      - run: npm --prefix sdk/uctp-js test
+      # Includes the shared wire vectors under
+      # crates/uctp/rvoip-uctp/tests/vectors/.
+      - name: Unit and wire-vector tests
+        run: npm --prefix sdk/uctp-js test
       - run: npm --prefix sdk/uctp-js run test:types
+      # `npm pack --dry-run` must ship exactly the public files. The package
+      # stays private: nothing is published from this workflow.
+      - name: Package contents (npm pack --dry-run)
+        run: npm --prefix sdk/uctp-js run pack:check
