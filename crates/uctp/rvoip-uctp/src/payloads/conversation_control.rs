@@ -8,12 +8,17 @@
 //! profile's envelope and payload rules and returns the error a host should
 //! reply with.
 //!
-//! Every type is `#[non_exhaustive]` and tolerates unknown fields, so hosts may
-//! add their own fields and later revisions may add optional ones. `Debug`
-//! prints only the type name: bodies, SDP, endpoints and notes are content.
+//! Every type is `#[non_exhaustive]`. Fields this revision does not define land
+//! in the type's `extensions` map and are written back on serialization, so a
+//! host may add its own fields to a reply and a later revision may add optional
+//! ones without breaking a round trip. Reply types have `new` constructors that
+//! fill in `profile` and the fixed values of this revision, plus `with_*`
+//! setters for optional fields; set `extensions` directly to add host fields.
+//! `Debug` prints only the type name: bodies, SDP, endpoints and notes are
+//! content.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fmt;
 
@@ -65,6 +70,10 @@ pub struct ParticipantSpec {
     /// Host-provisioned SIP route. Never chosen by later commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sip: Option<String>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.create` (no `cid`).
@@ -73,6 +82,10 @@ pub struct ParticipantSpec {
 pub struct CreateRequest {
     pub profile: String,
     pub participants: Vec<ParticipantSpec>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.subscribe`.
@@ -86,6 +99,10 @@ pub struct SubscribeRequest {
     /// Ask for a live lease (`conversation.event` pushes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.close` (no `sid` or `connid`).
@@ -94,6 +111,10 @@ pub struct SubscribeRequest {
 pub struct CloseRequest {
     pub profile: String,
     pub verification_note: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `message.send`.
@@ -114,6 +135,10 @@ pub struct MessageSendRequest {
     /// A visible `msg_id` this message replies to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to_msg: Option<String>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 impl MessageSendRequest {
@@ -135,6 +160,10 @@ pub struct HistoryRequest {
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `session.invite` (no `sid`).
@@ -147,6 +176,10 @@ pub struct SessionInviteRequest {
     /// One Participant ID; the host resolves its provisioned route.
     pub to: String,
     pub purpose: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `session.update` kinds defined by this profile.
@@ -175,6 +208,10 @@ pub struct SdpSetup {
     /// `offer` or `answer`.
     pub sdp_type: String,
     pub sdp: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `connection.answer` (with `sid` and `connid`).
@@ -183,6 +220,10 @@ pub struct SdpSetup {
 pub struct ConnectionAnswerRequest {
     pub profile: String,
     pub substrate_setup: SdpSetup,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// A validated `conversation-control/1` request.
@@ -377,6 +418,10 @@ pub struct Member {
     pub sms: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sip: Option<String>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.opened` reply to `conversation.create` (carries the new `cid`).
@@ -387,6 +432,10 @@ pub struct Opened {
     pub participants: Vec<Member>,
     /// `persistent` in this revision.
     pub policy: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// One journal fact.
@@ -399,9 +448,13 @@ pub struct JournalEvent {
     pub event_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub payload: Value,
     pub created_at: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// A live lease returned by `conversation.subscribe` with `live: true`.
@@ -411,6 +464,10 @@ pub struct Subscription {
     pub id: String,
     /// RFC 3339; at most 30 s ahead and no later than token expiry.
     pub expires_at: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.snapshot` reply to `conversation.subscribe`.
@@ -424,10 +481,14 @@ pub struct Snapshot {
     pub events: Vec<JournalEvent>,
     pub cursor: u64,
     /// `operations` lists the supported operations; other keys are host-defined.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub capabilities: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<Subscription>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.event` push for a live lease.
@@ -437,6 +498,10 @@ pub struct EventPush {
     pub profile: String,
     pub subscription_id: String,
     pub event: JournalEvent,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.subscription_ended` best-effort push.
@@ -447,6 +512,10 @@ pub struct SubscriptionEnded {
     pub subscription_id: String,
     pub reason: String,
     pub cursor: u64,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `conversation.closed` reply to `conversation.close`.
@@ -456,6 +525,10 @@ pub struct Closed {
     pub profile: String,
     /// `closed`.
     pub state: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// One recipient's delivery of an accepted message.
@@ -466,6 +539,10 @@ pub struct Delivery {
     pub participant_id: String,
     /// `queued`, `sent`, `delivered`, `failed` or `unknown`.
     pub state: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// The accepted message in a `message.send` ack.
@@ -483,6 +560,10 @@ pub struct AcceptedMessage {
     /// `accepted`.
     pub state: String,
     pub deliveries: Vec<Delivery>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `ack` reply to `message.send`.
@@ -491,6 +572,10 @@ pub struct AcceptedMessage {
 pub struct MessageAccepted {
     pub profile: String,
     pub message: AcceptedMessage,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// One message in a history page.
@@ -505,6 +590,10 @@ pub struct HistoryMessage {
     pub body: String,
     pub state: String,
     pub created_at: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `message.history` reply.
@@ -515,6 +604,10 @@ pub struct HistoryPage {
     pub messages: Vec<HistoryMessage>,
     pub cursor: u64,
     pub has_more: bool,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// Session result in a `session.invite`, `session.end` or
@@ -532,6 +625,10 @@ pub struct SessionOutcome {
     /// For `handoff_to_browser`: the remote Connection kept in the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_connid: Option<String>,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `ack` carrying a [`SessionOutcome`].
@@ -540,6 +637,10 @@ pub struct SessionOutcome {
 pub struct SessionAck {
     pub profile: String,
     pub session: SessionOutcome,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `connection.offer` reply to `session.update kind=join_browser`.
@@ -553,8 +654,12 @@ pub struct BrowserOffer {
     pub substrate: String,
     pub substrate_setup: SdpSetup,
     /// Client-facing ICE servers in `RTCIceServer` shape.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub ice_servers: Value,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// Connection result in a `connection.answer` ack.
@@ -565,6 +670,10 @@ pub struct ConnectionOutcome {
     pub connid: String,
     /// `answered`.
     pub state: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `ack` reply to `connection.answer`.
@@ -573,6 +682,10 @@ pub struct ConnectionOutcome {
 pub struct ConnectionAnswerAck {
     pub profile: String,
     pub connection: ConnectionOutcome,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
 }
 
 /// `ack` reply to `connection.end`.
@@ -583,6 +696,377 @@ pub struct ConnectionEndAck {
     pub connid: String,
     /// `ended`.
     pub state: String,
+    /// Fields this revision does not define, such as host fields or optional
+    /// fields of a later revision. Kept on re-serialization.
+    #[serde(flatten)]
+    pub extensions: Map<String, Value>,
+}
+
+// ------------------------------------------------------------ constructors
+
+macro_rules! with_optional {
+    ($($(#[$doc:meta])* $setter:ident => $field:ident),+ $(,)?) => {
+        $(
+            $(#[$doc])*
+            #[must_use]
+            pub fn $setter(mut self, value: impl Into<String>) -> Self {
+                self.$field = Some(value.into());
+                self
+            }
+        )+
+    };
+}
+
+impl SdpSetup {
+    pub fn new(sdp_type: impl Into<String>, sdp: impl Into<String>) -> Self {
+        Self {
+            sdp_type: sdp_type.into(),
+            sdp: sdp.into(),
+            extensions: Map::new(),
+        }
+    }
+
+    /// `{sdp_type: "offer", sdp}`.
+    pub fn offer(sdp: impl Into<String>) -> Self {
+        Self::new("offer", sdp)
+    }
+
+    /// `{sdp_type: "answer", sdp}`.
+    pub fn answer(sdp: impl Into<String>) -> Self {
+        Self::new("answer", sdp)
+    }
+}
+
+impl Member {
+    pub fn new(
+        participant_id: impl Into<String>,
+        alias: impl Into<String>,
+        name: impl Into<String>,
+        role: impl Into<String>,
+    ) -> Self {
+        Self {
+            participant_id: participant_id.into(),
+            subject: None,
+            alias: alias.into(),
+            name: name.into(),
+            role: role.into(),
+            sms: None,
+            sip: None,
+            extensions: Map::new(),
+        }
+    }
+
+    with_optional!(
+        with_subject => subject,
+        with_sms => sms,
+        with_sip => sip,
+    );
+}
+
+impl Opened {
+    /// `conversation.opened` with `policy: "persistent"`.
+    pub fn new(participants: Vec<Member>) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            participants,
+            policy: "persistent".to_owned(),
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl JournalEvent {
+    /// An event with an empty object `payload`.
+    pub fn new(
+        seq: u64,
+        cid: impl Into<String>,
+        event_type: impl Into<String>,
+        created_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            seq,
+            cid: cid.into(),
+            event_type: event_type.into(),
+            request_id: None,
+            payload: Value::Object(Map::new()),
+            created_at: created_at.into(),
+            extensions: Map::new(),
+        }
+    }
+
+    with_optional!(with_request_id => request_id);
+
+    #[must_use]
+    pub fn with_payload(mut self, payload: Value) -> Self {
+        self.payload = payload;
+        self
+    }
+}
+
+impl Subscription {
+    pub fn new(id: impl Into<String>, expires_at: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            expires_at: expires_at.into(),
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl Snapshot {
+    /// A snapshot whose `capabilities` lists `operations` and nothing else.
+    pub fn new(
+        state: impl Into<String>,
+        participants: Vec<Member>,
+        events: Vec<JournalEvent>,
+        cursor: u64,
+        operations: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let operations: Vec<Value> = operations
+            .into_iter()
+            .map(|operation| Value::String(operation.into()))
+            .collect();
+        let mut capabilities = Map::new();
+        capabilities.insert("operations".to_owned(), Value::Array(operations));
+        Self {
+            profile: PROFILE.to_owned(),
+            state: state.into(),
+            participants,
+            events,
+            cursor,
+            capabilities: Value::Object(capabilities),
+            subscription: None,
+            extensions: Map::new(),
+        }
+    }
+
+    /// Adds a host-defined capability next to `operations`.
+    #[must_use]
+    pub fn with_capability(mut self, key: impl Into<String>, value: Value) -> Self {
+        if let Value::Object(capabilities) = &mut self.capabilities {
+            capabilities.insert(key.into(), value);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn with_subscription(mut self, subscription: Subscription) -> Self {
+        self.subscription = Some(subscription);
+        self
+    }
+}
+
+impl EventPush {
+    pub fn new(subscription_id: impl Into<String>, event: JournalEvent) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            subscription_id: subscription_id.into(),
+            event,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl SubscriptionEnded {
+    pub fn new(subscription_id: impl Into<String>, reason: impl Into<String>, cursor: u64) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            subscription_id: subscription_id.into(),
+            reason: reason.into(),
+            cursor,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl Closed {
+    /// `conversation.closed` with `state: "closed"`.
+    pub fn new() -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            state: "closed".to_owned(),
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl Default for Closed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Delivery {
+    pub fn new(
+        id: impl Into<String>,
+        participant_id: impl Into<String>,
+        state: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            participant_id: participant_id.into(),
+            state: state.into(),
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl AcceptedMessage {
+    /// The accepted form of `request`, sent by Participant `from`, with
+    /// `state: "accepted"` and the effective `content_type` and `delivery`.
+    pub fn from_request(
+        request: &MessageSendRequest,
+        from: impl Into<String>,
+        deliveries: Vec<Delivery>,
+    ) -> Self {
+        Self {
+            msg_id: request.msg_id.clone(),
+            from: from.into(),
+            to: request.to.clone(),
+            body: request.body.clone(),
+            content_type: request.content_type().to_owned(),
+            delivery: request.delivery().to_owned(),
+            in_reply_to_msg: request.in_reply_to_msg.clone(),
+            state: "accepted".to_owned(),
+            deliveries,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl MessageAccepted {
+    pub fn new(message: AcceptedMessage) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            message,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl HistoryMessage {
+    pub fn new(
+        id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        medium: impl Into<String>,
+        body: impl Into<String>,
+        state: impl Into<String>,
+        created_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            conversation_id: conversation_id.into(),
+            from_participant: None,
+            medium: medium.into(),
+            body: body.into(),
+            state: state.into(),
+            created_at: created_at.into(),
+            extensions: Map::new(),
+        }
+    }
+
+    with_optional!(with_from_participant => from_participant);
+}
+
+impl HistoryPage {
+    pub fn new(messages: Vec<HistoryMessage>, cursor: u64, has_more: bool) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            messages,
+            cursor,
+            has_more,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl SessionOutcome {
+    pub fn new(sid: impl Into<String>, state: impl Into<String>) -> Self {
+        Self {
+            sid: sid.into(),
+            state: state.into(),
+            connid: None,
+            participant_id: None,
+            retained_connid: None,
+            extensions: Map::new(),
+        }
+    }
+
+    with_optional!(
+        with_connid => connid,
+        with_participant_id => participant_id,
+        with_retained_connid => retained_connid,
+    );
+}
+
+impl SessionAck {
+    pub fn new(session: SessionOutcome) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            session,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl BrowserOffer {
+    /// `connection.offer` with `substrate: "webrtc"` and no ICE servers.
+    pub fn new(
+        sid: impl Into<String>,
+        connid: impl Into<String>,
+        substrate_setup: SdpSetup,
+    ) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            sid: sid.into(),
+            connid: connid.into(),
+            substrate: "webrtc".to_owned(),
+            substrate_setup,
+            ice_servers: Value::Array(Vec::new()),
+            extensions: Map::new(),
+        }
+    }
+
+    /// Client-facing ICE servers, an array in `RTCIceServer` shape.
+    #[must_use]
+    pub fn with_ice_servers(mut self, ice_servers: Value) -> Self {
+        self.ice_servers = ice_servers;
+        self
+    }
+}
+
+impl ConnectionOutcome {
+    /// A Connection with `state: "answered"`.
+    pub fn new(sid: impl Into<String>, connid: impl Into<String>) -> Self {
+        Self {
+            sid: sid.into(),
+            connid: connid.into(),
+            state: "answered".to_owned(),
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl ConnectionAnswerAck {
+    pub fn new(connection: ConnectionOutcome) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            connection,
+            extensions: Map::new(),
+        }
+    }
+}
+
+impl ConnectionEndAck {
+    /// `ack` with `state: "ended"`.
+    pub fn new(connid: impl Into<String>) -> Self {
+        Self {
+            profile: PROFILE.to_owned(),
+            connid: connid.into(),
+            state: "ended".to_owned(),
+            extensions: Map::new(),
+        }
+    }
 }
 
 name_only_debug!(
