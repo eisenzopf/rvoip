@@ -2021,8 +2021,8 @@ impl DialogManager {
         let mut candidates = self.resolve_uri_to_candidates(&next_hop).await;
         apply_observed_source(observed_source, route_set_is_empty, &mut candidates);
         if candidates.is_empty() {
-            return Err(crate::errors::DialogError::routing_error(
-                "No address candidates for the exact request next hop",
+            return Err(crate::errors::DialogError::no_address_candidates(
+                crate::errors::NoAddressCandidates::Request,
             ));
         }
         let wire_plan = CandidateWirePlan {
@@ -2499,8 +2499,8 @@ impl DialogManager {
             apply_observed_source(observed_source, route_set_is_empty, &mut candidates);
 
             if candidates.is_empty() {
-                return Err(crate::errors::DialogError::routing_error(
-                    "No address candidates for the exact request next hop",
+                return Err(crate::errors::DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::Request,
                 ));
             }
             let wire_plan = CandidateWirePlan {
@@ -3106,11 +3106,21 @@ mod outward_error_redaction_tests {
         assert!(generic.contains("send_info_request_snapshot_owned("));
         assert!(generic.contains("send_notify_request_snapshot_owned("));
 
+        // The public facades keep their `ApiError` signatures by delegating to
+        // the classified twins, which own the single snapshot dispatch.
         let api = include_str!("../api/unified.rs");
         assert!(function_body(api, "pub async fn send_info_with_options(")
-            .contains(".send_info_request_snapshot("));
+            .contains(".send_info_with_options_classified("));
         assert!(function_body(api, "pub async fn send_notify_with_options(")
-            .contains(".send_notify_request_snapshot("));
+            .contains(".send_notify_with_options_classified("));
+        assert!(
+            function_body(api, "pub async fn send_info_with_options_classified(")
+                .contains(".send_info_request_snapshot(")
+        );
+        assert!(
+            function_body(api, "pub async fn send_notify_with_options_classified(")
+                .contains(".send_notify_request_snapshot(")
+        );
 
         let core = include_str!("core.rs");
         assert!(
@@ -5109,8 +5119,8 @@ impl DialogManager {
             };
 
             if candidates.is_empty() {
-                return Err(crate::errors::DialogError::routing_error(
-                    "No address candidates for the exact initial-INVITE next hop",
+                return Err(crate::errors::DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::InitialInvite,
                 ));
             }
             (candidates, request)
@@ -6276,8 +6286,8 @@ impl DialogManager {
         })?;
         let method = request.method();
         if candidates.is_empty() {
-            return Err(crate::errors::DialogError::routing_error(
-                "No address candidates for the exact request next hop",
+            return Err(crate::errors::DialogError::no_address_candidates(
+                crate::errors::NoAddressCandidates::Request,
             ));
         }
 
@@ -8540,8 +8550,8 @@ impl DialogManager {
             drop(dialog);
             let candidates = self.resolve_uri_to_candidates(&next_hop).await;
             if candidates.is_empty() {
-                return Err(crate::errors::DialogError::routing_error(
-                    "No address candidates for the exact PRACK next hop",
+                return Err(crate::errors::DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::Prack,
                 ));
             }
 

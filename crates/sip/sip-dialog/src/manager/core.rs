@@ -4695,8 +4695,8 @@ impl DialogManager {
                 &mut candidates,
             );
             if candidates.is_empty() {
-                return Err(DialogError::routing_error(
-                    "No address candidates for the exact BYE next hop",
+                return Err(DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::Bye,
                 ));
             }
 

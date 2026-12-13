@@ -245,7 +245,11 @@ fn classify_bye_failure(error: &rvoip_sip::SessionError) -> (&'static str, &'sta
         {
             ("confirmation_unobservable", "confirmation")
         }
-        SessionError::DialogError(detail) if detail == "SIP BYE failed (class=dialog-dispatch)" => {
+        SessionError::DialogError(_)
+            if error
+                .request_dispatch_reason()
+                .is_some_and(|(method, _)| method == rvoip_sip_core::Method::Bye) =>
+        {
             ("dialog_dispatch_failed", "dispatch")
         }
         SessionError::ProtocolError(detail)

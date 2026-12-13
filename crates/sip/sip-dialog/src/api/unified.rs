@@ -3277,6 +3277,20 @@ impl UnifiedDialogApi {
         dialog_id: &DialogId,
         opts: ReferRequestOptions,
     ) -> ApiResult<TransactionKey> {
+        self.send_refer_with_options_classified(dialog_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_refer_with_options`](Self::send_refer_with_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    /// The error converts into the same [`ApiError`] the untyped method
+    /// returns.
+    pub async fn send_refer_with_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: ReferRequestOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         use rvoip_sip_core::types::header::{HeaderName, HeaderValue};
         use rvoip_sip_core::types::TypedHeader;
 
@@ -3322,7 +3336,7 @@ impl UnifiedDialogApi {
                 extras,
             )
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Refer, error))
     }
 
     /// NOTIFY with full options.
@@ -3337,6 +3351,20 @@ impl UnifiedDialogApi {
         dialog_id: &DialogId,
         opts: NotifyRequestOptions,
     ) -> ApiResult<TransactionKey> {
+        self.send_notify_with_options_classified(dialog_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_notify_with_options`](Self::send_notify_with_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    /// The error converts into the same [`ApiError`] the untyped method
+    /// returns.
+    pub async fn send_notify_with_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: NotifyRequestOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         let subscription_state =
             (!opts.subscription_state.is_empty()).then_some(opts.subscription_state);
         self.manager
@@ -3353,7 +3381,7 @@ impl UnifiedDialogApi {
                 ),
             )
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Notify, error))
     }
 
     /// INFO with full options through the canonical immutable INFO snapshot.
@@ -3362,6 +3390,20 @@ impl UnifiedDialogApi {
         dialog_id: &DialogId,
         opts: InfoRequestOptions,
     ) -> ApiResult<TransactionKey> {
+        self.send_info_with_options_classified(dialog_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_info_with_options`](Self::send_info_with_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    /// The error converts into the same [`ApiError`] the untyped method
+    /// returns.
+    pub async fn send_info_with_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: InfoRequestOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         self.manager
             .inner_manager()
             .send_info_request_snapshot(
@@ -3373,7 +3415,7 @@ impl UnifiedDialogApi {
                 ),
             )
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Info, error))
     }
 
     /// BYE with full options.
@@ -3386,6 +3428,18 @@ impl UnifiedDialogApi {
         opts: ByeRequestOptions,
     ) -> ApiResult<TransactionKey> {
         self.send_bye_with_options_and_completion(dialog_id, opts)
+            .await
+            .map(|(transaction_id, _completion)| transaction_id)
+    }
+
+    /// [`send_bye_with_options`](Self::send_bye_with_options) reporting a
+    /// failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn send_bye_with_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: ByeRequestOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
+        self.send_bye_with_options_and_completion_classified(dialog_id, opts)
             .await
             .map(|(transaction_id, _completion)| transaction_id)
     }
@@ -3404,6 +3458,25 @@ impl UnifiedDialogApi {
         TransactionKey,
         crate::transaction::ClientTransactionCompletionHandle,
     )> {
+        self.send_bye_with_options_and_completion_classified(dialog_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_bye_with_options_and_completion`](Self::send_bye_with_options_and_completion)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    #[doc(hidden)]
+    pub async fn send_bye_with_options_and_completion_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: ByeRequestOptions,
+    ) -> Result<
+        (
+            TransactionKey,
+            crate::transaction::ClientTransactionCompletionHandle,
+        ),
+        RequestDispatchError,
+    > {
         use rvoip_sip_core::types::reason::Reason;
         use rvoip_sip_core::types::TypedHeader;
 
@@ -3419,7 +3492,7 @@ impl UnifiedDialogApi {
             .inner_manager()
             .send_request_in_dialog_with_extras_and_completion(dialog_id, Method::Bye, None, extras)
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Bye, error))
     }
 
     /// CANCEL with full options.
@@ -3453,6 +3526,20 @@ impl UnifiedDialogApi {
         dialog_id: &DialogId,
         opts: UpdateRequestOptions,
     ) -> ApiResult<TransactionKey> {
+        self.send_update_with_options_classified(dialog_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_update_with_options`](Self::send_update_with_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    /// The error converts into the same [`ApiError`] the untyped method
+    /// returns.
+    pub async fn send_update_with_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: UpdateRequestOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         let body = opts.sdp.map(bytes::Bytes::from);
         let mut extras = opts.extra_headers;
         if opts.session_timer_refresh {
@@ -3462,7 +3549,7 @@ impl UnifiedDialogApi {
             .inner_manager()
             .send_request_in_dialog_with_extras(dialog_id, Method::Update, body, extras)
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Update, error))
     }
 
     /// re-INVITE with full options.

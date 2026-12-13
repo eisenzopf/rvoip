@@ -9,6 +9,40 @@ use std::{error, fmt};
 /// Result type for dialog operations
 pub type DialogResult<T> = Result<T, DialogError>;
 
+/// Which request's next hop resolved to no address. Each value has one
+/// fixed, address-free message; nothing else writes these messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoAddressCandidates {
+    /// A request sent inside or outside a dialog.
+    Request,
+    /// An initial INVITE.
+    InitialInvite,
+    /// A PRACK.
+    Prack,
+    /// A BYE.
+    Bye,
+}
+
+impl NoAddressCandidates {
+    pub(crate) const ALL: [Self; 4] = [Self::Request, Self::InitialInvite, Self::Prack, Self::Bye];
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Request => "No address candidates for the exact request next hop",
+            Self::InitialInvite => "No address candidates for the exact initial-INVITE next hop",
+            Self::Prack => "No address candidates for the exact PRACK next hop",
+            Self::Bye => "No address candidates for the exact BYE next hop",
+        }
+    }
+
+    /// The marker a routing error's message carries, by exact match.
+    pub(crate) fn from_message(message: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|next_hop| next_hop.message() == message)
+    }
+}
+
 /// Main error type for dialog operations
 #[derive(Clone)]
 pub enum DialogError {
@@ -287,6 +321,12 @@ impl DialogError {
         Self::ProtocolError {
             message: message.to_string(),
         }
+    }
+
+    /// The routing error for a request whose next hop resolved to no
+    /// address. Its fixed text is how the dispatch classifier recognises it.
+    pub(crate) fn no_address_candidates(next_hop: NoAddressCandidates) -> Self {
+        Self::routing_error(next_hop.message())
     }
 
     /// Create a routing error
