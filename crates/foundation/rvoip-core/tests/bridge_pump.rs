@@ -5442,3 +5442,57 @@ async fn different_participant_handoff_leaves_connection_observers_on_the_source
     );
     assert_eq!(listened, vec![21], "listener stays");
 }
+
+#[tokio::test]
+async fn a_listener_attached_just_before_a_handoff_commit_still_follows() {
+    // a is one participant; b and c are two devices of another.
+    let (orch, streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let c = &streams[2];
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+
+    // Attach and commit without yielding, so the commit lands before the
+    // listener's task has tapped the source.
+    let listener_id = orch
+        .attach_listener(
+            ListenerTarget::Connection(cb.clone()),
+            ListenerSink::Channel,
+        )
+        .expect("listen to the source");
+    let mut heard = orch
+        .listener_channel(&listener_id)
+        .expect("listener channel");
+    let receipt = orch
+        .commit_peer_handoff_with_receipt(staged)
+        .expect("commit");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.inject(mk_frame(c.id(), 22)).await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+        .await
+        .expect("the listener hears the new device")
+        .expect("the listener is still attached");
+    assert_eq!(frame.payload[0], 22);
+
+    orch.detach(rvoip_core::commands::AttachmentRef::Listener(listener_id))
+        .await
+        .expect("listener still live");
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}

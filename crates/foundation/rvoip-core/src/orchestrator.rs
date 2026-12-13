@@ -2448,8 +2448,6 @@ pub(crate) struct MediaTaskHandle {
 pub(crate) struct ListenerFollow {
     /// `(from, to)`: tap `to`, then stop tapping `from`.
     moves: tokio::sync::mpsc::UnboundedSender<(ConnectionId, ConnectionId)>,
-    /// The graph route currently tapping each Connection.
-    routes: Arc<Mutex<HashMap<ConnectionId, MediaRouteId>>>,
 }
 
 impl Drop for MediaTaskHandle {
@@ -14429,11 +14427,10 @@ impl Orchestrator {
         let connection_ids = conns.clone();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
         let (moves_tx, mut moves) = tokio::sync::mpsc::unbounded_channel();
-        let routes = Arc::new(Mutex::new(HashMap::new()));
-        let follow = connection_target.then(|| ListenerFollow {
-            moves: moves_tx,
-            routes: Arc::clone(&routes),
-        });
+        // The graph route currently tapping each Connection; only the
+        // listener's own task touches it.
+        let routes = Mutex::new(HashMap::new());
+        let follow = connection_target.then(|| ListenerFollow { moves: moves_tx });
         let task = tokio::spawn(async move {
             if start_rx.await.is_err() {
                 return;
@@ -14473,6 +14470,17 @@ impl Orchestrator {
                             children.insert(to, child);
                         }
                         if let Some(child) = children.remove(&from) {
+                            // Mark the route moved before aborting, so its
+                            // supervisor does not take the listener down.
+                            // Done here rather than at commit: the source's
+                            // child may not have tapped it until now.
+                            if let Some(route_id) = routes
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remove(&from)
+                            {
+                                me.retired_tap_routes.insert(route_id);
+                            }
                             // Aborting drops the child's route, which removes
                             // its tap.
                             child.abort();
@@ -16053,14 +16061,8 @@ impl Orchestrator {
             if !handle.connection_ids.contains(source) {
                 continue;
             }
-            if let Some(route_id) = follow
-                .routes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(source)
-            {
-                self.retired_tap_routes.insert(route_id);
-            }
+            // The listener's own task marks the source route moved when it
+            // handles this, so a send to a stopped listener leaves nothing.
             if follow.moves.send((source.clone(), target.clone())).is_ok() {
                 handle.connection_ids.retain(|id| id != source);
                 if !handle.connection_ids.contains(target) {
