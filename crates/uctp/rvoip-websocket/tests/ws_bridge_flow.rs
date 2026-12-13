@@ -422,7 +422,7 @@ async fn ws_to_ws_bridge_flows_frames_end_to_end() {
             payload
         );
     }
-    // --- Hold gates server media on the WebRTC path (HoldGatedMediaStream).
+    // --- Hold gates server media on the WebRTC path (the stream's send gate).
     // Holding both legs covers whichever one sends to offerer_2. ---
     let marker_stream = stream_1.id();
     let markers = |tag: u8| {

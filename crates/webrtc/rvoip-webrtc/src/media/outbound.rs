@@ -1,7 +1,7 @@
 //! Serialized RTP ownership for one locally-originated WebRTC audio SSRC.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, OnceLock, Weak};
 
 use bytes::Bytes;
@@ -131,12 +131,17 @@ fn initial_rtp_timestamp() -> u32 {
         | 1
 }
 
+const SENDER_DISABLED: u8 = 0b01;
+const HELD: u8 = 0b10;
+
 /// The single enqueue boundary for primary audio RTP.
 pub(crate) struct OutboundAudioRtpWriter {
     track: Arc<TrackLocalStaticRTP>,
     ssrc: u32,
     clock_rate_hz: u32,
-    send_enabled: AtomicBool,
+    /// `SENDER_DISABLED | HELD` bits, checked once per packet; zero while
+    /// sending normally.
+    send_state: AtomicU8,
     mid: SyncMutex<Option<String>>,
     state: Mutex<OutboundAudioRtpState>,
 }
@@ -192,7 +197,7 @@ impl OutboundAudioRtpWriter {
             track,
             ssrc,
             clock_rate_hz,
-            send_enabled: AtomicBool::new(true),
+            send_state: AtomicU8::new(0),
             mid: SyncMutex::new(None),
             state: Mutex::new(OutboundAudioRtpState::default()),
         });
@@ -201,14 +206,49 @@ impl OutboundAudioRtpWriter {
     }
 
     pub(crate) fn set_send_enabled(&self, enabled: bool) {
-        self.send_enabled.store(enabled, Ordering::Release);
+        self.set_state_bit(SENDER_DISABLED, !enabled);
     }
 
-    pub(crate) fn ensure_send_enabled(&self) -> webrtc::error::Result<()> {
-        if self.send_enabled.load(Ordering::Acquire) {
-            Ok(())
+    /// Drop outgoing packets without an error while `held`, for call hold.
+    pub(crate) fn set_held(&self, held: bool) {
+        self.set_state_bit(HELD, held);
+    }
+
+    fn set_state_bit(&self, bit: u8, set: bool) {
+        if set {
+            self.send_state.fetch_or(bit, Ordering::AcqRel);
         } else {
-            Err(webrtc::error::Error::ErrRTPSenderNotExisted)
+            self.send_state.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_send_enabled(&self) -> webrtc::error::Result<()> {
+        self.send_permitted().map(|_| ())
+    }
+
+    /// One load per packet: `Ok(true)` to send, `Ok(false)` to drop it
+    /// silently while held, an error when the sender is gone.
+    #[inline]
+    fn send_permitted(&self) -> webrtc::error::Result<bool> {
+        match self.send_state.load(Ordering::Acquire) {
+            0 => Ok(true),
+            state if state & SENDER_DISABLED != 0 => {
+                Err(webrtc::error::Error::ErrRTPSenderNotExisted)
+            }
+            _ => {
+                // Only UCTP's WebSocket hold sets HELD (through
+                // `WebRtcMediaStream::set_outbound_held`), so drops are
+                // counted under its datagram drop metric.
+                metrics::counter!(
+                    "uctp_datagram_drops_total",
+                    "direction" => "out",
+                    "transport" => "websocket",
+                    "reason" => "held"
+                )
+                .increment(1);
+                Ok(false)
+            }
         }
     }
 
@@ -249,7 +289,9 @@ impl OutboundAudioRtpWriter {
         // Keep the owner locked through the actual enqueue so audio and
         // telephone-event packets cannot reach the track out of sequence.
         let mut state = self.state.lock().await;
-        self.ensure_send_enabled()?;
+        if !self.send_permitted()? {
+            return Ok(());
+        }
         let sequence_number = state.next_sequence_number();
         let packet = rtp::Packet {
             header: rtp::Header {
@@ -292,7 +334,9 @@ impl OutboundAudioRtpWriter {
         payload: Bytes,
     ) -> webrtc::error::Result<()> {
         let mut state = self.state.lock().await;
-        self.ensure_send_enabled()?;
+        if !self.send_permitted()? {
+            return Ok(());
+        }
         let samples_per_frame = (self.clock_rate_hz / 50).max(1);
         let timestamp = state.allocate_audio_timestamp(source_timestamp, samples_per_frame);
         let packet = rtp::Packet {
@@ -317,7 +361,13 @@ impl OutboundAudioRtpWriter {
             .clone();
         let extension = mid.as_deref().map(sdes_mid_header_extension);
         loop {
-            self.ensure_send_enabled()?;
+            if !self.send_permitted()? {
+                // Put on hold while retrying: give the sequence number back
+                // (the state lock is still held, so nothing else took one),
+                // so a held packet never uses a sequence number.
+                state.next_sequence_number = state.next_sequence_number.wrapping_sub(1);
+                return Ok(());
+            }
             let result = if let Some(extension) = extension.as_ref() {
                 self.track
                     .write_rtp_with_extensions(packet.clone(), std::slice::from_ref(extension))
@@ -404,6 +454,32 @@ mod tests {
         drop(state);
         writer.set_send_enabled(true);
         assert!(writer.ensure_send_enabled().is_ok());
+    }
+
+    #[tokio::test]
+    async fn held_writer_drops_packets_quietly_and_resumes() {
+        let writer = OutboundAudioRtpWriter::new(audio_track(0x1020_3043), 0x1020_3043, 48_000);
+        writer.set_held(true);
+        assert!(writer
+            .write_audio(111, 960, Bytes::from_static(&[0xf8, 0xff, 0xfe]))
+            .await
+            .is_ok());
+        assert!(writer
+            .write_supplemental_audio(101, 960, true, Bytes::from_static(&[5, 0x0a, 0, 160]))
+            .await
+            .is_ok());
+        let state = writer.state.lock().await;
+        assert_eq!(
+            state.next_sequence_number, 1,
+            "held packets use no sequence numbers"
+        );
+        drop(state);
+        // A disabled sender still errors while held.
+        writer.set_send_enabled(false);
+        assert!(writer.ensure_send_enabled().is_err());
+        writer.set_send_enabled(true);
+        writer.set_held(false);
+        assert!(matches!(writer.send_permitted(), Ok(true)));
     }
 
     #[test]

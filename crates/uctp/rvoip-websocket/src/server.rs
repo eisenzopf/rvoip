@@ -1225,13 +1225,16 @@ fn spawn_bridge_setup(
             }
             if let Some(stream) = bridge_for_watcher.media_stream() {
                 let id = rvoip_core::stream::MediaStream::id(stream.as_ref());
-                // Outbound frames pass through the route's hold gate so a
-                // held Connection stops receiving server media.
-                let gated = rvoip_uctp::substrate::HoldGatedMediaStream::wrap(
-                    stream as Arc<dyn rvoip_core::stream::MediaStream>,
-                    hold_gate,
-                );
-                route_streams.insert(id, gated as Arc<dyn rvoip_core::stream::MediaStream>);
+                // The route's hold gate drives the stream's own send gate, so
+                // a held Connection stops receiving server media and the
+                // frame path gains no extra task, hop or check.
+                let weak = Arc::downgrade(&stream);
+                hold_gate.on_change(move |held| {
+                    if let Some(stream) = weak.upgrade() {
+                        stream.set_outbound_held(held);
+                    }
+                });
+                route_streams.insert(id, stream as Arc<dyn rvoip_core::stream::MediaStream>);
                 debug!("rvoip-websocket: WebRTC bridge connected; stream registered");
             }
         });
