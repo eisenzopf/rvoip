@@ -448,7 +448,11 @@ fn lease_expiry(
         return Err(invalid);
     }
     let ttl = Duration::from_std(ttl).map_err(|_| invalid.clone())?;
-    now.checked_add_signed(ttl).ok_or(invalid)
+    // Redis stores millisecond expiries; truncate so the lease and the grant
+    // `active_publication` reports carry the same instant.
+    now.checked_add_signed(ttl)
+        .and_then(|expiry| DateTime::from_timestamp_millis(expiry.timestamp_millis()))
+        .ok_or(invalid)
 }
 
 fn match_result(code: i64) -> Result<(), RedisMoqPublicationError> {
