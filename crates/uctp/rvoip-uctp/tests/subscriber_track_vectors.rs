@@ -104,9 +104,7 @@ fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
                 Some("renegotiate-media") => {
                     if let Some(to) = reply_to {
                         if client_offers.get(&to) == Some(&true) {
-                            return Err(
-                                "server-answered-colliding-offer".into()
-                            );
+                            return Err("server-answered-colliding-offer".into());
                         }
                         continue;
                     }
@@ -122,11 +120,8 @@ fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
                     if pending.is_some() {
                         return Err("announce-before-answer".into());
                     }
-                    let sdp = applied
-                        .as_deref()
-                        .ok_or("announce-without-offer")?;
-                    let section = media_section(sdp, &track.mid)
-                        .ok_or("mid-not-in-offer")?;
+                    let sdp = applied.as_deref().ok_or("announce-without-offer")?;
+                    let section = media_section(sdp, &track.mid).ok_or("mid-not-in-offer")?;
                     if track.removed {
                         if !section.contains(&"a=inactive") {
                             return Err("removed-mline-not-inactive".into());
@@ -148,8 +143,8 @@ fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
                         .as_ref()
                         .is_some_and(|to| client_offers.get(to) == Some(&true)) =>
                 {
-                    let error: ErrorPayload =
-                        serde_json::from_value(frame.payload.clone()).map_err(|_| "malformed-payload")?;
+                    let error: ErrorPayload = serde_json::from_value(frame.payload.clone())
+                        .map_err(|_| "malformed-payload")?;
                     if error.code != 409 {
                         return Err("glare-refusal-not-409".into());
                     }
@@ -173,8 +168,8 @@ fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
             Some(to) if pending.as_deref() == Some(to.as_str()) => {
                 pending = None;
                 if frame.msg_type == MessageType::Error {
-                    let _: ErrorPayload =
-                        serde_json::from_value(frame.payload.clone()).map_err(|_| "malformed-payload")?;
+                    let _: ErrorPayload = serde_json::from_value(frame.payload.clone())
+                        .map_err(|_| "malformed-payload")?;
                     outcome = Some("rejected");
                 } else if let (Some("renegotiate-media"), Some(setup)) = (action, setup) {
                     sdp_of(setup)?;
