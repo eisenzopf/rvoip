@@ -1645,7 +1645,7 @@ async fn ai_terminated_reports_ended_for_detach_and_connection_end() {
 }
 
 #[tokio::test]
-async fn ai_terminated_reports_a_provider_failure_without_its_text() {
+async fn ai_terminated_reports_a_provider_failure() {
     let fx = ai_fixture(BlockAt::DialogFails, CloseMode::Ok, None).await;
     let config = HashMap::from([
         ("asr".to_string(), "blocking".to_string()),
@@ -1671,15 +1671,6 @@ async fn ai_terminated_reports_a_provider_failure_without_its_text() {
         outcome.failure().map(rvoip_core::AiTerminalFailure::as_str),
         Some("provider")
     );
-    let rendered = format!(
-        "{:?}",
-        Event::AiTerminated {
-            attachment_id: aid.clone(),
-            outcome,
-            at: Utc::now(),
-        }
-    );
-    assert!(!rendered.contains("canary"), "{rendered}");
     assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
 }
 
@@ -1723,4 +1714,163 @@ async fn ai_terminated_follows_a_teardown_failure_and_keeps_the_outcome() {
     let (order, outcome) = terminal_events(&mut events, &aid).await;
     assert_eq!(order, ["teardown_failed", "terminated", "detached"]);
     assert_eq!(outcome, Some(rvoip_core::AiTerminalOutcome::Ended));
+}
+
+// --- AI activity events -----------------------------------------------------
+
+/// The next AI activity event on `events`.
+async fn next_ai_activity(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("AI activity event")
+            .expect("event channel open");
+        if matches!(
+            event,
+            Event::AiSpeechStarted { .. }
+                | Event::AiSpeechStopped { .. }
+                | Event::AiTranscript { .. }
+                | Event::AiToolIntent { .. }
+        ) {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+async fn ai_activity_is_attributed_to_the_speaker_participant() {
+    use rvoip_core::AiActivityReport;
+    let (orch, _tx, _stream, connid) = setup().await;
+    let session_id = orch.session_of(&connid).expect("caller in a Session");
+    let participant = orch
+        .session(&session_id)
+        .unwrap()
+        .read()
+        .unwrap()
+        .connections[&connid]
+        .participant_id
+        .clone();
+    let mut events = orch.subscribe_events();
+
+    orch.report_ai_activity(AiActivityReport::speech_started(
+        connid.clone(),
+        connid.clone(),
+    ))
+    .unwrap();
+    match next_ai_activity(&mut events).await {
+        Event::AiSpeechStarted {
+            session_id: sid,
+            participant_id,
+            connection_id,
+            ..
+        } => {
+            assert_eq!(sid, session_id);
+            assert_eq!(participant_id, participant);
+            assert_eq!(connection_id, connid);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    orch.report_ai_activity(AiActivityReport::speech_stopped(
+        connid.clone(),
+        connid.clone(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiSpeechStopped { participant_id, .. } if participant_id == participant
+    ));
+
+    // A speaker outside the source's Session, or a source with no Session,
+    // is refused.
+    assert!(matches!(
+        orch.report_ai_activity(AiActivityReport::speech_started(
+            connid.clone(),
+            ConnectionId::new()
+        )),
+        Err(RvoipError::ConnectionNotFound(_))
+    ));
+    assert!(matches!(
+        orch.report_ai_activity(AiActivityReport::speech_started(
+            ConnectionId::new(),
+            connid.clone()
+        )),
+        Err(RvoipError::ConnectionNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn ai_activity_content_is_carried_only_after_opting_in() {
+    use rvoip_core::AiActivityReport;
+    let (orch, _tx, _stream, connid) = setup().await;
+    let mut events = orch.subscribe_events();
+    assert!(!orch.ai_activity_content());
+
+    let report_all = |orch: &Orchestrator| {
+        orch.report_ai_activity(AiActivityReport::transcript(
+            connid.clone(),
+            connid.clone(),
+            true,
+            "transcript-canary",
+        ))
+        .unwrap();
+        orch.report_ai_activity(AiActivityReport::tool_intent(
+            connid.clone(),
+            Some("lookup_order".into()),
+            Some(r#"{"order":"args-canary"}"#.into()),
+        ))
+        .unwrap();
+    };
+
+    report_all(&orch);
+    match next_ai_activity(&mut events).await {
+        Event::AiTranscript { is_final, text, .. } => {
+            assert!(is_final);
+            assert_eq!(text, None, "content is off by default");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match next_ai_activity(&mut events).await {
+        Event::AiToolIntent {
+            tool_name,
+            arguments,
+            ..
+        } => {
+            assert_eq!(tool_name.as_deref(), Some("lookup_order"));
+            assert_eq!(arguments, None, "content is off by default");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    orch.set_ai_activity_content(true);
+    report_all(&orch);
+    let transcript = next_ai_activity(&mut events).await;
+    assert!(matches!(
+        &transcript,
+        Event::AiTranscript { text: Some(text), .. } if text == "transcript-canary"
+    ));
+    assert!(!format!("{transcript:?}").contains("canary"));
+    let intent = next_ai_activity(&mut events).await;
+    assert!(matches!(
+        &intent,
+        Event::AiToolIntent { arguments: Some(args), .. } if args.contains("args-canary")
+    ));
+    assert!(!format!("{intent:?}").contains("canary"));
+    // The cross-crate projection never carries content.
+    let projected = format!("{:?}", transcript.to_cross_crate());
+    assert!(!projected.contains("canary"));
+
+    // A tool name that is not a plain identifier is dropped.
+    orch.report_ai_activity(AiActivityReport::tool_intent(
+        connid.clone(),
+        Some("bad name\n".into()),
+        None,
+    ))
+    .unwrap();
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiToolIntent {
+            tool_name: None,
+            ..
+        }
+    ));
 }

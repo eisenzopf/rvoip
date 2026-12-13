@@ -117,6 +117,7 @@
 pub use rvoip_core_traits::peer_media;
 
 pub mod adapter;
+pub mod ai_activity;
 pub mod bridge;
 pub mod broadcast;
 pub mod capability;
@@ -161,6 +162,7 @@ pub use adapter::{
     MAX_EXTERNAL_REFERENCE_VALUE_BYTES, MAX_INBOUND_ASSERTED_IDENTITY_BYTES,
     MAX_INBOUND_ROUTING_HINT_BYTES,
 };
+pub use ai_activity::AiActivityReport;
 pub use bridge::{
     BridgeDestinationReplacement, BridgeError, BridgeHandle, BridgeManager,
     DirectionalMediaBridgePlan,
