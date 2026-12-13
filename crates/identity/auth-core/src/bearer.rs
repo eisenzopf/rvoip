@@ -31,6 +31,95 @@ pub const MAX_BEARER_ISSUER_BYTES: usize = 2_048;
 /// Maximum accepted UTF-8 byte length for a bearer principal tenant identifier.
 pub const MAX_BEARER_TENANT_BYTES: usize = 512;
 
+/// Maximum accepted byte length for a complete `Authorization` header value
+/// passed to [`parse_bearer_authorization`].
+pub const MAX_BEARER_AUTHORIZATION_BYTES: usize = 8 * 1_024;
+
+/// Strictly parse an HTTP `Authorization` header value carrying a Bearer
+/// credential (RFC 6750 section 2.1) and return the token.
+///
+/// The accepted form is exactly `<scheme> SP <token68>`:
+///
+/// - the scheme is `Bearer`, compared ASCII case-insensitively;
+/// - exactly one space separates the scheme from the token (no tabs, no
+///   repeated spaces, no leading or trailing whitespace);
+/// - the token uses the token68 character set (`A-Z a-z 0-9 - . _ ~ + /`)
+///   followed by optional trailing `=` padding;
+/// - nothing follows the token: commas, auth-params and extra words are
+///   rejected;
+/// - the whole value is at most [`MAX_BEARER_AUTHORIZATION_BYTES`] bytes.
+///
+/// A missing value, or the scheme with no token, returns
+/// [`BearerAuthError::Empty`]. Every other malformed value returns
+/// [`BearerAuthError::Invalid`]. The error never echoes the credential.
+///
+/// ```
+/// use rvoip_auth_core::bearer::parse_bearer_authorization;
+///
+/// assert_eq!(parse_bearer_authorization("bearer abc.def").unwrap(), "abc.def");
+/// assert!(parse_bearer_authorization("Bearer  abc").is_err());
+/// ```
+pub fn parse_bearer_authorization(value: &str) -> Result<&str, BearerAuthError> {
+    if value.len() > MAX_BEARER_AUTHORIZATION_BYTES {
+        return Err(BearerAuthError::Invalid(format!(
+            "authorization header exceeds {MAX_BEARER_AUTHORIZATION_BYTES} bytes"
+        )));
+    }
+    if value.is_empty() {
+        return Err(BearerAuthError::Empty);
+    }
+    let (scheme, token) = match value.split_once(' ') {
+        Some((scheme, token)) => (scheme, token),
+        None => (value, ""),
+    };
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return Err(BearerAuthError::Invalid(
+            "authorization scheme is not Bearer".into(),
+        ));
+    }
+    if token.is_empty() {
+        return Err(BearerAuthError::Empty);
+    }
+    if !is_token68(token) {
+        return Err(BearerAuthError::Invalid(
+            "bearer credential is not a single token68 value".into(),
+        ));
+    }
+    Ok(token)
+}
+
+fn is_token68(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let body_len = bytes
+        .iter()
+        .position(|byte| *byte == b'=')
+        .unwrap_or(bytes.len());
+    let (body, padding) = bytes.split_at(body_len);
+    !body.is_empty()
+        && body.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+        && padding.iter().all(|byte| *byte == b'=')
+}
+
+/// Require that `principal` is the owner a resource was bound to.
+///
+/// Compares the full [`PrincipalOwnershipKey`] (issuer, tenant and subject),
+/// so a matching subject from another issuer or tenant is refused. A mismatch
+/// returns [`BearerAuthError::Invalid`] without naming either identity.
+pub fn ensure_principal_binding(
+    expected: &PrincipalOwnershipKey,
+    principal: &AuthenticatedPrincipal,
+) -> Result<(), BearerAuthError> {
+    if principal.ownership_key() == *expected {
+        Ok(())
+    } else {
+        Err(BearerAuthError::Invalid(
+            "authenticated principal does not own the bound resource".into(),
+        ))
+    }
+}
+
 /// A validated bearer principal plus credential lifecycle metadata.
 ///
 /// `token_id` is an issuer-provided identifier such as JWT `jti` when
@@ -267,5 +356,106 @@ impl BearerValidator for StubBearerValidator {
         // teaching protocol adapters to special-case tenantless principals.
         principal.tenant = Some("development".into());
         ensure_principal_active(principal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rvoip_core_traits::identity::IdentityAssurance;
+
+    #[test]
+    fn parse_bearer_authorization_table() {
+        let oversize = format!("Bearer {}", "a".repeat(MAX_BEARER_AUTHORIZATION_BYTES));
+        let at_limit = format!(
+            "Bearer {}",
+            "a".repeat(MAX_BEARER_AUTHORIZATION_BYTES - "Bearer ".len())
+        );
+        let cases: Vec<(&str, Result<&str, &str>)> = vec![
+            ("Bearer abc", Ok("abc")),
+            ("bearer abc", Ok("abc")),
+            ("BEARER abc", Ok("abc")),
+            ("BeArEr abc", Ok("abc")),
+            ("Bearer a-b.c_d~e+f/g", Ok("a-b.c_d~e+f/g")),
+            ("Bearer abc==", Ok("abc==")),
+            (
+                "Bearer eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl",
+                Ok("eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl"),
+            ),
+            ("", Err("empty")),
+            ("Bearer", Err("empty")),
+            ("bearer ", Err("empty")),
+            ("Bearer  abc", Err("invalid")),
+            ("Bearer\tabc", Err("invalid")),
+            ("Bearer abc ", Err("invalid")),
+            (" Bearer abc", Err("invalid")),
+            ("Bearer abc def", Err("invalid")),
+            ("Bearer abc,def", Err("invalid")),
+            ("Bearer abc, realm=\"x\"", Err("invalid")),
+            ("Bearer realm=\"x\"", Err("invalid")),
+            ("Bearer ==", Err("invalid")),
+            ("Bearer ab=c", Err("invalid")),
+            ("Bearer abc\r\n", Err("invalid")),
+            ("Bearer ab\u{e9}c", Err("invalid")),
+            ("Basic dXNlcjpwYXNz", Err("invalid")),
+            ("Bearerabc", Err("invalid")),
+            ("Token abc", Err("invalid")),
+            (oversize.as_str(), Err("invalid")),
+            (at_limit.as_str(), Ok(&at_limit["Bearer ".len()..])),
+        ];
+        for (input, expected) in cases {
+            let display: String = input.chars().take(40).collect();
+            match (parse_bearer_authorization(input), expected) {
+                (Ok(token), Ok(want)) => assert_eq!(token, want, "input {display:?}"),
+                (Err(error), Err(class)) => {
+                    assert_eq!(error.diagnostic_class(), class, "input {display:?}")
+                }
+                (got, want) => panic!("input {display:?}: got {got:?}, want {want:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_bearer_authorization_error_does_not_echo_token() {
+        let secret = uuid::Uuid::new_v4().simple().to_string();
+        let error = parse_bearer_authorization(&format!("Bearer {secret} extra")).unwrap_err();
+        let BearerAuthError::Invalid(message) = &error else {
+            panic!("expected invalid");
+        };
+        assert!(!message.contains(&secret));
+        assert!(!format!("{error} {error:?}").contains(&secret));
+    }
+
+    fn principal(
+        issuer: Option<&str>,
+        tenant: Option<&str>,
+        subject: &str,
+    ) -> AuthenticatedPrincipal {
+        let mut principal = AuthenticatedPrincipal::from_assurance_with_method(
+            IdentityAssurance::Anonymous,
+            AuthenticationMethod::Bearer,
+        );
+        principal.issuer = issuer.map(Into::into);
+        principal.tenant = tenant.map(Into::into);
+        principal.subject = subject.into();
+        principal
+    }
+
+    #[test]
+    fn ensure_principal_binding_compares_full_ownership_key() {
+        let owner = principal(Some("https://issuer.example"), Some("t1"), "alice");
+        let key = owner.ownership_key();
+        assert!(ensure_principal_binding(&key, &owner).is_ok());
+
+        for other in [
+            principal(Some("https://issuer.example"), Some("t1"), "bob"),
+            principal(Some("https://other.example"), Some("t1"), "alice"),
+            principal(Some("https://issuer.example"), Some("t2"), "alice"),
+            principal(None, Some("t1"), "alice"),
+            principal(Some("https://issuer.example"), None, "alice"),
+        ] {
+            let error = ensure_principal_binding(&key, &other).unwrap_err();
+            assert_eq!(error.diagnostic_class(), "invalid");
+        }
     }
 }
