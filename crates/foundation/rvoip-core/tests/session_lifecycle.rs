@@ -1228,3 +1228,54 @@ async fn an_unbounded_grace_period_does_not_overflow() {
         .unwrap();
     assert!(!orch.session_in_grace(&sid));
 }
+
+#[tokio::test]
+async fn closing_a_grace_window_cancels_its_timer() {
+    let (orch, _adapter, inbound_tx, sid) =
+        session_with_stub_config(Config::default().with_session_grace_period(Duration::MAX)).await;
+    let mut events = orch.subscribe_events();
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let mut leg = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let cycle = |leg: ConnectionId| {
+        let orch = orch.clone();
+        let inbound_tx = inbound_tx.clone();
+        let sid = sid.clone();
+        async move {
+            hang_up(&inbound_tx, &leg).await;
+            while !orch.session_in_grace(&sid) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let next = accept_inbound(&orch, &inbound_tx, &sid)
+                .await
+                .expect("rejoin during grace");
+            assert!(!orch.session_in_grace(&sid));
+            next
+        }
+    };
+    leg = cycle(leg).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let baseline = metrics.num_alive_tasks();
+    for _ in 0..20 {
+        leg = cycle(leg).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after = metrics.num_alive_tasks();
+    assert!(
+        after <= baseline + 3,
+        "each leave/rejoin left a grace timer behind: {baseline} -> {after} tasks"
+    );
+
+    // An end during a window cancels its timer too.
+    hang_up(&inbound_tx, &leg).await;
+    while !orch.session_in_grace(&sid) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    orch.end_session(sid.clone(), EndReason::Normal)
+        .await
+        .expect("end");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(metrics.num_alive_tasks() <= baseline + 3);
+    while events.try_recv().is_ok() {}
+}

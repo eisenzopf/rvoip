@@ -641,6 +641,29 @@ impl Drop for FinalizeOnDrop<'_> {
     }
 }
 
+/// One open Session grace window. Closing it aborts its expiry timer, so a
+/// rejoin or an end leaves no task sleeping out the rest of the period.
+struct GraceWindow {
+    generation: u64,
+    /// Set once the timer is spawned, after the Session's lock is released.
+    timer: Option<tokio::task::AbortHandle>,
+}
+
+impl GraceWindow {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            timer: None,
+        }
+    }
+
+    fn close(self) {
+        if let Some(timer) = self.timer {
+            timer.abort();
+        }
+    }
+}
+
 /// Tracks provider-teardown tasks (AI attachments, transcriptions) so a
 /// drain can wait for them. It never refuses a task: teardown is already
 /// bounded by the provider teardown timeout, and a refused teardown would
@@ -839,6 +862,7 @@ impl PreparedOutboundConnection {
                 return Err(error);
             }
         };
+        orchestrator.report_grace_rejoined(&binding);
         self.cleanup.shared.published.store(true, Ordering::Release);
         *self
             .cleanup
@@ -1891,9 +1915,9 @@ pub struct Orchestrator {
     /// Set by `drain_sessions`; `start_session` is refused afterwards.
     sessions_draining: AtomicBool,
     /// Sessions waiting out `Config::session_grace_period` with no
-    /// Connection, keyed to the generation of their grace window. Written
-    /// under the Session's lock.
-    session_grace: Arc<DashMap<SessionId, u64>>,
+    /// Connection, with their open grace window. Written under the
+    /// Session's lock.
+    session_grace: Arc<DashMap<SessionId, GraceWindow>>,
     /// Source of grace-window generations.
     session_grace_generation: std::sync::atomic::AtomicU64,
     /// Recordings started under each Session, with the Connections each one
@@ -5150,7 +5174,7 @@ impl Orchestrator {
         }
         self.sessions_by_connection
             .insert(lifecycle.connection_id.clone(), session_id.clone());
-        let resumed_grace = self.resume_session_grace(session_id, &lifecycle.connection_id);
+        let resumed_grace = self.resume_session_grace(session_id);
         Ok(ConnectionSessionBinding {
             connection_id: lifecycle.connection_id.clone(),
             session_id: session_id.clone(),
@@ -5246,8 +5270,12 @@ impl Orchestrator {
                 let generation = self
                     .session_grace_generation
                     .fetch_add(1, Ordering::Relaxed);
-                self.session_grace
-                    .insert(binding.session_id.clone(), generation);
+                if let Some(previous) = self
+                    .session_grace
+                    .insert(binding.session_id.clone(), GraceWindow::new(generation))
+                {
+                    previous.close();
+                }
                 return Some((generation, grace));
             }
         }
@@ -5330,7 +5358,7 @@ impl Orchestrator {
         }
         self.sessions_by_connection
             .insert(lifecycle.connection_id.clone(), session_id.clone());
-        let resumed_grace = self.resume_session_grace(session_id, &lifecycle.connection_id);
+        let resumed_grace = self.resume_session_grace(session_id);
         entry.inbound_publication = InboundPublicationState::Published;
         entry.normalized_lifecycle_was_visible = true;
         self.emit(Event::ConnectionOutbound {
@@ -5348,20 +5376,35 @@ impl Orchestrator {
         })
     }
 
-    /// Close `session_id`'s grace window because `connection_id` joined it,
-    /// reporting `SessionGraceRejoined`. Called under the Session's lock
-    /// right after the bind. Returns whether a window was open.
-    fn resume_session_grace(&self, session_id: &SessionId, connection_id: &ConnectionId) -> bool {
-        if self.session_grace_period().is_none() || self.session_grace.remove(session_id).is_none()
-        {
-            return false;
+    /// Close `session_id`'s grace window because a Connection joined it.
+    /// Called under the Session's lock right after the bind. Returns whether
+    /// a window was open; the caller reports `SessionGraceRejoined` through
+    /// [`Self::report_grace_rejoined`] once its locks are released.
+    fn resume_session_grace(&self, session_id: &SessionId) -> bool {
+        self.session_grace_period().is_some() && self.close_session_grace(session_id)
+    }
+
+    /// Remove `session_id`'s grace window, if any, and abort its timer.
+    fn close_session_grace(&self, session_id: &SessionId) -> bool {
+        match self.session_grace.remove(session_id) {
+            Some((_, window)) => {
+                window.close();
+                true
+            }
+            None => false,
         }
-        self.emit(Event::SessionGraceRejoined {
-            session_id: session_id.clone(),
-            connection_id: connection_id.clone(),
-            at: Utc::now(),
-        });
-        true
+    }
+
+    /// Report `SessionGraceRejoined` for a bind that closed a grace window.
+    /// Called with no registry, lifecycle or Session lock held.
+    fn report_grace_rejoined(&self, binding: &ConnectionSessionBinding) {
+        if binding.resumed_grace {
+            self.emit(Event::SessionGraceRejoined {
+                session_id: binding.session_id.clone(),
+                connection_id: binding.connection_id.clone(),
+                at: Utc::now(),
+            });
+        }
     }
 
     /// If `conn` is currently in a cross-transport bridge, return the
@@ -7876,7 +7919,7 @@ impl Orchestrator {
         // An explicit end during a grace window closes the window; its timer
         // then finds nothing to do.
         if self.session_grace_period().is_some() {
-            self.session_grace.remove(&session_id);
+            self.close_session_grace(&session_id);
         }
         // Recordings started under this Session; linked to its vCon below.
         let session_recordings = self
@@ -8404,7 +8447,12 @@ impl Orchestrator {
                     let generation = self
                         .session_grace_generation
                         .fetch_add(1, Ordering::Relaxed);
-                    self.session_grace.insert(sid.clone(), generation);
+                    if let Some(previous) = self
+                        .session_grace
+                        .insert(sid.clone(), GraceWindow::new(generation))
+                    {
+                        previous.close();
+                    }
                     grace_generation = Some(generation);
                 } else {
                     sess.state = SessionState::Ended;
@@ -8433,8 +8481,6 @@ impl Orchestrator {
         self.finalize_ended_session(sid, conv_id, now);
     }
 
-    /// When a grace window opened at `now` closes. Saturates at the latest
-    /// representable time, so a huge period never overflows.
     /// `Config::session_grace_period`, or `None` when grace windows are off.
     /// With it off, no call touches the grace bookkeeping.
     fn session_grace_period(&self) -> Option<Duration> {
@@ -8443,6 +8489,8 @@ impl Orchestrator {
             .filter(|grace| !grace.is_zero())
     }
 
+    /// When a grace window opened at `now` closes. Saturates at the latest
+    /// representable time, so a huge period never overflows.
     fn grace_expiry(now: chrono::DateTime<Utc>, grace: Duration) -> chrono::DateTime<Utc> {
         chrono::Duration::from_std(grace)
             .ok()
@@ -8467,13 +8515,23 @@ impl Orchestrator {
         let Some(owner) = self.self_weak.get().cloned() else {
             return;
         };
-        tokio::spawn(async move {
-            tokio::time::sleep(grace).await;
-            // The Orchestrator may be gone; then there is nothing to end.
-            if let Some(core) = owner.upgrade() {
-                core.expire_session_grace(session_id, generation);
+        let timer = tokio::spawn({
+            let session_id = session_id.clone();
+            async move {
+                tokio::time::sleep(grace).await;
+                // The Orchestrator may be gone; then there is nothing to end.
+                if let Some(core) = owner.upgrade() {
+                    core.expire_session_grace(session_id, generation);
+                }
             }
-        });
+        })
+        .abort_handle();
+        // The window may already be closed (a rejoin or an end raced this);
+        // then nothing will abort the timer later, so abort it now.
+        match self.session_grace.get_mut(&session_id) {
+            Some(mut window) if window.generation == generation => window.timer = Some(timer),
+            _ => timer.abort(),
+        }
     }
 
     /// End a Session whose grace window `generation` passed with no
@@ -8485,7 +8543,7 @@ impl Orchestrator {
             .get(&session_id)
             .map(|e| Arc::clone(e.value()))
         else {
-            self.session_grace.remove(&session_id);
+            self.close_session_grace(&session_id);
             return;
         };
         let now = Utc::now();
@@ -8493,7 +8551,7 @@ impl Orchestrator {
             let mut sess = sess_arc.write().expect("session lock poisoned");
             if self
                 .session_grace
-                .remove_if(&session_id, |_, current| *current == generation)
+                .remove_if(&session_id, |_, window| window.generation == generation)
                 .is_none()
             {
                 return;
@@ -11226,6 +11284,7 @@ impl Orchestrator {
                     &session_id,
                     participant_id,
                 )?;
+                self.report_grace_rejoined(&binding);
                 if let Err(error) = adapter.accept(connection_id.clone()).await {
                     self.rollback_connection_session_binding(&binding);
                     let rolled_back = self.rollback_ticketed_connection(&lifecycle).await;
@@ -11295,6 +11354,7 @@ impl Orchestrator {
                     &session_id,
                     outbound.participant_id.clone(),
                 )?;
+                self.report_grace_rejoined(&binding);
                 if let Err(error) = adapter.accept(connection_id.clone()).await {
                     self.rollback_connection_session_binding(&binding);
                     let rolled_back = self.rollback_ticketed_connection(&lifecycle).await;
@@ -11646,6 +11706,7 @@ impl Orchestrator {
                 return Err(error);
             }
         };
+        self.report_grace_rejoined(&binding);
         if self.session_of(&connection_id).as_ref() != Some(&session_id) {
             self.rollback_connection_session_binding(&binding);
             let rolled_back = self.rollback_ticketed_connection(&lifecycle).await;
