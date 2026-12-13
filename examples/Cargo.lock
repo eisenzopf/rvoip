@@ -4563,6 +4563,7 @@ dependencies = [
  "rvoip-rtp-core",
  "serde",
  "serde_json",
+ "subtle",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
