@@ -131,6 +131,7 @@ pub mod harness;
 pub mod identity;
 pub mod ids;
 pub mod inbound_admission;
+pub mod managed_broadcast;
 pub mod media_graph;
 pub mod message;
 pub mod operational_events;
@@ -200,6 +201,7 @@ pub use inbound_admission::{
     StagedInboundDataPolicy, StagedInboundDataReceiver, StagedInboundDataSender,
     MAX_STAGED_INBOUND_DATA_CAPACITY, MAX_STAGED_INBOUND_DATA_LABELS,
 };
+pub use managed_broadcast::ManagedBroadcastRoute;
 pub use media_graph::{
     start_media_graph, start_media_graph_on, MediaGraphActivityObservation, MediaGraphHandle,
     MediaGraphPolicy, DEFAULT_MEDIA_GRAPH_MAX_SINKS, MEDIA_GRAPH_ACTIVITY_OBSERVATION_INTERVAL,

@@ -13858,6 +13858,72 @@ impl Orchestrator {
         Ok(route_id)
     }
 
+    /// Feed a broadcast publisher from a Connection's audio source through a
+    /// managed MediaGraph route.
+    ///
+    /// The route is a normal graph sink in [`BroadcastPublisher::codec`]
+    /// whose target is [`BroadcastPublisher::frames_out`]. The graph owns the
+    /// Connection's source receiver, so bridges, recorders and other
+    /// publishers keep reading it, and publishers sharing a codec share one
+    /// transcode. The returned handle owns the route only: closing or
+    /// dropping it detaches the publisher without shutting the publisher
+    /// down.
+    ///
+    /// Fails without creating a graph when the publisher's codec is not
+    /// supported by the media graph, and fails when the publisher's frame
+    /// input is already closed or the Connection ends during setup.
+    ///
+    /// [`BroadcastPublisher::codec`]: crate::broadcast::BroadcastPublisher::codec
+    /// [`BroadcastPublisher::frames_out`]: crate::broadcast::BroadcastPublisher::frames_out
+    pub async fn attach_broadcast_publisher(
+        &self,
+        connection_id: ConnectionId,
+        publisher: Arc<dyn crate::broadcast::BroadcastPublisher>,
+    ) -> Result<crate::managed_broadcast::ManagedBroadcastRoute> {
+        let codec = publisher.codec();
+        // Reject an unsupported codec before creating the source graph: a
+        // first graph creation consumes the MediaStream's single receiver.
+        validate_media_graph_codec(&codec)?;
+        let target = publisher.frames_out();
+        if target.is_closed() {
+            return Err(RvoipError::InvalidState(
+                "broadcast publisher frame input is closed",
+            ));
+        }
+        let _ = self.adapter_for(&connection_id)?;
+        let lifecycle_tickets =
+            self.capture_connection_lifecycles(std::slice::from_ref(&connection_id))?;
+        let graph = self
+            .media_graph_for_connection(connection_id.clone())
+            .await?;
+        let route = graph.add_managed_sink(codec, target)?;
+        if route.wait_active().await.is_err() {
+            return Err(RvoipError::InvalidState(
+                "broadcast media route terminated during setup",
+            ));
+        }
+        if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
+            let _ = route.remove().await;
+            return Err(error);
+        }
+        let lifecycle_error = match self.lock_connection_lifecycles(&lifecycle_tickets) {
+            Ok(guards) => {
+                drop(guards);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = lifecycle_error {
+            let _ = route.remove().await;
+            return Err(error);
+        }
+        Ok(crate::managed_broadcast::ManagedBroadcastRoute::new(
+            connection_id,
+            publisher,
+            route,
+        ))
+    }
+
     /// Publish a Connection's reusable audio source under a canonical
     /// Session/Stream identity for the existing subscription fanout path.
     ///
