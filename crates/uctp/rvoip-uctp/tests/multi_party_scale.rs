@@ -4,7 +4,8 @@
 //! `scale_publishers_by_subscribers` connects N publishers and M subscribers
 //! to one canonical Session. Every subscriber subscribes to every publisher
 //! with `stream.subscribe`; each must then receive each publisher's media on
-//! its own subscriber-side handle, with no cross-talk and no loss after the
+//! its own subscriber-side handle, with no cross-talk. Datagrams are
+//! unreliable, so each publisher may lose at most one frame in ten once the
 //! routes are up.
 //!
 //! `layered_source_follows_each_subscribers_layer_choice` has one publisher
@@ -311,8 +312,17 @@ async fn next_ack(inbound: &mut mpsc::Receiver<UctpEnvelope>) {
     panic!("no ack arrived");
 }
 
+/// How long one peer may take to connect, authenticate, invite and offer.
+const JOIN_DEADLINE: Duration = Duration::from_secs(15);
+
 /// Connect, authenticate, invite, and offer `streams` audio Streams.
 async fn join(server: &mut Server, name: &str, streams: usize) -> Peer {
+    tokio::time::timeout(JOIN_DEADLINE, join_unbounded(server, name, streams))
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not join within {JOIN_DEADLINE:?}"))
+}
+
+async fn join_unbounded(server: &mut Server, name: &str, streams: usize) -> Peer {
     let client = Client::connect(server).await;
     let mut inbound = client.take_inbound();
 
@@ -375,10 +385,11 @@ async fn join(server: &mut Server, name: &str, streams: usize) -> Peer {
         })
         .await;
     let connection = loop {
-        if let Ok(Ok(Event::ConnectionInbound { connection_id, .. })) =
-            tokio::time::timeout(Duration::from_secs(5), server.events.recv()).await
-        {
-            break connection_id;
+        match tokio::time::timeout(Duration::from_secs(5), server.events.recv()).await {
+            Ok(Ok(Event::ConnectionInbound { connection_id, .. })) => break connection_id,
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => panic!("server events failed while {name} joined: {error}"),
+            Err(_) => panic!("no ConnectionInbound for {name}"),
         }
     };
     let offered: Vec<serde_json::Value> = (0..streams)
@@ -553,13 +564,14 @@ async fn scale_publishers_by_subscribers(transport: Transport) {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
 
+    // One deadline for every subscriber handle of this transport.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     for (subscriber, handles) in receivers.iter_mut().enumerate() {
         // Each handle must carry exactly one publisher, and together the
         // handles must carry every publisher.
         let mut publisher_of_handle: HashMap<u16, u8> = HashMap::new();
         let mut counts: HashMap<u8, usize> = HashMap::new();
         for (handle, rx) in handles.iter_mut() {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             let mut seen = 0usize;
             while seen < FRAMES as usize {
                 let frame = match tokio::time::timeout_at(deadline, rx.recv()).await {
@@ -625,20 +637,26 @@ async fn layered_source_follows_each_subscribers_layer_choice(transport: Transpo
     let publisher = join(&mut server, "layered", 2).await;
     let low = StreamId::from_string(publisher.opened[0].strm_id.clone());
     let high = StreamId::from_string(publisher.opened[1].strm_id.clone());
-    server.orchestrator.set_publisher_stream_layer(
-        &server.session,
-        &publisher.connection,
-        &high,
-        &low,
-        MediaLayer::LOW,
-    );
-    server.orchestrator.set_publisher_stream_layer(
-        &server.session,
-        &publisher.connection,
-        &high,
-        &high,
-        MediaLayer::HIGH,
-    );
+    server
+        .orchestrator
+        .set_publisher_stream_layer(
+            &server.session,
+            &publisher.connection,
+            &high,
+            &low,
+            MediaLayer::LOW,
+        )
+        .expect("register layer");
+    server
+        .orchestrator
+        .set_publisher_stream_layer(
+            &server.session,
+            &publisher.connection,
+            &high,
+            &high,
+            MediaLayer::HIGH,
+        )
+        .expect("register layer");
 
     // Subscribing to one layer subscribes to the source.
     let mut wants_high = join(&mut server, "viewer_high", 1).await;
@@ -647,7 +665,8 @@ async fn layered_source_follows_each_subscribers_layer_choice(transport: Transpo
     subscribe(&mut wants_low, low.as_str()).await;
     server
         .orchestrator
-        .set_subscriber_layer(&wants_low.connection, MediaLayer::LOW);
+        .set_subscriber_layer(&wants_low.connection, MediaLayer::LOW)
+        .expect("layer choice");
 
     let send_low = publish(&publisher, 0);
     let send_high = publish(&publisher, 1);
@@ -693,24 +712,49 @@ async fn layered_source_follows_each_subscribers_layer_choice(transport: Transpo
     // handle it already has; no new handle is announced.
     server
         .orchestrator
-        .set_subscriber_layer(&wants_high.connection, MediaLayer::LOW);
+        .set_subscriber_layer(&wants_high.connection, MediaLayer::LOW)
+        .expect("layer choice");
     round(&send_low, &send_high).await;
     only(&markers(&mut high_rx[0].1, 10).await, 0x10);
     only(&markers(&mut low_rx[0].1, 10).await, 0x10);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), async {
-            loop {
-                let env = wants_high.inbound.recv().await;
-                match env {
-                    Some(env) if env.msg_type == MessageType::StreamOpened => return env,
-                    Some(_) => continue,
-                    None => std::future::pending().await,
-                }
-            }
-        })
-        .await
-        .is_err(),
-        "a layer switch must not open a new subscriber stream"
+    assert_no_stream_opened(&mut wants_high, "a layer switch").await;
+
+    // The high layer ends while low goes on. The source is named after the
+    // high layer, yet both viewers stay on their handles with no new
+    // stream.opened, and receive the low layer.
+    server
+        .orchestrator
+        .set_subscriber_layer(&wants_high.connection, MediaLayer::HIGH)
+        .expect("layer choice");
+    server.orchestrator.drop_publisher_stream_subscriptions(
+        &server.session,
+        &publisher.connection,
+        &high,
     );
+    for seq in 0..10u8 {
+        send(&send_low, vec![0x10, seq]).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    only(&markers(&mut high_rx[0].1, 10).await, 0x10);
+    only(&markers(&mut low_rx[0].1, 10).await, 0x10);
+    assert_no_stream_opened(&mut wants_high, "the high layer ending").await;
+    assert_no_stream_opened(&mut wants_low, "the high layer ending").await;
     drop(server.adapter);
+}
+
+async fn assert_no_stream_opened(peer: &mut Peer, after: &str) {
+    let opened = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            match peer.inbound.recv().await {
+                Some(env) if env.msg_type == MessageType::StreamOpened => return env,
+                Some(_) => continue,
+                None => std::future::pending().await,
+            }
+        }
+    })
+    .await;
+    assert!(
+        opened.is_err(),
+        "{after} must not open a new subscriber stream"
+    );
 }

@@ -10,8 +10,10 @@
 //! Streams that are not registered as layers are untouched: fan-out works
 //! exactly as before for them.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dashmap::DashMap;
 
@@ -54,7 +56,32 @@ impl fmt::Display for MediaLayer {
     }
 }
 
-type PublisherStreamKey = (SessionId, ConnectionId, StreamId);
+/// Entries for one id, scoped by Session and publisher. Ids are unique in
+/// practice, so these vectors hold one entry.
+type Scoped<T> = Vec<(SessionId, ConnectionId, T)>;
+
+fn find<'a, T>(rows: &'a Scoped<T>, sid: &SessionId, publisher: &ConnectionId) -> Option<&'a T> {
+    rows.iter()
+        .find(|(session, owner, _)| session == sid && owner == publisher)
+        .map(|(_, _, value)| value)
+}
+
+fn find_mut<'a, T>(
+    rows: &'a mut Scoped<T>,
+    sid: &SessionId,
+    publisher: &ConnectionId,
+) -> Option<&'a mut T> {
+    rows.iter_mut()
+        .find(|(session, owner, _)| session == sid && owner == publisher)
+        .map(|(_, _, value)| value)
+}
+
+fn take<T>(rows: &mut Scoped<T>, sid: &SessionId, publisher: &ConnectionId) -> Option<T> {
+    let index = rows
+        .iter()
+        .position(|(session, owner, _)| session == sid && owner == publisher)?;
+    Some(rows.swap_remove(index).2)
+}
 
 #[derive(Clone)]
 struct LayerRow {
@@ -65,6 +92,47 @@ struct LayerRow {
 /// The layers of one source: `(layer, stream)` sorted by layer.
 type SourceLayers = Arc<Vec<(MediaLayer, StreamId)>>;
 
+#[derive(Default)]
+struct SourceEntry {
+    layers: SourceLayers,
+    /// Layer Streams that ended while the source went on. Their
+    /// subscribers stay subscribers of the source until it ends.
+    retired: Vec<StreamId>,
+    /// `layers` and `retired` together: every Stream whose subscribers
+    /// receive this source.
+    members: Arc<Vec<StreamId>>,
+}
+
+impl SourceEntry {
+    fn refresh_members(&mut self) {
+        self.members = Arc::new(
+            self.layers
+                .iter()
+                .map(|(_, stream)| stream.clone())
+                .chain(self.retired.iter().cloned())
+                .collect(),
+        );
+    }
+}
+
+/// A source whose last layer is gone.
+pub(crate) struct EmptiedSource {
+    /// The source id subscriber-side streams were keyed by.
+    pub(crate) source: StreamId,
+    /// Layer Streams that ended earlier; their subscriptions can go now.
+    pub(crate) retired: Vec<StreamId>,
+}
+
+/// What ending a publisher Stream means for layering.
+pub(crate) enum LayerEnd {
+    /// The Stream was not a layer.
+    NotLayer,
+    /// Other layers of its source go on; its subscribers stay with them.
+    SourceContinues,
+    /// It was the source's last layer.
+    SourceEnded(EmptiedSource),
+}
+
 /// Where a frame on a layered Stream goes.
 pub(crate) struct LayerRoute {
     /// The source the Stream is a layer of. Subscriber-side streams are
@@ -74,6 +142,8 @@ pub(crate) struct LayerRoute {
     pub(crate) layer: MediaLayer,
     /// Every layer of the source, sorted by layer.
     pub(crate) layers: SourceLayers,
+    /// Every Stream whose subscribers receive the source.
+    pub(crate) members: Arc<Vec<StreamId>>,
 }
 
 impl LayerRoute {
@@ -99,22 +169,116 @@ fn select_layer(
         .or_else(|| layers.first().map(|(layer, _)| *layer))
 }
 
+#[derive(Default)]
+struct Inner {
+    /// Layer registrations by layer Stream id.
+    streams: HashMap<StreamId, Scoped<LayerRow>>,
+    /// Layered sources by source id.
+    sources: HashMap<StreamId, Scoped<SourceEntry>>,
+}
+
+impl Inner {
+    fn registrations(&self) -> usize {
+        self.streams.values().map(Vec::len).sum()
+    }
+
+    /// Remove `stream`'s registration. With `retire`, the Stream ended and
+    /// its subscribers stay with the source; otherwise it simply stops
+    /// being a layer.
+    fn unregister(
+        &mut self,
+        sid: &SessionId,
+        publisher: &ConnectionId,
+        stream: &StreamId,
+        retire: bool,
+    ) -> Option<Option<EmptiedSource>> {
+        let rows = self.streams.get_mut(stream)?;
+        let row = take(rows, sid, publisher)?;
+        if rows.is_empty() {
+            self.streams.remove(stream);
+        }
+        let Some(entries) = self.sources.get_mut(&row.source) else {
+            return Some(None);
+        };
+        let Some(entry) = find_mut(entries, sid, publisher) else {
+            return Some(None);
+        };
+        entry.layers = Arc::new(
+            entry
+                .layers
+                .iter()
+                .filter(|(_, existing)| existing != stream)
+                .cloned()
+                .collect(),
+        );
+        if retire {
+            entry.retired.push(stream.clone());
+        }
+        if !entry.layers.is_empty() {
+            entry.refresh_members();
+            return Some(None);
+        }
+        let entry = take(entries, sid, publisher).unwrap_or_default();
+        if entries.is_empty() {
+            self.sources.remove(&row.source);
+        }
+        Some(Some(EmptiedSource {
+            source: row.source,
+            retired: entry.retired,
+        }))
+    }
+
+    fn retain_scope(&mut self, keep: impl Fn(&SessionId, &ConnectionId) -> bool) {
+        self.streams.retain(|_, rows| {
+            rows.retain(|(sid, publisher, _)| keep(sid, publisher));
+            !rows.is_empty()
+        });
+        self.sources.retain(|_, rows| {
+            rows.retain(|(sid, publisher, _)| keep(sid, publisher));
+            !rows.is_empty()
+        });
+    }
+}
+
 /// Layer registrations and subscriber layer choices.
+///
+/// Fan-out reads [`Self::has_layers`] on every frame. It is one atomic load,
+/// so a process that never registers a layer pays nothing more per frame.
 #[derive(Default)]
 pub(crate) struct StreamLayerTable {
-    by_stream: DashMap<PublisherStreamKey, LayerRow>,
-    by_source: DashMap<PublisherStreamKey, SourceLayers>,
+    /// Number of layer registrations, kept in step with `inner` under its
+    /// write lock.
+    registered: AtomicUsize,
+    inner: RwLock<Inner>,
     choices: DashMap<ConnectionId, MediaLayer>,
 }
 
 impl StreamLayerTable {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_stream.is_empty()
+    // A writer that panics can leave at worst a stale layer row, which
+    // connection or session teardown removes. Fan-out must keep running, so
+    // a poisoned lock is still used.
+    fn read(&self) -> RwLockReadGuard<'_, Inner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Inner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether any Stream is registered as a layer.
+    pub(crate) fn has_layers(&self) -> bool {
+        self.registered.load(Ordering::Acquire) != 0
+    }
+
+    fn publish_count(&self, inner: &Inner) {
+        self.registered
+            .store(inner.registrations(), Ordering::Release);
     }
 
     /// Record `stream` as `layer` of `source`. Re-registering a Stream moves
     /// it; registering another Stream at a layer the source already has
-    /// replaces that layer's Stream.
+    /// replaces that layer's Stream. Returns the source `stream` left when
+    /// that source has no layers left.
     pub(crate) fn set_layer(
         &self,
         sid: &SessionId,
@@ -122,81 +286,154 @@ impl StreamLayerTable {
         source: &StreamId,
         stream: &StreamId,
         layer: MediaLayer,
-    ) {
-        self.clear_layer(sid, publisher, stream);
-        let source_key = (sid.clone(), publisher.clone(), source.clone());
-        let mut entry = self.by_source.entry(source_key).or_default();
-        let mut layers: Vec<(MediaLayer, StreamId)> = entry
-            .iter()
-            .filter(|(existing, _)| *existing != layer)
-            .cloned()
-            .collect();
-        if let Some((_, displaced)) = entry.iter().find(|(existing, _)| *existing == layer) {
-            self.by_stream
-                .remove(&(sid.clone(), publisher.clone(), displaced.clone()));
+    ) -> Option<EmptiedSource> {
+        let mut inner = self.write();
+        let previous = inner
+            .streams
+            .get(stream)
+            .and_then(|rows| find(rows, sid, publisher))
+            .map(|row| row.source.clone());
+        let mut emptied = None;
+        if previous.is_some() {
+            // Keep the old source alive while re-registering on it.
+            let moved = previous.as_ref() != Some(source);
+            if let Some(left) = inner.unregister(sid, publisher, stream, false).flatten() {
+                if moved {
+                    emptied = Some(left);
+                } else {
+                    // Same source and it was the only layer: carry its
+                    // retired Streams over to the re-created entry.
+                    let entries = inner.sources.entry(source.clone()).or_default();
+                    entries.push((
+                        sid.clone(),
+                        publisher.clone(),
+                        SourceEntry {
+                            retired: left.retired,
+                            ..SourceEntry::default()
+                        },
+                    ));
+                }
+            }
         }
-        layers.push((layer, stream.clone()));
-        layers.sort_by_key(|(layer, _)| *layer);
-        *entry = Arc::new(layers);
-        self.by_stream.insert(
-            (sid.clone(), publisher.clone(), stream.clone()),
+        // A Stream registered again is live, not retired.
+        for rows in inner.sources.values_mut() {
+            for (session, owner, entry) in rows.iter_mut() {
+                if session == sid && owner == publisher && entry.retired.contains(stream) {
+                    entry.retired.retain(|retired| retired != stream);
+                    entry.refresh_members();
+                }
+            }
+        }
+        if find(
+            inner.sources.get(source).map_or(&Vec::new(), |rows| rows),
+            sid,
+            publisher,
+        )
+        .is_none()
+        {
+            inner.sources.entry(source.clone()).or_default().push((
+                sid.clone(),
+                publisher.clone(),
+                SourceEntry::default(),
+            ));
+        }
+        let displaced = {
+            let rows = inner.sources.get_mut(source).expect("source entry");
+            let entry = find_mut(rows, sid, publisher).expect("source entry");
+            let displaced = entry
+                .layers
+                .iter()
+                .find(|(existing, _)| *existing == layer)
+                .map(|(_, stream)| stream.clone());
+            let mut layers: Vec<_> = entry
+                .layers
+                .iter()
+                .filter(|(existing, _)| *existing != layer)
+                .cloned()
+                .collect();
+            layers.push((layer, stream.clone()));
+            layers.sort_by_key(|(layer, _)| *layer);
+            entry.layers = Arc::new(layers);
+            entry.refresh_members();
+            displaced
+        };
+        if let Some(displaced) = displaced {
+            // The displaced Stream is no longer a layer of anything.
+            if let Some(rows) = inner.streams.get_mut(&displaced) {
+                take(rows, sid, publisher);
+                if rows.is_empty() {
+                    inner.streams.remove(&displaced);
+                }
+            }
+        }
+        inner.streams.entry(stream.clone()).or_default().push((
+            sid.clone(),
+            publisher.clone(),
             LayerRow {
                 source: source.clone(),
                 layer,
             },
-        );
+        ));
+        self.publish_count(&inner);
+        emptied
     }
 
-    /// Forget `stream`'s layer registration. Returns the source it belonged
-    /// to when that source has no layers left.
+    /// Stop treating `stream` as a layer; it goes on as an ordinary Stream.
+    /// Returns its source when that source has no layers left.
     pub(crate) fn clear_layer(
         &self,
         sid: &SessionId,
         publisher: &ConnectionId,
         stream: &StreamId,
-    ) -> Option<StreamId> {
-        let (_, row) = self
-            .by_stream
-            .remove(&(sid.clone(), publisher.clone(), stream.clone()))?;
-        let source_key = (sid.clone(), publisher.clone(), row.source.clone());
-        let emptied = {
-            let mut entry = self.by_source.get_mut(&source_key)?;
-            let layers: Vec<_> = entry
-                .iter()
-                .filter(|(_, existing)| existing != stream)
-                .cloned()
-                .collect();
-            let emptied = layers.is_empty();
-            *entry = Arc::new(layers);
-            emptied
-        };
-        if emptied {
-            self.by_source
-                .remove_if(&source_key, |_, layers| layers.is_empty());
-            return Some(row.source);
+    ) -> Option<EmptiedSource> {
+        if !self.has_layers() {
+            return None;
         }
-        None
+        let mut inner = self.write();
+        let emptied = inner.unregister(sid, publisher, stream, false).flatten();
+        self.publish_count(&inner);
+        emptied
+    }
+
+    /// The publisher Stream `stream` ended.
+    pub(crate) fn end_layer(
+        &self,
+        sid: &SessionId,
+        publisher: &ConnectionId,
+        stream: &StreamId,
+    ) -> LayerEnd {
+        if !self.has_layers() {
+            return LayerEnd::NotLayer;
+        }
+        let mut inner = self.write();
+        let outcome = match inner.unregister(sid, publisher, stream, true) {
+            None => LayerEnd::NotLayer,
+            Some(None) => LayerEnd::SourceContinues,
+            Some(Some(emptied)) => LayerEnd::SourceEnded(emptied),
+        };
+        self.publish_count(&inner);
+        outcome
     }
 
     /// Route for a frame on `stream`, or `None` when it is not a layer.
+    /// A miss allocates nothing.
     pub(crate) fn route(
         &self,
         sid: &SessionId,
         publisher: &ConnectionId,
         stream: &StreamId,
     ) -> Option<LayerRoute> {
-        let row = self
-            .by_stream
-            .get(&(sid.clone(), publisher.clone(), stream.clone()))?
-            .clone();
-        let layers = self
-            .by_source
-            .get(&(sid.clone(), publisher.clone(), row.source.clone()))?
-            .clone();
+        if !self.has_layers() {
+            return None;
+        }
+        let inner = self.read();
+        let row = find(inner.streams.get(stream)?, sid, publisher)?;
+        let entry = find(inner.sources.get(&row.source)?, sid, publisher)?;
         Some(LayerRoute {
-            source: row.source,
+            source: row.source.clone(),
             layer: row.layer,
-            layers,
+            layers: Arc::clone(&entry.layers),
+            members: Arc::clone(&entry.members),
         })
     }
 
@@ -218,15 +455,21 @@ impl StreamLayerTable {
     /// Forget every layer `conn` publishes and its own layer choice.
     pub(crate) fn drop_connection(&self, conn: &ConnectionId) {
         self.choices.remove(conn);
-        self.by_stream
-            .retain(|(_, publisher, _), _| publisher != conn);
-        self.by_source
-            .retain(|(_, publisher, _), _| publisher != conn);
+        if !self.has_layers() {
+            return;
+        }
+        let mut inner = self.write();
+        inner.retain_scope(|_, publisher| publisher != conn);
+        self.publish_count(&inner);
     }
 
     pub(crate) fn drop_session(&self, sid: &SessionId) {
-        self.by_stream.retain(|(session, _, _), _| session != sid);
-        self.by_source.retain(|(session, _, _), _| session != sid);
+        if !self.has_layers() {
+            return;
+        }
+        let mut inner = self.write();
+        inner.retain_scope(|session, _| session != sid);
+        self.publish_count(&inner);
     }
 }
 
@@ -294,10 +537,74 @@ mod tests {
             2
         );
 
-        assert_eq!(table.clear_layer(&sid, &publisher, &low), None);
-        assert_eq!(table.clear_layer(&sid, &publisher, &high2), Some(source));
-        assert!(table.is_empty());
-        assert!(table.by_source.is_empty());
+        assert!(table.clear_layer(&sid, &publisher, &low).is_none());
+        let emptied = table
+            .clear_layer(&sid, &publisher, &high2)
+            .expect("last layer empties the source");
+        assert_eq!(emptied.source, source);
+        assert!(emptied.retired.is_empty());
+        assert!(!table.has_layers());
+        assert!(table.read().sources.is_empty());
+        assert!(table.read().streams.is_empty());
+    }
+
+    #[test]
+    fn a_layer_that_ends_stays_a_member_until_the_source_ends() {
+        let table = StreamLayerTable::default();
+        let sid = SessionId::new();
+        let publisher = ConnectionId::new();
+        let low = StreamId::new();
+        let high = StreamId::new();
+        // The source is named after its high layer, as the docs allow.
+        table.set_layer(&sid, &publisher, &high, &low, MediaLayer::LOW);
+        table.set_layer(&sid, &publisher, &high, &high, MediaLayer::HIGH);
+
+        assert!(matches!(
+            table.end_layer(&sid, &publisher, &high),
+            LayerEnd::SourceContinues
+        ));
+        let route = table.route(&sid, &publisher, &low).expect("low goes on");
+        assert_eq!(route.source, high);
+        assert_eq!(route.layers.len(), 1);
+        assert!(route.members.contains(&high), "high's viewers stay");
+        assert!(route.members.contains(&low));
+
+        let LayerEnd::SourceEnded(emptied) = table.end_layer(&sid, &publisher, &low) else {
+            panic!("the last layer ends the source");
+        };
+        assert_eq!(emptied.source, high);
+        assert_eq!(emptied.retired.len(), 2);
+        assert!(!table.has_layers());
+        assert!(matches!(
+            table.end_layer(&sid, &publisher, &low),
+            LayerEnd::NotLayer
+        ));
+    }
+
+    #[test]
+    fn moving_the_last_layer_reports_the_emptied_source() {
+        let table = StreamLayerTable::default();
+        let sid = SessionId::new();
+        let publisher = ConnectionId::new();
+        let old_source = StreamId::new();
+        let new_source = StreamId::new();
+        let stream = StreamId::new();
+        assert!(table
+            .set_layer(&sid, &publisher, &old_source, &stream, MediaLayer::LOW)
+            .is_none());
+        // Re-registering on the same source empties nothing.
+        assert!(table
+            .set_layer(&sid, &publisher, &old_source, &stream, MediaLayer::HIGH)
+            .is_none());
+        let emptied = table
+            .set_layer(&sid, &publisher, &new_source, &stream, MediaLayer::LOW)
+            .expect("old source emptied");
+        assert_eq!(emptied.source, old_source);
+        assert_eq!(
+            table.route(&sid, &publisher, &stream).unwrap().source,
+            new_source
+        );
+        assert_eq!(table.registered.load(Ordering::Acquire), 1);
     }
 
     #[test]
@@ -314,6 +621,7 @@ mod tests {
         assert!(table.route(&sid, &publisher, &stream).is_some());
         table.drop_connection(&publisher);
         assert!(table.route(&sid, &publisher, &stream).is_none());
-        assert!(table.by_source.is_empty());
+        assert!(!table.has_layers());
+        assert!(table.read().sources.is_empty());
     }
 }

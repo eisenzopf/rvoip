@@ -26,7 +26,7 @@ use crate::ids::{ConnectionId, SessionId, StreamId};
 mod layers;
 
 pub use layers::MediaLayer;
-pub(crate) use layers::StreamLayerTable;
+pub(crate) use layers::{EmptiedSource, LayerEnd, StreamLayerTable};
 
 /// Subscription routing table for one Session.
 ///
