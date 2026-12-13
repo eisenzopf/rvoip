@@ -338,7 +338,8 @@ async fn another_principal_cannot_unregister() {
     let registered = request(&mut alice, register("alice-device")).await;
     let registration_id = registered.payload["registration_id"].clone();
 
-    let (mut mallory, _) = connect_peer_as(handler.clone(), &["uctp:push"], "as:user:mallory").await;
+    let (mut mallory, _) =
+        connect_peer_as(handler.clone(), &["uctp:push"], "as:user:mallory").await;
     let reply = request(
         &mut mallory,
         command(
@@ -396,8 +397,8 @@ async fn registrations_expire_unless_renewed() {
 #[tokio::test]
 async fn replay_returns_the_recorded_outcome_without_running_again() {
     use rvoip_uctp::application::{ApplicationContext, ApplicationHandler};
-    let handler = PushProfileHandler::new(Arc::new(RecordingHook::default()))
-        .with_registrations_per_owner(1);
+    let handler =
+        PushProfileHandler::new(Arc::new(RecordingHook::default())).with_registrations_per_owner(1);
     let validator = Validator {
         scopes: vec!["uctp:push".into()],
     };
@@ -436,7 +437,10 @@ async fn replay_returns_the_recorded_outcome_without_running_again() {
     // A different principal, or changed content under the same ID, is
     // refused.
     let refused = handler
-        .replay(context(validator.principal_for("user:mallory")), original.clone())
+        .replay(
+            context(validator.principal_for("user:mallory")),
+            original.clone(),
+        )
         .await;
     assert_eq!(refused.err().map(|error| error.code), Some(409));
     let mut altered = original;
