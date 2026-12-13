@@ -37,8 +37,9 @@ pub use quinn::{
     ALPN_ACCEPT_CAP, DEFAULT_QUINN_STATS_INTERVAL,
 };
 pub use tls::{
-    dev_client_config_trusting, enable_client_key_log_from_env, enable_server_key_log_from_env,
-    self_signed_for_dev,
+    dev_client_config_trusting, dev_client_config_with_certificate, enable_client_key_log_from_env,
+    enable_server_key_log_from_env, quic_peer_presented_certificate, self_signed_for_dev,
+    server_config_requiring_client_certificates,
 };
 pub use transfer::{
     parse_transfer_status, send_transfer_request, transfer_envelope, transfer_status_envelope,

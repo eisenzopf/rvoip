@@ -242,6 +242,15 @@ pub struct UctpCoordinatorCaps {
     /// one store across every peer of an adapter. `None` (default) refuses
     /// `session-resume`. See [`crate::session_token`].
     pub session_token_store: Option<Arc<dyn crate::session_token::SessionTokenStore>>,
+    /// Require every peer transport connection to have presented a TLS
+    /// client certificate. Enforced by the QUIC, WebTransport and WebSocket
+    /// adapters when a connection is accepted, before any UCTP envelope is
+    /// read; connections without one are closed. Certificate verification
+    /// itself happens in the TLS handshake, so the server TLS config must
+    /// request client certificates (see
+    /// [`crate::substrate::server_config_requiring_client_certificates`]).
+    /// `false` (default) leaves transport acceptance unchanged.
+    pub require_client_certificate: bool,
 }
 
 impl Default for UctpCoordinatorCaps {
@@ -258,6 +267,7 @@ impl Default for UctpCoordinatorCaps {
             application_handler_concurrency: 1,
             keepalive_idle_timeout: None,
             session_token_store: None,
+            require_client_certificate: false,
         }
     }
 }
@@ -294,6 +304,13 @@ impl UctpCoordinatorCaps {
         store: Arc<dyn crate::session_token::SessionTokenStore>,
     ) -> Self {
         self.session_token_store = Some(store);
+        self
+    }
+
+    /// Require a TLS client certificate on every peer connection. See
+    /// [`Self::require_client_certificate`].
+    pub fn with_client_certificate_required(mut self, required: bool) -> Self {
+        self.require_client_certificate = required;
         self
     }
 

@@ -126,6 +126,8 @@ A binary encoding is planned for v1. Likely candidates: CBOR (general-purpose, s
 
 ## 4. Substrate framing
 
+Every substrate runs over TLS. A server may also require mutual TLS, with a client certificate verified during the handshake; this suits server-to-server links such as an edge talking to a worker. A connection without an acceptable client certificate is refused before any UCTP envelope is exchanged, and bearer authentication (§5) still applies on top.
+
 ### 4.1 QUIC (native apps, embedded, server-server)
 
 - **Signaling:** one bidirectional stream per logical UCTP channel. Each envelope is length-prefixed (4-byte big-endian uint32 followed by JSON bytes). Multiple envelopes per stream are allowed.
