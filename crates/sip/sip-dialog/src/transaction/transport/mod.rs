@@ -1067,7 +1067,10 @@ impl TransportManager {
     /// WSS) flavour that is not already bound to an exact flow travels over
     /// one pooled connection to that URL; requests the server sends back on
     /// it are processed like any inbound request. `local_addr` is the
-    /// sent-by reported for the transport: no socket is bound to it.
+    /// address the transport reports locally: no socket is bound to it.
+    /// `sent_by_host`, when set, replaces the top Via sent-by of every
+    /// request with that host and no port (RFC 7118 §5 `.invalid` host), so
+    /// the local address never reaches the wire.
     ///
     /// `wss://` verifies the server against the system roots plus
     /// `extra_ca_path` (or, when `None`, the manager's extra CA bundle), and
@@ -1080,6 +1083,7 @@ impl TransportManager {
         &self,
         url: &str,
         local_addr: SocketAddr,
+        sent_by_host: Option<&str>,
         extra_ca_path: Option<&std::path::Path>,
     ) -> Result<Arc<dyn Transport>> {
         let target = rvoip_sip_transport::WebSocketClientTarget::parse(url)
@@ -1094,6 +1098,10 @@ impl TransportManager {
         let config = rvoip_sip_transport::WebSocketClientConfig::new(target, local_addr)
             .with_channel_capacity(self.config.default_channel_capacity)
             .with_control_sender(self.control_event_tx.clone());
+        let config = match sent_by_host {
+            Some(host) => config.with_sent_by_host(host),
+            None => config,
+        };
         let config = if secure {
             config.with_client_tls(rvoip_sip_transport::transport::tls::TlsClientConfig {
                 extra_ca_path: extra_ca_path.map(std::path::Path::to_path_buf).or_else(|| {

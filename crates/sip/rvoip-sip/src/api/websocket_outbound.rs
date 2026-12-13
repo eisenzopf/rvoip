@@ -161,6 +161,22 @@ impl WebSocketOutbound {
     }
 }
 
+/// A fresh RFC 7118 §5 host for one client's Via and Contact: twelve random
+/// lowercase alphanumerics under the reserved `.invalid` TLD, so the client's
+/// own address never appears and nothing can resolve it.
+pub(crate) fn random_invalid_host() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let token: String = (0..12)
+        .map(|_| ALPHABET[(rand::random::<u64>() % ALPHABET.len() as u64) as usize] as char)
+        .collect();
+    format!("{token}.invalid")
+}
+
+/// The default Contact for a WebSocket client: `sip:<user>@<host>;transport=ws|wss`.
+pub(crate) fn invalid_host_contact(user: &str, host: &str, outbound: &WebSocketOutbound) -> String {
+    format!("sip:{user}@{host};transport={}", outbound.transport_param())
+}
+
 impl fmt::Debug for WebSocketOutbound {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -224,6 +240,26 @@ mod tests {
         assert!(!debug.contains("secret"));
         assert!(!debug.contains("/ws"));
         assert!(debug.contains("pbx.example.com"));
+    }
+
+    #[test]
+    fn invalid_hosts_are_random_and_reserved() {
+        let first = random_invalid_host();
+        let second = random_invalid_host();
+        assert_ne!(first, second);
+        for host in [&first, &second] {
+            let (token, tld) = host.split_once('.').unwrap();
+            assert_eq!(tld, "invalid");
+            assert_eq!(token.len(), 12);
+            assert!(token
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()));
+        }
+        let outbound = WebSocketOutbound::new("wss://pbx.example.com").unwrap();
+        assert_eq!(
+            invalid_host_contact("alice", &first, &outbound),
+            format!("sip:alice@{first};transport=wss")
+        );
     }
 
     #[test]

@@ -6184,8 +6184,16 @@ impl Config {
     /// so REGISTER, initial INVITEs and other out-of-dialog requests take the
     /// WebSocket flow; an outbound-only WebSocket transport (no listener) is
     /// added at startup and every request routed to WebSocket reuses one
-    /// connection to the URL. The REGISTER Contact carries
-    /// `transport=ws`/`wss` unless [`Config::contact_uri`] is set.
+    /// connection to the URL.
+    ///
+    /// Per RFC 7118 §5 the client uses a random `<token>.invalid` host,
+    /// generated once per coordinator: it is the Via sent-by (no port) of
+    /// every request on the WebSocket flow and, unless
+    /// [`Config::contact_uri`] is set, the Contact
+    /// `sip:<user>@<token>.invalid;transport=ws` (or `wss`). The local bind
+    /// address never appears in Via or Contact on that path, and nothing
+    /// resolves the `.invalid` host: requests from the server arrive over
+    /// the connection.
     ///
     /// Incoming requests arrive over the same connection, so a
     /// [`SipContactMode::ReachableContact`] configuration switches to
@@ -10987,13 +10995,7 @@ impl UnifiedCoordinator {
         } else {
             "sip"
         };
-        match &self.config.websocket_outbound {
-            Some(outbound) => format!(
-                "{scheme}:{user}@{host};transport={}",
-                outbound.transport_param()
-            ),
-            None => format!("{scheme}:{user}@{host}"),
-        }
+        format!("{scheme}:{user}@{host}")
     }
 
     /// SIP_API_DESIGN_2 §7.1 — read-only access to
@@ -11785,6 +11787,32 @@ impl UnifiedCoordinator {
         config.validate()?;
         nat.validate()?;
         listener_auth_policy.validate()?;
+        // RFC 7118 §5: a WebSocket client is not reachable at its own
+        // address. One random `.invalid` host per coordinator becomes the Via
+        // sent-by of every request on the WebSocket flow and, unless the
+        // application set `contact_uri`, the Contact host; requests from the
+        // server keep arriving over the connection.
+        let websocket_sent_by_host = config
+            .websocket_outbound
+            .as_ref()
+            .map(|_| crate::api::websocket_outbound::random_invalid_host());
+        if let (Some(outbound), Some(host)) = (
+            config.websocket_outbound.as_ref(),
+            websocket_sent_by_host.as_deref(),
+        ) {
+            if config.contact_uri.is_none() {
+                let user = config
+                    .local_uri
+                    .parse::<rvoip_sip_core::Uri>()
+                    .ok()
+                    .and_then(|uri| uri.user)
+                    .filter(|user| !user.is_empty())
+                    .unwrap_or_else(|| "user".to_string());
+                config.contact_uri = Some(crate::api::websocket_outbound::invalid_host_contact(
+                    &user, host, outbound,
+                ));
+            }
+        }
         if listener_auth_policy.has_verified_mtls_peers()
             && config.tls_server_client_auth.mode
                 == rvoip_sip_transport::transport::tls::TlsClientAuthMode::Disabled
@@ -11902,6 +11930,7 @@ impl UnifiedCoordinator {
             sip_trace_owner_id.clone(),
             listener_auth_policy,
             &options_draining,
+            websocket_sent_by_host.as_deref(),
         )
         .await?;
 
@@ -15647,6 +15676,7 @@ impl UnifiedCoordinator {
         sip_trace_owner_id: Option<String>,
         listener_auth_policy: crate::auth::SipListenerAuthPolicy,
         options_draining: &Arc<AtomicBool>,
+        websocket_sent_by_host: Option<&str>,
     ) -> Result<Arc<rvoip_sip_dialog::api::unified::UnifiedDialogApi>> {
         use rvoip_sip_dialog::api::unified::UnifiedDialogApi;
         use rvoip_sip_dialog::config::DialogManagerConfig;
@@ -15823,7 +15853,8 @@ impl UnifiedCoordinator {
             transport_manager
                 .add_websocket_client_transport(
                     outbound.url(),
-                    config.sip_advertised_addr.unwrap_or(config.bind_addr),
+                    config.bind_addr,
+                    websocket_sent_by_host,
                     outbound.tls_ca_path(),
                 )
                 .await

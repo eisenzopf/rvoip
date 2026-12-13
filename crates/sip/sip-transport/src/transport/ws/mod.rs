@@ -85,6 +85,9 @@ struct WebSocketTransportInner {
     /// Outbound-only mode: every request that is not already bound to an
     /// exact flow is sent over the connection to this URL.
     client_target: Option<WebSocketClientTarget>,
+    /// Outbound-only mode: the host stamped as the top Via sent-by of every
+    /// request (RFC 7118 §5 `.invalid` host), with no port.
+    client_sent_by_host: Option<String>,
 }
 
 impl WebSocketTransportInner {
@@ -409,6 +412,7 @@ pub struct WebSocketClientConfig {
     channel_capacity: Option<usize>,
     handshake_admission: HandshakeAdmissionConfig,
     control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+    sent_by_host: Option<String>,
     #[cfg(feature = "wss")]
     client_tls: Option<TlsClientConfig>,
     #[cfg(feature = "sip-policy")]
@@ -427,6 +431,7 @@ impl WebSocketClientConfig {
             channel_capacity: None,
             handshake_admission: HandshakeAdmissionConfig::default(),
             control_events_tx: None,
+            sent_by_host: None,
             #[cfg(feature = "wss")]
             client_tls: None,
             #[cfg(feature = "sip-policy")]
@@ -449,6 +454,16 @@ impl WebSocketClientConfig {
     /// Separate sender for lifecycle and control events.
     pub fn with_control_sender(mut self, sender: mpsc::Sender<TransportEvent>) -> Self {
         self.control_events_tx = Some(sender);
+        self
+    }
+
+    /// Stamp `host` (with no port) as the top Via sent-by of every request
+    /// this transport sends, and the URL's transport (`WS`/`WSS`) as its
+    /// protocol. RFC 7118 §5: a WebSocket client is not reachable at its own
+    /// address, so it uses an `.invalid` host and responses return over the
+    /// connection. Must be a DNS-style host name.
+    pub fn with_sent_by_host(mut self, host: impl Into<String>) -> Self {
+        self.sent_by_host = Some(host.into());
         self
     }
 
@@ -927,6 +942,7 @@ impl WebSocketTransport {
                 ingress_policy,
                 tls_connector,
                 client_target: None,
+                client_sent_by_host: None,
             }),
         };
 
@@ -1002,6 +1018,7 @@ impl WebSocketTransport {
                 #[cfg(feature = "sip-policy")]
                 ingress_policy,
                 client_target: None,
+                client_sent_by_host: None,
             }),
         };
 
@@ -1023,6 +1040,19 @@ impl WebSocketTransport {
         config: WebSocketClientConfig,
     ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
         let secure = config.target.is_secure();
+        if let Some(host) = config.sent_by_host.as_deref() {
+            if host.is_empty()
+                || host.starts_with('.')
+                || host.ends_with('.')
+                || !host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+            {
+                return Err(Error::InvalidAddress(
+                    "WebSocket sent-by host must be a DNS-style host name".into(),
+                ));
+            }
+        }
         let handshake_admission =
             config
                 .handshake_admission
@@ -1093,9 +1123,33 @@ impl WebSocketTransport {
                 #[cfg(feature = "wss")]
                 tls_connector,
                 client_target: Some(config.target),
+                client_sent_by_host: config.sent_by_host,
             }),
         };
         Ok((transport, events_rx))
+    }
+
+    /// Stamp the configured sent-by host into a request's top Via
+    /// (outbound-only mode). Responses and other modes pass through.
+    fn stamp_client_via(&self, message: Message) -> Message {
+        let Some(host) = self.inner.client_sent_by_host.as_deref() else {
+            return message;
+        };
+        let Message::Request(mut request) = message else {
+            return message;
+        };
+        let transport = if self.inner.secure { "WSS" } else { "WS" };
+        for header in &mut request.headers {
+            if let rvoip_sip_core::types::TypedHeader::Via(via) = header {
+                if let Some(top) = via.0.first_mut() {
+                    top.sent_protocol.transport = transport.to_string();
+                    top.sent_by_host = rvoip_sip_core::types::uri::Host::Domain(host.to_string());
+                    top.sent_by_port = None;
+                }
+                break;
+            }
+        }
+        Message::Request(request)
     }
 
     /// The URL an outbound-only transport dials; `None` for a listening
@@ -2020,6 +2074,7 @@ impl Transport for WebSocketTransport {
             return Err(Error::TransportClosed);
         }
         validate_typed_outbound_message(&message)?;
+        let message = self.stamp_client_via(message);
 
         let destination = route.destination;
 
@@ -2095,6 +2150,18 @@ impl Transport for WebSocketTransport {
             bytes.len(),
             destination
         );
+        // Outbound-only mode stamps its sent-by host on pre-built requests
+        // too, so a retransmission matches the first send.
+        let bytes = if self.inner.client_sent_by_host.is_some() {
+            match rvoip_sip_core::parse_message(&bytes) {
+                Ok(message @ Message::Request(_)) => {
+                    bytes::Bytes::from(self.stamp_client_via(message).to_bytes())
+                }
+                _ => bytes,
+            }
+        } else {
+            bytes
+        };
 
         #[cfg(feature = "ws")]
         {
@@ -3264,6 +3331,18 @@ mod tests {
         assert!(!debug.contains("/ws"));
     }
 
+    #[test]
+    fn client_only_rejects_a_malformed_sent_by_host() {
+        let target = WebSocketClientTarget::parse("ws://127.0.0.1:1/").unwrap();
+        for host in ["", ".invalid", "a b.invalid", "host:5060"] {
+            let result = WebSocketTransport::client_only(
+                WebSocketClientConfig::new(target.clone(), "127.0.0.1:5060".parse().unwrap())
+                    .with_sent_by_host(host),
+            );
+            assert!(matches!(result, Err(Error::InvalidAddress(_))), "{host}");
+        }
+    }
+
     #[cfg(feature = "wss")]
     #[test]
     fn client_only_wss_requires_tls_client_configuration() {
@@ -3341,7 +3420,8 @@ mod tests {
         let url = format!("ws://{server_addr}/sip/ws?tenant=lab");
         let target = WebSocketClientTarget::parse(&url).unwrap();
         let (client, mut client_events) = WebSocketTransport::client_only(
-            WebSocketClientConfig::new(target, "192.0.2.10:5060".parse().unwrap()),
+            WebSocketClientConfig::new(target, "192.0.2.10:5060".parse().unwrap())
+                .with_sent_by_host("df7jal23ls0d.invalid"),
         )
         .unwrap();
         assert_eq!(
@@ -3360,6 +3440,11 @@ mod tests {
             .unwrap()
             .from("alice", "sip:alice@example.invalid", Some("tag"))
             .to("service", "sip:service@example.invalid", None)
+            .via(
+                "192.0.2.10:5060",
+                "UDP",
+                Some(&format!("z9hG4bK-client-only-{cseq}")),
+            )
             .call_id("client-only-ws")
             .cseq(cseq)
             .build();
@@ -3379,6 +3464,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(frame.starts_with("OPTIONS sip:service@example.invalid;transport=ws SIP/2.0"));
+            // RFC 7118 §5: the .invalid sent-by replaces the local address.
+            assert!(
+                frame.contains("Via: SIP/2.0/WS df7jal23ls0d.invalid;branch=z9hG4bK-client-only-"),
+                "{frame}"
+            );
+            assert!(!frame.contains("192.0.2.10"), "{frame}");
         }
         assert_eq!(returned_routes[0].destination, server_addr);
         assert_eq!(returned_routes[0].flow_id, returned_routes[1].flow_id);
