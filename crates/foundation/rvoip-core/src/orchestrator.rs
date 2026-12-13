@@ -1886,6 +1886,8 @@ pub struct Orchestrator {
     /// Set by `drain_transcriptions`; `start_transcription` is refused
     /// afterwards.
     transcriptions_draining: AtomicBool,
+    /// Set by `drain_sessions`; `start_session` is refused afterwards.
+    sessions_draining: AtomicBool,
     /// Recordings started under each Session, with the Connections each one
     /// taps. Drained when the Session's vCon is finalized so every recording
     /// can be linked to it with `Event::RecordingVconLinked`.
@@ -2472,6 +2474,7 @@ impl Orchestrator {
             transcription_teardown_tasks: ProviderTeardownTasks::default(),
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
+            sessions_draining: AtomicBool::new(false),
             session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
@@ -2583,6 +2586,7 @@ impl Orchestrator {
             transcription_teardown_tasks: ProviderTeardownTasks::default(),
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
+            sessions_draining: AtomicBool::new(false),
             session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
@@ -7326,6 +7330,9 @@ impl Orchestrator {
         medium: SessionMedium,
         invitees: Vec<ParticipantId>,
     ) -> Result<SessionId> {
+        if self.sessions_draining.load(Ordering::SeqCst) {
+            return Err(RvoipError::InvalidState("sessions are draining"));
+        }
         let registry = self.bounded_connection_lifecycles_enabled().then(|| {
             self.connection_registry_lock
                 .lock()
@@ -7556,6 +7563,161 @@ impl Orchestrator {
             connections,
             finalized,
         })
+    }
+
+    /// Drain every Session for process shutdown, within one budget.
+    ///
+    /// In order:
+    /// 1. New Sessions are refused (terminal: `start_session` fails from
+    ///    here on).
+    /// 2. Every live Session is ended through [`Self::end_session_bounded`],
+    ///    all at once, so each transport Connection is asked to end. A
+    ///    Session whose shutdown does not finish in the budget, or that
+    ///    another shutdown was already ending, is finalized directly and
+    ///    listed in [`SessionDrainReport::sessions_forced`](crate::session::SessionDrainReport::sessions_forced).
+    /// 3. Remaining recordings are stopped, then transcriptions and AI
+    ///    attachments are drained together
+    ///    ([`Self::drain_ai_and_transcriptions`]; terminal for both).
+    /// 4. Every tenant that still holds a quota slot is reported with its
+    ///    [`Self::tenant_quota_usage`].
+    ///
+    /// Connection lifecycle tasks are not drained here; call
+    /// [`Self::drain_connection_lifecycle_tasks`] afterwards (as
+    /// `RvoipApp::drain_for_shutdown` does).
+    pub async fn drain_sessions(
+        self: &Arc<Self>,
+        budget: Duration,
+    ) -> crate::session::SessionDrainReport {
+        let deadline = tokio::time::Instant::now() + budget;
+        self.sessions_draining.store(true, Ordering::SeqCst);
+
+        // 2. End every live Session, all at once. Leave a quarter of the
+        // budget for finalizing stragglers and the provider drains.
+        let per_connection_timeout = budget.saturating_mul(3) / 4;
+        let live: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.value().read().expect("session lock poisoned").state,
+                    SessionState::Initiating | SessionState::Active
+                )
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut ending = tokio::task::JoinSet::new();
+        for session_id in live {
+            let core = Arc::clone(self);
+            ending.spawn(async move {
+                core.end_session_bounded(session_id, EndReason::Normal, per_connection_timeout)
+                    .await
+            });
+        }
+        let mut sessions = Vec::new();
+        let _ = tokio::time::timeout_at(deadline, async {
+            while let Some(joined) = ending.join_next().await {
+                match joined {
+                    Ok(Ok(report)) if report.finalized => sessions.push(report),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        warn!(%error, "bounded session shutdown refused during drain")
+                    }
+                    Err(error) => {
+                        warn!(%error, "bounded session shutdown task failed during drain")
+                    }
+                }
+            }
+        })
+        .await;
+        ending.abort_all();
+        while ending.join_next().await.is_some() {}
+        // Anything still live or Ending (an abandoned or concurrent
+        // shutdown, or a Session that started while the drain began) is
+        // finalized now so its quota slot returns.
+        let stragglers: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|entry| {
+                !matches!(
+                    entry.value().read().expect("session lock poisoned").state,
+                    SessionState::Ended | SessionState::Failed
+                )
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut sessions_forced = Vec::new();
+        for session_id in stragglers {
+            if matches!(
+                self.end_session_inner(session_id.clone(), EndReason::Normal),
+                Ok(true)
+            ) {
+                sessions_forced.push(session_id);
+            }
+        }
+
+        // 3. Recordings, then transcriptions and AI.
+        let recording_ids: Vec<_> = self
+            .recordings
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut stopping = tokio::task::JoinSet::new();
+        for recording_id in recording_ids {
+            let core = Arc::clone(self);
+            stopping.spawn(async move { core.stop_recording(recording_id).await.is_ok() });
+        }
+        let mut recordings_stopped = 0;
+        let _ = tokio::time::timeout_at(deadline, async {
+            while let Some(joined) = stopping.join_next().await {
+                if matches!(joined, Ok(true)) {
+                    recordings_stopped += 1;
+                }
+            }
+        })
+        .await;
+        stopping.abort_all();
+        while stopping.join_next().await.is_some() {}
+        let recordings_remaining = self.recordings.len();
+
+        // Both drains stop admission and start every teardown before the
+        // first await, so running out of budget here leaves neither open.
+        let ai_teardowns_remaining =
+            match tokio::time::timeout_at(deadline, self.drain_ai_and_transcriptions()).await {
+                Ok(remaining) => remaining,
+                Err(_) => self.ai_teardown_count() + self.transcription_teardown_count(),
+            };
+
+        // 4. Per-tenant leftovers.
+        let mut tenants: HashSet<TenantId> = self
+            .tenant_quotas
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        tenants.extend(
+            self.conversations_by_tenant
+                .iter()
+                .map(|entry| entry.key().clone()),
+        );
+        let mut tenants_in_use: Vec<_> = tenants
+            .into_iter()
+            .filter_map(|tenant| {
+                let usage = self.tenant_quota_usage(&tenant);
+                (usage.sessions.in_use > 0
+                    || usage.recordings.in_use > 0
+                    || usage.ai_sessions.in_use > 0)
+                    .then_some((tenant, usage))
+            })
+            .collect();
+        tenants_in_use.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+
+        crate::session::SessionDrainReport {
+            sessions,
+            sessions_forced,
+            recordings_stopped,
+            recordings_remaining,
+            ai_teardowns_remaining,
+            tenants_in_use,
+        }
     }
 
     /// Body of [`Self::end_session`]. Returns `true` when this call

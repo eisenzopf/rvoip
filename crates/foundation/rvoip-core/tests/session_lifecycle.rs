@@ -835,3 +835,82 @@ async fn dropping_a_bounded_shutdown_still_finalizes_the_session() {
         }
     }
 }
+
+// ----------------------------------------------------------------------
+// Process drain (`drain_sessions`)
+// ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn drain_sessions_ends_every_session_and_returns_every_quota_slot() {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, inbound_tx) = StubAdapter::new();
+    orch.register(adapter.clone()).expect("register");
+    let tenant = TenantId::new();
+    orch.set_tenant_quotas(
+        tenant.clone(),
+        rvoip_core::config::TenantQuotas::default().with_max_concurrent_sessions(4),
+    )
+    .unwrap();
+    let cid = orch
+        .open_conversation(
+            tenant.clone(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let call = orch
+        .start_session(cid.clone(), SessionMedium::Voice, vec![])
+        .await
+        .unwrap();
+    let stuck = orch
+        .start_session(cid.clone(), SessionMedium::Voice, vec![])
+        .await
+        .unwrap();
+    let idle = orch
+        .start_session(cid.clone(), SessionMedium::Voice, vec![])
+        .await
+        .unwrap();
+    accept_inbound(&orch, &inbound_tx, &call)
+        .await
+        .expect("accept");
+    let hung = accept_inbound(&orch, &inbound_tx, &stuck)
+        .await
+        .expect("accept");
+    adapter.hang_end.lock().unwrap().push(hung.clone());
+    assert_eq!(orch.tenant_quota_usage(&tenant).sessions.in_use, 3);
+
+    let report = tokio::time::timeout(
+        Duration::from_secs(5),
+        orch.drain_sessions(Duration::from_millis(800)),
+    )
+    .await
+    .expect("drain stays bounded");
+
+    assert!(report.completed(), "{report:?}");
+    assert_eq!(report.sessions.len(), 3, "{report:?}");
+    assert!(report.sessions_forced.is_empty());
+    let stuck_report = report
+        .sessions
+        .iter()
+        .find(|r| r.session_id == stuck)
+        .expect("stuck session reported");
+    assert_eq!(stuck_report.timed_out().collect::<Vec<_>>(), vec![&hung]);
+    for sid in [&call, &stuck, &idle] {
+        assert_eq!(
+            orch.session(sid).unwrap().read().unwrap().state,
+            SessionState::Ended
+        );
+    }
+    let usage = orch.tenant_quota_usage(&tenant);
+    assert_eq!(usage.sessions.in_use, 0);
+    assert_eq!(usage.recordings.in_use, 0);
+    assert_eq!(usage.ai_sessions.in_use, 0);
+    assert!(report.tenants_in_use.is_empty());
+
+    // Draining is terminal for new Sessions.
+    assert!(matches!(
+        orch.start_session(cid, SessionMedium::Voice, vec![]).await,
+        Err(RvoipError::InvalidState(_))
+    ));
+}

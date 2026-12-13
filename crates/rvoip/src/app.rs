@@ -1112,6 +1112,20 @@ pub struct DrainOutcome {
     /// on them. Always zero from [`RvoipApp::drain`], which leaves AI work
     /// running.
     pub ai_teardowns_remaining: usize,
+    /// Sessions [`RvoipApp::drain_for_shutdown`] ended through the bounded
+    /// shutdown. Always zero from [`RvoipApp::drain`].
+    pub sessions_ended: usize,
+    /// Sessions [`RvoipApp::drain_for_shutdown`] finalized without waiting
+    /// for their Connections because their bounded shutdown did not finish
+    /// in the budget. Always zero from [`RvoipApp::drain`].
+    pub sessions_forced: usize,
+    /// Recordings still held after [`RvoipApp::drain_for_shutdown`]. Always
+    /// zero from [`RvoipApp::drain`], which leaves recordings running.
+    pub recordings_remaining: usize,
+    /// Tenants that still hold a Session, recording or AI quota slot after
+    /// [`RvoipApp::drain_for_shutdown`]; zero when every slot returned.
+    /// Always zero from [`RvoipApp::drain`].
+    pub tenants_in_use: usize,
 }
 
 /// Builder for [`RvoipApp`].
@@ -1639,42 +1653,44 @@ impl RvoipApp {
             completed,
             remaining_tasks: orchestrator.connection_lifecycle_task_count(),
             ai_teardowns_remaining: 0,
+            sessions_ended: 0,
+            sessions_forced: 0,
+            recordings_remaining: 0,
+            tenants_in_use: 0,
         }
     }
 
-    /// Like [`Self::drain`], but first tears down AI work for a process
-    /// shutdown: new AI attachments and transcriptions are refused, live
-    /// ones are torn down through the bounded provider teardown (their
-    /// quota slots return), and the teardowns are joined. Then prepared
-    /// outbound connections and connection lifecycle tasks drain, as in
-    /// [`Self::drain`], under the same budget.
+    /// Like [`Self::drain`], but first tears down every call for a process
+    /// shutdown, through [`Orchestrator::drain_sessions`]: new Sessions are
+    /// refused, every live one is ended with its transport Connections under
+    /// a time bound, recordings stop, and AI attachments and transcriptions
+    /// are torn down through the bounded provider teardown, so every quota
+    /// slot returns. Session draining gets three quarters of the budget.
+    /// Then prepared outbound connections and connection lifecycle tasks
+    /// drain, as in [`Self::drain`], within the rest.
     ///
-    /// Terminal for everything [`Self::drain`] stops, plus AI attachments
-    /// and transcriptions.
+    /// Terminal for everything [`Self::drain`] stops, plus Sessions, AI
+    /// attachments and transcriptions.
     pub async fn drain_for_shutdown(&self, budget: Duration) -> DrainOutcome {
         let orchestrator = &self.state.orchestrator;
         let deadline = tokio::time::Instant::now() + budget;
-        // Both drains stop admission and start every teardown before the
-        // first await, so a budget that runs out here still leaves AI
-        // attachments and transcriptions refused.
-        let ai_teardowns_remaining =
-            match tokio::time::timeout_at(deadline, orchestrator.drain_ai_and_transcriptions())
-                .await
-            {
-                Ok(remaining) => remaining,
-                Err(_) => {
-                    orchestrator.ai_teardown_count() + orchestrator.transcription_teardown_count()
-                }
-            };
+        let sessions = orchestrator
+            .drain_sessions(budget.saturating_mul(3) / 4)
+            .await;
+        let ai_teardowns_remaining = sessions.ai_teardowns_remaining;
         orchestrator.drain_prepared_outbound_connections().await;
         let lifecycle_completed =
             tokio::time::timeout_at(deadline, orchestrator.drain_connection_lifecycle_tasks())
                 .await
                 .is_ok();
         DrainOutcome {
-            completed: lifecycle_completed && ai_teardowns_remaining == 0,
+            completed: lifecycle_completed && sessions.completed(),
             remaining_tasks: orchestrator.connection_lifecycle_task_count(),
             ai_teardowns_remaining,
+            sessions_ended: sessions.sessions.len(),
+            sessions_forced: sessions.sessions_forced.len(),
+            recordings_remaining: sessions.recordings_remaining,
+            tenants_in_use: sessions.tenants_in_use.len(),
         }
     }
 
@@ -3081,6 +3097,10 @@ mod tests {
         assert!(outcome.completed, "idle drain should finish in budget");
         assert_eq!(outcome.remaining_tasks, 0);
         assert_eq!(outcome.ai_teardowns_remaining, 0);
+        // Whatever Sessions the app holds end in bounds and return their
+        // quota slots.
+        assert_eq!(outcome.sessions_forced, 0);
+        assert_eq!(outcome.tenants_in_use, 0);
         // AI work is refused once the drain has begun.
         assert!(matches!(
             app.state
