@@ -8,9 +8,16 @@
 
 #[cfg(feature = "moq")]
 mod moq;
+#[cfg(feature = "moq-publication")]
+mod moq_publication;
 
 #[cfg(feature = "moq")]
 pub use moq::{RedisMoqSessionLeaseConfig, RedisMoqSessionLeaseStore};
+#[cfg(feature = "moq-publication")]
+pub use moq_publication::{
+    RedisMoqPublicationAuthority, RedisMoqPublicationAuthorityConfig, RedisMoqPublicationError,
+    RedisMoqPublicationLease,
+};
 
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

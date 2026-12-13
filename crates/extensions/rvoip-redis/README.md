@@ -100,6 +100,38 @@ RVOIP_REDIS_URL=redis://127.0.0.1:6379 \
     cargo test -p rvoip-redis --features moq --test moq_session_lease_live
 ```
 
+## MOQT publication authority (`moq-publication` feature)
+
+The optional `moq-publication` feature (which enables `moq` and
+`rvoip-moq/relay-admission`) adds `RedisMoqPublicationAuthority`, which
+implements `rvoip_moq::MoqPublisherPublicationAuthority`, so it can back
+`RvoipMoqPublisherAdmission` when several replicas could publish the same
+stream. A publication is keyed by the publisher certificate's SHA-256
+fingerprint and its MOQT namespace, and has one writer at a time:
+
+- `claim(request, holder, ttl)` takes a time-limited lease, or fails with
+  `AlreadyClaimed` while a live lease exists. Every claim draws a new
+  generation from a Redis `INCR` counter, so the fence changes on every claim.
+- `renew(lease, ttl)` extends the lease and keeps its fence. It fails with
+  `StaleFence` once another holder has taken over and with `Expired` once the
+  lease has lapsed.
+- `release(lease)` ends the lease; only the current fence holder can release.
+- `active_publication` reports the live fence, so a replica that lost its lease
+  fails its next admission revalidation.
+
+Lease liveness is decided by the Redis server's clock only (the scripts read
+`TIME`), so replica clock skew cannot hand a live lease to another replica.
+The generation counter is kept for 24 hours after the last claim
+(`with_generation_retention`, never less than the lease TTL); fences also
+carry a random per-claim nonce, so they stay unique if the counter expires or
+is lost. Connection and response timeouts default to 2 seconds.
+
+```sh
+RVOIP_REDIS_URL=redis://127.0.0.1:6379 \
+    cargo test -p rvoip-redis --features moq-publication \
+    --test moq_publication_authority_live
+```
+
 ## Redis Cluster
 
 Single-node construction remains unchanged through `RedisAuthProvider::new`

@@ -85,7 +85,7 @@ FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
     "feature-targets-amazon-connect": (FeatureRun("rvoip-amazon-connect", "server"),),
     "feature-targets-moq": (
         FeatureRun("rvoip-moq", "relay-runtime"),
-        FeatureRun("rvoip-redis", "moq"),
+        FeatureRun("rvoip-redis", "moq,moq-publication"),
     ),
     # rvoip-rtc's crypto-provider contract: both built-in providers side by
     # side, and a build with neither that must fail with an actionable error.
