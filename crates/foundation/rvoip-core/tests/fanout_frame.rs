@@ -760,3 +760,290 @@ async fn a_closed_fallback_stream_is_resolved_again() {
     );
     assert_eq!(&second_rx.recv().await.expect("frame").payload[..], b"c");
 }
+
+#[tokio::test]
+async fn layered_source_sends_each_subscriber_its_chosen_layer() {
+    use rvoip_core::subscriptions::MediaLayer;
+
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    let source = StreamId::new();
+    let low = StreamId::new();
+    let high = StreamId::new();
+    let subscribers = [
+        ConnectionId::new(),
+        ConnectionId::new(),
+        ConnectionId::new(),
+    ];
+    register_connection(&events_tx, fake_inbound(publisher.clone())).await;
+    let mut receivers = Vec::new();
+    for subscriber in &subscribers {
+        let (stream, rx) = StubMediaStream::new(StreamKind::Video);
+        adapter.add_streams(subscriber.clone(), vec![stream]);
+        register_connection(&events_tx, fake_inbound(subscriber.clone())).await;
+        // Subscribing to any one layer subscribes to the source.
+        orch.add_subscription(
+            sid.clone(),
+            subscriber.clone(),
+            publisher.clone(),
+            low.clone(),
+        );
+        receivers.push(rx);
+    }
+    orch.set_publisher_stream_layer(&sid, &publisher, &source, &low, MediaLayer::LOW)
+        .expect("low layer");
+    orch.set_publisher_stream_layer(&sid, &publisher, &source, &high, MediaLayer::HIGH)
+        .expect("high layer");
+
+    // Subscriber 0 makes no choice (highest), 1 asks for low, 2 asks for a
+    // layer the source lacks and gets the closest lower one.
+    orch.set_subscriber_layer(&subscribers[1], MediaLayer::LOW)
+        .expect("choice");
+    orch.set_subscriber_layer(&subscribers[2], MediaLayer::MEDIUM)
+        .expect("choice");
+    assert_eq!(orch.subscriber_layer(&subscribers[0]), None);
+    assert_eq!(
+        orch.subscriber_layer(&subscribers[2]),
+        Some(MediaLayer::MEDIUM)
+    );
+
+    async fn expect(rx: &mut mpsc::Receiver<MediaFrame>, body: Option<&[u8]>) {
+        let got = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
+        match body {
+            Some(body) => assert_eq!(&got.expect("frame").expect("open").payload[..], body),
+            None => assert!(got.is_err(), "unexpected frame"),
+        }
+    }
+
+    let delivered = orch
+        .fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+        .await;
+    assert_eq!(delivered, 1);
+    let delivered = orch
+        .fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+        .await;
+    assert_eq!(delivered, 2);
+    expect(&mut receivers[0], Some(b"high")).await;
+    expect(&mut receivers[0], None).await;
+    expect(&mut receivers[1], Some(b"low")).await;
+    expect(&mut receivers[2], Some(b"low")).await;
+
+    // Switching layers takes effect on the next frame.
+    orch.set_subscriber_layer(&subscribers[0], MediaLayer::LOW)
+        .expect("choice");
+    orch.clear_subscriber_layer(&subscribers[1]);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+            .await,
+        1
+    );
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+            .await,
+        2
+    );
+    expect(&mut receivers[0], Some(b"low")).await;
+    expect(&mut receivers[1], Some(b"high")).await;
+    expect(&mut receivers[2], Some(b"low")).await;
+
+    // Without layer registrations the Streams fan out as plain Streams:
+    // only the subscribed one reaches subscribers, and to all of them.
+    orch.clear_publisher_stream_layer(&sid, &publisher, &low);
+    orch.clear_publisher_stream_layer(&sid, &publisher, &high);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+            .await,
+        0
+    );
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+            .await,
+        3
+    );
+
+    // Forgetting a subscriber also forgets its choice.
+    orch.drop_connection_subscriptions(&subscribers[0]);
+    assert_eq!(orch.subscriber_layer(&subscribers[0]), None);
+}
+
+#[tokio::test]
+async fn ending_the_layer_named_as_source_keeps_viewers_on_the_other_layers() {
+    use rvoip_core::subscriptions::MediaLayer;
+
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    register_connection(&events_tx, fake_inbound(publisher.clone())).await;
+    let low = StreamId::new();
+    let high = StreamId::new();
+    // Viewer 0 subscribed to the high layer, viewer 1 to the low one; the
+    // source is named after the high layer.
+    let viewers = [ConnectionId::new(), ConnectionId::new()];
+    let mut receivers = Vec::new();
+    for (viewer, layer_stream) in viewers.iter().zip([&high, &low]) {
+        let (stream, rx) = StubMediaStream::new(StreamKind::Video);
+        adapter.add_streams(viewer.clone(), vec![stream]);
+        register_connection(&events_tx, fake_inbound(viewer.clone())).await;
+        orch.add_subscription(
+            sid.clone(),
+            viewer.clone(),
+            publisher.clone(),
+            layer_stream.clone(),
+        );
+        orch.set_subscriber_layer(viewer, MediaLayer::HIGH)
+            .expect("choice");
+        receivers.push(rx);
+    }
+    orch.set_publisher_stream_layer(&sid, &publisher, &high, &low, MediaLayer::LOW)
+        .expect("low layer");
+    orch.set_publisher_stream_layer(&sid, &publisher, &high, &high, MediaLayer::HIGH)
+        .expect("high layer");
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &high, frame(StreamKind::Video, b"high"))
+            .await,
+        2
+    );
+    let resolved = adapter.allocate_calls.load(Ordering::Relaxed);
+    assert_eq!(resolved, 2);
+
+    // The high layer ends; low goes on and is now the best layer.
+    orch.drop_publisher_stream_subscriptions(&sid, &publisher, &high);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+            .await,
+        2,
+        "both viewers stay with the source"
+    );
+    for rx in &mut receivers {
+        assert_eq!(&rx.recv().await.expect("high").payload[..], b"high");
+        assert_eq!(&rx.recv().await.expect("low").payload[..], b"low");
+    }
+    // Neither viewer needed a new subscriber-side stream.
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), resolved);
+
+    // The last layer ends: the source and its viewers' routes go.
+    orch.drop_publisher_stream_subscriptions(&sid, &publisher, &low);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"low"))
+            .await,
+        0
+    );
+    assert!(orch.subscribers_for(&sid, &publisher, &high).is_empty());
+    assert!(orch.subscribers_for(&sid, &publisher, &low).is_empty());
+}
+
+#[tokio::test]
+async fn layer_settings_for_a_connection_that_is_gone_are_refused() {
+    use rvoip_core::subscriptions::MediaLayer;
+
+    let orch = Orchestrator::new(Config::default());
+    let gone = ConnectionId::new();
+    let stream = StreamId::new();
+    assert!(matches!(
+        orch.set_subscriber_layer(&gone, MediaLayer::LOW),
+        Err(RvoipError::ConnectionNotFound(_))
+    ));
+    assert_eq!(orch.subscriber_layer(&gone), None);
+    assert!(matches!(
+        orch.set_publisher_stream_layer(
+            &SessionId::new(),
+            &gone,
+            &stream,
+            &stream,
+            MediaLayer::LOW
+        ),
+        Err(RvoipError::ConnectionNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn remove_subscription_releases_the_cached_subscriber_stream() {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    let strm_id = StreamId::new();
+    let sub = ConnectionId::new();
+    let (stream, _rx) = StubMediaStream::new(StreamKind::Audio);
+    adapter.add_streams(sub.clone(), vec![stream]);
+    register_connection(&events_tx, fake_inbound(sub.clone())).await;
+
+    orch.add_subscription(sid.clone(), sub.clone(), publisher.clone(), strm_id.clone());
+    orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"1"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 1);
+
+    // Unsubscribing releases the cached stream, so subscribing again
+    // resolves a fresh one.
+    orch.remove_subscription(&sid, &sub, &publisher, &strm_id);
+    orch.add_subscription(sid.clone(), sub.clone(), publisher.clone(), strm_id.clone());
+    orch.fanout_frame(&sid, &publisher, &strm_id, frame(StreamKind::Audio, b"2"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn unsubscribing_one_layer_keeps_the_stream_while_another_is_followed() {
+    use rvoip_core::subscriptions::MediaLayer;
+
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, events_tx) = StubAdapter::new();
+    orch.register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .unwrap();
+    let sid = SessionId::new();
+    let publisher = ConnectionId::new();
+    register_connection(&events_tx, fake_inbound(publisher.clone())).await;
+    let low = StreamId::new();
+    let high = StreamId::new();
+    let viewer = ConnectionId::new();
+    let (stream, mut rx) = StubMediaStream::new(StreamKind::Video);
+    adapter.add_streams(viewer.clone(), vec![stream]);
+    register_connection(&events_tx, fake_inbound(viewer.clone())).await;
+    for layer_stream in [&low, &high] {
+        orch.add_subscription(
+            sid.clone(),
+            viewer.clone(),
+            publisher.clone(),
+            layer_stream.clone(),
+        );
+    }
+    orch.set_publisher_stream_layer(&sid, &publisher, &high, &low, MediaLayer::LOW)
+        .expect("low layer");
+    orch.set_publisher_stream_layer(&sid, &publisher, &high, &high, MediaLayer::HIGH)
+        .expect("high layer");
+    orch.set_subscriber_layer(&viewer, MediaLayer::LOW)
+        .expect("choice");
+    orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"a"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 1);
+
+    // Still following low: the source-keyed stream stays.
+    orch.remove_subscription(&sid, &viewer, &publisher, &high);
+    orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"b"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(&rx.recv().await.unwrap().payload[..], b"a");
+    assert_eq!(&rx.recv().await.unwrap().payload[..], b"b");
+
+    // Following nothing: the stream is released and no frame arrives.
+    orch.remove_subscription(&sid, &viewer, &publisher, &low);
+    assert_eq!(
+        orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"c"))
+            .await,
+        0
+    );
+    orch.add_subscription(sid.clone(), viewer.clone(), publisher.clone(), low.clone());
+    orch.fanout_frame(&sid, &publisher, &low, frame(StreamKind::Video, b"d"))
+        .await;
+    assert_eq!(adapter.allocate_calls.load(Ordering::Relaxed), 2);
+}
