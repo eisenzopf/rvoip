@@ -26,8 +26,8 @@ jobs:
         with:
           node-version: '22'
       - run: npm --prefix sdk/uctp-js ci
-      # Includes the shared application-profile vectors from
-      # crates/uctp/rvoip-uctp/tests/vectors (test/vectors.test.mjs).
+      # Includes the shared wire vectors under
+      # crates/uctp/rvoip-uctp/tests/vectors/.
       - name: Unit and wire-vector tests
         run: npm --prefix sdk/uctp-js test
       - run: npm --prefix sdk/uctp-js run test:types

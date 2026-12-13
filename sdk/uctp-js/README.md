@@ -40,10 +40,10 @@ QUIC and WebTransport are separate clients, outside this package.
 
 ## Wire vectors
 
-`npm test` also runs the shared application-profile vectors in
-`crates/uctp/rvoip-uctp/tests/vectors/application_profile/`, the same files the
-Rust coordinator tests use. The mechanism they cover is specified in
-`docs/CONVERSATION_PROTOCOL.md` §17.
+`npm test` also runs the shared wire vectors under
+`crates/uctp/rvoip-uctp/tests/vectors/`, the same files the Rust tests use.
+Each vector directory has a README naming the section of
+`docs/CONVERSATION_PROTOCOL.md` it covers.
 
 ## Packaging
 
