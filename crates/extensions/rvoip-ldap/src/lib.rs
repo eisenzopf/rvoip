@@ -6,6 +6,7 @@
 
 use async_trait::async_trait;
 use ldap3::{LdapConnAsync, LdapConnSettings, Scope, SearchEntry};
+use rustls::pki_types::pem::PemObject;
 use rvoip_auth_core::{CredentialAuthError, PasswordVerifier};
 use rvoip_core_traits::identity::IdentityAssurance;
 use rvoip_core_traits::ids::IdentityId;
@@ -197,7 +198,7 @@ impl LdapTlsPolicy {
         let mut roots = native_root_store();
         for pem in &self.extra_ca_pem {
             let mut added = 0usize;
-            for certificate in rustls_pemfile::certs(&mut pem.as_slice()) {
+            for certificate in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
                 let certificate = certificate.map_err(|_| {
                     LdapVerifierError::Config("LDAP extra CA PEM could not be parsed".to_string())
                 })?;

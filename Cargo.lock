@@ -7707,7 +7707,6 @@ dependencies = [
  "rcgen 0.14.12",
  "rustls",
  "rustls-native-certs",
- "rustls-pemfile",
  "rvoip-auth-core",
  "rvoip-core-traits",
  "thiserror 2.0.21",
