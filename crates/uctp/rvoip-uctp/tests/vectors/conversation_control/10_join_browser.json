@@ -1,0 +1,46 @@
+{
+  "name": "10_join_browser",
+  "description": "session.update kind join_browser prepares a browser Connection and replies with its connection.offer.",
+  "request": {
+    "v": 1,
+    "type": "session.update",
+    "id": "env_cc10",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "kind": "join_browser"
+    }
+  },
+  "outcome": {
+    "reply_type": "BrowserOffer",
+    "reply": {
+      "v": 1,
+      "type": "connection.offer",
+      "id": "env_cc10r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "sid": "sess_vector",
+      "connid": "conn_browser",
+      "in_reply_to": "env_cc10",
+      "payload": {
+        "profile": "conversation-control/1",
+        "sid": "sess_vector",
+        "connid": "conn_browser",
+        "substrate": "webrtc",
+        "substrate_setup": {
+          "sdp_type": "offer",
+          "sdp": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendrecv\r\na=rtpmap:111 opus/48000/2\r\na=setup:actpass\r\n"
+        },
+        "ice_servers": [
+          {
+            "urls": [
+              "stun:stun.example.com:3478"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

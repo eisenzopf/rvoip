@@ -1,0 +1,22 @@
+{
+  "name": "38_negative_cursor",
+  "description": "after is a nonnegative integer.",
+  "request": {
+    "v": 1,
+    "type": "conversation.subscribe",
+    "id": "env_cc38",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "after": -1
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "invalid-payload"
+    }
+  }
+}

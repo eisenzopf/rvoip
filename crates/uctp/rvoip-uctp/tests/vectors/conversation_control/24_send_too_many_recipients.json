@@ -1,0 +1,58 @@
+{
+  "name": "24_send_too_many_recipients",
+  "description": "to holds at most 32 Participants.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc24",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_0",
+        "part_1",
+        "part_2",
+        "part_3",
+        "part_4",
+        "part_5",
+        "part_6",
+        "part_7",
+        "part_8",
+        "part_9",
+        "part_10",
+        "part_11",
+        "part_12",
+        "part_13",
+        "part_14",
+        "part_15",
+        "part_16",
+        "part_17",
+        "part_18",
+        "part_19",
+        "part_20",
+        "part_21",
+        "part_22",
+        "part_23",
+        "part_24",
+        "part_25",
+        "part_26",
+        "part_27",
+        "part_28",
+        "part_29",
+        "part_30",
+        "part_31",
+        "part_32"
+      ],
+      "body": "Can we confirm the revised pickup time?"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "invalid-recipients"
+    }
+  }
+}

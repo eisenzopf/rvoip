@@ -1,0 +1,30 @@
+{
+  "name": "04_conversation_close",
+  "description": "The owner closes a settled Conversation with a verification note.",
+  "request": {
+    "v": 1,
+    "type": "conversation.close",
+    "id": "env_cc04",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "verification_note": "All arrangements confirmed with every participant."
+    }
+  },
+  "outcome": {
+    "reply_type": "Closed",
+    "reply": {
+      "v": 1,
+      "type": "conversation.closed",
+      "id": "env_cc04r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc04",
+      "payload": {
+        "profile": "conversation-control/1",
+        "state": "closed"
+      }
+    }
+  }
+}

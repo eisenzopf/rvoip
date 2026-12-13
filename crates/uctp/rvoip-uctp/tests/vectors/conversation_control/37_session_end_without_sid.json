@@ -1,0 +1,21 @@
+{
+  "name": "37_session_end_without_sid",
+  "description": "session.end needs sid.",
+  "request": {
+    "v": 1,
+    "type": "session.end",
+    "id": "env_cc37",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "sid-required"
+    }
+  }
+}

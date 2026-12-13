@@ -1,0 +1,50 @@
+{
+  "name": "07_message_history",
+  "description": "History pages are in insertion order with a cursor and has_more.",
+  "request": {
+    "v": 1,
+    "type": "message.history",
+    "id": "env_cc07",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "after": 0
+    }
+  },
+  "outcome": {
+    "reply_type": "HistoryPage",
+    "reply": {
+      "v": 1,
+      "type": "message.history",
+      "id": "env_cc07r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc07",
+      "payload": {
+        "profile": "conversation-control/1",
+        "messages": [
+          {
+            "id": "msg_1",
+            "conversation_id": "conv_vector",
+            "from_participant": "part_owner",
+            "medium": "chat",
+            "body": "Can we confirm the revised pickup time?",
+            "state": "accepted",
+            "created_at": "2026-01-01T00:00:00Z"
+          },
+          {
+            "id": "msg_in_1",
+            "conversation_id": "conv_vector",
+            "medium": "sms",
+            "body": "Yes, see you then.",
+            "state": "received",
+            "created_at": "2026-01-01T00:00:05Z"
+          }
+        ],
+        "cursor": 2,
+        "has_more": false
+      }
+    }
+  }
+}

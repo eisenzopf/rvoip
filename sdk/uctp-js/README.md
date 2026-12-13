@@ -29,8 +29,9 @@ try {
 ```
 
 `your-operation`, profile names, history cursors and application payloads belong
-to the host. The client does not prescribe the experimental Parley
-`conversation-control/1` schema or implement WebRTC/media. Omit
+to the host. For the standard `conversation-control/1` profile, see
+`docs/CONVERSATION_PROTOCOL.md` §18; `npm test` runs its shared vectors. The
+client does not implement WebRTC/media. Omit
 `applicationProfile` for profile-free UCTP controls. When a profile is supplied,
 the client requires it in the correlated `auth.challenge` before submitting the
 bearer credential and adds it to commands. Rvoip's opt-in application dispatch

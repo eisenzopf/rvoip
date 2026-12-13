@@ -1,0 +1,25 @@
+{
+  "name": "21_send_without_cid",
+  "description": "Every operation except conversation.create needs a cid.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc21",
+    "ts": "2026-01-01T00:00:00Z",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_guest"
+      ],
+      "body": "Can we confirm the revised pickup time?"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "cid-required"
+    }
+  }
+}

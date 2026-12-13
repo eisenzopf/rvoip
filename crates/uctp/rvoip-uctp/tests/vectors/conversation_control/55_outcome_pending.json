@@ -1,0 +1,26 @@
+{
+  "name": "55_outcome_pending",
+  "description": "Host rule: a replay whose first delivery has no recorded outcome yet.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc55",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_guest"
+      ],
+      "body": "Can we confirm the revised pickup time?"
+    }
+  },
+  "outcome": {
+    "source": "host",
+    "error": {
+      "code": 409,
+      "reason": "outcome-pending"
+    }
+  }
+}

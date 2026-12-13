@@ -1,0 +1,23 @@
+{
+  "name": "53_observer_capacity",
+  "description": "Host rule: live observer capacity is bounded.",
+  "request": {
+    "v": 1,
+    "type": "conversation.subscribe",
+    "id": "env_cc53",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "after": 14,
+      "live": true
+    }
+  },
+  "outcome": {
+    "source": "host",
+    "error": {
+      "code": 429,
+      "reason": "observer-capacity"
+    }
+  }
+}

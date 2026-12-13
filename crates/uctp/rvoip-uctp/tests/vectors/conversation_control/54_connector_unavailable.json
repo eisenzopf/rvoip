@@ -1,0 +1,27 @@
+{
+  "name": "54_connector_unavailable",
+  "description": "Host rule: a delivery connector that is not configured.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc54",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_guest"
+      ],
+      "body": "Can we confirm the revised pickup time?",
+      "delivery": "sms"
+    }
+  },
+  "outcome": {
+    "source": "host",
+    "error": {
+      "code": 503,
+      "reason": "connector-unavailable"
+    }
+  }
+}

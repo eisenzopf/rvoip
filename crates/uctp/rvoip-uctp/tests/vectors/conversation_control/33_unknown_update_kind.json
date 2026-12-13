@@ -1,0 +1,23 @@
+{
+  "name": "33_unknown_update_kind",
+  "description": "session.update kinds outside this profile are refused; hosts define extensions under their own profile names.",
+  "request": {
+    "v": 1,
+    "type": "session.update",
+    "id": "env_cc33",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "sid": "sess_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "kind": "example_extension"
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "unknown-session-update-kind"
+    }
+  }
+}

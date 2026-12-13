@@ -1,0 +1,51 @@
+{
+  "name": "05_message_send_chat",
+  "description": "A chat message to explicit Participant IDs is accepted with one queued delivery per recipient.",
+  "request": {
+    "v": 1,
+    "type": "message.send",
+    "id": "env_cc05",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "msg_id": "msg_1",
+      "to": [
+        "part_guest"
+      ],
+      "body": "Can we confirm the revised pickup time?"
+    }
+  },
+  "outcome": {
+    "reply_type": "MessageAccepted",
+    "reply": {
+      "v": 1,
+      "type": "ack",
+      "id": "env_cc05r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc05",
+      "payload": {
+        "profile": "conversation-control/1",
+        "message": {
+          "msg_id": "msg_1",
+          "from": "part_owner",
+          "to": [
+            "part_guest"
+          ],
+          "body": "Can we confirm the revised pickup time?",
+          "content_type": "text/plain",
+          "delivery": "chat",
+          "state": "accepted",
+          "deliveries": [
+            {
+              "id": "dlv_1",
+              "participant_id": "part_guest",
+              "state": "queued"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

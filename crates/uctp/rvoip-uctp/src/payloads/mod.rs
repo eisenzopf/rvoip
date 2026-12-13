@@ -13,6 +13,7 @@ pub mod capability;
 pub mod connection;
 pub mod control;
 pub mod conversation;
+pub mod conversation_control;
 pub mod message;
 pub mod session;
 pub mod stream;

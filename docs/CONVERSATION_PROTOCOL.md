@@ -1813,6 +1813,170 @@ This mechanism is additive (§16): no new envelope type and no version change.
 A server that serves no profile behaves exactly as before, and a client that
 sends no `payload.profile` sees ordinary dispatch on every server.
 
+## 18. Standard profile: `conversation-control/1`
+
+`conversation-control/1` is a standard application profile (§17) for
+applications that coordinate messaging and voice in one durable Conversation:
+provisioning, a replayable event journal, addressed messages, a voice Session
+and a browser joining it. It freezes the experimental `conversation-control`
+payloads that predate this section (see §18.8).
+
+The profile is additive and **off by default**. A server advertises
+`conversation-control/1` in `auth.challenge.server_capabilities.application_profiles`
+only when its host installs an application handler for it; stock servers do
+not. Typed payloads and the request rules below are in
+`rvoip_uctp::payloads::conversation_control` (`PROFILE`, `parse_request`).
+Shared vectors are in `crates/uctp/rvoip-uctp/tests/vectors/conversation_control/`.
+
+### 18.1 Scope and the rest of the world
+
+Only the operations in §18.3 belong to `conversation-control/1`. Under this
+profile, an envelope `type` outside that table is refused with `501`
+`unsupported-command`, and a `session.update` `kind` outside it with `400`
+`unknown-session-update-kind`. A host that needs more operations defines them
+under **its own profile name** (§17.1). They are not part of this standard,
+and clients MUST NOT assume another server offers them.
+
+### 18.2 Identity, roles and addressing
+
+- `cid` names the durable Conversation, `sid` a voice Session and `connid` a
+  Connection. None of them grants access. Every request is authorized against
+  the authenticated principal, which needs the `uctp:conversation-control`
+  scope (§17.3). The principal is bound to one Participant. A payload can never
+  name a different sender.
+- Roles: `owner` and `assistant` observe everything in the Conversation. Other
+  roles see their own messages and the deliveries addressed to them. Endpoint
+  addresses (`sms`, `sip`) of other Participants are omitted for them.
+- Clients address **Participants**, never phone numbers, URIs or provider
+  accounts. Each Participant's SMS address and SIP route are provisioned by the
+  host at `conversation.create`.
+- Every reply carries `payload.profile: "conversation-control/1"` and the
+  request's `cid`.
+
+### 18.3 Operations
+
+| Request `type` | Envelope ids | Request payload (besides `profile`) | Reply |
+|---|---|---|---|
+| `conversation.create` | no `cid` | `participants`: nonempty list of `{alias, name, role, sms?, sip?}` | `conversation.opened` with the new `cid`: `{participants: [Member], policy: "persistent"}` |
+| `conversation.subscribe` | `cid` | `after?` (cursor, default 0), `live?` (bool) | `conversation.snapshot`: `{state: "open"\|"closed", participants, events: [JournalEvent] (≤500), cursor, capabilities, subscription?}` |
+| `conversation.close` | `cid`, no `sid`/`connid` | `verification_note` (nonempty) | `conversation.closed`: `{state: "closed"}` |
+| `message.send` | `cid` | `msg_id`, `to` (1–32 distinct Participant IDs), `body` (1–16000 bytes), `content_type?` (default `text/plain`), `delivery?` (`chat` default, or `sms`), `in_reply_to_msg?` | `ack`: `{message: {msg_id, from, to, body, content_type, delivery, in_reply_to_msg?, state: "accepted", deliveries: [{id, participant_id, state}]}}` |
+| `message.history` | `cid` | `after?` | `message.history`: `{messages: [{id, conversation_id, from_participant?, medium, body, state, created_at}] (≤500), cursor, has_more}` |
+| `session.invite` | `cid`, no `sid` | `medium: "voice"`, `to` (one Participant ID), `purpose` | `ack`: `{session: {sid, connid, participant_id, state: "accepted"}}` |
+| `session.end` | `cid`, `sid` | — | `ack`: `{session: {sid, state: "ended"}}` |
+| `session.update` `kind: "join_browser"` | `cid`, `sid` | `kind` | `connection.offer` (with the new `connid`): `{sid, connid, substrate: "webrtc", substrate_setup: {sdp_type: "offer", sdp}, ice_servers}` |
+| `connection.answer` | `cid`, `sid`, `connid` | `substrate_setup: {sdp_type: "answer", sdp}` | `ack`: `{connection: {sid, connid, state: "answered"}}` |
+| `session.update` `kind: "handoff_to_browser"` | `cid`, `sid`, `connid` (the answered browser) | `kind` | `ack`: `{session: {sid, connid, retained_connid, state: "speaking"}}` |
+| `connection.end` | `cid`, `sid`, `connid` | — | `ack`: `{connid, state: "ended"}` |
+
+`Member` is `{participant_id, subject?, alias, name, role, sms?, sip?}`.
+`JournalEvent` is `{seq, cid, event_type, request_id?, payload, created_at}`.
+`capabilities.operations` lists the operations this server supports, which
+may be a subset (for example, no voice). Other `capabilities` keys are
+host-defined. Hosts may add fields to any reply; clients ignore fields they do
+not know.
+
+Notes on specific operations:
+
+- **`conversation.create`** is restricted to an administrator principal. Under
+  this profile it replaces the core `conversation.create` payload (§7.1), whose
+  envelopes carry no `payload.profile`.
+- **`message.send`** with `delivery: "sms"` requires `content_type: text/plain`
+  and an SMS address for every recipient, and only `owner` or `assistant` may
+  use it. `in_reply_to_msg` must name a message visible to the sender.
+  Accepting a message is not delivery: each delivery's `state` moves through
+  `queued`, `sent`, `delivered`, `failed` or `unknown`, and final states never
+  regress.
+- **`session.invite`** places a voice call to the Participant's provisioned
+  route. A client never supplies a destination.
+- **Browser join.** The browser answers a `join_browser` offer with
+  `connection.answer`. The server accepts ICE/DTLS on that Connection before it
+  allows `handoff_to_browser`, and the existing speaking route is kept until
+  the handoff. `session.end` ends the whole Session; `connection.end` ends only
+  the browser Connection.
+- **`conversation.close`** is `owner`-only. It succeeds only when no Session is
+  active and no message submission is unsettled. History stays readable, and
+  later effects are refused with `409`.
+
+### 18.4 Journal, snapshots and live leases
+
+The journal is an ordered list of facts per Conversation, filtered for each
+Participant's visibility. `seq` values increase but may skip numbers. A client
+drains pages by repeating `conversation.subscribe` with `after` set to the last
+`cursor` it actually saw, until a page returns fewer than 500 events.
+
+`live: true` also requests a lease, `subscription: {id, expires_at}`. It lasts
+at most 30 seconds and ends no later than the principal's token. While it
+lasts, the server pushes each new fact as
+
+```json
+{"type": "conversation.event", "cid": "conv_...",
+ "payload": {"profile": "conversation-control/1", "subscription_id": "sub_...", "event": { /* JournalEvent */ }}}
+```
+
+and, best effort, `conversation.subscription_ended` with
+`{subscription_id, reason, cursor}`. Clients MUST honour `expires_at` even if
+the notice never arrives, and recover with a fresh subscribe from their last
+cursor. Each peer may hold one live lease per Conversation (a second is `409`),
+and the server bounds the total (`429`). Polling without `live` always works.
+
+### 18.5 Replay and idempotency
+
+§17.6 applies. In addition, a `conversation-control/1` host persists every
+mutating command's outcome keyed on the principal and envelope `id`, together
+with a fingerprint of `type`, `cid`, `sid`, `connid` and `payload`, before it
+acts:
+
+- The same `id` and content returns the stored reply, even after a reconnect,
+  and with membership checked again.
+- The same `id` with different content is `409`.
+- An `id` whose first delivery has no recorded outcome yet is `409`
+  `outcome-pending`. The client reconciles through the journal before it
+  issues a new command.
+
+Read requests (`conversation.subscribe`, `message.history`) should use a fresh
+`id` each time; replaying an old one returns its cached page. The server never
+blindly resubmits a provider effect (an SMS, a call) whose outcome is unknown.
+
+### 18.6 Errors
+
+Errors are §17.4 profile errors (`category: "application"`).
+
+| Code | Meaning | `reason` values defined here |
+|---|---|---|
+| 400 | Invalid command (rules in §18.3) | `cid-required`, `cid-not-allowed`, `sid-required`, `sid-not-allowed`, `connid-required`, `binding-required`, `binding-not-allowed`, `participants-required`, `invalid-recipients`, `invalid-msg-id`, `invalid-body`, `invalid-delivery`, `sms-requires-text-plain`, `verification-note-required`, `medium-must-be-voice`, `to-required`, `purpose-required`, `unknown-session-update-kind`, `answer-sdp-required`, `invalid-payload`, `profile-mismatch` |
+| 401 | Authentication | (§17.3) |
+| 403 | Membership or role | for example `not-a-member` |
+| 409 | Conflict: closed Conversation, second live lease, changed replay, pending outcome | for example `conversation-closed`, `subscription-active`, `outcome-pending` |
+| 429 | Live observer capacity | for example `observer-capacity` |
+| 501 | Operation outside this profile | `unsupported-command` |
+| 503 | A connector (SMS, voice) is not available | for example `connector-unavailable` |
+
+Unsupported commands never fall back to another API.
+
+### 18.7 Application content in messages
+
+Structured application content travels as an ordinary `message.send` with
+`content_type: application/json` and a `body` that carries its own `type` and
+`version`. Such bodies are application data, not protocol operations. Hosts
+and clients validate them themselves, and the sender attribution comes from
+the authenticated principal, never from the body.
+
+### 18.8 Migration from the experimental payloads
+
+The experimental payloads used the same profile string and operation names. For
+the operations in §18.3, the wire is unchanged, apart from these clarifications:
+
+| Experimental | `conversation-control/1` |
+|---|---|
+| `conversation.subscribe`, `conversation.snapshot`, `conversation.event`, `conversation.subscription_ended` (marked experimental) | Same names and payloads, now standard. |
+| `conversation.snapshot.subscription: null` when no lease | The field is omitted; receivers MUST accept `null` too. |
+| `message.send` ack `in_reply_to_msg: null` | The field is omitted when unset; receivers MUST accept `null` too. |
+| Host and deployment fields in `capabilities` and snapshots (implementation identity, provider modes, eligibility lists) | Host-defined; not part of the standard. Only `capabilities.operations` is defined. |
+| `message.history` rows with storage fields (tenant, provider ids) | Host-defined; only the fields in §18.3 are defined. |
+| `session.update` kinds and operation types beyond §18.3 | Not part of `conversation-control/1`; move them to a host-specific profile name (§18.1). |
+
+
 ---
 
 **Reviewers:** §3 (envelope format), §5 (auth), §7 (lifecycle), §8 (capabilities), and §10 (media transport) are the load-bearing sections — those settle the wire shape. §12 (interop) pins down the gateway boundary, which is the unique architectural commitment of UCTP relative to SIP and WebRTC.

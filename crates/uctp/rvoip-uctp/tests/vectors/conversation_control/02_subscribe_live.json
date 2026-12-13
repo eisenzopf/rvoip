@@ -1,0 +1,100 @@
+{
+  "name": "02_subscribe_live",
+  "description": "A subscribe with live: true returns a snapshot page and a lease; events follow as conversation.event pushes.",
+  "request": {
+    "v": 1,
+    "type": "conversation.subscribe",
+    "id": "env_cc02",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "after": 0,
+      "live": true
+    }
+  },
+  "outcome": {
+    "reply_type": "Snapshot",
+    "reply": {
+      "v": 1,
+      "type": "conversation.snapshot",
+      "id": "env_cc02r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc02",
+      "payload": {
+        "profile": "conversation-control/1",
+        "state": "open",
+        "participants": [
+          {
+            "participant_id": "part_owner",
+            "subject": "user_owner",
+            "alias": "owner",
+            "name": "Owner",
+            "role": "owner",
+            "sms": "+15550100",
+            "sip": "sip:owner@example.com"
+          },
+          {
+            "participant_id": "part_assistant",
+            "subject": "agent_assistant",
+            "alias": "assistant",
+            "name": "Assistant",
+            "role": "assistant"
+          },
+          {
+            "participant_id": "part_guest",
+            "subject": "user_guest",
+            "alias": "guest",
+            "name": "Guest",
+            "role": "guest",
+            "sms": "+15550101"
+          }
+        ],
+        "events": [
+          {
+            "seq": 11,
+            "cid": "conv_vector",
+            "event_type": "message.accepted",
+            "request_id": "env_cc05",
+            "payload": {
+              "msg_id": "msg_1"
+            },
+            "created_at": "2026-01-01T00:00:00Z"
+          },
+          {
+            "seq": 14,
+            "cid": "conv_vector",
+            "event_type": "session.ended",
+            "payload": {
+              "sid": "sess_vector"
+            },
+            "created_at": "2026-01-01T00:00:05Z"
+          }
+        ],
+        "cursor": 14,
+        "capabilities": {
+          "operations": [
+            "conversation.subscribe",
+            "conversation.close",
+            "message.send",
+            "message.history",
+            "session.update",
+            "session.invite",
+            "session.end",
+            "connection.answer",
+            "connection.end"
+          ],
+          "delivery": [
+            "chat",
+            "sms"
+          ]
+        },
+        "subscription": {
+          "id": "sub_1",
+          "expires_at": "2026-01-01T00:00:30Z"
+        }
+      }
+    }
+  }
+}

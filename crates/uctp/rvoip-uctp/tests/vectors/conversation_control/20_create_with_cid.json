@@ -1,0 +1,28 @@
+{
+  "name": "20_create_with_cid",
+  "description": "conversation.create must not name an existing cid.",
+  "request": {
+    "v": 1,
+    "type": "conversation.create",
+    "id": "env_cc20",
+    "ts": "2026-01-01T00:00:00Z",
+    "cid": "conv_vector",
+    "payload": {
+      "profile": "conversation-control/1",
+      "participants": [
+        {
+          "alias": "owner",
+          "name": "Owner",
+          "role": "owner"
+        }
+      ]
+    }
+  },
+  "outcome": {
+    "source": "profile",
+    "error": {
+      "code": 400,
+      "reason": "cid-not-allowed"
+    }
+  }
+}

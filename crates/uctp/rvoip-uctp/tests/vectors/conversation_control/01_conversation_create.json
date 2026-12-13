@@ -1,0 +1,74 @@
+{
+  "name": "01_conversation_create",
+  "description": "An administrator provisions a Conversation; the reply carries the new cid and the provisioned Participants.",
+  "request": {
+    "v": 1,
+    "type": "conversation.create",
+    "id": "env_cc01",
+    "ts": "2026-01-01T00:00:00Z",
+    "payload": {
+      "profile": "conversation-control/1",
+      "participants": [
+        {
+          "alias": "owner",
+          "name": "Owner",
+          "role": "owner",
+          "sms": "+15550100",
+          "sip": "sip:owner@example.com"
+        },
+        {
+          "alias": "assistant",
+          "name": "Assistant",
+          "role": "assistant"
+        },
+        {
+          "alias": "guest",
+          "name": "Guest",
+          "role": "guest",
+          "sms": "+15550101"
+        }
+      ]
+    }
+  },
+  "outcome": {
+    "reply_type": "Opened",
+    "reply": {
+      "v": 1,
+      "type": "conversation.opened",
+      "id": "env_cc01r",
+      "ts": "2026-01-01T00:00:00Z",
+      "cid": "conv_vector",
+      "in_reply_to": "env_cc01",
+      "payload": {
+        "profile": "conversation-control/1",
+        "participants": [
+          {
+            "participant_id": "part_owner",
+            "subject": "user_owner",
+            "alias": "owner",
+            "name": "Owner",
+            "role": "owner",
+            "sms": "+15550100",
+            "sip": "sip:owner@example.com"
+          },
+          {
+            "participant_id": "part_assistant",
+            "subject": "agent_assistant",
+            "alias": "assistant",
+            "name": "Assistant",
+            "role": "assistant"
+          },
+          {
+            "participant_id": "part_guest",
+            "subject": "user_guest",
+            "alias": "guest",
+            "name": "Guest",
+            "role": "guest",
+            "sms": "+15550101"
+          }
+        ],
+        "policy": "persistent"
+      }
+    }
+  }
+}
