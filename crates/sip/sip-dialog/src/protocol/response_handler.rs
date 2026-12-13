@@ -174,12 +174,32 @@ pub(crate) fn extract_nat_discovery(
     let received_ip = via.received()?;
     let rport = via.rport()??;
 
+    // RFC 7118 §5: a WebSocket client identifies itself by an `.invalid`
+    // sent-by. The server's received/rport then names the connection's
+    // ephemeral TCP endpoint, which is not an address anyone can reach the
+    // client at, so it is not a NAT observation. Checked only once
+    // received/rport are present, so other responses pay nothing for it.
+    if via.0.first().is_some_and(|top| {
+        matches!(&top.sent_by_host, rvoip_sip_core::types::uri::Host::Domain(host)
+            if is_invalid_host(host))
+    }) {
+        return None;
+    }
+
     if received_ip == local_addr.ip() && rport == local_addr.port() {
         // No NAT — discovered address matches what we already know.
         return None;
     }
 
     Some(std::net::SocketAddr::new(received_ip, rport))
+}
+
+/// `true` for a host in the reserved `.invalid` TLD (RFC 2606), as a
+/// WebSocket client uses for its Via sent-by (RFC 7118 §5).
+fn is_invalid_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.len() > ".invalid".len()
+        && host[host.len() - ".invalid".len()..].eq_ignore_ascii_case(".invalid")
 }
 
 /// Inspect the top `Via` header of an inbound response. If it carries
@@ -496,6 +516,25 @@ mod nat_discovery_tests {
                 54321
             ))
         );
+    }
+
+    #[test]
+    fn websocket_invalid_sent_by_is_not_a_nat_observation() {
+        // RFC 7118 §5: received/rport on an `.invalid` sent-by names the
+        // WebSocket connection's ephemeral endpoint, not a reachable address.
+        for host in ["df7jal23ls0d.invalid", "DF7JAL23LS0D.INVALID."] {
+            let mut response = response_with_via(vec![
+                Param::Received(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
+                Param::Rport(Some(54012)),
+            ]);
+            if let Some(TypedHeader::Via(via)) = response.headers.first_mut() {
+                via.0[0].sent_by_host = rvoip_sip_core::types::uri::Host::Domain(host.into());
+                via.0[0].sent_by_port = None;
+            }
+            assert_eq!(extract_nat_discovery(local(), &response), None, "{host}");
+        }
+        assert!(!super::is_invalid_host("invalid"));
+        assert!(!super::is_invalid_host("example.com"));
     }
 
     #[test]

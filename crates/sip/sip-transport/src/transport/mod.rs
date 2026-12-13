@@ -35,7 +35,7 @@ pub use tls::TlsTransport;
 #[cfg(feature = "sip-policy")]
 pub use tls_policy::{TlsPolicyBindingError, TlsPolicyBindings};
 pub use udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
-pub use ws::WebSocketTransport;
+pub use ws::{WebSocketClientConfig, WebSocketClientTarget, WebSocketTransport};
 
 /// Enforce credential-header wire safety at a typed transport boundary.
 ///

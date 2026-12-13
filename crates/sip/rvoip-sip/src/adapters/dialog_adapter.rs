@@ -5440,7 +5440,14 @@ impl DialogAdapter {
         // response carries `received=`/`rport=` which populates the
         // discovery cache; subsequent REGISTERs (refresh, auth retry)
         // use the discovered address.
-        let rewritten_contact = if let Some(public) = self.dialog_api.discovered_public_addr().await
+        // An RFC 7118 `.invalid` Contact names a WebSocket client reached
+        // over its connection; a NAT observation must never replace it. The
+        // host check runs only when a NAT observation exists.
+        let rewritten_contact = if let Some(public) = self
+            .dialog_api
+            .discovered_public_addr()
+            .await
+            .filter(|_| !contact_host_is_invalid(&requested_contact_uri))
         {
             let rewritten = rewrite_contact_host(&requested_contact_uri, public);
             if rewritten != requested_contact_uri {
@@ -8420,6 +8427,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_contact_hosts_are_detected() {
+        assert!(contact_host_is_invalid(
+            "sip:alice@df7jal23ls0d.invalid;transport=ws"
+        ));
+        assert!(contact_host_is_invalid("<sip:alice@X1.INVALID>"));
+        assert!(!contact_host_is_invalid("sip:alice@192.168.1.10:5060"));
+        assert!(!contact_host_is_invalid("sip:alice@invalid.example.com"));
+        assert!(!contact_host_is_invalid("sip:invalid@example.com"));
+    }
+
+    #[test]
     fn rewrite_contact_preserves_uri_params() {
         let input = "sip:alice@192.168.1.10:5060;transport=tcp";
         assert_eq!(
@@ -8581,6 +8599,23 @@ mod tests {
 /// We deliberately don't lean on a full URI parser here — the input
 /// is always a Contact value we built ourselves earlier in the
 /// pipeline, so the structure is predictable.
+/// `true` when a Contact URI's host is in the reserved `.invalid` TLD
+/// (RFC 7118 §5 WebSocket client identity).
+pub(crate) fn contact_host_is_invalid(contact: &str) -> bool {
+    let uri = contact.trim().trim_start_matches('<');
+    let uri = uri.split(['>', ';', '?']).next().unwrap_or_default();
+    let host_port = uri.rsplit_once('@').map_or_else(
+        || uri.split_once(':').map_or(uri, |(_, rest)| rest),
+        |(_, host)| host,
+    );
+    let host = host_port
+        .split_once(':')
+        .map_or(host_port, |(host, _)| host)
+        .trim_end_matches('.');
+    host.len() > ".invalid".len()
+        && host[host.len() - ".invalid".len()..].eq_ignore_ascii_case(".invalid")
+}
+
 pub(crate) fn rewrite_contact_host(input: &str, public: std::net::SocketAddr) -> String {
     // Split off any URI params (`;name=value` after the host[:port]).
     let (host_section, params_suffix) = match input.find(';') {

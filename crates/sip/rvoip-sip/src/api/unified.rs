@@ -2556,6 +2556,12 @@ pub struct Config {
     /// enabled with a stable [`Config::sip_instance`].
     pub outbound_keepalive_interval_secs: u64,
 
+    /// SIP over WebSocket (RFC 7118) toward an outbound proxy. Set it with
+    /// [`Config::with_websocket_outbound`], which also derives the route,
+    /// Contact mode and keep-alive interval. `None` (the default) adds no
+    /// WebSocket transport.
+    pub websocket_outbound: Option<crate::api::websocket_outbound::WebSocketOutbound>,
+
     /// Peers to probe with periodic out-of-dialog `OPTIONS` (RFC 3261 §11).
     ///
     /// SIP trunks and SBC peering arrangements — Microsoft Teams Direct
@@ -3854,6 +3860,7 @@ impl std::fmt::Debug for Config {
             )
             .field("sip_outbound_enabled", &self.sip_outbound_enabled)
             .field("sip_instance_configured", &self.sip_instance.is_some())
+            .field("websocket_outbound", &self.websocket_outbound)
             .field(
                 "options_keepalive_target_count",
                 &self.options_keepalive_targets.len(),
@@ -4141,6 +4148,7 @@ impl Config {
             sip_outbound_enabled: false,
             sip_instance: None,
             outbound_keepalive_interval_secs: 25,
+            websocket_outbound: None,
             options_keepalive_targets: Vec::new(),
             options_keepalive_interval_secs: Self::DEFAULT_OPTIONS_KEEPALIVE_INTERVAL_SECS,
             registration_auto_refresh: true,
@@ -4301,6 +4309,7 @@ impl Config {
             sip_outbound_enabled: false,
             sip_instance: None,
             outbound_keepalive_interval_secs: 25,
+            websocket_outbound: None,
             options_keepalive_targets: Vec::new(),
             options_keepalive_interval_secs: Self::DEFAULT_OPTIONS_KEEPALIVE_INTERVAL_SECS,
             registration_auto_refresh: true,
@@ -6165,6 +6174,64 @@ impl Config {
         self
     }
 
+    /// Send SIP over WebSocket (RFC 7118) through the server at
+    /// `outbound`'s `ws://` or `wss://` URL.
+    ///
+    /// The WebSocket server is the outbound proxy: registrar, AoR and
+    /// request URIs stay SIP URIs. This sets
+    /// [`Config::outbound_proxy_uri`] to the URL's route
+    /// ([`WebSocketOutbound::proxy_route_uri`](crate::WebSocketOutbound::proxy_route_uri)),
+    /// so REGISTER, initial INVITEs and other out-of-dialog requests take the
+    /// WebSocket flow; an outbound-only WebSocket transport (no listener) is
+    /// added at startup and every request routed to WebSocket reuses one
+    /// connection to the URL.
+    ///
+    /// Per RFC 7118 §5 the client uses a random `<token>.invalid` host,
+    /// generated once per coordinator: it is the Via sent-by (no port) of
+    /// every request on the WebSocket flow and, unless
+    /// [`Config::contact_uri`] is set, the Contact
+    /// `sip:<user>@<token>.invalid;transport=ws` (RFC 7118 §5.2 defines only
+    /// `transport=ws` for SIP URIs, so `wss://` uses it too). The local bind
+    /// address never appears in Via or Contact on that path, and nothing
+    /// resolves the `.invalid` host: requests from the server arrive over
+    /// the connection.
+    ///
+    /// Incoming requests arrive over the same connection, so a
+    /// [`SipContactMode::ReachableContact`] configuration switches to
+    /// [`SipContactMode::RegisteredFlowSymmetric`]; an RFC 5626
+    /// configuration (stable [`Config::sip_instance`]) keeps its mode. The
+    /// keep-alive interval replaces
+    /// [`Config::outbound_keepalive_interval_secs`] (`0` when disabled).
+    /// UDP and TCP listeners are unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use rvoip_sip::{Config, SipContactMode, WebSocketOutbound};
+    /// let config = Config::local("alice", 5060)
+    ///     .with_websocket_outbound(WebSocketOutbound::new("wss://pbx.example.com/ws")?);
+    /// assert_eq!(
+    ///     config.outbound_proxy_uri.as_deref(),
+    ///     Some("sip:pbx.example.com:443;transport=wss;lr")
+    /// );
+    /// assert_eq!(config.sip_contact_mode, SipContactMode::RegisteredFlowSymmetric);
+    /// # Ok::<(), rvoip_sip::SessionError>(())
+    /// ```
+    pub fn with_websocket_outbound(
+        mut self,
+        outbound: crate::api::websocket_outbound::WebSocketOutbound,
+    ) -> Self {
+        self.outbound_proxy_uri = Some(outbound.proxy_route_uri());
+        if self.sip_contact_mode == SipContactMode::ReachableContact {
+            self.sip_contact_mode = SipContactMode::RegisteredFlowSymmetric;
+        }
+        self.outbound_keepalive_interval_secs = outbound
+            .keepalive()
+            .map_or(0, |interval| interval.as_secs().max(1));
+        self.websocket_outbound = Some(outbound);
+        self
+    }
+
     /// Configure SIP TLS for PBX symmetric-transport registered-flow reuse.
     ///
     /// This mode keeps the registration flow alive but does not require the
@@ -6255,6 +6322,29 @@ impl Config {
         let effective_tls_mode = self.effective_tls_mode();
 
         self.validate_address_family()?;
+
+        if let Some(outbound) = &self.websocket_outbound {
+            // The WebSocket client transport only carries requests routed
+            // to a `transport=ws|wss` next hop; any other proxy would send
+            // them over a transport this endpoint did not open.
+            let expected = outbound.transport_param();
+            let routed_over_websocket = self.outbound_proxy_uri.as_deref().is_some_and(|uri| {
+                let uri = uri.trim().trim_start_matches('<');
+                let uri = uri.split(['>', '?']).next().unwrap_or_default();
+                uri.split(';').skip(1).any(|param| {
+                    param.split_once('=').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("transport")
+                            && value.trim().eq_ignore_ascii_case(expected)
+                    })
+                })
+            });
+            if !routed_over_websocket {
+                return Err(SessionError::ConfigError(format!(
+                    "websocket_outbound requires outbound_proxy_uri with transport={expected}; \
+                     set it with Config::with_websocket_outbound"
+                )));
+            }
+        }
 
         if self.sip_tls_proxy_flow_policies.len()
             > rvoip_sip_dialog::api::config::MAX_TLS_PROXY_FLOW_POLICIES
@@ -6793,10 +6883,12 @@ impl Config {
                 }
             },
             SipContactMode::RegisteredFlowRfc5626 => {
-                if !matches!(
-                    effective_tls_mode,
-                    SipTlsMode::ClientOnly | SipTlsMode::ClientAndServer
-                ) {
+                if self.websocket_outbound.is_none()
+                    && !matches!(
+                        effective_tls_mode,
+                        SipTlsMode::ClientOnly | SipTlsMode::ClientAndServer
+                    )
+                {
                     return Err(SessionError::ConfigError(
                         "RFC 5626 registered-flow mode requires SIP TLS ClientOnly or ClientAndServer".to_string(),
                     ));
@@ -6821,10 +6913,12 @@ impl Config {
                 }
             }
             SipContactMode::RegisteredFlowSymmetric => {
-                if !matches!(
-                    effective_tls_mode,
-                    SipTlsMode::ClientOnly | SipTlsMode::ClientAndServer
-                ) {
+                if self.websocket_outbound.is_none()
+                    && !matches!(
+                        effective_tls_mode,
+                        SipTlsMode::ClientOnly | SipTlsMode::ClientAndServer
+                    )
+                {
                     return Err(SessionError::ConfigError(
                         "symmetric registered-flow mode requires SIP TLS ClientOnly or ClientAndServer".to_string(),
                     ));
@@ -11717,6 +11811,32 @@ impl UnifiedCoordinator {
         config.validate()?;
         nat.validate()?;
         listener_auth_policy.validate()?;
+        // RFC 7118 §5: a WebSocket client is not reachable at its own
+        // address. One random `.invalid` host per coordinator becomes the Via
+        // sent-by of every request on the WebSocket flow and, unless the
+        // application set `contact_uri`, the Contact host; requests from the
+        // server keep arriving over the connection.
+        let websocket_sent_by_host = config
+            .websocket_outbound
+            .as_ref()
+            .map(|_| crate::api::websocket_outbound::random_invalid_host());
+        if let (Some(_), Some(host)) = (
+            config.websocket_outbound.as_ref(),
+            websocket_sent_by_host.as_deref(),
+        ) {
+            if config.contact_uri.is_none() {
+                let user = config
+                    .local_uri
+                    .parse::<rvoip_sip_core::Uri>()
+                    .ok()
+                    .and_then(|uri| uri.user)
+                    .filter(|user| !user.is_empty())
+                    .unwrap_or_else(|| "user".to_string());
+                config.contact_uri = Some(crate::api::websocket_outbound::invalid_host_contact(
+                    &user, host,
+                ));
+            }
+        }
         if listener_auth_policy.has_verified_mtls_peers()
             && config.tls_server_client_auth.mode
                 == rvoip_sip_transport::transport::tls::TlsClientAuthMode::Disabled
@@ -11834,6 +11954,7 @@ impl UnifiedCoordinator {
             sip_trace_owner_id.clone(),
             listener_auth_policy,
             &options_draining,
+            websocket_sent_by_host.as_deref(),
         )
         .await?;
 
@@ -15579,6 +15700,7 @@ impl UnifiedCoordinator {
         sip_trace_owner_id: Option<String>,
         listener_auth_policy: crate::auth::SipListenerAuthPolicy,
         options_draining: &Arc<AtomicBool>,
+        websocket_sent_by_host: Option<&str>,
     ) -> Result<Arc<rvoip_sip_dialog::api::unified::UnifiedDialogApi>> {
         use rvoip_sip_dialog::api::unified::UnifiedDialogApi;
         use rvoip_sip_dialog::config::DialogManagerConfig;
@@ -15747,6 +15869,25 @@ impl UnifiedCoordinator {
         transport_manager.initialize().await.map_err(|e| {
             SessionError::InternalError(format!("Failed to initialize transport: {}", e))
         })?;
+
+        // RFC 7118 outbound-only WebSocket flow toward the configured URL.
+        // Added before the transaction manager builds its multiplexed
+        // transport so WS/WSS next hops select it.
+        if let Some(outbound) = &config.websocket_outbound {
+            transport_manager
+                .add_websocket_client_transport(
+                    outbound.url(),
+                    config.bind_addr,
+                    websocket_sent_by_host,
+                    outbound.tls_ca_path(),
+                )
+                .await
+                .map_err(|_| {
+                    SessionError::ConfigError(
+                        "failed to create the WebSocket outbound transport".to_string(),
+                    )
+                })?;
+        }
 
         // Create transaction manager using transport manager
         let (transaction_manager, event_rx) =

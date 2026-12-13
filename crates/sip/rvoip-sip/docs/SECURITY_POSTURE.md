@@ -64,7 +64,10 @@ Current security evidence:
 - ICE and TURN are post-beta; STUN remains limited best-effort address discovery.
 - Browser/WebRTC security is post-beta.
 - ZRTP and MIKEY are not beta claims.
-- WSS outbound is not supported for beta.
+- WSS outbound is opt-in (`Config::with_websocket_outbound`) and verifies
+  the server certificate in default builds (`dev-insecure-tls` off); external
+  WSS server interop is not claimed. Via and Contact use an RFC 7118 §5
+  `.invalid` host, so the local address is not disclosed on that path.
 - SIP Basic authentication is supported only for explicit legacy
   compatibility and should not be recommended for cleartext SIP.
 - IMS AKA support is provider-backed. Built-in SIM/USIM infrastructure,

@@ -6,8 +6,9 @@
 
 > **Beta scope notice:** for the `rvoip-sip` beta, transport claims are limited
 > to the paths covered by the beta compatibility matrix. UDP is the primary
-> release-gated transport; TCP/TLS/WS require their listed tests; WSS outbound
-> remains a non-claim until the known incomplete path is finished and tested.
+> release-gated transport; TCP/TLS/WS require their listed tests; outbound-only
+> `wss://` (`WebSocketTransport::client_only`) is covered by loopback tests
+> with server verification, and external WSS server interop is not claimed.
 
 SIP transport layer implementation for the [rvoip](../../../README.md) VoIP stack, providing reliable and efficient transport mechanisms for SIP messages across different network protocols.
 
@@ -367,7 +368,7 @@ The crate supports the following optional features:
 - **`tcp`** (default): TCP transport support  
 - **`tls`** (default): TLS transport support
 - **`ws`** (default): WebSocket transport support
-- **`wss`** (default, implies `ws` + `tls`): WebSocket Secure server-side accept
+- **`wss`** (default, implies `ws` + `tls`): WebSocket Secure server-side accept and outbound `wss://` dials
 - **`dns`**: RFC 3263 `HickoryResolver` (NAPTR/SRV/A ladder); the `Resolver` trait is always available
 - **`dev-insecure-tls`**: Dev-only accept-all-certs TLS client verifier; never enable in production
 

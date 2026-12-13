@@ -1941,6 +1941,7 @@ pub struct EndpointBuilder {
     nat: SipNatConfig,
     sdes_base64_mode: SdesBase64Mode,
     outbound_proxy_uri: Option<String>,
+    websocket_outbound: Option<crate::api::websocket_outbound::WebSocketOutbound>,
     sip_instance: Option<String>,
     transport: EndpointTransport,
     sip_udp_parse_workers: Option<usize>,
@@ -1998,6 +1999,7 @@ impl EndpointBuilder {
             nat: SipNatConfig::default(),
             sdes_base64_mode: SdesBase64Mode::default(),
             outbound_proxy_uri: None,
+            websocket_outbound: None,
             sip_instance: None,
             transport: EndpointTransport::Udp,
             sip_udp_parse_workers: None,
@@ -2366,6 +2368,32 @@ impl EndpointBuilder {
     /// Set an outbound proxy URI for carrier/SBC-style operation.
     pub fn outbound_proxy(mut self, uri: impl Into<String>) -> Self {
         self.outbound_proxy_uri = Some(uri.into());
+        self
+    }
+
+    /// Send SIP over WebSocket (RFC 7118) through the server at a `ws://`
+    /// or `wss://` URL, which acts as the outbound proxy.
+    ///
+    /// The registrar and call targets stay SIP URIs; see
+    /// [`Config::with_websocket_outbound`] for what this sets. It replaces
+    /// [`Self::outbound_proxy`] and works with the default
+    /// [`EndpointTransport::Udp`] only: `build` rejects either combination.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use rvoip_sip::{Endpoint, WebSocketOutbound};
+    /// let builder = Endpoint::builder()
+    ///     .registrar("sip:pbx.example.com")
+    ///     .websocket_outbound(WebSocketOutbound::new("wss://pbx.example.com:8089/ws")?);
+    /// # let _ = builder;
+    /// # Ok::<(), rvoip_sip::SessionError>(())
+    /// ```
+    pub fn websocket_outbound(
+        mut self,
+        outbound: crate::api::websocket_outbound::WebSocketOutbound,
+    ) -> Self {
+        self.websocket_outbound = Some(outbound);
         self
     }
 
@@ -2762,6 +2790,21 @@ impl EndpointBuilder {
         }
         if self.transport == EndpointTransport::Tls && config.sip_tls_mode == SipTlsMode::Disabled {
             config.sip_tls_mode = SipTlsMode::ClientOnly;
+        }
+        if let Some(outbound) = self.websocket_outbound {
+            if self.outbound_proxy_uri.is_some() {
+                return Err(SessionError::ConfigError(
+                    "websocket_outbound replaces outbound_proxy; set only one".to_string(),
+                ));
+            }
+            if self.transport != EndpointTransport::Udp {
+                return Err(SessionError::ConfigError(
+                    "websocket_outbound uses the WebSocket URL's transport; \
+                     leave EndpointTransport at its default"
+                        .to_string(),
+                ));
+            }
+            config = config.with_websocket_outbound(outbound);
         }
 
         let derived_from_uri = match (&self.from_uri, &account_username, &registrar) {

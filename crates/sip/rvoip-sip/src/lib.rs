@@ -567,6 +567,7 @@ pub use api::endpoint::{
 };
 pub use api::performance::{PerformanceConfig, PerformanceRecipe, PerformanceRecipeBook};
 pub use api::stream_peer::{EventReceiver, PeerControl, StreamPeer, StreamPeerBuilder};
+pub use api::websocket_outbound::WebSocketOutbound;
 
 // Built-in handlers
 pub use api::handlers::{
