@@ -118,8 +118,11 @@ FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
         FeatureRun("rvoip-sip-transport", "dns,sip-policy"),
         FeatureRun("rvoip-sip-proxy", "sip-policy", tests=("proxy_route_policy",)),
     ),
+    # rvoip-redis's SAML replay store shares users-core's dependency tree
+    # through rvoip-saml.
     "feature-targets-users-core": (
         FeatureRun("rvoip-users-core", "auth-core,client,postgres"),
+        FeatureRun("rvoip-redis", "saml"),
     ),
     # Every rvoip-webrtc feature but `interop-browser` (nightly-interop.yml
     # runs it against a real Chromium) and the three no target needs:

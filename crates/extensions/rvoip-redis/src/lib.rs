@@ -19,6 +19,12 @@ pub use moq_publication::{
     RedisMoqPublicationLease,
 };
 
+#[cfg(feature = "saml")]
+mod saml;
+
+#[cfg(feature = "saml")]
+pub use saml::RedisSamlReplayStore;
+
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
