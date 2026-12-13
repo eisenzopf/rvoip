@@ -162,6 +162,16 @@ pub struct Config {
     /// The mirror has no revisions or recovery: it is a write-through copy
     /// for observation and external indexing. Default `false`.
     pub conversation_store_mirroring: bool,
+    /// How long a Session outlives its last Connection.
+    ///
+    /// `None` (the default) ends a Session as soon as its last Connection
+    /// leaves. With a duration, the Session instead stays `Active` with no
+    /// Connections for that long (`Event::SessionGraceStarted`). A
+    /// Connection that joins it in that window resumes it
+    /// (`Event::SessionGraceRejoined`); otherwise it ends when the window
+    /// expires (`Event::SessionGraceExpired`, then the usual finalization
+    /// and `Event::SessionEnded`). A zero duration behaves like `None`.
+    pub session_grace_period: Option<Duration>,
 }
 
 impl Config {
@@ -180,6 +190,12 @@ impl Config {
     /// Set [`Self::lane_inline_graph_delivery`].
     pub fn with_lane_inline_graph_delivery(mut self, enabled: bool) -> Self {
         self.lane_inline_graph_delivery = enabled;
+        self
+    }
+
+    /// Set [`Self::session_grace_period`].
+    pub fn with_session_grace_period(mut self, grace: Duration) -> Self {
+        self.session_grace_period = Some(grace);
         self
     }
 }
@@ -201,6 +217,7 @@ impl Default for Config {
             capacity_report_interval: Some(Duration::from_secs(30)),
             lane_inline_graph_delivery: false,
             conversation_store_mirroring: false,
+            session_grace_period: None,
         }
     }
 }

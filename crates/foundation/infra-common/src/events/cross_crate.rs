@@ -2768,6 +2768,19 @@ pub enum RvoipCoreCrossCrateEvent {
     SessionEnded {
         session_id: String,
     },
+    /// A Session lost its last Connection and waits out its grace window.
+    SessionGraceStarted {
+        session_id: String,
+    },
+    /// A Connection rejoined a Session during its grace window.
+    SessionGraceRejoined {
+        session_id: String,
+        connection_id: String,
+    },
+    /// A Session's grace window expired; `SessionEnded` follows.
+    SessionGraceExpired {
+        session_id: String,
+    },
     SessionFailed {
         session_id: String,
         detail: String,
@@ -3070,6 +3083,9 @@ impl RvoipCoreCrossCrateEvent {
             Self::ConversationClosed { .. } => "rvoip_core.conversation_closed",
             Self::SessionStarted { .. } => "rvoip_core.session_started",
             Self::SessionEnded { .. } => "rvoip_core.session_ended",
+            Self::SessionGraceStarted { .. } => "rvoip_core.session_grace_started",
+            Self::SessionGraceRejoined { .. } => "rvoip_core.session_grace_rejoined",
+            Self::SessionGraceExpired { .. } => "rvoip_core.session_grace_expired",
             Self::SessionFailed { .. } => "rvoip_core.session_failed",
             Self::ConnectionInbound { .. } => "rvoip_core.connection_inbound",
             Self::ConnectionOutbound { .. } => "rvoip_core.connection_outbound",
@@ -3138,6 +3154,9 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.conversation_closed",
         "rvoip_core.session_started",
         "rvoip_core.session_ended",
+        "rvoip_core.session_grace_started",
+        "rvoip_core.session_grace_rejoined",
+        "rvoip_core.session_grace_expired",
         "rvoip_core.session_failed",
         "rvoip_core.connection_inbound",
         "rvoip_core.connection_outbound",
@@ -3325,6 +3344,16 @@ mod tests {
                 participant_id: "part-1".into(),
                 from: "Agent".into(),
                 to: "Observer".into(),
+            },
+            RvoipCoreCrossCrateEvent::SessionGraceStarted {
+                session_id: "session-grace".into(),
+            },
+            RvoipCoreCrossCrateEvent::SessionGraceRejoined {
+                session_id: "session-grace".into(),
+                connection_id: "conn-rejoin".into(),
+            },
+            RvoipCoreCrossCrateEvent::SessionGraceExpired {
+                session_id: "session-grace".into(),
             },
         ];
 

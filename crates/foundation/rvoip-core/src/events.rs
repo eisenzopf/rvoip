@@ -214,6 +214,27 @@ pub enum Event {
         report: Option<SessionQualityReport>,
         at: DateTime<Utc>,
     },
+    /// A Session lost its last Connection and, because
+    /// `Config::session_grace_period` is set, stays open until `expires_at`
+    /// for a Connection to rejoin it.
+    SessionGraceStarted {
+        session_id: SessionId,
+        expires_at: DateTime<Utc>,
+        at: DateTime<Utc>,
+    },
+    /// A Connection joined a Session during its grace window; the Session
+    /// carries on.
+    SessionGraceRejoined {
+        session_id: SessionId,
+        connection_id: ConnectionId,
+        at: DateTime<Utc>,
+    },
+    /// A Session's grace window passed with no Connection rejoining. The
+    /// Session ends next (`SessionEnded` follows).
+    SessionGraceExpired {
+        session_id: SessionId,
+        at: DateTime<Utc>,
+    },
     SessionFailed {
         session_id: SessionId,
         detail: String,
@@ -622,6 +643,9 @@ impl fmt::Debug for Event {
                 .debug_struct("SessionEnded")
                 .field("quality_report_present", &report.is_some())
                 .finish(),
+            Self::SessionGraceStarted { .. } => formatter.write_str("SessionGraceStarted"),
+            Self::SessionGraceRejoined { .. } => formatter.write_str("SessionGraceRejoined"),
+            Self::SessionGraceExpired { .. } => formatter.write_str("SessionGraceExpired"),
             Self::SessionFailed { detail, .. } => formatter
                 .debug_struct("SessionFailed")
                 .field("detail_present", &!detail.is_empty())
@@ -909,6 +933,24 @@ impl Event {
             SessionEnded { session_id, .. } => RvoipCoreCrossCrateEvent::SessionEnded {
                 session_id: session_id.to_string(),
             },
+            SessionGraceStarted { session_id, .. } => {
+                RvoipCoreCrossCrateEvent::SessionGraceStarted {
+                    session_id: session_id.to_string(),
+                }
+            }
+            SessionGraceRejoined {
+                session_id,
+                connection_id,
+                ..
+            } => RvoipCoreCrossCrateEvent::SessionGraceRejoined {
+                session_id: session_id.to_string(),
+                connection_id: connection_id.to_string(),
+            },
+            SessionGraceExpired { session_id, .. } => {
+                RvoipCoreCrossCrateEvent::SessionGraceExpired {
+                    session_id: session_id.to_string(),
+                }
+            }
             SessionFailed {
                 session_id, detail, ..
             } => RvoipCoreCrossCrateEvent::SessionFailed {

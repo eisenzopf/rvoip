@@ -44,6 +44,7 @@ tokio-util.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+criterion = { workspace = true }
 # Examples — sip_only_orchestrator demonstrates the cross-transport seam by
 # registering rvoip-sip's SipAdapter against a rvoip-core Orchestrator.
 # Forward dev-deps (published LATER in the release order) are declared
@@ -152,3 +153,9 @@ full = [
 
 [lints]
 workspace = true
+
+# Default-path cost of a Session. Run with
+# `cargo bench -p rvoip-core --bench session_lifecycle`.
+[[bench]]
+name = "session_lifecycle"
+harness = false
