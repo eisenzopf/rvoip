@@ -6049,14 +6049,18 @@ impl Orchestrator {
     /// Restore Conversations from a versioned store after a restart.
     ///
     /// Opt-in: nothing calls this for you. Call it at start-up, before
-    /// traffic, with the store your application (or a mirror) has been
-    /// writing. Every stored Conversation whose id this Orchestrator does not
-    /// already hold is restored as stored, state included. Each Session the
-    /// record lists as live is restored in the `Failed` state, with
+    /// traffic, with the store your application has been writing. Every
+    /// stored Conversation whose id this Orchestrator does not already hold
+    /// is restored as stored, state included. Each Session the record lists
+    /// as live is restored in the `Failed` state, with
     /// [`RECOVERED_SESSION_FAILURE_DETAIL`](crate::store::RECOVERED_SESSION_FAILURE_DETAIL)
     /// as its end reason, and an `Event::SessionFailed` is emitted for it:
     /// its media and Connections died with the old process and are never
-    /// revived. Restored Conversations emit no `ConversationOpened`.
+    /// revived. A restored Conversation's `sessions` list can also name
+    /// Sessions that had already ended; those are not restored. Restored
+    /// Conversations emit no `ConversationOpened`. With
+    /// [`Config::conversation_store_mirroring`](crate::Config::conversation_store_mirroring)
+    /// on, each restored Conversation is written to the mirror store.
     ///
     /// # Errors
     ///
@@ -6084,6 +6088,10 @@ impl Orchestrator {
                     continue;
                 }
                 dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    // As in `open_conversation_with_id`: queue the snapshot
+                    // before the Conversation becomes visible, so no later
+                    // change can be mirrored ahead of it.
+                    self.conversation_mirror.put(&record.conversation);
                     slot.insert(Arc::new(RwLock::new(record.conversation)));
                 }
             }

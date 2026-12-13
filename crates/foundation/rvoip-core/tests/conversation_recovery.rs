@@ -3,6 +3,7 @@
 //! failed, and no media is revived.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rvoip_core::adapter::EndReason;
@@ -12,8 +13,9 @@ use rvoip_core::ids::{ParticipantId, TenantId};
 use rvoip_core::participant::{ParticipantKind, ParticipantRole};
 use rvoip_core::session::{SessionMedium, SessionState};
 use rvoip_core::store::{
-    CasOutcome, ConversationRecord, MemoryVersionedConversationStore, RecordedSession,
-    VersionedConversationStore, RECOVERED_SESSION_FAILURE_DETAIL,
+    CasOutcome, ConversationRecord, ConversationStore, MemoryConversationStore,
+    MemoryVersionedConversationStore, RecordedSession, VersionedConversationStore,
+    RECOVERED_SESSION_FAILURE_DETAIL,
 };
 use rvoip_core::{Config, Orchestrator};
 
@@ -207,4 +209,45 @@ async fn recovery_is_refused_in_bounded_lifecycle_mode() {
         .expect("bounded mode");
     let store = MemoryVersionedConversationStore::new();
     assert!(orchestrator.recover_conversations(&store).await.is_err());
+}
+
+#[tokio::test]
+async fn recovered_conversations_are_written_to_the_mirror() {
+    let before = Orchestrator::new(Config::default());
+    let id = before
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::Persistent,
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let conversation = before.conversation(&id).unwrap().read().unwrap().clone();
+    let store = MemoryVersionedConversationStore::new();
+    store
+        .compare_and_swap(ConversationRecord::new(conversation, 0))
+        .await
+        .unwrap();
+
+    let mirror = Arc::new(MemoryConversationStore::new());
+    let after = Orchestrator::new(
+        Config::default()
+            .with_conversation_store(mirror.clone())
+            .with_conversation_store_mirroring(true),
+    );
+    let recovery = after.recover_conversations(&store).await.expect("recover");
+    assert_eq!(recovery.restored, vec![id.clone()]);
+    let mirrored = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(conversation) = mirror.get(&id).await.unwrap() {
+                return conversation;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the restored Conversation reaches the mirror store");
+    assert_eq!(mirrored.id, id);
+    assert_eq!(mirrored.state, ConversationState::Open);
+    assert_eq!(after.conversation_store_failures(), 0);
 }
