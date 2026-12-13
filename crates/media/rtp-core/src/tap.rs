@@ -141,7 +141,14 @@ pub enum RtpSendVerdict {
     /// Send it after this delay. Packets delayed by different amounts leave
     /// in a different order. At most [`MAX_DELAYED_SENDS`] packets wait at
     /// once per session; a packet beyond that is dropped. Packets still
-    /// waiting when the session closes are dropped.
+    /// waiting when the session closes are dropped at once.
+    ///
+    /// On a UDP transport the packet is SRTP-protected when it is held, in
+    /// sequence order, and only the datagram waits, so a delay of any
+    /// length works under SRTP. (Protecting at send time would refuse a
+    /// packet delayed past the outbound SRTP index window, about 64 packets
+    /// or 1.28 s at 20 ms.) Other transports protect when the packet leaves,
+    /// with that limit.
     Delay(Duration),
     /// Send it twice, back to back: the same datagram (under SRTP, one
     /// protected packet) leaves twice, as a duplicating network would

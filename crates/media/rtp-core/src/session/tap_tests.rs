@@ -371,24 +371,53 @@ async fn send_interceptor_sees_plaintext_before_srtp() {
     run_send_script(true).await;
 }
 
+struct DelayAll(Duration);
+
+impl RtpSendInterceptor for DelayAll {
+    fn on_send(&self, _: &RtpTapPacket<'_>) -> RtpSendVerdict {
+        RtpSendVerdict::Delay(self.0)
+    }
+}
+
+struct Nothing;
+
+impl RtpReceiveTap for Nothing {
+    fn on_receive(&self, _: &RtpTapPacket<'_>) {}
+}
+
 #[tokio::test]
-async fn delayed_packets_are_dropped_when_the_session_closes() {
+async fn delayed_packets_are_dropped_and_their_tasks_end_when_the_session_closes() {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut session = session_in(MediaExecutorMode::V1, Some(peer.local_addr().unwrap())).await;
-    struct DelayAll;
-    impl RtpSendInterceptor for DelayAll {
-        fn on_send(&self, _: &RtpTapPacket<'_>) -> RtpSendVerdict {
-            RtpSendVerdict::Delay(Duration::from_millis(150))
-        }
+    // An hour: only the close can end these tasks.
+    session
+        .install_packet_taps(
+            RtpPacketTaps::new()
+                .with_send_interceptor(Arc::new(DelayAll(Duration::from_secs(3600)))),
+        )
+        .unwrap();
+    for i in 0..3u32 {
+        session
+            .send_packet(i * 160, Bytes::from_static(&[1; 160]), false)
+            .await
+            .unwrap();
     }
-    session
-        .install_packet_taps(RtpPacketTaps::new().with_send_interceptor(Arc::new(DelayAll)))
-        .unwrap();
-    session
-        .send_packet(0, Bytes::from_static(&[1; 160]), false)
-        .await
-        .unwrap();
+    let delayed = session
+        .packet_sender
+        .send_tap
+        .get()
+        .unwrap()
+        .delayed
+        .clone();
+    assert_eq!(delayed.waiting.load(Ordering::Acquire), 3);
     session.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while delayed.waiting.load(Ordering::Acquire) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("delayed tasks ended with the session");
     // Only RTCP (BYE) may arrive; no RTP.
     while let Some(wire) = recv_wire(&peer).await {
         assert!(
@@ -398,13 +427,106 @@ async fn delayed_packets_are_dropped_when_the_session_closes() {
     }
 }
 
-#[tokio::test]
-async fn a_receive_tap_needs_a_udp_transport_only_when_set() {
-    struct Nothing;
-    impl RtpReceiveTap for Nothing {
-        fn on_receive(&self, _: &RtpTapPacket<'_>) {}
+/// Delays the first packet, passes the rest.
+struct DelayFirst {
+    first: u16,
+    delay: Duration,
+}
+
+impl RtpSendInterceptor for DelayFirst {
+    fn on_send(&self, packet: &RtpTapPacket<'_>) -> RtpSendVerdict {
+        if packet.sequence_number == self.first {
+            RtpSendVerdict::Delay(self.delay)
+        } else {
+            RtpSendVerdict::Pass
+        }
     }
+}
+
+#[tokio::test]
+async fn an_srtp_delay_longer_than_the_outbound_index_window_still_leaves() {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut session = session_in(MediaExecutorMode::V1, Some(peer.local_addr().unwrap())).await;
+    udp(&session)
+        .set_srtp_contexts(srtp_context(), srtp_context())
+        .await
+        .unwrap();
+    let first = session.packet_sender.sequence.load(Ordering::Relaxed);
+    session
+        .install_packet_taps(
+            RtpPacketTaps::new().with_send_interceptor(Arc::new(DelayFirst {
+                first,
+                delay: Duration::from_millis(300),
+            })),
+        )
+        .unwrap();
+    // 100 packets pass the delayed one, well beyond a 64-packet window.
+    const PACKETS: u16 = 100;
+    for i in 0..u32::from(PACKETS) {
+        session
+            .send_packet(i * 160, Bytes::from(vec![i as u8; 160]), false)
+            .await
+            .unwrap();
+    }
+    let mut arrived = Vec::new();
+    let mut last = None;
+    while let Some(wire) = recv_wire(&peer).await {
+        if (200..=207).contains(&wire[1]) {
+            continue;
+        }
+        let offset = u16::from_be_bytes([wire[2], wire[3]]).wrapping_sub(first);
+        if offset == 0 {
+            last = Some(wire);
+        }
+        arrived.push(offset);
+    }
+    assert_eq!(arrived.len(), usize::from(PACKETS));
+    assert_eq!(arrived.last(), Some(&0), "the delayed packet left last");
+    // It was protected in order, so a receiver that saw it first accepts it.
+    let packet = srtp_context().unprotect(&last.unwrap()).unwrap();
+    assert_eq!(packet.payload[0], 0);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_receive_tap_on_a_transport_that_is_not_udp_is_refused_and_installs_nothing() {
     let mut session = session_in(MediaExecutorMode::V1, None).await;
+    let udp_transport = std::mem::replace(
+        &mut session.transport,
+        Arc::new(
+            crate::transport::TcpRtpTransport::new(Default::default())
+                .await
+                .unwrap(),
+        ),
+    );
+    let (recorder, _rx) = RtpTapRecorder::new(4, false);
+    let refused = session.install_packet_taps(recorder.taps());
+    assert!(
+        matches!(refused, Err(Error::UnsupportedFeature(_))),
+        "{refused:?}"
+    );
+    assert!(
+        session.packet_sender.send_tap.get().is_none(),
+        "the send interceptor was not installed either"
+    );
+    // A send interceptor alone needs no UDP transport.
+    session
+        .install_packet_taps(RtpPacketTaps::new().with_send_interceptor(recorder.clone()))
+        .unwrap();
+    session.transport = udp_transport;
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn installing_taps_is_all_or_nothing() {
+    let mut session = session_in(MediaExecutorMode::V1, None).await;
+    let (recorder, _rx) = RtpTapRecorder::new(4, false);
+    session
+        .install_packet_taps(RtpPacketTaps::new().with_send_interceptor(recorder.clone()))
+        .unwrap();
+    // The send slot is taken, so the receive tap must not go in either.
+    assert!(session.install_packet_taps(recorder.taps()).is_err());
+    assert!(!udp(&session).has_receive_tap());
     session
         .install_packet_taps(RtpPacketTaps::new().with_receive_tap(Arc::new(Nothing)))
         .unwrap();
