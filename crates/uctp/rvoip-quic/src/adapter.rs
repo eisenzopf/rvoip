@@ -78,6 +78,9 @@ pub(crate) struct Route {
     /// Authoritative peer coordinator. Local terminal commands retire its
     /// Session state immediately instead of waiting for a peer acknowledgement.
     pub coordinator: Arc<rvoip_uctp::state::UctpCoordinator>,
+    /// Hold state for this route. Every server media stream on the route
+    /// drops outbound frames while it is held.
+    pub hold_gate: rvoip_uctp::substrate::MediaHoldGate,
 }
 
 #[non_exhaustive]
@@ -342,6 +345,31 @@ impl UctpQuicAdapter {
         self._server.is_draining()
     }
 
+    /// Hold or resume: gate server media on the route, then send
+    /// `connection.update { action: "hold" | "resume" }` to the peer
+    /// (CONVERSATION_PROTOCOL.md §7.4).
+    async fn set_hold(&self, conn: ConnectionId, hold: bool) -> RvoipResult<()> {
+        let route = self
+            .route(&conn)
+            .ok_or_else(|| RvoipError::ConnectionNotFound(conn.clone()))?;
+        let wire_connection_id =
+            rvoip_uctp::adapter_helpers::require_bound_wire_connection(&route.binding)?;
+        rvoip_uctp::substrate::send_hold_update(
+            &route.out_tx,
+            &route.hold_gate,
+            &route.sid,
+            wire_connection_id.as_str(),
+            hold,
+        )
+        .await
+    }
+
+    /// Whether the Connection is on hold by this side, the peer, or both.
+    /// `None` when the Connection is unknown.
+    pub fn is_held(&self, conn: &ConnectionId) -> Option<bool> {
+        self.routes.get(conn).map(|route| route.hold_gate.is_held())
+    }
+
     fn route(&self, conn: &ConnectionId) -> Option<Route> {
         self.routes.get(conn).map(|r| r.clone())
     }
@@ -553,12 +581,12 @@ impl ConnectionAdapter for UctpQuicAdapter {
         Ok(())
     }
 
-    async fn hold(&self, _conn: ConnectionId) -> RvoipResult<()> {
-        Err(RvoipError::NotImplemented("rvoip-quic::hold"))
+    async fn hold(&self, conn: ConnectionId) -> RvoipResult<()> {
+        self.set_hold(conn, true).await
     }
 
-    async fn resume(&self, _conn: ConnectionId) -> RvoipResult<()> {
-        Err(RvoipError::NotImplemented("rvoip-quic::resume"))
+    async fn resume(&self, conn: ConnectionId) -> RvoipResult<()> {
+        self.set_hold(conn, false).await
     }
 
     async fn transfer(&self, _conn: ConnectionId, _target: TransferTarget) -> RvoipResult<()> {
@@ -605,7 +633,7 @@ impl ConnectionAdapter for UctpQuicAdapter {
         // server packs MediaFrames from the publisher and sends them on
         // this stream to the subscriber. Direction::Outbound makes the
         // outbound pump the active path.
-        let stream = crate::media_stream::QuicDatagramMediaStream::start_with_cancel(
+        let stream = crate::media_stream::QuicDatagramMediaStream::start_with_hold_gate(
             stream_id.clone(),
             kind,
             codec.clone(),
@@ -613,6 +641,7 @@ impl ConnectionAdapter for UctpQuicAdapter {
             local_id.get(),
             route.conn.clone(),
             reservation.cancellation_token(),
+            Some(route.hold_gate.clone()),
         );
         if route.route_cancel.is_cancelled() {
             let _ = stream.close().await;

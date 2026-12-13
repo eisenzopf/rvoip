@@ -422,4 +422,88 @@ async fn ws_to_ws_bridge_flows_frames_end_to_end() {
             payload
         );
     }
+    // --- Hold gates server media on the WebRTC path (HoldGatedMediaStream).
+    // Holding both legs covers whichever one sends to offerer_2. ---
+    let marker_stream = stream_1.id();
+    let markers = |tag: u8| {
+        let stream_id = marker_stream.clone();
+        (0u8..5).map(move |i| MediaFrame {
+            stream_id: stream_id.clone(),
+            kind: StreamKind::Audio,
+            payload: bytes::Bytes::from(vec![0xFA, 0xCE, tag, i]),
+            timestamp_rtp: (200 + u32::from(tag) * 10 + u32::from(i)) * 960,
+            captured_at: Utc::now(),
+            payload_type: None,
+        })
+    };
+    // Hold needs each route's wire Connection bound, which a client does
+    // with `connection.offer`; the media set up above is left in place.
+    for (client, sid, connid) in [
+        (&client_a, "sess_ws_a", "conn_ws_a"),
+        (&client_b, "sess_ws_b", "conn_ws_b"),
+    ] {
+        client
+            .send(
+                UctpEnvelope::new(
+                    MessageType::ConnectionOffer,
+                    serde_json::to_value(rvoip_uctp::payloads::connection::ConnectionOffer {
+                        by_participant: "part_ws".into(),
+                        substrate: "websocket+webrtc".into(),
+                        capabilities: serde_json::json!({}),
+                        streams_offered: vec![rvoip_uctp::payloads::connection::StreamOffer {
+                            id: "strm_ws_audio".into(),
+                            kind: "audio".into(),
+                            direction: "sendrecv".into(),
+                            codec_preferences: vec!["opus".into()],
+                        }],
+                        substrate_setup: serde_json::Value::Null,
+                    })
+                    .unwrap(),
+                )
+                .with_sid(sid)
+                .with_connid(connid),
+            )
+            .await
+            .expect("connection offer");
+    }
+    for conn_id in &conn_ids {
+        let mut held = false;
+        for _ in 0..100 {
+            if adapter.hold(conn_id.clone()).await.is_ok() {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(held, "route never bound for hold");
+        assert_eq!(adapter.is_held(conn_id), Some(true));
+    }
+    for frame in markers(0xB0) {
+        out_1.send(frame).await.expect("inject while held");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, in_2.recv()).await {
+        assert!(
+            !(frame.payload.len() == 4 && frame.payload[..3] == [0xFA, 0xCE, 0xB0]),
+            "held leg forwarded server media"
+        );
+    }
+
+    for conn_id in &conn_ids {
+        adapter.resume(conn_id.clone()).await.expect("resume");
+        assert_eq!(adapter.is_held(conn_id), Some(false));
+    }
+    for frame in markers(0xC0) {
+        out_1.send(frame).await.expect("inject after resume");
+    }
+    let mut resumed = 0;
+    while resumed < 5 {
+        let frame = tokio::time::timeout(Duration::from_secs(15), in_2.recv())
+            .await
+            .expect("timed out waiting for media after resume")
+            .expect("offerer_2 stream closed");
+        if frame.payload.len() == 4 && frame.payload[..3] == [0xFA, 0xCE, 0xC0] {
+            resumed += 1;
+        }
+    }
 }

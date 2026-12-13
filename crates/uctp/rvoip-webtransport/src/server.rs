@@ -244,7 +244,7 @@ fn bind_one_media_stream(
         }
     })?;
     let local_id = reservation.local_id();
-    let stream = WebTransportDatagramMediaStream::start_with_cancel(
+    let stream = WebTransportDatagramMediaStream::start_with_hold_gate(
         stream_id.clone(),
         kind,
         codec,
@@ -252,6 +252,7 @@ fn bind_one_media_stream(
         local_id.get(),
         route.session.clone(),
         reservation.cancellation_token(),
+        Some(route.hold_gate.clone()),
     );
     let stream_dyn: Arc<dyn MediaStream> = stream.clone();
     let mut registration = rvoip_uctp::substrate::PeerMediaRegistration::new(
@@ -663,6 +664,7 @@ async fn spawn_peer_session(
                                 media_router: Arc::clone(&media_router),
                                 route_cancel,
                                 coordinator: Arc::clone(&coord_for_translator),
+                                hold_gate: rvoip_uctp::substrate::MediaHoldGate::new(),
                             },
                         );
                         if !rvoip_uctp::state::try_deliver_orchestrator_event(
@@ -1019,6 +1021,12 @@ async fn spawn_peer_session(
                                 credential,
                             })
                     }),
+                    UctpSessionEvent::PeerHold { connid, .. } => {
+                        peer_hold_event(&wire_to_core, &routes, &connid, true)
+                    }
+                    UctpSessionEvent::PeerResume { connid, .. } => {
+                        peer_hold_event(&wire_to_core, &routes, &connid, false)
+                    }
                     _ => Some(AdapterEvent::Native {
                         kind: "uctp.internal",
                         detail: "unmapped UCTP session event".into(),
@@ -1174,4 +1182,26 @@ mod origin_tests {
     fn absent_policy_preserves_legacy_clients() {
         assert!(request_origin_allowed(&http::HeaderMap::new(), None));
     }
+}
+
+/// Apply a peer `connection.update` hold/resume to its route's media gate
+/// and report it to adapter subscribers as a `uctp.peer_hold` /
+/// `uctp.peer_resume` native event carrying the core Connection ID.
+fn peer_hold_event(
+    wire_to_core: &HashMap<ConnectionId, ConnectionId>,
+    routes: &DashMap<ConnectionId, Route>,
+    wire_connection_id: &ConnectionId,
+    held: bool,
+) -> Option<AdapterEvent> {
+    let connection_id = wire_to_core.get(wire_connection_id).cloned()?;
+    let route = routes.get(&connection_id)?;
+    route.hold_gate.set_remote_hold(held);
+    Some(AdapterEvent::Native {
+        kind: if held {
+            "uctp.peer_hold"
+        } else {
+            "uctp.peer_resume"
+        },
+        detail: connection_id.to_string(),
+    })
 }

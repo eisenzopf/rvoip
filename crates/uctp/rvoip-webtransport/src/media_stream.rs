@@ -77,6 +77,32 @@ impl WebTransportDatagramMediaStream {
         session: web_transport_quinn::Session,
         peer_cancel: CancellationToken,
     ) -> Arc<Self> {
+        Self::start_with_hold_gate(
+            id,
+            kind,
+            codec,
+            direction,
+            stream_local_id,
+            session,
+            peer_cancel,
+            None,
+        )
+    }
+
+    /// Like [`Self::start_with_cancel`], with an optional hold gate. While
+    /// the gate is held the outbound pump drops frames instead of sending
+    /// them (CONVERSATION_PROTOCOL.md §7.4 hold).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_hold_gate(
+        id: StreamId,
+        kind: StreamKind,
+        codec: CodecInfo,
+        direction: Direction,
+        stream_local_id: u16,
+        session: web_transport_quinn::Session,
+        peer_cancel: CancellationToken,
+        hold_gate: Option<rvoip_uctp::substrate::MediaHoldGate>,
+    ) -> Arc<Self> {
         let (in_tx, in_rx) = mpsc::channel::<MediaFrame>(FRAME_CAP);
         let (out_tx, mut out_rx) = mpsc::channel::<MediaFrame>(FRAME_CAP);
 
@@ -104,6 +130,16 @@ impl WebTransportDatagramMediaStream {
                         None => break,
                     },
                 };
+                if hold_gate.as_ref().is_some_and(|gate| gate.is_held()) {
+                    metrics::counter!(
+                        "uctp_datagram_drops_total",
+                        "direction" => "out",
+                        "transport" => "webtransport",
+                        "reason" => "held"
+                    )
+                    .increment(1);
+                    continue;
+                }
                 let _span = trace_span!(
                     "uctp.stream.frame",
                     stream_local_id,

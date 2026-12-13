@@ -267,7 +267,7 @@ async fn bind_media_stream_batch(
             ));
         };
         let stream_id = StreamId::from_string(stream.strm_id);
-        let concrete = QuicDatagramMediaStream::start_with_cancel(
+        let concrete = QuicDatagramMediaStream::start_with_hold_gate(
             stream_id.clone(),
             stream_kind(&stream.kind)?,
             CodecInfo::from_name_with_defaults(codec_name),
@@ -275,6 +275,7 @@ async fn bind_media_stream_batch(
             reservation.local_id().get(),
             conn.clone(),
             reservation.cancellation_token(),
+            Some(route.hold_gate.clone()),
         );
         plans.push((reservation, stream_id, concrete));
     }
@@ -345,6 +346,29 @@ async fn close_route_media(route: &Route) {
 }
 
 type WireConnectionKey = (SessionId, ConnectionId);
+
+/// Apply a peer `connection.update` hold/resume to its route's media gate
+/// and report it to adapter subscribers as a `uctp.peer_hold` /
+/// `uctp.peer_resume` native event carrying the core Connection ID.
+fn peer_hold_event(
+    bindings: &std::collections::HashMap<WireConnectionKey, ConnectionId>,
+    routes: &DashMap<ConnectionId, Route>,
+    sid: SessionId,
+    connid: ConnectionId,
+    held: bool,
+) -> Option<AdapterEvent> {
+    let connection_id = bindings.get(&(sid, connid)).cloned()?;
+    let route = routes.get(&connection_id)?;
+    route.hold_gate.set_remote_hold(held);
+    Some(AdapterEvent::Native {
+        kind: if held {
+            "uctp.peer_hold"
+        } else {
+            "uctp.peer_resume"
+        },
+        detail: connection_id.to_string(),
+    })
+}
 
 fn resolve_unscoped_wire_connection(
     bindings: &std::collections::HashMap<WireConnectionKey, ConnectionId>,
@@ -715,6 +739,7 @@ async fn spawn_peer_session(
                                 media_router: Arc::clone(&media_router),
                                 route_cancel,
                                 coordinator: Arc::clone(&coord_for_translator),
+                                hold_gate: rvoip_uctp::substrate::MediaHoldGate::new(),
                             },
                         );
                         if let Some(context) = inbound_context {
@@ -1029,6 +1054,12 @@ async fn spawn_peer_session(
                             },
                         )
                     }),
+                    UctpSessionEvent::PeerHold { sid, connid } => {
+                        peer_hold_event(&wire_to_core, &routes, sid, connid, true)
+                    }
+                    UctpSessionEvent::PeerResume { sid, connid } => {
+                        peer_hold_event(&wire_to_core, &routes, sid, connid, false)
+                    }
                     _ => Some(AdapterEvent::Native {
                         kind: "uctp.internal",
                         detail: "unmapped UCTP session event".into(),

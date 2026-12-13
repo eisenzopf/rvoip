@@ -7,6 +7,7 @@
 pub mod correlation;
 pub mod datagram;
 pub mod framing;
+pub mod hold;
 pub mod peer_media_router;
 pub mod quinn;
 pub mod tls;
@@ -21,6 +22,10 @@ pub use datagram::{
 #[doc(hidden)]
 pub use datagram::{pack, unpack, MediaDatagram};
 pub use framing::{envelope_reader, envelope_writer, length_prefixed_codec};
+pub use hold::{
+    connection_update_envelope, send_hold_update, HoldGatedMediaStream, MediaHoldGate, HOLD_ACTION,
+    MUTE_ACTION, RESUME_ACTION, UNMUTE_ACTION,
+};
 pub use peer_media_router::{
     PeerMediaBinding, PeerMediaBindingSnapshot, PeerMediaConnectionKey, PeerMediaFanoutKey,
     PeerMediaRegistration, PeerMediaReservation, PeerMediaRouteKey, PeerMediaRouter,

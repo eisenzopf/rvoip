@@ -2763,8 +2763,10 @@ impl UctpCoordinator {
     ///   `connection.update` envelope carrying the chosen codec under
     ///   the same action label. On no overlap, replies with `error 488
     ///   not-acceptable`.
-    /// - `"hold"`, `"resume"`, `"mute"`, `"unmute"` — currently emit
-    ///   `ack`. The actual stream-direction change is a future hop.
+    /// - `"hold"`, `"resume"` — emit [`UctpSessionEvent::PeerHold`] /
+    ///   [`UctpSessionEvent::PeerResume`] and `ack`. The adapters stop
+    ///   sending server media to a held peer until it resumes.
+    /// - `"mute"`, `"unmute"` — emit `ack`.
     /// - Unknown actions — emit `ack` for forward-compat (peers may
     ///   send v1 actions we don't yet recognize).
     ///
@@ -2858,6 +2860,38 @@ impl UctpCoordinator {
                         return self.send_out(reply).await;
                     }
                 }
+            }
+            action @ (crate::substrate::HOLD_ACTION | crate::substrate::RESUME_ACTION) => {
+                // §7.4 hold/resume. Surface it to the adapter (which gates
+                // server media and tells the orchestrator), then ack exactly
+                // as before so existing peers see no wire change.
+                let Some(sid) = self
+                    .connection_sessions
+                    .get(&connid)
+                    .map(|entry| entry.clone())
+                else {
+                    return self.not_found(&env, "unknown-connid").await;
+                };
+                let event = if action == crate::substrate::HOLD_ACTION {
+                    UctpSessionEvent::PeerHold {
+                        sid,
+                        connid: connid.clone(),
+                    }
+                } else {
+                    UctpSessionEvent::PeerResume {
+                        sid,
+                        connid: connid.clone(),
+                    }
+                };
+                self.emit_event(event).await?;
+                let ack = UctpEnvelope::new(MessageType::Ack, serde_json::Value::Null)
+                    .with_in_reply_to(env.id.clone());
+                let ack = if let Some(s) = env.sid.clone() {
+                    ack.with_sid(s)
+                } else {
+                    ack
+                };
+                return self.send_out(ack.with_connid(connid_str)).await;
             }
             // Forward-compat: ack any other (or unknown) action.
             _ => {
