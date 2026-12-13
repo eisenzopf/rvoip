@@ -1322,6 +1322,16 @@ fn classified_invite_dispatch_error(
         })
 }
 
+/// The `SessionError` for a classified in-dialog or out-of-dialog request
+/// failure: its method and fixed dispatch stage only, never the lower
+/// error's text.
+fn request_dispatch_session_error(error: &rvoip_sip_dialog::RequestDispatchError) -> SessionError {
+    crate::errors::RequestDispatchReason::from_dialog_kind(error.kind())
+        .into_session_error(error.method(), || {
+            redacted_dialog_operation_error("SIP request", ())
+        })
+}
+
 fn redacted_dialog_operation_error<E>(operation: &'static str, _source: E) -> SessionError {
     SessionError::DialogError(format!("{operation} failed (class=dialog-dispatch)"))
 }
@@ -3646,9 +3656,9 @@ impl DialogAdapter {
         };
         let dialog_id = resolve_dialog_for_lane_owned_session(self.store.as_ref(), session)?;
         self.dialog_api
-            .send_update_with_options(&dialog_id, opts)
+            .send_update_with_options_classified(&dialog_id, opts)
             .await
-            .map_err(|e| SessionError::DialogError(format!("Failed to send UPDATE: {}", e)))
+            .map_err(|error| request_dispatch_session_error(&error))
     }
 
     /// SIP_API_DESIGN_2 Phase C — re-INVITE dispatch routed through
@@ -3771,9 +3781,9 @@ impl DialogAdapter {
         };
         let dialog_id = resolve_dialog_for_lane_owned_session(self.store.as_ref(), session)?;
         self.dialog_api
-            .send_refer_with_options(&dialog_id, opts)
+            .send_refer_with_options_classified(&dialog_id, opts)
             .await
-            .map_err(|error| redacted_dialog_operation_error("REFER", error))
+            .map_err(|error| request_dispatch_session_error(&error))
     }
 
     /// SIP_API_DESIGN_2 Phase C — INFO dispatch through the new
@@ -3822,9 +3832,9 @@ impl DialogAdapter {
         };
         let dialog_id = resolve_dialog_for_lane_owned_session(self.store.as_ref(), session)?;
         self.dialog_api
-            .send_info_with_options(&dialog_id, opts)
+            .send_info_with_options_classified(&dialog_id, opts)
             .await
-            .map_err(|e| SessionError::DialogError(format!("Failed to send INFO: {}", e)))
+            .map_err(|error| request_dispatch_session_error(&error))
     }
 
     /// Preserve the adapter's established options signature while routing the
@@ -3916,9 +3926,9 @@ impl DialogAdapter {
         let generation = self.next_outgoing_bye_generation();
         let (transaction_id, completion) = self
             .dialog_api
-            .send_bye_with_options_and_completion(dialog_id, opts)
+            .send_bye_with_options_and_completion_classified(dialog_id, opts)
             .await
-            .map_err(|error| redacted_dialog_operation_error("SIP BYE", error))?;
+            .map_err(|error| request_dispatch_session_error(&error))?;
         self.retain_outgoing_bye_transaction(
             handle,
             generation,
@@ -4343,9 +4353,9 @@ impl DialogAdapter {
         };
         let dialog_id = resolve_dialog_for_lane_owned_session(self.store.as_ref(), session)?;
         self.dialog_api
-            .send_notify_with_options(&dialog_id, opts)
+            .send_notify_with_options_classified(&dialog_id, opts)
             .await
-            .map_err(|e| SessionError::DialogError(format!("Failed to send NOTIFY: {}", e)))
+            .map_err(|error| request_dispatch_session_error(&error))
     }
 
     /// Dispatch one standalone request snapshot, optionally adding the
@@ -8229,17 +8239,29 @@ mod tests {
         for (authority, lower_wire_call) in [
             (
                 "dispatch_bye_with_options",
-                ".send_bye_with_options_and_completion(",
+                ".send_bye_with_options_and_completion_classified(",
             ),
             ("dispatch_cancel_with_options", ".send_cancel_with_options("),
             (
                 "dispatch_reinvite_with_options",
                 ".send_reinvite_with_options(",
             ),
-            ("dispatch_refer_with_options", ".send_refer_with_options("),
-            ("dispatch_notify_with_options", ".send_notify_with_options("),
-            ("dispatch_info_with_options", ".send_info_with_options("),
-            ("dispatch_update_with_options", ".send_update_with_options("),
+            (
+                "dispatch_refer_with_options",
+                ".send_refer_with_options_classified(",
+            ),
+            (
+                "dispatch_notify_with_options",
+                ".send_notify_with_options_classified(",
+            ),
+            (
+                "dispatch_info_with_options",
+                ".send_info_with_options_classified(",
+            ),
+            (
+                "dispatch_update_with_options",
+                ".send_update_with_options_classified(",
+            ),
         ] {
             let body = rust_function_source(source, authority);
             assert_eq!(

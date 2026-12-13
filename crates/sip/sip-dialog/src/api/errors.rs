@@ -573,7 +573,7 @@ impl RequestDispatchKind {
             | DialogError::ProtocolError { .. }
             | DialogError::SdpError { .. } => Self::RequestBuildFailed,
             DialogError::RoutingError { message } => {
-                if message.starts_with(NO_ADDRESS_CANDIDATES_PREFIX) {
+                if crate::errors::NoAddressCandidates::from_message(message).is_some() {
                     Self::DestinationUnresolved
                 } else if message.contains("unusable Route header")
                     || message.contains("non-SIPS Contact")
@@ -589,10 +589,7 @@ impl RequestDispatchKind {
             | DialogError::InvalidState { .. }
             | DialogError::DialogAlreadyExists { .. } => Self::DialogUnavailable,
             DialogError::TransactionError { message } => {
-                let operation = message
-                    .strip_prefix("operation=")
-                    .and_then(|rest| rest.split(';').next())
-                    .unwrap_or_default();
+                let operation = Self::operation_token(message);
                 if operation.ends_with("transaction_create") {
                     Self::TransactionCreateFailed
                 } else if operation.contains("admission") {
@@ -605,14 +602,25 @@ impl RequestDispatchKind {
             }
             DialogError::NetworkError { .. } => Self::SendFailed,
             DialogError::TimeoutError { .. } => Self::Timeout,
-            DialogError::InternalError { .. } => Self::Other,
+            DialogError::InternalError { message, .. } => {
+                if Self::operation_token(message).ends_with("_build") {
+                    Self::RequestBuildFailed
+                } else {
+                    Self::Other
+                }
+            }
         }
     }
-}
 
-/// Fixed start of every dialog-layer routing error raised when a request's
-/// next hop resolves to no address.
-pub(crate) const NO_ADDRESS_CANDIDATES_PREFIX: &str = "No address candidates";
+    /// The `operation=` token of the dialog layer's fixed
+    /// `operation=<name>; …` diagnostics, or `""` for any other message.
+    fn operation_token(message: &str) -> &str {
+        message
+            .strip_prefix("operation=")
+            .and_then(|rest| rest.split(';').next())
+            .unwrap_or_default()
+    }
+}
 
 impl fmt::Display for RequestDispatchKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -721,14 +729,36 @@ mod request_dispatch_kind_tests {
     fn dialog_errors_classify_by_fixed_stage() {
         for (error, kind) in [
             (
-                DialogError::routing_error(
-                    "No address candidates for the exact initial-INVITE next hop",
-                ),
-                RequestDispatchKind::DestinationUnresolved,
+                DialogError::routing_error("No address candidates for the exact"),
+                RequestDispatchKind::Other,
             ),
             (
-                DialogError::routing_error("No address candidates for the exact request next hop"),
-                RequestDispatchKind::DestinationUnresolved,
+                DialogError::InternalError {
+                    message: "operation=dialog_request_build; method=INFO; error_class=builder_error".into(),
+                    context: None,
+                },
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::InternalError {
+                    message: "operation=initial_invite_attempt_build; error_class=builder_error".into(),
+                    context: None,
+                },
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::InternalError {
+                    message: "operation=prack_build; error_class=builder_error".into(),
+                    context: None,
+                },
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::InternalError {
+                    message: "Failed to build BYE request".into(),
+                    context: None,
+                },
+                RequestDispatchKind::Other,
             ),
             (
                 DialogError::routing_error("Initial INVITE contains an unusable Route header"),
@@ -785,6 +815,15 @@ mod request_dispatch_kind_tests {
         ] {
             assert_eq!(RequestDispatchKind::from_dialog_error(&error), kind, "{error:?}");
         }
+        for next_hop in crate::errors::NoAddressCandidates::ALL {
+            assert_eq!(
+                RequestDispatchKind::from_dialog_error(&DialogError::no_address_candidates(
+                    next_hop
+                )),
+                RequestDispatchKind::DestinationUnresolved,
+                "{next_hop:?}"
+            );
+        }
     }
 
     #[test]
@@ -792,7 +831,7 @@ mod request_dispatch_kind_tests {
         let secret = format!("dispatch-secret-{:016x}", rand::random::<u64>());
         let error = RequestDispatchError::from_dialog_error(
             Method::Extension(secret.clone()),
-            DialogError::routing_error(&format!("No address candidates for sip:{secret}")),
+            DialogError::no_address_candidates(crate::errors::NoAddressCandidates::Request),
         );
         assert_eq!(error.kind(), RequestDispatchKind::DestinationUnresolved);
         for rendered in [error.to_string(), format!("{error:?}")] {

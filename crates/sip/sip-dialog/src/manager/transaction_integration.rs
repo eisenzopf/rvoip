@@ -2021,8 +2021,8 @@ impl DialogManager {
         let mut candidates = self.resolve_uri_to_candidates(&next_hop).await;
         apply_observed_source(observed_source, route_set_is_empty, &mut candidates);
         if candidates.is_empty() {
-            return Err(crate::errors::DialogError::routing_error(
-                "No address candidates for the exact request next hop",
+            return Err(crate::errors::DialogError::no_address_candidates(
+                crate::errors::NoAddressCandidates::Request,
             ));
         }
         let wire_plan = CandidateWirePlan {
@@ -2499,8 +2499,8 @@ impl DialogManager {
             apply_observed_source(observed_source, route_set_is_empty, &mut candidates);
 
             if candidates.is_empty() {
-                return Err(crate::errors::DialogError::routing_error(
-                    "No address candidates for the exact request next hop",
+                return Err(crate::errors::DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::Request,
                 ));
             }
             let wire_plan = CandidateWirePlan {
@@ -5109,8 +5109,8 @@ impl DialogManager {
             };
 
             if candidates.is_empty() {
-                return Err(crate::errors::DialogError::routing_error(
-                    "No address candidates for the exact initial-INVITE next hop",
+                return Err(crate::errors::DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::InitialInvite,
                 ));
             }
             (candidates, request)
@@ -6276,8 +6276,8 @@ impl DialogManager {
         })?;
         let method = request.method();
         if candidates.is_empty() {
-            return Err(crate::errors::DialogError::routing_error(
-                "No address candidates for the exact request next hop",
+            return Err(crate::errors::DialogError::no_address_candidates(
+                crate::errors::NoAddressCandidates::Request,
             ));
         }
 
@@ -8540,8 +8540,8 @@ impl DialogManager {
             drop(dialog);
             let candidates = self.resolve_uri_to_candidates(&next_hop).await;
             if candidates.is_empty() {
-                return Err(crate::errors::DialogError::routing_error(
-                    "No address candidates for the exact PRACK next hop",
+                return Err(crate::errors::DialogError::no_address_candidates(
+                    crate::errors::NoAddressCandidates::Prack,
                 ));
             }
 
