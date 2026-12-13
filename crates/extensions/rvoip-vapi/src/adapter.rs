@@ -226,8 +226,6 @@ pub struct VapiAdapter {
     orchestrator: StdMutex<Option<Weak<Orchestrator>>>,
     /// Set by [`VapiAdapter::begin_drain`]; new calls are refused afterwards.
     draining: AtomicBool,
-    /// Serializes route publication with [`VapiAdapter::begin_drain`].
-    admission_gate: StdMutex<()>,
 }
 
 impl VapiAdapter {
@@ -246,20 +244,15 @@ impl VapiAdapter {
             lifecycle: AdapterLifecycleSinkSlot::default(),
             orchestrator: StdMutex::new(None),
             draining: AtomicBool::new(false),
-            admission_gate: StdMutex::new(()),
         }))
     }
 
     /// Stop admitting new calls. Returns `true` for the call that started
-    /// the drain. A call whose route was being prepared crosses the same
-    /// gate before it is published, so it is either refused or seen by a
-    /// following [`Self::drain`].
+    /// the drain. A call whose route was being prepared re-checks after it
+    /// publishes the route, so it is either refused or seen by a following
+    /// [`Self::drain`].
     pub fn begin_drain(&self) -> bool {
-        let _admission = self
-            .admission_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        !self.draining.swap(true, Ordering::AcqRel)
+        !self.draining.swap(true, Ordering::SeqCst)
     }
 
     /// Whether [`Self::begin_drain`] has run.
@@ -794,19 +787,18 @@ impl ConnectionAdapter for VapiAdapter {
             opened_at: Utc::now(),
             closed_at: None,
         };
-        {
-            let _admission = self
-                .admission_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.is_draining() {
-                return Err(RvoipError::AdmissionRejected("Vapi adapter is draining"));
-            }
-            if self.routes.insert(connection_id, route).is_some() {
-                return Err(RvoipError::AdmissionRejected(
-                    "Vapi provisional connection ID collided",
-                ));
-            }
+        if self.routes.insert(connection_id, route).is_some() {
+            return Err(RvoipError::AdmissionRejected(
+                "Vapi provisional connection ID collided",
+            ));
+        }
+        // A drain sets its flag before it lists routes, and this call
+        // published its route before reading the flag; the map's shard lock
+        // orders the two, so either the drain sees this route or this call
+        // sees the flag and withdraws it. No lock on the call path.
+        if self.draining.load(Ordering::SeqCst) {
+            self.routes.remove(&connection.id);
+            return Err(RvoipError::AdmissionRejected("Vapi adapter is draining"));
         }
         Ok(ConnectionHandle::new(connection))
     }

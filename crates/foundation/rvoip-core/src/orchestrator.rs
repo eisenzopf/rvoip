@@ -639,77 +639,73 @@ impl Drop for FinalizeOnDrop<'_> {
     }
 }
 
-/// Retained provider-teardown tasks (AI attachments, transcriptions). Unlike
-/// [`ConnectionLifecycleTaskSupervisor`] it never refuses a task: teardown is
-/// already bounded by the provider teardown timeout, and a refused teardown
-/// would leak a provider stream. A drain joins the tasks rather than
-/// aborting them, so every teardown still reports its terminal event.
+/// Tracks provider-teardown tasks (AI attachments, transcriptions) so a
+/// drain can wait for them. It never refuses a task: teardown is already
+/// bounded by the provider teardown timeout, and a refused teardown would
+/// leak a provider stream. A drain waits for the tasks rather than aborting
+/// them, so every teardown still reports its terminal event.
+///
+/// The tasks are plain detached `tokio::spawn`s; tracking costs each one an
+/// atomic increment and decrement, plus a wake-up only while a drain waits.
 #[derive(Default)]
 struct ProviderTeardownTasks {
-    tasks: Mutex<tokio::task::JoinSet<()>>,
-    /// Signalled as each task finishes, so a drain wakes without polling.
-    finished: Arc<Notify>,
+    in_flight: Arc<ProviderTeardownCount>,
 }
 
-impl Drop for ProviderTeardownTasks {
-    /// Dropping the Orchestrator must not abort teardowns in flight (a
-    /// detached `tokio::spawn` never did): let them finish on their own.
+#[derive(Default)]
+struct ProviderTeardownCount {
+    running: AtomicUsize,
+    /// Set while a drain waits, so a finishing task only wakes it then.
+    waiting: AtomicBool,
+    finished: Notify,
+}
+
+/// Counts a teardown task finished however it ends, panics included.
+struct ProviderTeardownGuard(Arc<ProviderTeardownCount>);
+
+impl Drop for ProviderTeardownGuard {
     fn drop(&mut self) {
-        self.tasks
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .detach_all();
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+        if self.0.waiting.load(Ordering::SeqCst) {
+            self.0.finished.notify_waiters();
+        }
     }
 }
 
 impl ProviderTeardownTasks {
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let finished = Arc::clone(&self.finished);
-        let mut tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::reap(&mut tasks);
-        tasks.spawn(async move {
+        self.in_flight.running.fetch_add(1, Ordering::SeqCst);
+        let guard = ProviderTeardownGuard(Arc::clone(&self.in_flight));
+        tokio::spawn(async move {
+            let _guard = guard;
             task.await;
-            finished.notify_one();
         });
     }
 
-    fn reap(tasks: &mut tokio::task::JoinSet<()>) {
-        while let Some(result) = tasks.try_join_next() {
-            if let Err(error) = result {
-                warn!(%error, "provider teardown task failed");
-            }
-        }
-    }
-
     fn task_count(&self) -> usize {
-        let mut tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::reap(&mut tasks);
-        tasks.len()
+        self.in_flight.running.load(Ordering::SeqCst)
     }
 
-    /// Wait until every retained teardown has finished or `deadline` passes.
-    /// Tasks still running at the deadline stay retained (never aborted) and
-    /// are counted in the result.
+    /// Wait until every teardown has finished or `deadline` passes. Tasks
+    /// still running at the deadline keep running (never aborted) and are
+    /// counted in the result.
     async fn join_until(&self, deadline: tokio::time::Instant) -> usize {
-        loop {
+        let count = &self.in_flight;
+        count.waiting.store(true, Ordering::SeqCst);
+        let remaining = loop {
+            let finished = count.finished.notified();
+            tokio::pin!(finished);
+            // Register before re-reading the count so no wake-up is lost.
+            finished.as_mut().enable();
             let remaining = self.task_count();
-            if remaining == 0 {
-                return 0;
+            if remaining == 0 || tokio::time::Instant::now() >= deadline {
+                break remaining;
             }
-            // A task signals just before the JoinSet marks it finished, so
-            // re-check on a short cadence as well as on each signal.
-            let recheck = (tokio::time::Instant::now() + Duration::from_millis(20)).min(deadline);
-            let _ = tokio::time::timeout_at(recheck, self.finished.notified()).await;
-            if tokio::time::Instant::now() >= deadline {
-                return self.task_count();
-            }
-        }
+            let _ = tokio::time::timeout_at(deadline, finished).await;
+        };
+        // Leave the flag set when other drains may also be waiting; it only
+        // costs a no-op wake-up per finishing task once a drain has run.
+        remaining
     }
 }
 
@@ -1846,8 +1842,6 @@ pub struct Orchestrator {
     transcription_teardown_tasks: ProviderTeardownTasks,
     /// Set by `drain_ai_attachments`; `attach_ai` is refused afterwards.
     ai_draining: AtomicBool,
-    /// Orders an attach's announcement against the start of an AI drain.
-    ai_drain_gate: Mutex<()>,
     /// Set by `drain_transcriptions`; `start_transcription` is refused
     /// afterwards.
     transcriptions_draining: AtomicBool,
@@ -2190,6 +2184,10 @@ pub(crate) struct AiProviderStatus {
     /// Set when a provider fails on its own (not during teardown); read for
     /// [`Event::AiTerminated`].
     failure: OnceLock<AiTerminalFailure>,
+    /// [`AI_PENDING`], then [`AI_ANNOUNCED`] once `AiAttached` is emitted or
+    /// [`AI_ENDED_UNANNOUNCED`] if teardown claimed it first (it raced a
+    /// drain): such an attachment ends without `AiTeardownFailed`/`AiDetached`.
+    announce: AtomicU8,
 }
 
 pub(crate) struct AiAttachmentHandle {
@@ -2217,9 +2215,37 @@ pub(crate) struct AiAttachmentHandle {
     /// The Session and the AI Participant this attachment joined to it. The
     /// Participant leaves the Session when the attachment is removed.
     pub participant: Option<(SessionId, ParticipantId)>,
-    /// Set once `AiAttached` was emitted. An attachment torn down before
-    /// that (it raced a drain) ends without `AiTeardownFailed`/`AiDetached`.
-    pub announced: AtomicBool,
+}
+
+const AI_PENDING: u8 = 0;
+const AI_ANNOUNCED: u8 = 1;
+const AI_ENDED_UNANNOUNCED: u8 = 2;
+
+impl AiProviderStatus {
+    /// Claim the right to emit `AiAttached`; false once teardown claimed it.
+    fn try_announce(&self) -> bool {
+        self.announce
+            .compare_exchange(
+                AI_PENDING,
+                AI_ANNOUNCED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Called once by teardown: whether the attachment was announced. An
+    /// attachment not yet announced can no longer be.
+    fn claim_for_teardown(&self) -> bool {
+        self.announce
+            .compare_exchange(
+                AI_PENDING,
+                AI_ENDED_UNANNOUNCED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+    }
 }
 
 /// Removes the route even when a worker is aborted before its first poll.
@@ -2404,7 +2430,6 @@ impl Orchestrator {
             ai_teardown_tasks: ProviderTeardownTasks::default(),
             transcription_teardown_tasks: ProviderTeardownTasks::default(),
             ai_draining: AtomicBool::new(false),
-            ai_drain_gate: Mutex::new(()),
             transcriptions_draining: AtomicBool::new(false),
             session_recordings: Arc::new(DashMap::new()),
         });
@@ -2516,7 +2541,6 @@ impl Orchestrator {
             ai_teardown_tasks: ProviderTeardownTasks::default(),
             transcription_teardown_tasks: ProviderTeardownTasks::default(),
             ai_draining: AtomicBool::new(false),
-            ai_drain_gate: Mutex::new(()),
             transcriptions_draining: AtomicBool::new(false),
             session_recordings: Arc::new(DashMap::new()),
         });
@@ -5731,7 +5755,7 @@ impl Orchestrator {
         let stop = handle.media.begin_cooperative_stop();
         let permit = handle._permit.take();
         let status = Arc::clone(&handle.status);
-        let announced = handle.announced.load(Ordering::SeqCst);
+        let announced = status.claim_for_teardown();
         drop(handle);
         let events = self.events.clone();
         let cross_crate_publisher = self.cross_crate_publisher.clone();
@@ -5848,13 +5872,7 @@ impl Orchestrator {
 
     /// Refuse new AI attachments and start tearing down every live one.
     fn begin_ai_attachment_drain(&self) {
-        {
-            let _gate = self
-                .ai_drain_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.ai_draining.store(true, Ordering::SeqCst);
-        }
+        self.ai_draining.store(true, Ordering::SeqCst);
         let ids: Vec<_> = self
             .ai_attachments
             .iter()
@@ -12884,31 +12902,25 @@ impl Orchestrator {
                 speaking,
                 speak_cancel,
                 _permit: ai_permit,
-                status,
+                status: Arc::clone(&status),
                 participant,
-                announced: AtomicBool::new(false),
             },
         );
-        // Announce under the drain gate: a drain that began first refuses
-        // this attach, which then ends silently (it was never announced);
-        // otherwise the attachment is announced before the drain can see it
-        // and its end is reported as usual.
-        let refused = {
-            let _gate = self
-                .ai_drain_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.ai_draining.load(Ordering::SeqCst) {
-                Some(RvoipError::InvalidState("AI attachments are draining"))
-            } else if let Some(handle) = self.ai_attachments.get(&aid) {
-                handle.announced.store(true, Ordering::SeqCst);
-                None
-            } else {
-                // Its Connection ended while it attached.
-                Some(RvoipError::InvalidState(
-                    "AI attachment ended while attaching",
-                ))
-            }
+        // A drain sets its flag before it lists attachments, and this attach
+        // inserted before it reads the flag; the map's shard lock orders the
+        // two, so either the drain tears this attachment down or the attach
+        // sees the flag. Whichever of the attach and a teardown claims the
+        // attachment first decides whether it is ever announced.
+        let refused = if self.ai_draining.load(Ordering::SeqCst) {
+            Some(RvoipError::InvalidState("AI attachments are draining"))
+        } else if status.try_announce() {
+            None
+        } else {
+            // Torn down (its Connection ended or a drain began) while it
+            // attached; the teardown is already under way.
+            Some(RvoipError::InvalidState(
+                "AI attachment ended while attaching",
+            ))
         };
         if let Some(error) = refused {
             drop(lifecycle_guards);
@@ -13067,7 +13079,7 @@ impl Orchestrator {
                     let stop = handle.media.begin_cooperative_stop();
                     let permit = handle._permit.take();
                     let status = Arc::clone(&handle.status);
-                    let announced = handle.announced.load(Ordering::SeqCst);
+                    let announced = status.claim_for_teardown();
                     drop(handle);
                     Self::complete_ai_teardown(
                         &self.events,
