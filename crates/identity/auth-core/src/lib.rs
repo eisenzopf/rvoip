@@ -60,8 +60,9 @@ pub mod types;
 
 pub use aauth::{AAuthValidator, ActorClaims, ActorTokenValidator};
 pub use bearer::{
-    bearer_stub, ensure_principal_active, AuthenticatedPrincipal, AuthenticationMethod,
-    BearerAuthError, BearerValidator, PrincipalOwnershipKey, ValidatedBearer,
+    bearer_stub, ensure_principal_active, ensure_principal_binding, parse_bearer_authorization,
+    AuthenticatedPrincipal, AuthenticationMethod, BearerAuthError, BearerValidator,
+    PrincipalOwnershipKey, ValidatedBearer, MAX_BEARER_AUTHORIZATION_BYTES,
     MAX_BEARER_ISSUER_BYTES, MAX_BEARER_SUBJECT_BYTES, MAX_BEARER_TENANT_BYTES,
     MAX_BEARER_TOKEN_ID_BYTES,
 };
