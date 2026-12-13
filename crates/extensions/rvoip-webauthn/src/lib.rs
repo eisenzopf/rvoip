@@ -5,6 +5,26 @@
 //! with short TTLs; completed passkeys are serialized into users-core passkey
 //! credential storage. On successful authentication, users-core JWT/refresh
 //! tokens are issued through `AuthenticationService::issue_tokens_for_user`.
+//!
+//! # Multi-node deployments
+//!
+//! Passkey credentials are durable: they live in the users-core
+//! `EnterpriseIdentityStore`, which any node backed by the same database can
+//! read. Ceremony state is not. Each [`WebauthnService`] keeps the
+//! registration and authentication challenges it has issued in its own
+//! process memory, and that state is never serialised or shared, so a
+//! ceremony can only be finished on the node that started it. Clones of one
+//! `WebauthnService` share the same state; separate instances do not.
+//!
+//! When more than one node serves the WebAuthn endpoints, route both halves of
+//! a ceremony (`start_*` and `finish_*`) to the same node, for example with
+//! load-balancer session affinity on a cookie set when the ceremony starts.
+//! The returned `ceremony_id` is a random UUID that does not identify the
+//! issuing node, so it cannot be used for routing on its own. A `finish_*`
+//! call that reaches another node fails with
+//! [`WebauthnAdapterError::UnknownCeremony`], as does one that arrives after
+//! [`WebauthnConfig::ceremony_ttl`] or after the node restarted; the client
+//! then starts a new ceremony.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -95,6 +115,10 @@ struct AuthenticationCeremony {
 }
 
 /// WebAuthn/passkey service backed by users-core.
+///
+/// Ceremony state is held in this process only: finish a ceremony on the same
+/// node that started it. See the crate documentation, "Multi-node
+/// deployments".
 #[derive(Clone)]
 pub struct WebauthnService {
     webauthn: Webauthn,
