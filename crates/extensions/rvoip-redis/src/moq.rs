@@ -624,7 +624,7 @@ fn backend_error(_: redis::RedisError) -> MoqSessionLeaseError {
     MoqSessionLeaseError::BackendUnavailable(BACKEND_UNAVAILABLE.to_owned())
 }
 
-fn hex_bytes(input: &[u8]) -> String {
+pub(crate) fn hex_bytes(input: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(input.len() * 2);
     for byte in input {
