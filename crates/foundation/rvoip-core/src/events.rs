@@ -106,8 +106,10 @@ impl AiTerminalFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecordingFailure {
-    /// `RecordingSink::write` returned an error. The recording stops taking
-    /// frames; later audio is not written.
+    /// `RecordingSink::write` returned an error. The Connection whose frame
+    /// failed stops feeding the recording; other Connections in the same
+    /// recording keep offering their frames to the sink. Reported once per
+    /// recording.
     SinkWriteFailed,
     /// `RecordingSink::close` returned an error, so no artifact was produced
     /// and no [`Event::RecordingComplete`] follows.
