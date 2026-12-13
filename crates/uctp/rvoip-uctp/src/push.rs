@@ -24,10 +24,18 @@
 //! ```
 //!
 //! Both are answered with `ack` carrying `registration_id`. Registering the
-//! same platform and token again returns the same registration, so both
-//! commands are safe to repeat.
+//! same platform and token again returns the same registration and renews
+//! it, so both commands are safe to repeat. Registrations not renewed within
+//! the registration TTL (30 days by default) expire. A replayed envelope is
+//! answered with the outcome recorded for the original, without running the
+//! command again.
+//!
+//! An adapter has a single application-handler slot. Installing
+//! [`PushProfileHandler`] fills it, so a deployment that needs push and
+//! another profile installs one handler that dispatches on
+//! `payload.profile`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -59,6 +67,11 @@ pub const MAX_PUSH_APP_ID_BYTES: usize = 256;
 pub const DEFAULT_PUSH_REGISTRATIONS_PER_OWNER: usize = 16;
 /// Default number of registrations kept in total.
 pub const DEFAULT_PUSH_REGISTRATION_CAPACITY: usize = 100_000;
+/// Default time a registration lives without being renewed: 30 days.
+pub const DEFAULT_PUSH_REGISTRATION_TTL: std::time::Duration =
+    std::time::Duration::from_secs(30 * 24 * 60 * 60);
+/// Command outcomes kept for answering replays.
+const REPLAY_OUTCOMES: usize = 1024;
 
 /// One device's push registration.
 #[derive(Clone)]
@@ -238,11 +251,15 @@ pub struct PushDeliveryReport {
 struct Registry {
     by_id: HashMap<String, PushRegistration>,
     by_owner: HashMap<PrincipalOwnershipKey, Vec<String>>,
+    /// `(registered_at, registration_id)`, oldest first, for expiry.
+    by_age: BTreeSet<(DateTime<Utc>, String)>,
 }
 
 impl Registry {
     fn remove(&mut self, registration_id: &str) -> Option<PushRegistration> {
         let registration = self.by_id.remove(registration_id)?;
+        self.by_age
+            .remove(&(registration.registered_at, registration_id.to_owned()));
         if let Some(ids) = self.by_owner.get_mut(&registration.owner) {
             ids.retain(|id| id != registration_id);
             if ids.is_empty() {
@@ -251,6 +268,40 @@ impl Registry {
         }
         Some(registration)
     }
+
+    /// Drop registrations last renewed at or before `cutoff`, oldest first.
+    fn expire(&mut self, cutoff: DateTime<Utc>) {
+        while let Some((registered_at, id)) = self.by_age.first().cloned() {
+            if registered_at > cutoff {
+                break;
+            }
+            self.remove(&id);
+        }
+    }
+
+    fn renew(&mut self, registration_id: &str, app_id: Option<String>, now: DateTime<Utc>) {
+        if let Some(registration) = self.by_id.get_mut(registration_id) {
+            self.by_age
+                .remove(&(registration.registered_at, registration_id.to_owned()));
+            registration.app_id = app_id;
+            registration.registered_at = now;
+            self.by_age.insert((now, registration_id.to_owned()));
+        }
+    }
+}
+
+/// What a command answered, kept so a replay gets the same answer.
+struct RecordedOutcome {
+    owner: PrincipalOwnershipKey,
+    command: MessageType,
+    payload: Value,
+    outcome: Result<Value, (u16, String)>,
+}
+
+#[derive(Default)]
+struct ReplayOutcomes {
+    by_request: HashMap<String, RecordedOutcome>,
+    order: VecDeque<String>,
 }
 
 /// The `rvoip.push/1` [`ApplicationHandler`], with an in-process
@@ -261,7 +312,9 @@ pub struct PushProfileHandler {
     hook: Arc<dyn PushDeliveryHook>,
     per_owner: usize,
     capacity: usize,
+    ttl: chrono::Duration,
     registry: parking_lot::Mutex<Registry>,
+    outcomes: parking_lot::Mutex<ReplayOutcomes>,
 }
 
 impl fmt::Debug for PushProfileHandler {
@@ -311,8 +364,25 @@ impl PushProfileHandler {
             hook,
             per_owner: DEFAULT_PUSH_REGISTRATIONS_PER_OWNER,
             capacity: DEFAULT_PUSH_REGISTRATION_CAPACITY,
+            ttl: chrono::Duration::from_std(DEFAULT_PUSH_REGISTRATION_TTL)
+                .expect("default TTL fits"),
             registry: parking_lot::Mutex::new(Registry::default()),
+            outcomes: parking_lot::Mutex::new(ReplayOutcomes::default()),
         }
+    }
+
+    /// Expire registrations not renewed within `ttl` (minimum one second).
+    /// Expired registrations are dropped when the registry is next used.
+    pub fn with_registration_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.ttl = chrono::Duration::from_std(ttl.max(std::time::Duration::from_secs(1)))
+            .unwrap_or(chrono::Duration::MAX);
+        self
+    }
+
+    fn expiry_cutoff(&self) -> DateTime<Utc> {
+        Utc::now()
+            .checked_sub_signed(self.ttl)
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
     }
 
     /// Keep at most `per_owner` registrations per principal (minimum 1);
@@ -322,8 +392,10 @@ impl PushProfileHandler {
         self
     }
 
-    /// Keep at most `capacity` registrations in total (minimum 1); new
-    /// registrations beyond it are refused with 503.
+    /// Keep at most `capacity` registrations in total (minimum 1). A new
+    /// registration beyond it is refused with 503, after the registering
+    /// principal's own oldest registration has made room if it was at its
+    /// per-principal limit.
     pub fn with_capacity(mut self, capacity: usize) -> Self {
         self.capacity = capacity.max(1);
         self
@@ -339,9 +411,10 @@ impl PushProfileHandler {
         self.len() == 0
     }
 
-    /// The registrations of `owner`, oldest first.
+    /// The live registrations of `owner`, oldest first.
     pub fn registrations(&self, owner: &PrincipalOwnershipKey) -> Vec<PushRegistration> {
-        let registry = self.registry.lock();
+        let mut registry = self.registry.lock();
+        registry.expire(self.expiry_cutoff());
         registry
             .by_owner
             .get(owner)
@@ -395,7 +468,9 @@ impl PushProfileHandler {
             .ok_or_else(|| ApplicationError::new(400, "invalid-token"))?;
         let app_id = string_field(payload, "app_id", MAX_PUSH_APP_ID_BYTES)?;
 
+        let now = Utc::now();
         let mut registry = self.registry.lock();
+        registry.expire(self.expiry_cutoff());
         let existing = registry.by_owner.get(&owner).and_then(|ids| {
             ids.iter()
                 .find(|id| {
@@ -407,15 +482,11 @@ impl PushProfileHandler {
                 .cloned()
         });
         if let Some(registration_id) = existing {
-            if let Some(registration) = registry.by_id.get_mut(&registration_id) {
-                registration.app_id = app_id;
-                registration.registered_at = Utc::now();
-            }
+            registry.renew(&registration_id, app_id, now);
             return Ok(ack(&registration_id, None));
         }
-        if registry.by_id.len() >= self.capacity {
-            return Err(ApplicationError::new(503, "push-registry-full"));
-        }
+        // The principal's own oldest registration makes room first, so a
+        // principal at its limit can always replace a device.
         while registry
             .by_owner
             .get(&owner)
@@ -423,6 +494,9 @@ impl PushProfileHandler {
         {
             let oldest = registry.by_owner[&owner][0].clone();
             registry.remove(&oldest);
+        }
+        if registry.by_id.len() >= self.capacity {
+            return Err(ApplicationError::new(503, "push-registry-full"));
         }
         let registration_id = format!("preg_{}", uuid::Uuid::new_v4().simple());
         registry.by_id.insert(
@@ -433,9 +507,10 @@ impl PushProfileHandler {
                 platform,
                 token,
                 app_id,
-                registered_at: Utc::now(),
+                registered_at: now,
             },
         );
+        registry.by_age.insert((now, registration_id.clone()));
         registry
             .by_owner
             .entry(owner)
@@ -498,16 +573,57 @@ impl ApplicationHandler for PushProfileHandler {
         context: ApplicationContext,
         request: UctpEnvelope,
     ) -> Result<UctpEnvelope, ApplicationError> {
-        self.command(&context, &request)
+        let result = self.command(&context, &request);
+        let outcome = match &result {
+            Ok(reply) => Ok(reply.payload.clone()),
+            Err(error) => Err((error.code, error.reason.clone())),
+        };
+        let mut outcomes = self.outcomes.lock();
+        if outcomes.order.len() >= REPLAY_OUTCOMES {
+            if let Some(oldest) = outcomes.order.pop_front() {
+                outcomes.by_request.remove(&oldest);
+            }
+        }
+        if outcomes
+            .by_request
+            .insert(
+                request.id.clone(),
+                RecordedOutcome {
+                    owner: context.principal.ownership_key(),
+                    command: request.msg_type.clone(),
+                    payload: request.payload.clone(),
+                    outcome,
+                },
+            )
+            .is_none()
+        {
+            outcomes.order.push_back(request.id.clone());
+        }
+        result
     }
 
-    /// Both commands are idempotent, so a replay is answered by running it
-    /// again: it finds the same registration and has no further effect.
+    /// Answer a replay with the outcome recorded for the original envelope,
+    /// without running the command again. A replay that is not the same
+    /// command from the same principal, or whose outcome is no longer kept,
+    /// is refused with 409.
     async fn replay(
         &self,
         context: ApplicationContext,
         request: UctpEnvelope,
     ) -> Result<UctpEnvelope, ApplicationError> {
-        self.command(&context, &request)
+        let outcomes = self.outcomes.lock();
+        let recorded = outcomes
+            .by_request
+            .get(&request.id)
+            .filter(|recorded| {
+                recorded.owner == context.principal.ownership_key()
+                    && recorded.command == request.msg_type
+                    && recorded.payload == request.payload
+            })
+            .ok_or_else(|| ApplicationError::new(409, "duplicate-request"))?;
+        match &recorded.outcome {
+            Ok(payload) => Ok(UctpEnvelope::new(MessageType::Ack, payload.clone())),
+            Err((code, reason)) => Err(ApplicationError::new(*code, reason.clone())),
+        }
     }
 }

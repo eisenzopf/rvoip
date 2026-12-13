@@ -456,7 +456,7 @@ Mobile clients sleep, so a server must wake them through the platform's push ser
 
 - `platform` names the push service in lowercase letters, digits, `-` and `_` (for example `apns`, `fcm`, `webpush`). `token` is the device token from that service and is secret. `app_id` is optional.
 - Both commands are answered with `ack` carrying `registration_id`. Registering the same platform and token again returns the same registration; `push.unregister` answers with `"removed": true | false` and never reveals another principal's registrations. A malformed command is refused with `error` 400.
-- A server keeps a bounded number of registrations per principal and drops the oldest first.
+- A server keeps a bounded number of registrations per principal and drops the oldest first. Registering again renews a registration; one not renewed within the server's registration lifetime expires, so clients re-register periodically (for example on each launch). A server whose registry is full refuses a new principal's registration with `error` 503. A replayed command is answered with the original outcome.
 
 When a call needs a sleeping device, the server's delivery hook sends the platform a payload of this shape, which the device receives unchanged:
 

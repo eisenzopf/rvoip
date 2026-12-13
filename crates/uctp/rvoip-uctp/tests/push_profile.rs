@@ -27,9 +27,13 @@ struct Validator {
 
 impl Validator {
     fn principal(&self) -> AuthenticatedPrincipal {
-        let identity = IdentityId::from_string("user:alice");
+        self.principal_for("user:alice")
+    }
+
+    fn principal_for(&self, subject: &str) -> AuthenticatedPrincipal {
+        let identity = IdentityId::from_string(subject);
         AuthenticatedPrincipal {
-            subject: "user:alice".into(),
+            subject: subject.into(),
             tenant: Some("tenant-a".into()),
             scopes: self.scopes.clone(),
             issuer: Some("https://issuer.example".into()),
@@ -57,7 +61,11 @@ impl BearerValidator for Validator {
         if token.is_empty() {
             return Err(BearerAuthError::Empty);
         }
-        Ok(self.principal())
+        // An `as:<subject>` credential names the subject; anything else is alice.
+        Ok(match token.strip_prefix("as:") {
+            Some(subject) => self.principal_for(subject),
+            None => self.principal(),
+        })
     }
 }
 
@@ -101,6 +109,16 @@ async fn receive(output: &mut mpsc::Receiver<UctpEnvelope>) -> UctpEnvelope {
 /// Authenticate a peer with `scopes`; returns the peer and the advertised
 /// capabilities.
 async fn connect_peer(handler: Arc<PushProfileHandler>, scopes: &[&str]) -> (Peer, Value) {
+    connect_peer_as(handler, scopes, "push-test").await
+}
+
+/// Like [`connect_peer`], authenticating with `credential` (`as:<subject>`
+/// picks the principal).
+async fn connect_peer_as(
+    handler: Arc<PushProfileHandler>,
+    scopes: &[&str],
+    credential: &str,
+) -> (Peer, Value) {
     let (input, in_rx) = mpsc::channel(ENVELOPE_CHANNEL_CAP);
     let (out_tx, mut output) = mpsc::channel(ENVELOPE_CHANNEL_CAP);
     let (events, _events_rx) = mpsc::channel(ENVELOPE_CHANNEL_CAP);
@@ -140,7 +158,7 @@ async fn connect_peer(handler: Arc<PushProfileHandler>, scopes: &[&str]) -> (Pee
                 MessageType::AuthResponse,
                 serde_json::to_value(auth::AuthResponse {
                     method: "bearer".into(),
-                    credential: "push-test".into(),
+                    credential: credential.into(),
                     actor_token: None,
                 })
                 .unwrap(),
@@ -298,9 +316,133 @@ async fn invalid_commands_and_missing_scope_are_refused() {
     assert!(handler.is_empty());
 }
 
-#[test]
-fn debug_redacts_tokens() {
+#[tokio::test]
+async fn debug_redacts_tokens() {
     let notification = PushNotification::incoming_session("conv_secret", "sess_secret");
     let rendered = format!("{notification:?}");
     assert!(!rendered.contains("secret"), "{rendered}");
+
+    let handler = Arc::new(PushProfileHandler::new(Arc::new(RecordingHook::default())));
+    let (mut peer, _) = connect_peer(handler.clone(), &["uctp:push"]).await;
+    request(&mut peer, register("device-secret-token")).await;
+    let registration = handler.registrations(&owner()).remove(0);
+    assert_eq!(registration.token, "device-secret-token");
+    let rendered = format!("{registration:?}");
+    assert!(!rendered.contains("device-secret-token"), "{rendered}");
+}
+
+#[tokio::test]
+async fn another_principal_cannot_unregister() {
+    let handler = Arc::new(PushProfileHandler::new(Arc::new(RecordingHook::default())));
+    let (mut alice, _) = connect_peer(handler.clone(), &["uctp:push"]).await;
+    let registered = request(&mut alice, register("alice-device")).await;
+    let registration_id = registered.payload["registration_id"].clone();
+
+    let (mut mallory, _) = connect_peer_as(handler.clone(), &["uctp:push"], "as:user:mallory").await;
+    let reply = request(
+        &mut mallory,
+        command(
+            "push.unregister",
+            json!({ "profile": PUSH_PROFILE, "registration_id": registration_id }),
+        ),
+    )
+    .await;
+    // Reported exactly like an unknown registration, and nothing removed.
+    assert_eq!(reply.msg_type, MessageType::Ack);
+    assert_eq!(reply.payload["removed"], json!(false));
+    assert_eq!(handler.registrations(&owner()).len(), 1);
+}
+
+#[tokio::test]
+async fn full_registry_refuses_new_principals_but_lets_owners_replace() {
+    let handler = Arc::new(
+        PushProfileHandler::new(Arc::new(RecordingHook::default()))
+            .with_capacity(1)
+            .with_registrations_per_owner(1),
+    );
+    let (mut alice, _) = connect_peer(handler.clone(), &["uctp:push"]).await;
+    request(&mut alice, register("alice-1")).await;
+
+    let (mut bob, _) = connect_peer_as(handler.clone(), &["uctp:push"], "as:user:bob").await;
+    let reply = request(&mut bob, register("bob-1")).await;
+    assert_eq!(reply.msg_type, MessageType::Error);
+    assert_eq!(reply.payload["code"], json!(503));
+
+    // Alice is at her own limit: her oldest makes room, so no 503.
+    let reply = request(&mut alice, register("alice-2")).await;
+    assert_eq!(reply.msg_type, MessageType::Ack);
+    let tokens: Vec<String> = handler
+        .registrations(&owner())
+        .into_iter()
+        .map(|registration| registration.token)
+        .collect();
+    assert_eq!(tokens, vec!["alice-2".to_string()]);
+}
+
+#[tokio::test]
+async fn registrations_expire_unless_renewed() {
+    let handler = Arc::new(
+        PushProfileHandler::new(Arc::new(RecordingHook::default()))
+            .with_registration_ttl(Duration::from_secs(1)),
+    );
+    let (mut peer, _) = connect_peer(handler.clone(), &["uctp:push"]).await;
+    request(&mut peer, register("short-lived")).await;
+    assert_eq!(handler.registrations(&owner()).len(), 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(handler.registrations(&owner()).is_empty());
+    assert!(handler.is_empty());
+}
+
+#[tokio::test]
+async fn replay_returns_the_recorded_outcome_without_running_again() {
+    use rvoip_uctp::application::{ApplicationContext, ApplicationHandler};
+    let handler = PushProfileHandler::new(Arc::new(RecordingHook::default()))
+        .with_registrations_per_owner(1);
+    let validator = Validator {
+        scopes: vec!["uctp:push".into()],
+    };
+    let context = |principal: AuthenticatedPrincipal| {
+        let (outbound, _) = mpsc::channel(1);
+        ApplicationContext {
+            principal,
+            outbound,
+            closed: tokio_util::sync::CancellationToken::new(),
+        }
+    };
+    let original = register("first");
+    let reply = handler
+        .handle(context(validator.principal()), original.clone())
+        .await
+        .expect("register");
+    // A later registration replaces the first (per-owner limit 1), so
+    // re-running the original command would issue a new ID.
+    handler
+        .handle(context(validator.principal()), register("second"))
+        .await
+        .expect("register second");
+
+    let replayed = handler
+        .replay(context(validator.principal()), original.clone())
+        .await
+        .expect("replay");
+    assert_eq!(replayed.payload, reply.payload);
+    let tokens: Vec<String> = handler
+        .registrations(&owner())
+        .into_iter()
+        .map(|registration| registration.token)
+        .collect();
+    assert_eq!(tokens, vec!["second".to_string()], "replay had no effect");
+
+    // A different principal, or changed content under the same ID, is
+    // refused.
+    let refused = handler
+        .replay(context(validator.principal_for("user:mallory")), original.clone())
+        .await;
+    assert_eq!(refused.err().map(|error| error.code), Some(409));
+    let mut altered = original;
+    altered.payload["token"] = json!("other");
+    let refused = handler
+        .replay(context(validator.principal()), altered)
+        .await;
+    assert_eq!(refused.err().map(|error| error.code), Some(409));
 }
