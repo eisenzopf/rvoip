@@ -100,10 +100,11 @@ RVOIP_REDIS_URL=redis://127.0.0.1:6379 \
     cargo test -p rvoip-redis --features moq --test moq_session_lease_live
 ```
 
-## MOQT publication authority (`moq` feature)
+## MOQT publication authority (`moq-publication` feature)
 
-`RedisMoqPublicationAuthority` implements
-`rvoip_moq::MoqPublisherPublicationAuthority`, so it can back
+The optional `moq-publication` feature (which enables `moq` and
+`rvoip-moq/relay-admission`) adds `RedisMoqPublicationAuthority`, which
+implements `rvoip_moq::MoqPublisherPublicationAuthority`, so it can back
 `RvoipMoqPublisherAdmission` when several replicas could publish the same
 stream. A publication is keyed by the publisher certificate's SHA-256
 fingerprint and its MOQT namespace, and has one writer at a time:
@@ -121,7 +122,8 @@ fingerprint and its MOQT namespace, and has one writer at a time:
 
 ```sh
 RVOIP_REDIS_URL=redis://127.0.0.1:6379 \
-    cargo test -p rvoip-redis --features moq --test moq_publication_authority_live
+    cargo test -p rvoip-redis --features moq-publication \
+    --test moq_publication_authority_live
 ```
 
 ## Redis Cluster

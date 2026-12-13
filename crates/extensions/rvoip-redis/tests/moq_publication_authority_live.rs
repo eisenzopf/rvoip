@@ -1,4 +1,4 @@
-#![cfg(feature = "moq")]
+#![cfg(feature = "moq-publication")]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
