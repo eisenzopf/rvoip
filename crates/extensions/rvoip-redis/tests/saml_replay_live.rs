@@ -56,11 +56,11 @@ async fn record_expires_at_not_on_or_after() {
     let Some(store) = live_store("expiry") else {
         return;
     };
-    let expiry = Utc::now() + Duration::milliseconds(300);
+    let expiry = Utc::now() + Duration::seconds(2);
     assert!(store.consume_once("short", ISSUER, expiry).await.unwrap());
     assert!(!store.consume_once("short", ISSUER, expiry).await.unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     let later = Utc::now() + Duration::minutes(5);
     assert!(store.consume_once("short", ISSUER, later).await.unwrap());
 

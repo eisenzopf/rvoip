@@ -148,7 +148,10 @@ let provider = provider.with_replay_store(Arc::new(RedisSamlReplayStore::new(red
 Each consume is one `SET NX PXAT` keyed by a SHA-256 digest of the issuer and
 assertion ID, expiring at the instant the service provider passes (the
 assertion's `NotOnOrAfter` plus its allowed clock skew). It needs Redis 6.2 or
-later. If Redis cannot be reached, the assertion is refused.
+later. `PXAT` is an absolute time judged by the Redis server's clock, so keep
+the Redis server and the service-provider nodes in clock sync (NTP); a Redis
+clock running ahead expires records early. If Redis cannot be reached, the
+assertion is refused.
 
 ```sh
 RVOIP_REDIS_URL=redis://127.0.0.1:6379 \

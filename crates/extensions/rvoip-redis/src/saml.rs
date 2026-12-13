@@ -8,6 +8,10 @@
 //! Each consume is a single `SET key 1 NX PXAT <not_on_or_after>`, so the
 //! check-and-record is atomic in Redis and the record expires on its own once
 //! the assertion can no longer be accepted. `PXAT` needs Redis 6.2 or later.
+//! The expiry is an absolute Unix time judged by the Redis server's clock, so
+//! the Redis server and the service-provider nodes need synchronised clocks
+//! (NTP): a Redis clock that runs ahead drops records early and lets an
+//! assertion be replayed before its `NotOnOrAfter`.
 //! The key is a SHA-256 digest of the issuer and assertion ID under the
 //! provider's namespace, so neither value appears in Redis key names.
 
