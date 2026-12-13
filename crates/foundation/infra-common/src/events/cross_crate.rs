@@ -2859,6 +2859,15 @@ pub enum RvoipCoreCrossCrateEvent {
     AiDetached {
         attachment_id: String,
     },
+    /// How an AI attachment ended, emitted right before its `AiDetached`.
+    /// `outcome` is `ended`, `failed` or `timed_out`; `failure` is set only
+    /// for `failed`, and is `provider` or `media`. Later versions may add
+    /// values, so treat an unknown one as `failed`.
+    AiTerminated {
+        attachment_id: String,
+        outcome: String,
+        failure: Option<String>,
+    },
     /// Bounded provider cleanup for an AI attachment did not finish cleanly.
     /// `reason` is `timed_out`, `close_failed` or `task_failed`.
     AiTeardownFailed {
@@ -3037,6 +3046,7 @@ impl RvoipCoreCrossCrateEvent {
             Self::ParticipantRoleChanged { .. } => "rvoip_core.participant_role_changed",
             Self::AiAttached { .. } => "rvoip_core.ai_attached",
             Self::AiDetached { .. } => "rvoip_core.ai_detached",
+            Self::AiTerminated { .. } => "rvoip_core.ai_terminated",
             Self::AiTeardownFailed { .. } => "rvoip_core.ai_teardown_failed",
             Self::ListenerAttached { .. } => "rvoip_core.listener_attached",
             Self::ListenerDetached { .. } => "rvoip_core.listener_detached",
@@ -3094,6 +3104,7 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.participant_role_changed",
         "rvoip_core.ai_attached",
         "rvoip_core.ai_detached",
+        "rvoip_core.ai_terminated",
         "rvoip_core.listener_attached",
         "rvoip_core.listener_detached",
         "rvoip_core.message_received",
@@ -3179,6 +3190,11 @@ mod tests {
             RvoipCoreCrossCrateEvent::IdentityStepUpResponseReceived {
                 connection_id: "conn-response".into(),
                 method: "bearer".into(),
+            },
+            RvoipCoreCrossCrateEvent::AiTerminated {
+                attachment_id: "ai-1".into(),
+                outcome: "failed".into(),
+                failure: Some("provider".into()),
             },
             RvoipCoreCrossCrateEvent::BargeInDetected {
                 connection_id: "conn-barge".into(),

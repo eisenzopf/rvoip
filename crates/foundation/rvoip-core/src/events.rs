@@ -39,6 +39,68 @@ impl ProviderTeardownFailure {
     }
 }
 
+/// How an AI attachment ended, reported by [`Event::AiTerminated`].
+///
+/// A fixed category that is the same for every provider. It never carries
+/// provider text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AiTerminalOutcome {
+    /// The attachment ended normally: it was detached, its Connection or
+    /// Session ended, its media source closed, or the agent ended the
+    /// dialog itself.
+    Ended,
+    /// The attachment ended because something failed.
+    Failed(AiTerminalFailure),
+    /// The attachment ended because a provider-enforced time limit ran out.
+    /// The built-in harness has no such limit, so it never reports this.
+    TimedOut,
+}
+
+/// What failed when an AI attachment ended with
+/// [`AiTerminalOutcome::Failed`]. A fixed, redacted category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AiTerminalFailure {
+    /// A provider failed: ASR refused audio, or the dialog manager returned
+    /// an error.
+    Provider,
+    /// The attachment's media route failed (the graph evicted it as a slow
+    /// consumer or aborted).
+    Media,
+}
+
+impl AiTerminalOutcome {
+    /// Stable lowercase name, used by the cross-crate projection:
+    /// `ended`, `failed` or `timed_out`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::Failed(_) => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    /// The failure category when the attachment failed, otherwise `None`.
+    pub fn failure(self) -> Option<AiTerminalFailure> {
+        match self {
+            Self::Failed(failure) => Some(failure),
+            _ => None,
+        }
+    }
+}
+
+impl AiTerminalFailure {
+    /// Stable lowercase name, used by the cross-crate projection:
+    /// `provider` or `media`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Media => "media",
+        }
+    }
+}
+
 /// Normalized event vocabulary emitted by rvoip-core. Adapters produce
 /// `AdapterEvent`s, which are translated into these by the orchestrator.
 ///
@@ -203,6 +265,15 @@ pub enum Event {
     },
     AiDetached {
         attachment_id: AiAttachmentId,
+        at: DateTime<Utc>,
+    },
+    /// How an AI attachment ended. Emitted once per attachment, right before
+    /// its [`Self::AiDetached`] (and after any [`Self::AiTeardownFailed`]).
+    /// The outcome describes why the attachment ended; a teardown problem is
+    /// reported separately by `AiTeardownFailed`.
+    AiTerminated {
+        attachment_id: AiAttachmentId,
+        outcome: AiTerminalOutcome,
         at: DateTime<Utc>,
     },
     /// Bounded provider cleanup for an AI attachment did not finish cleanly.
@@ -453,6 +524,10 @@ impl fmt::Debug for Event {
                 .field("provider_ref_bytes", &provider_ref.len())
                 .finish(),
             Self::AiDetached { .. } => formatter.write_str("AiDetached"),
+            Self::AiTerminated { outcome, .. } => formatter
+                .debug_struct("AiTerminated")
+                .field("outcome", outcome)
+                .finish(),
             Self::AiTeardownFailed { reason, .. } => formatter
                 .debug_struct("AiTeardownFailed")
                 .field("reason", reason)
@@ -803,6 +878,17 @@ impl Event {
             AiDetached { attachment_id, .. } => RvoipCoreCrossCrateEvent::AiDetached {
                 attachment_id: attachment_id.to_string(),
             },
+            AiTerminated {
+                attachment_id,
+                outcome,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiTerminated {
+                attachment_id: attachment_id.to_string(),
+                outcome: outcome.as_str().to_string(),
+                failure: outcome
+                    .failure()
+                    .map(|failure| failure.as_str().to_string()),
+            },
             AiTeardownFailed {
                 attachment_id,
                 reason,
@@ -1060,6 +1146,44 @@ mod credential_diagnostic_tests {
             panic!("core event projected outside the core namespace");
         };
         inner
+    }
+
+    #[test]
+    fn ai_terminated_projects_fixed_strings() {
+        for (outcome, expected_outcome, expected_failure) in [
+            (AiTerminalOutcome::Ended, "ended", None),
+            (AiTerminalOutcome::TimedOut, "timed_out", None),
+            (
+                AiTerminalOutcome::Failed(AiTerminalFailure::Provider),
+                "failed",
+                Some("provider"),
+            ),
+            (
+                AiTerminalOutcome::Failed(AiTerminalFailure::Media),
+                "failed",
+                Some("media"),
+            ),
+        ] {
+            let aid = AiAttachmentId::new();
+            let projected = projected_core(Event::AiTerminated {
+                attachment_id: aid.clone(),
+                outcome,
+                at: Utc::now(),
+            });
+            assert_eq!(projected.event_type(), "rvoip_core.ai_terminated");
+            match projected {
+                RvoipCoreCrossCrateEvent::AiTerminated {
+                    attachment_id,
+                    outcome,
+                    failure,
+                } => {
+                    assert_eq!(attachment_id, aid.to_string());
+                    assert_eq!(outcome, expected_outcome);
+                    assert_eq!(failure.as_deref(), expected_failure);
+                }
+                other => panic!("unexpected projection {other:?}"),
+            }
+        }
     }
 
     #[test]

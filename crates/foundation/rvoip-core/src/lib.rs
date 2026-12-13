@@ -182,8 +182,8 @@ pub use connection::{Connection, ConnectionState, Direction, Transport};
 pub use conversation::{Conversation, ConversationPolicy, ConversationState};
 pub use error::{Result, RvoipError};
 pub use events::{
-    AnomalyKind, ConnectionProgressKind, Event, ProviderTeardownFailure, SessionQualityReport,
-    UsageKind,
+    AiTerminalFailure, AiTerminalOutcome, AnomalyKind, ConnectionProgressKind, Event,
+    ProviderTeardownFailure, SessionQualityReport, UsageKind,
 };
 pub use identity::{
     AuthenticatedPrincipal, AuthenticationMethod, BearerAuthError, Credential, CredentialKind,
