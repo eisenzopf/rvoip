@@ -28,7 +28,7 @@ pub use transport::tls::{
     TlsTransport,
 };
 pub use transport::udp::{UdpParseConfig, UdpParseDispatch, UdpSocketOptions, UdpTransport};
-pub use transport::ws::WebSocketTransport;
+pub use transport::ws::{WebSocketClientConfig, WebSocketClientTarget, WebSocketTransport};
 pub use transport::{
     transport_authority_for_request, HandshakeAdmissionConfig, IngressAdmissionId,
     IngressFailureReason, IngressFailureStats, TlsPeerIdentity, Transport, TransportAuthority,

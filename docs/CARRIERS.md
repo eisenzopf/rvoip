@@ -135,7 +135,7 @@ over UDP and TLS, APIs `endpoint`/`stream_peer`/`callback`; plus the
 | 5630 | SIPS URI | Tested | `crates/sip/rvoip-sip/tests/tls_call_integration.rs::sips_call_establishes_through_tls_transport`; `crates/sip/sip-proxy/tests/proxy_routing_live.rs::per_transport_advertised_via_and_sips_no_downgrade_are_enforced`; `sips_routing_*.xml` in the proxy interop scenarios |
 | 3261 §18 | UDP / TCP / TLS transport | Release-gated | UDP: every PBX and SIPp gate. TCP: `interop.remote-proxies.*.tcp`. TLS: `interop.remote-proxies.*.tls` (hostname-verifying, gate-owned CA), `interop.asterisk-matrix` / `interop.freeswitch-matrix` TLS cells, `interop.amr-rate-sweep.amr{nb,wb}-tls` |
 | 8446, 5246 | TLS 1.3 / 1.2 | Release-gated | rustls 0.23 (`crates/sip/sip-transport/Cargo.toml`); exercised by the TLS gates above; `crates/sip/sip-transport/tests/tls_handshake_test.rs::tls_client_default_validation_rejects_self_signed_cert`. Negotiated versions are not asserted separately. |
-| 7118 | SIP over WebSocket | Tested | `crates/sip/sip-transport/tests/ws_client_round_trip.rs::plain_ws_round_trip_delivers_register_to_server_event_bus`. WSS outbound: Not supported (COMPATIBILITY_MATRIX). |
+| 7118 | SIP over WebSocket | Tested | `crates/sip/sip-transport/tests/ws_client_round_trip.rs::plain_ws_round_trip_delivers_register_to_server_event_bus`. Outbound-only `ws://`/`wss://` through an outbound-proxy URL: `crates/sip/rvoip-sip/tests/websocket_outbound.rs` (loopback; PBX WebSocket interop not run). |
 | 6455 | WebSocket | Tested | As 7118; `ws_handshake_admission.rs::ws_handshake_deadline_releases_saturated_admission` |
 | 8489, 5389 | STUN | Not supported (as a compliance claim) | Explicit non-claim in RFC_COMPLIANCE_MATRIX. A bounded address-discovery client exists: `crates/media/rtp-core/tests/stun_loopback.rs::stun_client_round_trip_against_loopback_server`; STUN on the live RTP socket (`::transport_stun_client_uses_the_live_rtp_socket`) shipped in `0.3.12` and is part of `0.4.0`. |
 | 5769 | STUN test vectors | Tested | `crates/media/ice-core/src/stun.rs::rfc5769_request_parses_and_authenticates` |
@@ -482,7 +482,7 @@ re-registers.
 | Parser fuzz smoke | Release-gated | `security.fuzz-{sip-message,uri,header,sdp,rtp,rtcp,srtp,dtls,stun,g711}`, `security.fuzz-amr-{unpack,decode,encode}`; 1,000 runs / 10 s each per gate |
 
 Explicit non-claims from [SECURITY_POSTURE.md](../crates/sip/rvoip-sip/docs/SECURITY_POSTURE.md):
-ICE and TURN; browser/WebRTC security; ZRTP and MIKEY; WSS outbound; Basic
+ICE and TURN; browser/WebRTC security; ZRTP and MIKEY; external WSS server interop; Basic
 over cleartext as a recommendation; built-in SIM/USIM or Milenage; STIR/SHAKEN
 certification. The same document lists DTLS-SRTP both as "Supported,
 feature-gated (bounded)" and, under non-claims, as "post-beta"; see §6.

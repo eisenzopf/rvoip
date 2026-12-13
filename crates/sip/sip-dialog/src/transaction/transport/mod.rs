@@ -1059,6 +1059,94 @@ impl TransportManager {
         Ok(transport_arc)
     }
 
+    /// Add an outbound-only WebSocket transport that dials `url` and binds
+    /// no listener (RFC 7118 client).
+    ///
+    /// `url` is a `ws://` or `wss://` URL naming the WebSocket server that
+    /// acts as the SIP outbound proxy. Every request routed to the WS (or
+    /// WSS) flavour that is not already bound to an exact flow travels over
+    /// one pooled connection to that URL; requests the server sends back on
+    /// it are processed like any inbound request. `local_addr` is the
+    /// sent-by reported for the transport: no socket is bound to it.
+    ///
+    /// `wss://` verifies the server against the system roots plus
+    /// `extra_ca_path` (or, when `None`, the manager's extra CA bundle), and
+    /// presents the manager's client certificate when one is configured.
+    ///
+    /// Add it before building the multiplexed transport (that is, before
+    /// handing the manager to the transaction manager) so outbound requests
+    /// can select it.
+    pub async fn add_websocket_client_transport(
+        &self,
+        url: &str,
+        local_addr: SocketAddr,
+        extra_ca_path: Option<&std::path::Path>,
+    ) -> Result<Arc<dyn Transport>> {
+        let target = rvoip_sip_transport::WebSocketClientTarget::parse(url)
+            .map_err(|e| Error::Transport(format!("Invalid WebSocket outbound URL: {e}")))?;
+        let secure = target.is_secure();
+        let key = format!(
+            "{}:client:{}:{}",
+            if secure { "wss" } else { "ws" },
+            target.host(),
+            target.port()
+        );
+        let config = rvoip_sip_transport::WebSocketClientConfig::new(target, local_addr)
+            .with_channel_capacity(self.config.default_channel_capacity)
+            .with_control_sender(self.control_event_tx.clone());
+        let config = if secure {
+            config.with_client_tls(rvoip_sip_transport::transport::tls::TlsClientConfig {
+                extra_ca_path: extra_ca_path.map(std::path::Path::to_path_buf).or_else(|| {
+                    self.config
+                        .tls_extra_ca_path
+                        .as_ref()
+                        .map(std::path::PathBuf::from)
+                }),
+                insecure_skip_verify: self.config.tls_insecure_skip_verify,
+                client_cert_path: self
+                    .config
+                    .tls_client_cert_path
+                    .as_ref()
+                    .map(std::path::PathBuf::from),
+                client_key_path: self
+                    .config
+                    .tls_client_key_path
+                    .as_ref()
+                    .map(std::path::PathBuf::from),
+            })
+        } else {
+            config
+        };
+        #[cfg(feature = "sip-policy")]
+        let config = match self.ingress_policy_for(
+            if secure {
+                TransportType::Wss
+            } else {
+                TransportType::Ws
+            },
+            local_addr,
+        ) {
+            Some(policy) => config.with_ingress_policy(policy),
+            None => config,
+        };
+
+        let (transport, rx) = WebSocketTransport::client_only(config).map_err(|e| {
+            Error::Transport(format!("Failed to create WebSocket client transport: {e}"))
+        })?;
+        let transport_arc = Arc::new(transport);
+        {
+            let mut transports = self.transports.lock().await;
+            transports.insert(key, transport_arc.clone());
+        }
+        self.clone()
+            .process_transport_events(transport_arc.clone(), rx);
+        info!(
+            "Added outbound-only {} transport",
+            if secure { "WSS" } else { "WS" }
+        );
+        Ok(transport_arc)
+    }
+
     /// Gets the default transport
     pub async fn default_transport(&self) -> Option<Arc<dyn Transport>> {
         self.default_transport.clone()

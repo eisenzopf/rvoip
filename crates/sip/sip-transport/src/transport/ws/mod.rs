@@ -82,6 +82,17 @@ struct WebSocketTransportInner {
     /// for `wss://` (matches pre-Phase-4-polish behaviour).
     #[cfg(feature = "wss")]
     tls_connector: Option<TlsConnector>,
+    /// Outbound-only mode: every request that is not already bound to an
+    /// exact flow is sent over the connection to this URL.
+    client_target: Option<WebSocketClientTarget>,
+}
+
+impl WebSocketTransportInner {
+    fn request_path(&self) -> &str {
+        self.client_target
+            .as_ref()
+            .map_or("/", |target| target.path_and_query.as_str())
+    }
 }
 
 #[derive(Clone)]
@@ -153,6 +164,10 @@ struct WebSocketConnectionKey {
     remote_addr: SocketAddr,
     direction: ConnectionDirection,
     authority: WebSocketAuthority,
+    /// HTTP request target used for the upgrade (`/` unless an outbound URL
+    /// names one). Part of the pool identity: two URLs on the same authority
+    /// are two flows.
+    path: Box<str>,
     trust_context: u64,
     secure: bool,
 }
@@ -161,6 +176,7 @@ impl WebSocketConnectionKey {
     fn outbound(
         remote_addr: SocketAddr,
         authority: WebSocketAuthority,
+        path: &str,
         trust_context: u64,
         secure: bool,
     ) -> Self {
@@ -168,6 +184,7 @@ impl WebSocketConnectionKey {
             remote_addr,
             direction: ConnectionDirection::Outbound,
             authority,
+            path: path.into(),
             trust_context,
             secure,
         }
@@ -183,6 +200,7 @@ impl WebSocketConnectionKey {
             remote_addr,
             direction: ConnectionDirection::Inbound,
             authority: WebSocketAuthority::for_address(local_addr),
+            path: "/".into(),
             trust_context,
             secure,
         }
@@ -192,13 +210,290 @@ impl WebSocketConnectionKey {
 fn select_websocket_flow(
     connections: &HashMap<WebSocketConnectionKey, WebSocketConnectionRecord>,
     route: &TransportRoute,
+    client_only: bool,
 ) -> Option<Arc<WebSocketConnection>> {
     let flow_id = route.flow_id?;
     connections.iter().find_map(|(key, record)| {
-        (key.remote_addr == route.destination
+        // An outbound-only transport owns one URL; its flows are identified
+        // by flow id alone because callers address in-dialog requests to the
+        // remote target rather than to the URL's resolved address.
+        ((client_only || key.remote_addr == route.destination)
             && record.flow_id == flow_id
             && !record.connection.is_closed())
         .then(|| record.connection.clone())
+    })
+}
+
+/// The `ws://` or `wss://` URL an outbound-only WebSocket transport dials
+/// (RFC 7118 §5).
+///
+/// The URL names the WebSocket server, which acts as the SIP outbound proxy:
+/// SIP Request-URIs stay `sip:`/`sips:` URIs. The URL's authority and its
+/// path (with any query) together identify the pooled flow.
+///
+/// `Debug` reports the scheme, host and port; the path and query are
+/// reported by length only because deployments put access tokens there.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebSocketClientTarget {
+    secure: bool,
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
+
+impl WebSocketClientTarget {
+    /// Parse a `ws://host[:port][/path][?query]` or `wss://…` URL.
+    ///
+    /// The default port is 80 for `ws` and 443 for `wss`; the default path
+    /// is `/`. User information, fragments, whitespace and control
+    /// characters are rejected.
+    pub fn parse(url: &str) -> Result<Self> {
+        let invalid = |reason: &str| Error::InvalidUri(format!("WebSocket URL {reason}"));
+        let (secure, rest) = if url.len() > 6 && url[..6].eq_ignore_ascii_case("wss://") {
+            (true, &url[6..])
+        } else if url.len() > 5 && url[..5].eq_ignore_ascii_case("ws://") {
+            (false, &url[5..])
+        } else {
+            return Err(invalid("must use the ws:// or wss:// scheme"));
+        };
+        if !rest.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            return Err(invalid("contains whitespace or a non-ASCII character"));
+        }
+        if rest.contains('#') {
+            return Err(invalid("must not carry a fragment"));
+        }
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
+        let (authority, remainder) = rest.split_at(split);
+        if authority.contains('@') {
+            return Err(invalid("must not carry user information"));
+        }
+        let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+            let end = bracketed
+                .find(']')
+                .ok_or_else(|| invalid("has an unterminated IPv6 literal"))?;
+            let host = &bracketed[..end];
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(invalid("has an invalid IPv6 literal"));
+            }
+            let after = &bracketed[end + 1..];
+            let port = match after {
+                "" => None,
+                _ => Some(
+                    after
+                        .strip_prefix(':')
+                        .ok_or_else(|| invalid("has text after the IPv6 literal"))?,
+                ),
+            };
+            (host.to_string(), port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) => (host.to_ascii_lowercase(), Some(port)),
+                None => (authority.to_ascii_lowercase(), None),
+            }
+        };
+        if host.is_empty() {
+            return Err(invalid("has no host"));
+        }
+        if host.parse::<IpAddr>().is_err()
+            && !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
+        {
+            return Err(invalid("has an invalid host"));
+        }
+        let port = match port {
+            None => {
+                if secure {
+                    443
+                } else {
+                    80
+                }
+            }
+            Some(port) => port
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| invalid("has an invalid port"))?,
+        };
+        let path_and_query = match remainder {
+            "" => "/".to_string(),
+            query if query.starts_with('?') => format!("/{query}"),
+            path => path.to_string(),
+        };
+        Ok(Self {
+            secure,
+            host: host.trim_end_matches('.').to_string(),
+            port,
+            path_and_query,
+        })
+    }
+
+    /// `true` for `wss://`.
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
+    /// The URL host: a lowercase DNS name or an IP literal (no brackets).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// The URL port, defaulted from the scheme when absent.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The HTTP request target sent in the upgrade request.
+    pub fn path_and_query(&self) -> &str {
+        &self.path_and_query
+    }
+
+    /// [`TransportType::Ws`] or [`TransportType::Wss`].
+    pub fn transport_type(&self) -> TransportType {
+        if self.secure {
+            TransportType::Wss
+        } else {
+            TransportType::Ws
+        }
+    }
+
+    fn authority(&self) -> WebSocketAuthority {
+        let host = match self.host.parse::<IpAddr>() {
+            Ok(address) => WebSocketAuthorityHost::Ip(address),
+            Err(_) => WebSocketAuthorityHost::Dns(self.host.clone()),
+        };
+        WebSocketAuthority {
+            host,
+            port: self.port,
+        }
+    }
+
+    async fn resolve(&self, timeout: std::time::Duration) -> Result<Vec<SocketAddr>> {
+        if let Ok(address) = self.host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(address, self.port)]);
+        }
+        let lookup = tokio::net::lookup_host((self.host.as_str(), self.port));
+        let addresses: Vec<_> = tokio::time::timeout(timeout, lookup)
+            .await
+            .map_err(|_| Error::DnsResolutionFailed("WebSocket URL host lookup timed out".into()))?
+            .map_err(|_| Error::DnsResolutionFailed("WebSocket URL host did not resolve".into()))?
+            .collect();
+        if addresses.is_empty() {
+            return Err(Error::DnsResolutionFailed(
+                "WebSocket URL host has no addresses".into(),
+            ));
+        }
+        Ok(addresses)
+    }
+}
+
+impl fmt::Debug for WebSocketClientTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebSocketClientTarget")
+            .field("scheme", &if self.secure { "wss" } else { "ws" })
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("path_and_query_bytes", &self.path_and_query.len())
+            .finish()
+    }
+}
+
+/// Settings for [`WebSocketTransport::client_only`].
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct WebSocketClientConfig {
+    target: WebSocketClientTarget,
+    local_addr: SocketAddr,
+    channel_capacity: Option<usize>,
+    handshake_admission: HandshakeAdmissionConfig,
+    control_events_tx: Option<mpsc::Sender<TransportEvent>>,
+    #[cfg(feature = "wss")]
+    client_tls: Option<TlsClientConfig>,
+    #[cfg(feature = "sip-policy")]
+    ingress_policy: Option<IngressPolicy>,
+}
+
+impl WebSocketClientConfig {
+    /// Dial `target`, reporting `local_addr` as the transport's local
+    /// address. No socket is bound to `local_addr`; it is the sent-by the
+    /// SIP layer stamps, and responses return over the WebSocket flow
+    /// (RFC 7118 §5).
+    pub fn new(target: WebSocketClientTarget, local_addr: SocketAddr) -> Self {
+        Self {
+            target,
+            local_addr,
+            channel_capacity: None,
+            handshake_admission: HandshakeAdmissionConfig::default(),
+            control_events_tx: None,
+            #[cfg(feature = "wss")]
+            client_tls: None,
+            #[cfg(feature = "sip-policy")]
+            ingress_policy: None,
+        }
+    }
+
+    /// Event channel capacity.
+    pub fn with_channel_capacity(mut self, capacity: usize) -> Self {
+        self.channel_capacity = Some(capacity);
+        self
+    }
+
+    /// Dial deadline and concurrency bounds for the upgrade.
+    pub fn with_handshake_admission(mut self, admission: HandshakeAdmissionConfig) -> Self {
+        self.handshake_admission = admission;
+        self
+    }
+
+    /// Separate sender for lifecycle and control events.
+    pub fn with_control_sender(mut self, sender: mpsc::Sender<TransportEvent>) -> Self {
+        self.control_events_tx = Some(sender);
+        self
+    }
+
+    /// Server verification and client identity for `wss://`. Required for a
+    /// `wss://` target.
+    #[cfg(feature = "wss")]
+    pub fn with_client_tls(mut self, client_tls: TlsClientConfig) -> Self {
+        self.client_tls = Some(client_tls);
+        self
+    }
+
+    /// Parsed-request screen for requests arriving on the flow.
+    #[cfg(feature = "sip-policy")]
+    pub fn with_ingress_policy(mut self, policy: IngressPolicy) -> Self {
+        self.ingress_policy = Some(policy);
+        self
+    }
+
+    /// The URL this configuration dials.
+    pub fn target(&self) -> &WebSocketClientTarget {
+        &self.target
+    }
+}
+
+impl fmt::Debug for WebSocketClientConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebSocketClientConfig")
+            .field("target", &self.target)
+            .field("local_addr", &self.local_addr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The open outbound flow to an outbound-only transport's URL, if any.
+fn client_flow<'a>(
+    connections: &'a HashMap<WebSocketConnectionKey, WebSocketConnectionRecord>,
+    target: &WebSocketClientTarget,
+) -> Option<(&'a WebSocketConnectionKey, &'a WebSocketConnectionRecord)> {
+    let authority = target.authority();
+    connections.iter().find(|(key, record)| {
+        key.direction == ConnectionDirection::Outbound
+            && key.authority == authority
+            && *key.path == *target.path_and_query
+            && !record.connection.is_closed()
     })
 }
 
@@ -631,6 +926,7 @@ impl WebSocketTransport {
                 #[cfg(feature = "sip-policy")]
                 ingress_policy,
                 tls_connector,
+                client_target: None,
             }),
         };
 
@@ -705,6 +1001,7 @@ impl WebSocketTransport {
                 ingress_failures: Arc::default(),
                 #[cfg(feature = "sip-policy")]
                 ingress_policy,
+                client_target: None,
             }),
         };
 
@@ -712,6 +1009,151 @@ impl WebSocketTransport {
         transport.spawn_accept_loop(Arc::new(listener)).await?;
 
         Ok((transport, events_rx))
+    }
+
+    /// Create an outbound-only WebSocket transport that binds no listener.
+    ///
+    /// Every request that is not already bound to an exact flow is sent
+    /// over one pooled connection to the configured URL, whatever its
+    /// SIP next hop: the WebSocket server is the outbound proxy. Requests
+    /// the server sends back over that connection are delivered like any
+    /// other inbound message, and their responses return on the same flow.
+    /// RFC 5626 keep-alive on the flow uses WebSocket ping/pong.
+    pub fn client_only(
+        config: WebSocketClientConfig,
+    ) -> Result<(Self, mpsc::Receiver<TransportEvent>)> {
+        let secure = config.target.is_secure();
+        let handshake_admission =
+            config
+                .handshake_admission
+                .validate(if secure { "WSS" } else { "WS" })?;
+        let lifecycle = ConnectionLifecycleConfig::from_handshake(handshake_admission);
+        let capacity = config.channel_capacity.unwrap_or(DEFAULT_CHANNEL_CAPACITY);
+        let (events_tx, events_rx) = mpsc::channel(capacity);
+        let control_events_tx = config
+            .control_events_tx
+            .unwrap_or_else(|| events_tx.clone());
+
+        #[cfg(feature = "wss")]
+        let tls_connector = match (secure, config.client_tls.as_ref()) {
+            (true, Some(client_tls)) => {
+                let client_config = crate::transport::tls::build_client_config(client_tls)?;
+                Some(TlsConnector::from(Arc::new(client_config)))
+            }
+            (true, None) => {
+                return Err(Error::InvalidState(
+                    "a wss:// WebSocket URL requires a TLS client configuration".into(),
+                ))
+            }
+            (false, _) => None,
+        };
+        #[cfg(not(feature = "wss"))]
+        if secure {
+            return Err(Error::NotImplemented(
+                "wss:// WebSocket URLs require the `wss` cargo feature".into(),
+            ));
+        }
+
+        info!(
+            "SIP WebSocket outbound-only transport for {}://{}:{} (no listener)",
+            if secure { "wss" } else { "ws" },
+            config.target.host(),
+            config.target.port()
+        );
+
+        let transport = WebSocketTransport {
+            inner: Arc::new(WebSocketTransportInner {
+                local_addr: config.local_addr,
+                secure,
+                connections: Mutex::new(HashMap::new()),
+                next_connection_generation: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                close_gate: Mutex::new(()),
+                events_tx,
+                control_events_tx,
+                tasks: TransportTaskSet::new(),
+                handshake_admission,
+                lifecycle,
+                outbound_dials: OutboundDialCoordinator::new(
+                    handshake_admission.max_concurrent,
+                    lifecycle.max_pending_dials,
+                    lifecycle.failure_backoff,
+                ),
+                inbound_established: Arc::new(Semaphore::new(
+                    lifecycle.max_established_per_direction,
+                )),
+                outbound_established: Arc::new(Semaphore::new(
+                    lifecycle.max_established_per_direction,
+                )),
+                inbound_trust_context: next_trust_context(),
+                outbound_trust_context: next_trust_context(),
+                ingress_failures: Arc::default(),
+                #[cfg(feature = "sip-policy")]
+                ingress_policy: config.ingress_policy,
+                #[cfg(feature = "wss")]
+                tls_connector,
+                client_target: Some(config.target),
+            }),
+        };
+        Ok((transport, events_rx))
+    }
+
+    /// The URL an outbound-only transport dials; `None` for a listening
+    /// transport.
+    pub fn client_target(&self) -> Option<&WebSocketClientTarget> {
+        self.inner.client_target.as_ref()
+    }
+
+    /// Connection for an outbound request without an exact flow. A
+    /// listening transport dials the route's next hop; an outbound-only
+    /// transport reuses or opens its URL's flow and rewrites the route's
+    /// destination to that flow's peer.
+    #[cfg(feature = "ws")]
+    async fn outbound_connection(
+        &self,
+        route: &mut TransportRoute,
+    ) -> Result<Arc<WebSocketConnection>> {
+        let Some(target) = self.inner.client_target.as_ref() else {
+            let authority = route.authority.as_ref().ok_or_else(|| {
+                Error::InvalidState(
+                    "outbound WebSocket requests require a next-hop authority".into(),
+                )
+            })?;
+            let authority = WebSocketAuthority::from_transport(authority, route.destination.port());
+            return self.connect_to(route.destination, authority).await;
+        };
+        let existing = {
+            let connections = self.inner.connections.lock().await;
+            client_flow(&connections, target)
+                .map(|(key, record)| (key.remote_addr, record.connection.clone()))
+        };
+        let (remote_addr, connection) = match existing {
+            Some(existing) => existing,
+            None => {
+                // Try each resolved address in order; the first upgrade
+                // that succeeds becomes the flow.
+                let mut last_error = None;
+                let mut established = None;
+                for remote_addr in target
+                    .resolve(self.inner.handshake_admission.timeout)
+                    .await?
+                {
+                    match self.connect_to(remote_addr, target.authority()).await {
+                        Ok(connection) => {
+                            established = Some((remote_addr, connection));
+                            break;
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                match established {
+                    Some(established) => established,
+                    None => return Err(last_error.unwrap_or(Error::TransportClosed)),
+                }
+            }
+        };
+        route.destination = remote_addr;
+        Ok(connection)
     }
 
     /// Snapshot of bounded receive failures across this transport's flows.
@@ -1198,6 +1640,7 @@ impl WebSocketTransport {
         let key = WebSocketConnectionKey::outbound(
             addr,
             authority.clone(),
+            self.inner.request_path(),
             self.inner.outbound_trust_context,
             self.inner.secure,
         );
@@ -1334,9 +1777,10 @@ impl WebSocketTransport {
                                     // HTTP Host and TLS SNI are derived from
                                     // the same normalized authority.
                                     let url = format!(
-                                        "{}://{}/",
+                                        "{}://{}{}",
                                         url_scheme,
-                                        authority.http_authority()
+                                        authority.http_authority(),
+                                        key.path
                                     );
                                     let mut request =
                                         url.into_client_request().map_err(|_error| {
@@ -1549,13 +1993,7 @@ impl Transport for WebSocketTransport {
 
         #[cfg(feature = "ws")]
         {
-            let authority = route.authority.as_ref().ok_or_else(|| {
-                Error::InvalidState(
-                    "outbound WebSocket requests require a next-hop authority".into(),
-                )
-            })?;
-            let authority = WebSocketAuthority::from_transport(authority, route.destination.port());
-            let connection = self.connect_to(route.destination, authority).await?;
+            let connection = self.outbound_connection(&mut route).await?;
             route.flow_id = self
                 .inner
                 .connections
@@ -1600,7 +2038,7 @@ impl Transport for WebSocketTransport {
             if route.flow_id.is_some() {
                 let connection = {
                     let connections = self.inner.connections.lock().await;
-                    select_websocket_flow(&connections, &route)
+                    select_websocket_flow(&connections, &route, self.inner.client_target.is_some())
                 }
                 .ok_or_else(|| {
                     Error::InvalidState(format!(
@@ -1616,13 +2054,7 @@ impl Transport for WebSocketTransport {
                     "WebSocket responses require the exact ingress flow".into(),
                 ));
             }
-            let authority = route.authority.as_ref().ok_or_else(|| {
-                Error::InvalidState(
-                    "outbound WebSocket requests require a next-hop authority".into(),
-                )
-            })?;
-            let authority = WebSocketAuthority::from_transport(authority, destination.port());
-            let connection = self.connect_to(destination, authority).await?;
+            let connection = self.outbound_connection(&mut route).await?;
             let flow_id = self
                 .inner
                 .connections
@@ -1669,7 +2101,7 @@ impl Transport for WebSocketTransport {
             if route.flow_id.is_some() {
                 let connection = {
                     let connections = self.inner.connections.lock().await;
-                    select_websocket_flow(&connections, &route)
+                    select_websocket_flow(&connections, &route, self.inner.client_target.is_some())
                 }
                 .ok_or_else(|| {
                     Error::InvalidState(format!(
@@ -1679,17 +2111,13 @@ impl Transport for WebSocketTransport {
                 return connection.send_raw_bytes(bytes).await;
             }
 
-            let authority = route.authority.as_ref().ok_or_else(|| {
-                Error::InvalidState(
+            let mut route = route;
+            if self.inner.client_target.is_none() && route.authority.is_none() {
+                return Err(Error::InvalidState(
                     "raw WebSocket SIP sends require an authority or exact flow".into(),
-                )
-            })?;
-            let connection = self
-                .connect_to(
-                    destination,
-                    WebSocketAuthority::from_transport(authority, destination.port()),
-                )
-                .await?;
+                ));
+            }
+            let connection = self.outbound_connection(&mut route).await?;
             connection.send_raw_bytes(bytes).await
         }
 
@@ -1701,15 +2129,20 @@ impl Transport for WebSocketTransport {
 
     fn flow_id_for_route(&self, route: &TransportRoute) -> Option<TransportFlowId> {
         let connections = self.inner.connections.try_lock().ok()?;
+        let client_only = self.inner.client_target.is_some();
         if let Some(flow_id) = route.flow_id {
             return connections
                 .iter()
                 .any(|(key, record)| {
-                    key.remote_addr == route.destination
+                    (client_only || key.remote_addr == route.destination)
                         && record.flow_id == flow_id
                         && !record.connection.is_closed()
                 })
                 .then_some(flow_id);
+        }
+
+        if let Some(target) = &self.inner.client_target {
+            return client_flow(&connections, target).map(|(_, record)| record.flow_id);
         }
 
         if let Some(authority) = &route.authority {
@@ -1717,6 +2150,7 @@ impl Transport for WebSocketTransport {
             let key = WebSocketConnectionKey::outbound(
                 route.destination,
                 authority,
+                self.inner.request_path(),
                 self.inner.outbound_trust_context,
                 self.inner.secure,
             );
@@ -1736,15 +2170,20 @@ impl Transport for WebSocketTransport {
 
     async fn resolve_flow_id_for_route(&self, route: &TransportRoute) -> Option<TransportFlowId> {
         let connections = self.inner.connections.lock().await;
+        let client_only = self.inner.client_target.is_some();
         if let Some(flow_id) = route.flow_id {
             return connections
                 .iter()
                 .any(|(key, record)| {
-                    key.remote_addr == route.destination
+                    (client_only || key.remote_addr == route.destination)
                         && record.flow_id == flow_id
                         && !record.connection.is_closed()
                 })
                 .then_some(flow_id);
+        }
+
+        if let Some(target) = &self.inner.client_target {
+            return client_flow(&connections, target).map(|(_, record)| record.flow_id);
         }
 
         if let Some(authority) = &route.authority {
@@ -1752,6 +2191,7 @@ impl Transport for WebSocketTransport {
             let key = WebSocketConnectionKey::outbound(
                 route.destination,
                 authority,
+                self.inner.request_path(),
                 self.inner.outbound_trust_context,
                 self.inner.secure,
             );
@@ -1785,7 +2225,7 @@ impl Transport for WebSocketTransport {
         }
         let connection = {
             let connections = self.inner.connections.lock().await;
-            select_websocket_flow(&connections, &route)
+            select_websocket_flow(&connections, &route, self.inner.client_target.is_some())
         }
         .ok_or_else(|| {
             Error::InvalidState(format!(
@@ -2478,6 +2918,7 @@ mod tests {
                 WebSocketConnectionKey::outbound(
                     remote_addr,
                     WebSocketAuthority::for_address(remote_addr),
+                    "/",
                     1,
                     false,
                 ),
@@ -2777,5 +3218,306 @@ mod tests {
         transport.close().await.unwrap();
     }
 
-    // Tests for client connection support would go here once implemented
+    #[test]
+    fn client_target_parses_defaults_and_rejects_malformed_urls() {
+        let target = WebSocketClientTarget::parse("ws://PBX.example.com").unwrap();
+        assert!(!target.is_secure());
+        assert_eq!(target.host(), "pbx.example.com");
+        assert_eq!(target.port(), 80);
+        assert_eq!(target.path_and_query(), "/");
+        assert_eq!(target.transport_type(), TransportType::Ws);
+
+        let target = WebSocketClientTarget::parse("wss://10.1.2.3?token=abc").unwrap();
+        assert!(target.is_secure());
+        assert_eq!(target.port(), 443);
+        assert_eq!(target.path_and_query(), "/?token=abc");
+        assert_eq!(target.transport_type(), TransportType::Wss);
+
+        let target = WebSocketClientTarget::parse("ws://[::1]:8088/ws").unwrap();
+        assert_eq!(target.host(), "::1");
+        assert_eq!(target.port(), 8088);
+        assert_eq!(target.path_and_query(), "/ws");
+
+        for url in [
+            "sip:pbx.example.com",
+            "ws://",
+            "ws://:80/",
+            "ws://alice@pbx.example.com/",
+            "ws://pbx.example.com/#frag",
+            "ws://pbx.example.com:0/",
+            "ws://pbx.example.com:65536/",
+            "ws://pbx.example.com/a b",
+            "ws://pbx_example.com/",
+            "ws://[::1/",
+            "ws://[::1]x/",
+        ] {
+            assert!(WebSocketClientTarget::parse(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn client_target_debug_reports_path_length_only() {
+        let target = WebSocketClientTarget::parse("wss://pbx.example.com/ws?token=s3cr3t").unwrap();
+        let debug = format!("{target:?}");
+        assert!(debug.contains("pbx.example.com"));
+        assert!(!debug.contains("s3cr3t"));
+        assert!(!debug.contains("/ws"));
+    }
+
+    #[cfg(feature = "wss")]
+    #[test]
+    fn client_only_wss_requires_tls_client_configuration() {
+        let target = WebSocketClientTarget::parse("wss://127.0.0.1:1/").unwrap();
+        let result = WebSocketTransport::client_only(WebSocketClientConfig::new(
+            target,
+            "127.0.0.1:5060".parse().unwrap(),
+        ));
+        assert!(matches!(result, Err(Error::InvalidState(_))));
+    }
+
+    /// An outbound-only transport dials the URL (path, Host, `sip`
+    /// subprotocol), sends every flowless request over that one connection
+    /// whatever the SIP next hop, and delivers requests the server sends back
+    /// on it.
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn client_only_transport_uses_one_flow_to_the_url() {
+        use futures_util::SinkExt;
+        use std::sync::Mutex as StdMutex;
+        use tokio_tungstenite::tungstenite::handshake::server::{
+            Request as UpgradeRequest, Response as UpgradeResponse,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let upgrades = Arc::new(StdMutex::new(Vec::<(String, String, String)>::new()));
+        let upgrades_seen = upgrades.clone();
+        let (frames_tx, mut frames_rx) = mpsc::channel::<String>(8);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &UpgradeRequest, mut response: UpgradeResponse| {
+                    let header = |name: &str| {
+                        request
+                            .headers()
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    upgrades_seen.lock().unwrap().push((
+                        request.uri().to_string(),
+                        header("host"),
+                        header("sec-websocket-protocol"),
+                    ));
+                    response.headers_mut().insert(
+                        "Sec-WebSocket-Protocol",
+                        http::HeaderValue::from_static("sip"),
+                    );
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                let frame = socket.next().await.unwrap().unwrap();
+                frames_tx
+                    .send(frame.to_text().unwrap().to_owned())
+                    .await
+                    .unwrap();
+            }
+            let reply = reply_rx.await.unwrap();
+            socket
+                .send(tungstenite::Message::Text(reply.into()))
+                .await
+                .unwrap();
+            let second = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+            assert!(second.is_err(), "a second WebSocket connection was opened");
+            socket
+        });
+
+        let url = format!("ws://{server_addr}/sip/ws?tenant=lab");
+        let target = WebSocketClientTarget::parse(&url).unwrap();
+        let (client, mut client_events) = WebSocketTransport::client_only(
+            WebSocketClientConfig::new(target, "192.0.2.10:5060".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            client.local_addr().unwrap(),
+            "192.0.2.10:5060".parse().unwrap()
+        );
+
+        // Two requests addressed to unrelated next hops both take the URL's
+        // flow.
+        let mut returned_routes = Vec::new();
+        for (cseq, next_hop) in [(1, "198.51.100.7:5060"), (2, "203.0.113.9:8088")] {
+            let request = SimpleRequestBuilder::new(
+                Method::Options,
+                "sip:service@example.invalid;transport=ws",
+            )
+            .unwrap()
+            .from("alice", "sip:alice@example.invalid", Some("tag"))
+            .to("service", "sip:service@example.invalid", None)
+            .call_id("client-only-ws")
+            .cseq(cseq)
+            .build();
+            let route = TransportRoute::new(next_hop.parse().unwrap())
+                .with_transport_type(TransportType::Ws)
+                .with_authority(TransportAuthority::Dns("example.invalid".into()));
+            returned_routes.push(
+                client
+                    .send_message_on_route(Message::Request(request), route)
+                    .await
+                    .unwrap(),
+            );
+        }
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), frames_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(frame.starts_with("OPTIONS sip:service@example.invalid;transport=ws SIP/2.0"));
+        }
+        assert_eq!(returned_routes[0].destination, server_addr);
+        assert_eq!(returned_routes[0].flow_id, returned_routes[1].flow_id);
+        assert!(returned_routes[0].flow_id.is_some());
+
+        let upgrades = upgrades.lock().unwrap().clone();
+        assert_eq!(
+            upgrades,
+            vec![(
+                "/sip/ws?tenant=lab".to_string(),
+                server_addr.to_string(),
+                "sip".to_string()
+            )]
+        );
+        assert!(client
+            .inner
+            .connections
+            .lock()
+            .await
+            .keys()
+            .all(|key| &*key.path == "/sip/ws?tenant=lab"));
+
+        // A request the server sends on the flow reaches the SIP layer, and
+        // a flow-bound route (as a response would use) needs no destination
+        // match.
+        let inbound = "BYE sip:alice@192.0.2.10:5060;transport=ws SIP/2.0\r\n\
+            Via: SIP/2.0/WS proxy.example.invalid;branch=z9hG4bK-client-only\r\n\
+            Max-Forwards: 70\r\n\
+            From: <sip:service@example.invalid>;tag=s1\r\n\
+            To: <sip:alice@example.invalid>;tag=tag\r\n\
+            Call-ID: client-only-ws\r\n\
+            CSeq: 3 BYE\r\n\
+            Content-Length: 0\r\n\r\n";
+        reply_tx.send(inbound.to_string()).unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(TransportEvent::MessageReceived {
+                    message: Message::Request(request),
+                    source,
+                    ..
+                }) = client_events.recv().await
+                {
+                    break (request.method, source);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, (Method::Bye, server_addr));
+        let flow_route = TransportRoute::new("198.51.100.7:5060".parse().unwrap())
+            .with_transport_type(TransportType::Ws)
+            .with_flow_id(returned_routes[0].flow_id.unwrap());
+        assert_eq!(
+            client.resolve_flow_id_for_route(&flow_route).await,
+            returned_routes[0].flow_id
+        );
+
+        let socket = server.await.unwrap();
+        drop(socket);
+        client.close().await.unwrap();
+    }
+
+    /// `wss://` verifies the server certificate against the configured CA,
+    /// names the URL host in SNI and Host, and refuses an unverifiable server.
+    #[cfg(feature = "wss")]
+    #[tokio::test]
+    async fn client_only_wss_verifies_the_server_and_carries_requests() {
+        let (_directory, cert_path, key_path) = write_wss_test_certificate();
+        let (server, mut server_events) = WebSocketTransport::bind_with_client_tls(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            Some(cert_path.to_str().unwrap()),
+            Some(key_path.to_str().unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let target = WebSocketClientTarget::parse(&format!("wss://localhost:{port}/sip")).unwrap();
+        let request = || {
+            SimpleRequestBuilder::new(Method::Register, "sip:registrar.example.invalid")
+                .unwrap()
+                .from("alice", "sip:alice@example.invalid", Some("tag"))
+                .to("alice", "sip:alice@example.invalid", None)
+                .call_id("client-only-wss")
+                .cseq(1)
+                .build()
+        };
+        let route = || {
+            TransportRoute::new("198.51.100.7:5061".parse().unwrap())
+                .with_transport_type(TransportType::Wss)
+                .with_authority(TransportAuthority::Dns("registrar.example.invalid".into()))
+        };
+
+        // Without the test CA the server cannot be verified.
+        let (untrusting, _untrusting_events) = WebSocketTransport::client_only(
+            WebSocketClientConfig::new(target.clone(), "192.0.2.10:5060".parse().unwrap())
+                .with_client_tls(TlsClientConfig::default()),
+        )
+        .unwrap();
+        assert!(untrusting
+            .send_message_on_route(Message::Request(request()), route())
+            .await
+            .is_err());
+        untrusting.close().await.unwrap();
+
+        let (client, _client_events) = WebSocketTransport::client_only(
+            WebSocketClientConfig::new(target, "192.0.2.10:5060".parse().unwrap()).with_client_tls(
+                TlsClientConfig {
+                    extra_ca_path: Some(cert_path.clone()),
+                    ..TlsClientConfig::default()
+                },
+            ),
+        )
+        .unwrap();
+        let sent = client
+            .send_message_on_route(Message::Request(request()), route())
+            .await
+            .unwrap();
+        assert_eq!(sent.destination.port(), port);
+        assert_eq!(sent.transport_type, Some(TransportType::Wss));
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(TransportEvent::MessageReceived {
+                    message: Message::Request(request),
+                    transport_type,
+                    ..
+                }) = server_events.recv().await
+                {
+                    break (request.method, transport_type);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, (Method::Register, TransportType::Wss));
+
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
 }

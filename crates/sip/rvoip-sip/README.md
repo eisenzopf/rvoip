@@ -646,8 +646,10 @@ The bundled registrar and stateful proxy supply these route hooks. Endpoint, str
   recorded in the gate ledger (both adjacency orders over UDP, TCP, and TLS,
   plus the rtpengine AMR passthrough run); other proxy versions, images, and
   topologies are not claimed.
-- WebRTC/browser interop, TURN, and WSS outbound remain outside the SIP beta
-  claim unless separately completed and tested. SIP DTLS-SRTP is a distinct
+- WebRTC/browser interop and TURN remain outside the SIP beta claim unless
+  separately completed and tested. Outbound SIP over WebSocket
+  (`Config::with_websocket_outbound`, `ws://` or `wss://`) is covered by
+  loopback tests; interop with PBX WebSocket listeners is not claimed. SIP DTLS-SRTP is a distinct
   feature-gated capability introduced in 0.5.0 whose claim is bounded by protected
   release evidence.
 - The default full-media performance claim is bounded to the documented

@@ -312,6 +312,7 @@ pub mod stream_peer; // StreamPeer, PeerControl, EventReceiver, StreamPeerBuilde
 pub mod trace_redactor; // SIP_API_DESIGN_2 §12.4 — pluggable trace-output redaction
 pub mod types; // Core data types shared across surfaces
 pub mod unified; // UnifiedCoordinator (lowest-level surface)
+pub mod websocket_outbound; // SIP over WebSocket toward an outbound proxy (RFC 7118)
 
 // Re-export the main types
 pub use types::{

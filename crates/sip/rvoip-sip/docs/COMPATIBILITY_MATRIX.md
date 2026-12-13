@@ -118,8 +118,8 @@ Developer-facing auth API and crate-boundary guidance is in
 | TLS client | Supported | TLS transport tests, TLS call integration, PBX TLS rows | Server validation and SNI are tested. |
 | TLS server | Supported | TLS listener/call tests, PBX TLS rows | Requires cert/key configuration. |
 | mTLS | Partial | TLS config validation and transport primitives | Broad external mTLS interop is not claimed. |
-| WS | Partial | WebSocket transport round-trip tests | Browser/WebRTC is post-beta. |
-| WSS outbound | Not supported | Explicit non-claim and known `NotImplemented` paths | Do not claim. |
+| WS | Partial | WebSocket transport round-trip tests; outbound-only `ws://` proxy flow (`Config::with_websocket_outbound`) loopback tests | Browser/WebRTC is post-beta. PBX WebSocket listener interop is not yet run. |
+| WSS outbound | Partial | Outbound-only `wss://` loopback with server verification (`T-7118-W3`) | Opt-in through `Config::with_websocket_outbound`; external WSS server interop is not claimed. |
 | RFC 3263 DNS | Supported | Resolver failover and Hickory tests | External DNS lab evidence remains useful. |
 | IPv6 | Not audited | URI/parser support exists | Do not claim network-stack IPv6 interop until audited. |
 
