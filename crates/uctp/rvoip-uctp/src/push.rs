@@ -30,10 +30,13 @@
 //! answered with the outcome recorded for the original, without running the
 //! command again.
 //!
-//! An adapter has a single application-handler slot. Installing
-//! [`PushProfileHandler`] fills it, so a deployment that needs push and
-//! another profile installs one handler that dispatches on
-//! `payload.profile`.
+//! An adapter has a single application-handler slot, and a connection serves
+//! exactly one profile: the coordinator advertises only the installed
+//! handler's [`ApplicationHandler::profile`] and answers a command naming any
+//! other profile with `501 unsupported-application-profile`. Installing
+//! [`PushProfileHandler`] therefore makes `rvoip.push/1` the connection's only
+//! profile; a handler that dispatches on `payload.profile` cannot serve
+//! several.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;

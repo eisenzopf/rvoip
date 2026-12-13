@@ -623,7 +623,7 @@ Every row corresponds to actual types and operations in code.
 | `BridgeConnections` (in rvoip-core; not protocol-level) | media-stream pair-up via rvoip-media | same | same |
 | `SendMessage` | SIP MESSAGE | DataChannel send | `message.send` |
 | `SendDtmf` | RFC 2833 / SIP INFO | RFC 4733 | `dtmf.send` |
-| `RenegotiateMedia` | re-INVITE | renegotiate | `connection.update {action: codec-renegotiate}` |
+| `RenegotiateMedia` | re-INVITE | renegotiate | `connection.update {action: renegotiate-media}` |
 | Identity registration | REGISTER | (signaling-server-specific; if applicable) | `auth.hello` / `auth.session` |
 
 `BridgeConnections` is interesting: it has no native protocol equivalent because the bridge is rvoip-core's media plane manipulating two `MediaStream` instances directly. That's the value-add of the gateway layer — bridging is transport-agnostic.
