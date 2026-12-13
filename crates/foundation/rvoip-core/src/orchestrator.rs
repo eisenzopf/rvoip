@@ -1661,6 +1661,9 @@ pub struct Orchestrator {
     /// per-Conversation lock is held only for the brief read/mutate
     /// window inside a lifecycle method — never across an `.await`.
     conversations: Arc<DashMap<ConversationId, Arc<RwLock<Conversation>>>>,
+    /// Ordered, best-effort copy of `conversations` into
+    /// `Config::conversation_store` (when mirroring is enabled).
+    conversation_mirror: crate::conversation_mirror::ConversationMirror,
     /// Per-Session live state (P1). Same locking discipline as
     /// `conversations`. Population by [`start_session`]; removal happens
     /// when the orchestrator forgets the last Connection bound to the
@@ -2168,6 +2171,10 @@ impl Orchestrator {
     pub fn new(config: Config) -> Arc<Self> {
         let setup_capacity = config.max_concurrent_setups;
         let max_direct_subscribers = config.max_direct_subscribers;
+        let conversation_mirror = crate::conversation_mirror::ConversationMirror::new(
+            Arc::clone(&config.conversation_store),
+            config.conversation_store_mirroring,
+        );
         let admission = Arc::new(Semaphore::new(setup_capacity));
         let (events, _rx) = broadcast::channel(1024);
         let orchestrator = Arc::new(Self {
@@ -2221,6 +2228,7 @@ impl Orchestrator {
             publisher_registry: std::sync::OnceLock::new(),
             subscriber_streams: Arc::new(DashMap::new()),
             conversations: Arc::new(DashMap::new()),
+            conversation_mirror,
             sessions: Arc::new(DashMap::new()),
             sessions_by_connection: Arc::new(DashMap::new()),
             session_vcons: Arc::new(DashMap::new()),
@@ -2268,6 +2276,10 @@ impl Orchestrator {
     ) -> Arc<Self> {
         let setup_capacity = config.max_concurrent_setups;
         let max_direct_subscribers = config.max_direct_subscribers;
+        let conversation_mirror = crate::conversation_mirror::ConversationMirror::new(
+            Arc::clone(&config.conversation_store),
+            config.conversation_store_mirroring,
+        );
         let admission = Arc::new(Semaphore::new(setup_capacity));
         let (events, _rx) = broadcast::channel(1024);
         let orchestrator = Arc::new(Self {
@@ -2321,6 +2333,7 @@ impl Orchestrator {
             publisher_registry: std::sync::OnceLock::new(),
             subscriber_streams: Arc::new(DashMap::new()),
             conversations: Arc::new(DashMap::new()),
+            conversation_mirror,
             sessions: Arc::new(DashMap::new()),
             sessions_by_connection: Arc::new(DashMap::new()),
             session_vcons: Arc::new(DashMap::new()),
@@ -5955,6 +5968,9 @@ impl Orchestrator {
             last_activity_at: now,
             metadata,
         };
+        // Queue the first snapshot before the Conversation becomes visible,
+        // so no later change can be mirrored ahead of it.
+        self.conversation_mirror.put(&conv);
         self.conversations
             .insert(id.clone(), Arc::new(RwLock::new(conv)));
         self.conversations_by_tenant
@@ -6611,6 +6627,7 @@ impl Orchestrator {
             conv.state = ConversationState::Closed;
             conv.closed_at = Some(now);
             conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
         }
         self.emit(Event::ConversationClosed {
             conversation_id: id,
@@ -6686,6 +6703,7 @@ impl Orchestrator {
             }
             return Ok(false);
         };
+        self.conversation_mirror.delete(id);
         let conv = arc.read().expect("conversation lock poisoned");
         for sid in &conv.sessions {
             self.drop_session_subscriptions(sid);
@@ -6720,6 +6738,7 @@ impl Orchestrator {
             conv.state = ConversationState::Open;
             conv.closed_at = None;
             conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
         }
         self.emit(Event::ConversationOpened {
             conversation_id: id,
@@ -6811,6 +6830,7 @@ impl Orchestrator {
             let mut conv = conv_arc.write().expect("conversation lock poisoned");
             conv.sessions.push(sid.clone());
             conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
         }
 
         // Publish outside the registry lock, as in open_conversation_with_id.
@@ -7054,6 +7074,7 @@ impl Orchestrator {
                 });
             }
             conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
         }
 
         // P3 — auto-collect the joining party into the Session's vCon.
@@ -7127,6 +7148,7 @@ impl Orchestrator {
                 p.left_at = Some(now);
             }
             conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
         }
 
         self.emit(Event::ParticipantLeft {
@@ -7161,6 +7183,7 @@ impl Orchestrator {
             }
             participant.role = role.clone();
             conv.last_activity_at = now;
+            self.conversation_mirror.put(&conv);
             from
         };
         self.emit(Event::ParticipantRoleChanged {
@@ -7330,6 +7353,23 @@ impl Orchestrator {
     /// purged.
     pub fn conversation(&self, id: &ConversationId) -> Option<Arc<RwLock<Conversation>>> {
         self.conversations.get(id).map(|e| Arc::clone(e.value()))
+    }
+
+    /// The configured [`Config::conversation_store`](crate::Config::conversation_store).
+    ///
+    /// With [`Config::conversation_store_mirroring`](crate::Config::conversation_store_mirroring)
+    /// enabled it holds a best-effort copy of the live Conversations; see
+    /// [`crate::conversation_mirror`].
+    pub fn conversation_store(&self) -> Arc<dyn crate::store::ConversationStore> {
+        self.conversation_mirror.store()
+    }
+
+    /// Conversation store mirror writes that did not reach the store since
+    /// this Orchestrator started: store errors plus writes dropped because
+    /// the mirror queue was full or no runtime was available. Always zero
+    /// while mirroring is disabled.
+    pub fn conversation_store_failures(&self) -> u64 {
+        self.conversation_mirror.failures()
     }
 
     /// Read-only handle to a live Session. See [`Self::conversation`]
@@ -9537,6 +9577,7 @@ impl Orchestrator {
                     if let Ok(mut conv) = conv_arc.write() {
                         conv.messages.push(message_id.clone());
                         conv.last_activity_at = now;
+                        self.conversation_mirror.put(&conv);
                     }
                 }
                 self.emit(Event::MessageReceived {
@@ -9647,6 +9688,7 @@ impl Orchestrator {
                     if let Ok(mut conv) = conv_arc.write() {
                         conv.messages.push(message_id.clone());
                         conv.last_activity_at = now;
+                        self.conversation_mirror.put(&conv);
                     }
                 }
                 self.emit(Event::MessageReceived {
