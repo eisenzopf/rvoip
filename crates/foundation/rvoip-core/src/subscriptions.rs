@@ -197,6 +197,21 @@ impl SubscriptionRegistry {
         self.max_direct_subscribers
     }
 
+    /// Subscribers of `(publisher, strm_id)` in `sid`, without creating a
+    /// table for a Session that has none. This is the per-frame fan-out
+    /// read: it takes no write lock and allocates no Session key.
+    pub(crate) fn subscribers_for(
+        &self,
+        sid: &SessionId,
+        publisher: &ConnectionId,
+        strm_id: &StreamId,
+    ) -> Vec<ConnectionId> {
+        match self.sessions.get(sid) {
+            Some(table) => table.subscribers_for(publisher, strm_id),
+            None => Vec::new(),
+        }
+    }
+
     /// Get the per-Session table, creating it lazily on first use.
     pub fn for_session(&self, sid: &SessionId) -> Arc<SessionSubscriptions> {
         self.sessions

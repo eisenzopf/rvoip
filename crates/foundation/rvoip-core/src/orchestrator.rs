@@ -7955,8 +7955,7 @@ impl Orchestrator {
         publisher: &ConnectionId,
         strm_id: &StreamId,
     ) -> Vec<ConnectionId> {
-        let table = self.subscriptions.for_session(sid);
-        table.subscribers_for(publisher, strm_id)
+        self.subscriptions.subscribers_for(sid, publisher, strm_id)
     }
 
     /// Drop every subscription, publisher row, and subscriber-side media
@@ -8010,7 +8009,11 @@ impl Orchestrator {
     ///    `NotImplemented` — e.g. SIP, WebRTC, or any adapter that
     ///    doesn't own the multi-party wire surface), fall back to the
     ///    legacy "first matching MediaStream by kind" path. Keeps
-    ///    single-publisher rooms working unchanged.
+    ///    single-publisher rooms working unchanged. The stream found
+    ///    this way is cached like an allocated one, so later frames take
+    ///    step 1 and neither ask the adapter again nor list its streams;
+    ///    a cached stream that has closed is dropped from the cache and
+    ///    resolved afresh on the next frame.
     ///
     /// Returns the number of subscribers a frame was successfully
     /// delivered to. Best-effort: per-subscriber failures (channel
@@ -8073,14 +8076,20 @@ impl Orchestrator {
                     Err(RvoipError::NotImplemented(_)) => {
                         // (3) Legacy fallback — pick first MediaStream
                         // by kind. Single-publisher rooms / non-UCTP
-                        // substrates keep working unchanged.
-                        adapter
+                        // substrates keep working unchanged. Cached so
+                        // the steady state skips (2) and (3) entirely.
+                        let legacy = adapter
                             .streams(subscriber_connid.clone())
                             .await
                             .ok()
                             .and_then(|streams| {
                                 streams.into_iter().find(|s| s.kind() == frame.kind)
-                            })
+                            });
+                        if let Some(stream) = &legacy {
+                            self.subscriber_streams
+                                .insert(key.clone(), Arc::clone(stream));
+                        }
+                        legacy
                     }
                     Err(e) => {
                         debug!(
