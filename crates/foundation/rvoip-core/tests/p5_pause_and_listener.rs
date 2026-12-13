@@ -823,3 +823,163 @@ async fn a_silenced_member_hears_without_being_heard() {
         "silencing a connection that is not a member is refused"
     );
 }
+
+/// A publisher that records what the conference mix hands it.
+struct MixPublisher {
+    codec: CodecInfo,
+    frames_tx: mpsc::Sender<MediaFrame>,
+}
+
+impl MixPublisher {
+    fn new(name: &str) -> (Arc<Self>, mpsc::Receiver<MediaFrame>) {
+        let (frames_tx, frames_rx) = mpsc::channel(256);
+        (
+            Arc::new(Self {
+                codec: CodecInfo {
+                    name: name.into(),
+                    clock_rate_hz: 8_000,
+                    channels: 1,
+                    fmtp: None,
+                    payload_type: None,
+                },
+                frames_tx,
+            }),
+            frames_rx,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl rvoip_core::broadcast::BroadcastPublisher for MixPublisher {
+    fn descriptor(&self) -> rvoip_core::broadcast::BroadcastDescriptor {
+        rvoip_core::broadcast::BroadcastDescriptor {
+            transport: rvoip_core::broadcast::BroadcastTransport::UctpQuic,
+            namespace: "conference-mix".into(),
+            audio_track: "audio".into(),
+            catalog_track: None,
+            protocol_version: "test".into(),
+        }
+    }
+    fn codec(&self) -> CodecInfo {
+        self.codec.clone()
+    }
+    fn frames_out(&self) -> mpsc::Sender<MediaFrame> {
+        self.frames_tx.clone()
+    }
+    async fn close(self: Arc<Self>) -> RvResult<()> {
+        Ok(())
+    }
+}
+
+/// 20 ms of loud µ-law (code 0x00 is near full scale).
+fn loud_pcmu(stream_id: StreamId) -> MediaFrame {
+    MediaFrame {
+        stream_id,
+        kind: StreamKind::Audio,
+        payload: Bytes::from(vec![0x00; 160]),
+        timestamp_rtp: 0,
+        captured_at: Utc::now(),
+        payload_type: Some(0),
+    }
+}
+
+#[tokio::test]
+async fn a_conference_mix_feeds_a_broadcast_publisher_as_one_source() {
+    let (orch, _tx, stream, connid) = setup().await;
+    let conference = orch.conference_create(8_000);
+    orch.conference_join(&conference, connid.clone())
+        .await
+        .expect("join");
+    let (publisher, mut mix) = MixPublisher::new("PCMA");
+    let broadcast = orch
+        .conference_attach_broadcast_publisher(&conference, publisher.clone())
+        .await
+        .expect("attach the mix to a publisher");
+    assert_eq!(broadcast.conference_id(), &conference);
+    assert!(broadcast.is_attached().await);
+    assert_eq!(
+        orch.conference_members(&conference).await.expect("members"),
+        vec![connid.clone()],
+        "the broadcast tap is not a member"
+    );
+
+    // The member speaks; the publisher hears it in its own codec (A-law
+    // silence is 0xD5, so anything else is the member's voice in the mix).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let _ = stream.inbound_tx.try_send(loud_pcmu(stream.id.clone()));
+            let frame = mix.recv().await.expect("publisher input open");
+            assert_eq!(frame.payload.len(), 160, "one 20 ms A-law frame per tick");
+            if frame.payload.iter().any(|byte| *byte != 0xD5) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the member's voice reaches the broadcast");
+
+    broadcast.close().await.expect("close the tap");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while mix.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        mix.try_recv().is_err(),
+        "a closed tap receives nothing more"
+    );
+    assert_eq!(
+        orch.conference_members(&conference).await.expect("members"),
+        vec![connid],
+        "closing the tap leaves the conference alone"
+    );
+}
+
+#[tokio::test]
+async fn a_conference_broadcast_ends_with_its_publisher_or_conference() {
+    let (orch, _tx, _stream, connid) = setup().await;
+    let conference = orch.conference_create(8_000);
+    orch.conference_join(&conference, connid)
+        .await
+        .expect("join");
+
+    let (publisher, mix) = MixPublisher::new("PCMU");
+    let broadcast = orch
+        .conference_attach_broadcast_publisher(&conference, publisher)
+        .await
+        .expect("attach");
+    drop(mix);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while broadcast.is_attached().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mixer drops a tap whose publisher went away");
+
+    let (publisher, _mix) = MixPublisher::new("PCMU");
+    let broadcast = orch
+        .conference_attach_broadcast_publisher(&conference, publisher)
+        .await
+        .expect("attach again");
+    orch.conference_end(&conference).await.expect("end");
+    assert!(!broadcast.is_attached().await);
+    broadcast
+        .close()
+        .await
+        .expect("closing after the conference ended");
+
+    let (closed, frames) = MixPublisher::new("PCMU");
+    drop(frames);
+    let conference = orch.conference_create(8_000);
+    assert!(orch
+        .conference_attach_broadcast_publisher(&conference, closed)
+        .await
+        .is_err());
+    let (publisher, _mix) = MixPublisher::new("PCMU");
+    assert!(orch
+        .conference_attach_broadcast_publisher(
+            &rvoip_core::conference::ConferenceId::new(),
+            publisher
+        )
+        .await
+        .is_err());
+}

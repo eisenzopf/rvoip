@@ -121,6 +121,9 @@ pub(crate) struct ConferenceMember {
     /// member's transport means the rest of the conference cannot tell that
     /// anyone is listening, which is the point of monitoring.
     pub(crate) contributes: bool,
+    /// A broadcast tap rather than a participant: it hears the whole mix,
+    /// never contributes, and is not listed as a member.
+    pub(crate) broadcast_tap: bool,
 }
 
 impl ConferenceMember {
@@ -349,6 +352,104 @@ pub(crate) fn mix_once(
     }
 }
 
+/// Owning lease for a broadcast fed by a conference's mix.
+///
+/// Returned by
+/// [`Orchestrator::conference_attach_broadcast_publisher`](crate::Orchestrator::conference_attach_broadcast_publisher).
+/// The publisher receives the full conference mix as one source, encoded in
+/// its own codec, one frame per 20 ms tick. The tap hears every contributing
+/// member and contributes nothing, so members cannot tell it is there.
+///
+/// [`Self::close`] removes the tap and waits for the mixer to let go of it;
+/// dropping the handle removes it in the background. Neither closes the
+/// publisher. The tap also ends on its own when the publisher's frame input
+/// closes or the conference ends.
+#[must_use = "dropping the conference broadcast immediately detaches it"]
+pub struct ConferenceBroadcast {
+    conference_id: ConferenceId,
+    tap_id: ConnectionId,
+    publisher: Arc<dyn crate::broadcast::BroadcastPublisher>,
+    members: Option<std::sync::Weak<Mutex<HashMap<ConnectionId, ConferenceMember>>>>,
+}
+
+impl ConferenceBroadcast {
+    pub(crate) fn new(
+        conference_id: ConferenceId,
+        tap_id: ConnectionId,
+        publisher: Arc<dyn crate::broadcast::BroadcastPublisher>,
+        members: &Arc<Mutex<HashMap<ConnectionId, ConferenceMember>>>,
+    ) -> Self {
+        Self {
+            conference_id,
+            tap_id,
+            publisher,
+            members: Some(Arc::downgrade(members)),
+        }
+    }
+
+    /// The conference whose mix feeds the publisher.
+    pub fn conference_id(&self) -> &ConferenceId {
+        &self.conference_id
+    }
+
+    /// The publisher this tap feeds.
+    pub fn publisher(&self) -> &Arc<dyn crate::broadcast::BroadcastPublisher> {
+        &self.publisher
+    }
+
+    /// Whether the mixer still feeds the publisher. False once the tap was
+    /// closed, the publisher's input closed, or the conference ended.
+    pub async fn is_attached(&self) -> bool {
+        let Some(members) = self.members.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return false;
+        };
+        let attached = members.lock().await.contains_key(&self.tap_id);
+        attached
+    }
+
+    /// Remove the tap from the mixer. Idempotent with the conference ending
+    /// and with the tap ending on its own.
+    pub async fn close(mut self) -> Result<()> {
+        if let Some(members) = self.members.take().and_then(|weak| weak.upgrade()) {
+            members.lock().await.remove(&self.tap_id);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ConferenceBroadcast {
+    fn drop(&mut self) {
+        let Some(members) = self.members.take().and_then(|weak| weak.upgrade()) else {
+            return;
+        };
+        let tap_id = self.tap_id.clone();
+        let removed = match members.try_lock() {
+            Ok(mut guard) => {
+                guard.remove(&tap_id);
+                true
+            }
+            Err(_) => false,
+        };
+        if !removed {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    members.lock().await.remove(&tap_id);
+                });
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ConferenceBroadcast {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConferenceBroadcast")
+            .field("conference_id", &self.conference_id)
+            .field("codec", &self.publisher.codec().name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The conventional payload type for an encoding name.
 ///
 /// Mirrors the media graph's own payload-type table so a conference and a
@@ -428,6 +529,7 @@ pub(crate) fn build_member(
         timestamp: 0,
         _tap: tap,
         contributes: true,
+        broadcast_tap: false,
     })
 }
 
