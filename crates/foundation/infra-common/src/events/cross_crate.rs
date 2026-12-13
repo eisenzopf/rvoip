@@ -3005,6 +3005,33 @@ pub enum RvoipCoreCrossCrateEvent {
         connection_id: String,
         audio_level_dbov: i8,
     },
+    /// An AI provider heard `participant_id` start speaking.
+    AiSpeechStarted {
+        session_id: String,
+        participant_id: String,
+        connection_id: String,
+    },
+    /// An AI provider heard `participant_id` stop speaking.
+    AiSpeechStopped {
+        session_id: String,
+        participant_id: String,
+        connection_id: String,
+    },
+    /// An AI provider transcribed `participant_id`. The text is never on
+    /// this bus; it is on rvoip-core's in-process event when enabled.
+    AiTranscript {
+        session_id: String,
+        participant_id: String,
+        connection_id: String,
+        is_final: bool,
+    },
+    /// An AI agent asked for a tool. Arguments are never on this bus.
+    AiToolIntent {
+        session_id: String,
+        participant_id: String,
+        connection_id: String,
+        tool_name: Option<String>,
+    },
 }
 
 impl fmt::Debug for RvoipCoreCrossCrateEvent {
@@ -3076,6 +3103,10 @@ impl RvoipCoreCrossCrateEvent {
             Self::MediaQuality { .. } => "rvoip_core.media_quality",
             Self::BargeInDetected { .. } => "rvoip_core.barge_in_detected",
             Self::ActiveSpeakerChanged { .. } => "rvoip_core.active_speaker_changed",
+            Self::AiSpeechStarted { .. } => "rvoip_core.ai_speech_started",
+            Self::AiSpeechStopped { .. } => "rvoip_core.ai_speech_stopped",
+            Self::AiTranscript { .. } => "rvoip_core.ai_transcript",
+            Self::AiToolIntent { .. } => "rvoip_core.ai_tool_intent",
         }
     }
 
@@ -3130,6 +3161,10 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.media_quality",
         "rvoip_core.barge_in_detected",
         "rvoip_core.active_speaker_changed",
+        "rvoip_core.ai_speech_started",
+        "rvoip_core.ai_speech_stopped",
+        "rvoip_core.ai_transcript",
+        "rvoip_core.ai_tool_intent",
     ];
 }
 
@@ -3204,6 +3239,28 @@ mod tests {
                 session_id: "session-1".into(),
                 connection_id: "conn-speaker".into(),
                 audio_level_dbov: -24,
+            },
+            RvoipCoreCrossCrateEvent::AiSpeechStarted {
+                session_id: "session-1".into(),
+                participant_id: "part-1".into(),
+                connection_id: "conn-ai".into(),
+            },
+            RvoipCoreCrossCrateEvent::AiSpeechStopped {
+                session_id: "session-1".into(),
+                participant_id: "part-1".into(),
+                connection_id: "conn-ai".into(),
+            },
+            RvoipCoreCrossCrateEvent::AiTranscript {
+                session_id: "session-1".into(),
+                participant_id: "part-1".into(),
+                connection_id: "conn-ai".into(),
+                is_final: true,
+            },
+            RvoipCoreCrossCrateEvent::AiToolIntent {
+                session_id: "session-1".into(),
+                participant_id: "part-1".into(),
+                connection_id: "conn-ai".into(),
+                tool_name: Some("lookup_order".into()),
             },
             RvoipCoreCrossCrateEvent::ParticipantRoleChanged {
                 conversation_id: "conv-1".into(),

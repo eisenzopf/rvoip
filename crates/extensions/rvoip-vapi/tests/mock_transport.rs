@@ -2457,3 +2457,151 @@ async fn ended_reason_provider_text_is_redacted_from_the_outcome() {
     );
     assert!(!rendered.contains(&canary));
 }
+
+/// The next core AI activity event.
+async fn next_ai_activity(
+    events: &mut broadcast::Receiver<rvoip_core::events::Event>,
+) -> rvoip_core::events::Event {
+    use rvoip_core::events::Event;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .expect("AI activity event")
+            .expect("event channel open");
+        if matches!(
+            event,
+            Event::AiSpeechStarted { .. }
+                | Event::AiSpeechStopped { .. }
+                | Event::AiTranscript { .. }
+                | Event::AiToolIntent { .. }
+        ) {
+            return event;
+        }
+    }
+}
+
+/// The Participant of `connection` in its Session.
+fn participant_of(orchestrator: &Orchestrator, connection: &ConnectionId) -> ParticipantId {
+    let session = orchestrator.session_of(connection).expect("in a Session");
+    let session = orchestrator.session(&session).expect("Session");
+    let session = session.read().expect("session lock");
+    session.connections[connection].participant_id.clone()
+}
+
+/// Vapi speech, transcript and tool-call events become core AI activity
+/// events attributed to the caller or the AI Participant, without content by
+/// default.
+#[tokio::test]
+async fn vapi_activity_is_published_as_attributed_core_events() {
+    use rvoip_core::events::Event;
+    let (state, server, orchestrator, call) = attach_interactive_agent().await;
+    let mut events = orchestrator.subscribe_events();
+    let caller_participant = participant_of(&orchestrator, call.caller_connection_id());
+    assert_eq!(
+        participant_of(&orchestrator, call.vapi_connection_id()),
+        *call.ai_participant_id()
+    );
+    for message in [
+        json!({"type": "speech-update", "status": "started", "role": "user"}),
+        json!({"type": "transcript", "role": "user", "transcriptType": "partial", "transcript": "transcript-canary"}),
+        json!({"type": "speech-update", "status": "stopped", "role": "user"}),
+        json!({"type": "speech-update", "status": "started", "role": "assistant"}),
+        json!({"type": "transcript", "role": "assistant", "transcriptType": "final", "transcript": "reply-canary"}),
+        json!({"type": "tool-calls", "toolCallList": [
+            {"id": "tc-1", "type": "function", "function": {"name": "lookup_order", "arguments": {"order": "args-canary"}}},
+            {"id": "tc-2", "type": "function", "function": {"name": "transfer_call", "arguments": "{}"}}
+        ]}),
+        json!({"type": "tool-calls-result", "toolCallResult": {"name": "lookup_order"}}),
+        json!({"type": "speech-update", "status": "started", "role": "system"}),
+        json!({"type": "speech-update", "status": "stopped", "role": "assistant"}),
+    ] {
+        state
+            .injected
+            .send(Injected::Text(message.to_string()))
+            .expect("inject Vapi event");
+    }
+
+    match next_ai_activity(&mut events).await {
+        Event::AiSpeechStarted {
+            participant_id,
+            connection_id,
+            ..
+        } => {
+            assert_eq!(participant_id, caller_participant);
+            assert_eq!(&connection_id, call.vapi_connection_id());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiTranscript { participant_id, is_final: false, text: None, .. }
+            if participant_id == caller_participant
+    ));
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiSpeechStopped { participant_id, .. } if participant_id == caller_participant
+    ));
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiSpeechStarted { participant_id, .. } if participant_id == *call.ai_participant_id()
+    ));
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiTranscript { participant_id, is_final: true, text: None, .. }
+            if participant_id == *call.ai_participant_id()
+    ));
+    for expected in ["lookup_order", "transfer_call"] {
+        let intent = next_ai_activity(&mut events).await;
+        assert!(
+            matches!(
+                &intent,
+                Event::AiToolIntent { participant_id, tool_name: Some(name), arguments: None, .. }
+                    if participant_id == call.ai_participant_id() && name == expected
+            ),
+            "{intent:?}"
+        );
+    }
+    // The tool result and the unknown role map to nothing.
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiSpeechStopped { participant_id, .. } if participant_id == *call.ai_participant_id()
+    ));
+    server.abort();
+}
+
+/// With content enabled, transcript text and tool arguments are carried.
+#[tokio::test]
+async fn vapi_activity_content_is_carried_after_opting_in() {
+    use rvoip_core::events::Event;
+    let (state, server, orchestrator, _call) = attach_interactive_agent().await;
+    orchestrator.set_ai_activity_content(true);
+    let mut events = orchestrator.subscribe_events();
+    for message in [
+        json!({"type": "transcript", "role": "user", "transcriptType": "final", "transcript": "hello there"}),
+        json!({"type": "function-call", "functionCall": {"name": "lookup_order", "parameters": {"order": 42}}}),
+    ] {
+        state
+            .injected
+            .send(Injected::Text(message.to_string()))
+            .expect("inject Vapi event");
+    }
+    assert!(matches!(
+        next_ai_activity(&mut events).await,
+        Event::AiTranscript { text: Some(text), .. } if text == "hello there"
+    ));
+    match next_ai_activity(&mut events).await {
+        Event::AiToolIntent {
+            tool_name,
+            arguments,
+            ..
+        } => {
+            assert_eq!(tool_name.as_deref(), Some("lookup_order"));
+            assert_eq!(
+                serde_json::from_str::<Value>(arguments.as_deref().unwrap()).unwrap(),
+                json!({"order": 42})
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    server.abort();
+}

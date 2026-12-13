@@ -469,6 +469,51 @@ pub enum Event {
         audio_level_dbov: i8,
         at: DateTime<Utc>,
     },
+
+    // --- AI activity (reported by AI providers) ---
+    /// An AI provider heard `participant_id` start speaking (the agent itself
+    /// or the person on the call). `connection_id` is the AI provider's
+    /// Connection. See [`crate::Orchestrator::report_ai_activity`].
+    #[non_exhaustive]
+    AiSpeechStarted {
+        session_id: SessionId,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        at: DateTime<Utc>,
+    },
+    /// An AI provider heard `participant_id` stop speaking.
+    #[non_exhaustive]
+    AiSpeechStopped {
+        session_id: SessionId,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        at: DateTime<Utc>,
+    },
+    /// An AI provider's partial or final transcript of `participant_id`.
+    /// `text` is `None` unless the application opted in with
+    /// [`crate::Orchestrator::set_ai_activity_content`].
+    #[non_exhaustive]
+    AiTranscript {
+        session_id: SessionId,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        is_final: bool,
+        text: Option<String>,
+        at: DateTime<Utc>,
+    },
+    /// The AI agent `participant_id` asked for a tool. `tool_name` is set
+    /// when the provider named a plain identifier; `arguments` is `None`
+    /// unless the application opted in with
+    /// [`crate::Orchestrator::set_ai_activity_content`].
+    #[non_exhaustive]
+    AiToolIntent {
+        session_id: SessionId,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        tool_name: Option<String>,
+        arguments: Option<String>,
+        at: DateTime<Utc>,
+    },
 }
 
 impl fmt::Debug for Event {
@@ -628,6 +673,27 @@ impl fmt::Debug for Event {
             } => formatter
                 .debug_struct("ActiveSpeakerChanged")
                 .field("audio_level_dbov", audio_level_dbov)
+                .finish(),
+            Self::AiSpeechStarted { .. } => formatter.write_str("AiSpeechStarted"),
+            Self::AiSpeechStopped { .. } => formatter.write_str("AiSpeechStopped"),
+            Self::AiTranscript { is_final, text, .. } => formatter
+                .debug_struct("AiTranscript")
+                .field("is_final", is_final)
+                .field("text_present", &text.is_some())
+                .field("text_bytes", &text.as_ref().map_or(0, String::len))
+                .finish(),
+            Self::AiToolIntent {
+                tool_name,
+                arguments,
+                ..
+            } => formatter
+                .debug_struct("AiToolIntent")
+                .field("tool_name_present", &tool_name.is_some())
+                .field("arguments_present", &arguments.is_some())
+                .field(
+                    "arguments_bytes",
+                    &arguments.as_ref().map_or(0, String::len),
+                )
                 .finish(),
         }
     }
@@ -1077,6 +1143,52 @@ impl Event {
                 connection_id: connection_id.to_string(),
                 audio_level_dbov: *audio_level_dbov,
             },
+            // Content (transcript text, tool arguments) stays on the
+            // in-process event; the process-wide bus gets attribution only.
+            AiSpeechStarted {
+                session_id,
+                participant_id,
+                connection_id,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiSpeechStarted {
+                session_id: session_id.to_string(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+            },
+            AiSpeechStopped {
+                session_id,
+                participant_id,
+                connection_id,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiSpeechStopped {
+                session_id: session_id.to_string(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+            },
+            AiTranscript {
+                session_id,
+                participant_id,
+                connection_id,
+                is_final,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiTranscript {
+                session_id: session_id.to_string(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+                is_final: *is_final,
+            },
+            AiToolIntent {
+                session_id,
+                participant_id,
+                connection_id,
+                tool_name,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiToolIntent {
+                session_id: session_id.to_string(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+                tool_name: tool_name.clone(),
+            },
             IdentityStepUpRequested {
                 connection_id,
                 required,
@@ -1184,6 +1296,45 @@ mod credential_diagnostic_tests {
                 other => panic!("unexpected projection {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn ai_activity_projects_attribution_without_content() {
+        let session_id = SessionId::new();
+        let participant_id = ParticipantId::new();
+        let connection_id = ConnectionId::new();
+        let transcript = projected_core(Event::AiTranscript {
+            session_id: session_id.clone(),
+            participant_id: participant_id.clone(),
+            connection_id: connection_id.clone(),
+            is_final: false,
+            text: Some("text-canary".into()),
+            at: Utc::now(),
+        });
+        assert_eq!(transcript.event_type(), "rvoip_core.ai_transcript");
+        let encoded = serde_json::to_string(&transcript).unwrap();
+        assert!(!encoded.contains("text-canary"));
+        assert!(encoded.contains(&participant_id.to_string()));
+        assert!(matches!(
+            transcript,
+            RvoipCoreCrossCrateEvent::AiTranscript {
+                is_final: false,
+                ..
+            }
+        ));
+
+        let intent = projected_core(Event::AiToolIntent {
+            session_id,
+            participant_id,
+            connection_id,
+            tool_name: Some("lookup_order".into()),
+            arguments: Some("args-canary".into()),
+            at: Utc::now(),
+        });
+        assert_eq!(intent.event_type(), "rvoip_core.ai_tool_intent");
+        let encoded = serde_json::to_string(&intent).unwrap();
+        assert!(!encoded.contains("args-canary"));
+        assert!(encoded.contains("lookup_order"));
     }
 
     #[test]

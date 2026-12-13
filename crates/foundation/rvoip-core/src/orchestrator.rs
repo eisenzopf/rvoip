@@ -1735,6 +1735,9 @@ pub struct Orchestrator {
     /// Upper bound, in milliseconds, on cooperative provider teardown for an
     /// AI attachment or transcription before its task is aborted.
     provider_teardown_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Whether AI activity events carry content (transcript text, tool
+    /// arguments). Off by default.
+    ai_activity_content: AtomicBool,
     /// Recordings started under each Session, with the Connections each one
     /// taps. Drained when the Session's vCon is finalized so every recording
     /// can be linked to it with `Event::RecordingVconLinked`.
@@ -2271,6 +2274,7 @@ impl Orchestrator {
             provider_teardown_timeout_ms: std::sync::atomic::AtomicU64::new(
                 DEFAULT_PROVIDER_TEARDOWN_TIMEOUT.as_millis() as u64,
             ),
+            ai_activity_content: AtomicBool::new(false),
             session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
@@ -2376,6 +2380,7 @@ impl Orchestrator {
             provider_teardown_timeout_ms: std::sync::atomic::AtomicU64::new(
                 DEFAULT_PROVIDER_TEARDOWN_TIMEOUT.as_millis() as u64,
             ),
+            ai_activity_content: AtomicBool::new(false),
             session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
@@ -7820,6 +7825,95 @@ impl Orchestrator {
         // Cross-crate backpressure must never suppress rich in-process events.
         let _ = events.send(event);
         cross_crate_result
+    }
+
+    /// Let AI activity events carry content: the text on
+    /// [`Event::AiTranscript`] and the arguments on [`Event::AiToolIntent`].
+    /// Off by default, so those fields are `None` and only attribution is
+    /// published. Content never reaches the cross-crate bus either way.
+    pub fn set_ai_activity_content(&self, enabled: bool) {
+        self.ai_activity_content.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether AI activity events carry content; see
+    /// [`Self::set_ai_activity_content`].
+    pub fn ai_activity_content(&self) -> bool {
+        self.ai_activity_content.load(Ordering::Relaxed)
+    }
+
+    /// Publish what an AI provider observed on a call as
+    /// [`Event::AiSpeechStarted`], [`Event::AiSpeechStopped`],
+    /// [`Event::AiTranscript`] or [`Event::AiToolIntent`], attributed to the
+    /// speaker's Participant in the source Connection's Session.
+    ///
+    /// Events are published in the order they are reported, on the same
+    /// best-effort broadcast as every other event: a subscriber that lags
+    /// loses events. Content is dropped unless
+    /// [`Self::set_ai_activity_content`] enabled it.
+    ///
+    /// Fails with [`RvoipError::ConnectionNotFound`] when the source
+    /// Connection has no Session or the speaker Connection is not in it.
+    pub fn report_ai_activity(&self, report: crate::ai_activity::AiActivityReport) -> Result<()> {
+        use crate::ai_activity::{sanitize_tool_name, AiActivityKind};
+        let crate::ai_activity::AiActivityReport {
+            source,
+            speaker,
+            kind,
+        } = report;
+        let session_id = self
+            .session_of(&source)
+            .ok_or_else(|| RvoipError::ConnectionNotFound(source.clone()))?;
+        let participant_id = {
+            let session = self
+                .sessions
+                .get(&session_id)
+                .ok_or_else(|| RvoipError::SessionNotFound(session_id.clone()))?;
+            let session = session
+                .read()
+                .map_err(|_| RvoipError::InvalidState("session lock is poisoned"))?;
+            session
+                .connections
+                .get(&speaker)
+                .map(|connection| connection.participant_id.clone())
+                .ok_or_else(|| RvoipError::ConnectionNotFound(speaker.clone()))?
+        };
+        let content = self.ai_activity_content();
+        let at = Utc::now();
+        let event = match kind {
+            AiActivityKind::SpeechStarted => Event::AiSpeechStarted {
+                session_id,
+                participant_id,
+                connection_id: source,
+                at,
+            },
+            AiActivityKind::SpeechStopped => Event::AiSpeechStopped {
+                session_id,
+                participant_id,
+                connection_id: source,
+                at,
+            },
+            AiActivityKind::Transcript { is_final, text } => Event::AiTranscript {
+                session_id,
+                participant_id,
+                connection_id: source,
+                is_final,
+                text: content.then_some(text),
+                at,
+            },
+            AiActivityKind::ToolIntent {
+                tool_name,
+                arguments,
+            } => Event::AiToolIntent {
+                session_id,
+                participant_id,
+                connection_id: source,
+                tool_name: sanitize_tool_name(tool_name),
+                arguments: arguments.filter(|_| content),
+                at,
+            },
+        };
+        self.emit(event);
+        Ok(())
     }
 
     /// Publish an event on the in-process broadcast channel and, if a
