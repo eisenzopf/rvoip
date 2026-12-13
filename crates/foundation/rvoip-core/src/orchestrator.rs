@@ -11775,7 +11775,13 @@ impl Orchestrator {
                     if paused_for_task.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }
-                    if sink_for_task.write(frame).await.is_err() {
+                    // The fast path first; a pending frame is awaited before
+                    // the next one is offered, so frames stay in order.
+                    let written = match sink_for_task.try_write_now(frame).into_result() {
+                        Ok(result) => result,
+                        Err(frame) => sink_for_task.write(frame).await,
+                    };
+                    if written.is_err() {
                         if !write_failed.swap(true, std::sync::atomic::Ordering::AcqRel) {
                             let _ = Self::emit_to_channels(
                                 &events,

@@ -129,6 +129,15 @@ impl RecordingSink for VecRecordingSink {
             .extend_from_slice(&frame.payload);
         Ok(())
     }
+    /// Appends to the in-memory buffer: no I/O, and the lock is only held
+    /// for the copy, so it never waits on a writer.
+    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
+        self.inner
+            .lock()
+            .expect("vec recording sink lock poisoned")
+            .extend_from_slice(&frame.payload);
+        RecordingWrite::Done(Ok(()))
+    }
     async fn close(&self) -> Result<RecordingArtifact> {
         let g = self.inner.lock().expect("vec recording sink lock poisoned");
         Ok(RecordingArtifact {

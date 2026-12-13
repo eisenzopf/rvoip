@@ -1874,3 +1874,80 @@ async fn ai_activity_content_is_carried_only_after_opting_in() {
         }
     ));
 }
+
+/// Takes even frames on the fast path and sends odd frames through the slow
+/// async `write`, which yields before recording, so an out-of-order recorder
+/// would let the next even frame overtake.
+#[derive(Default)]
+struct MixedPathSink {
+    order: Mutex<Vec<u8>>,
+    slow_writes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl rvoip_core::harness::RecordingSink for MixedPathSink {
+    async fn write(&self, frame: MediaFrame) -> RvResult<()> {
+        self.slow_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        self.order.lock().unwrap().push(frame.payload[0]);
+        Ok(())
+    }
+
+    async fn close(&self) -> RvResult<rvoip_core::harness::RecordingArtifact> {
+        Ok(rvoip_core::harness::RecordingArtifact {
+            url: "memory:mixed".into(),
+            bytes_written: self.order.lock().unwrap().len() as u64,
+            duration_ms: 0,
+            content_hash: String::new(),
+        })
+    }
+
+    fn try_write_now(&self, frame: MediaFrame) -> rvoip_core::harness::RecordingWrite {
+        if frame.payload[0] % 2 == 1 {
+            return rvoip_core::harness::RecordingWrite::Pending(frame);
+        }
+        self.order.lock().unwrap().push(frame.payload[0]);
+        rvoip_core::harness::RecordingWrite::Done(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn recording_keeps_frame_order_across_fast_and_pending_writes() {
+    let (orch, _tx, stream, connid) = setup().await;
+    let sink = Arc::new(MixedPathSink::default());
+    orch.register_recording_sink("mixed", sink.clone());
+    let rid = orch
+        .start_recording(RecordingTarget::Connection(connid), "mixed")
+        .await
+        .unwrap();
+    for i in 0..8u8 {
+        stream
+            .inbound()
+            .send(MediaFrame {
+                stream_id: stream.id.clone(),
+                kind: StreamKind::Audio,
+                payload: Bytes::from(vec![i; 4]),
+                timestamp_rtp: u32::from(i) * 160,
+                captured_at: Utc::now(),
+                payload_type: Some(111),
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while sink.order.lock().unwrap().len() < 8 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every frame is recorded");
+    let artifact = orch.stop_recording(rid).await.unwrap();
+    assert_eq!(artifact.bytes_written, 8);
+    assert_eq!(*sink.order.lock().unwrap(), (0..8).collect::<Vec<u8>>());
+    assert_eq!(
+        sink.slow_writes.load(std::sync::atomic::Ordering::Relaxed),
+        4,
+        "only pending frames take the async path"
+    );
+}
