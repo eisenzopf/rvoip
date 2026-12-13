@@ -76,8 +76,9 @@ members = [
     "crates/extensions/rvoip-webauthn",
     "crates/extensions/rvoip-ims-aka",
 
-    # tools/ — benchmark tools, never published.
+    # tools/ — benchmark and test tools, never published.
     "crates/tools/rvoip-bench-uas",
+    "crates/tools/rvoip-testkit",
 ]
 
 exclude = [

@@ -7566,6 +7566,7 @@ dependencies = [
  "rvoip-quic",
  "rvoip-rtp-core",
  "rvoip-sip",
+ "rvoip-testkit",
  "rvoip-uctp",
  "rvoip-vcon",
  "rvoip-webrtc",
@@ -8258,6 +8259,18 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser 0.18.1",
+]
+
+[[package]]
+name = "rvoip-testkit"
+version = "0.5.8"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "rvoip-core",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

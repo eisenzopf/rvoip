@@ -1,8 +1,11 @@
 //! The legacy `attach_ai` path joins the AI to the Session as its own
 //! Participant, so a human-plus-AI call yields a two-Party vCon.
 
-#[path = "support/one_stream.rs"]
-mod one_stream;
+#[path = "support/ai_providers.rs"]
+mod ai_providers;
+
+use ai_providers::RegisterAiProviders as _;
+use rvoip_testkit::accepted_inbound_call;
 
 use rvoip_core::adapter::EndReason;
 use rvoip_core::commands::AttachmentRef;
@@ -30,7 +33,7 @@ async fn next_matching(
 
 #[tokio::test]
 async fn attach_ai_joins_an_ai_participant_and_leaves_on_detach() {
-    let call = one_stream::call(None).await;
+    let call = accepted_inbound_call(None).await;
     call.register_ai_providers();
     let orch = &call.orch;
     let mut events = orch.subscribe_events();
@@ -86,7 +89,7 @@ async fn attach_ai_joins_an_ai_participant_and_leaves_on_detach() {
 
 #[tokio::test]
 async fn human_plus_legacy_ai_call_yields_a_two_party_vcon() {
-    let call = one_stream::call(None).await;
+    let call = accepted_inbound_call(None).await;
     call.register_ai_providers();
     let orch = &call.orch;
     orch.join_session(

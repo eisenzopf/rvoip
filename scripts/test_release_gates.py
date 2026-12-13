@@ -543,8 +543,9 @@ class GateFrameworkTests(unittest.TestCase):
         # The unpublished benchmark DUT (rvoip-bench-uas) adds another, raising
         # it from 1359 to 1365 seconds. Including the SIP policy core gate
         # raises the longest planned shard to 1370 seconds across the same
-        # twelve hosted shards.
-        self.assertLessEqual(max(shard["estimated_seconds"] for shard in standard), 1370)
+        # twelve hosted shards. The unpublished rvoip-testkit core gate raises
+        # it to 1379 seconds.
+        self.assertLessEqual(max(shard["estimated_seconds"] for shard in standard), 1379)
 
     def test_remote_diagnostic_runs_only_exact_ec2_gates_and_dependencies(self) -> None:
         requested = ["interop.remote-proxies", "perf.monolithic-soak"]
