@@ -1303,6 +1303,8 @@ impl UctpCoordinator {
             if !self.require_authenticated(&env).await? {
                 return Ok(());
             }
+            // A correlated reply is a sign of life like any other envelope.
+            self.peer_seen().await?;
             if !self.require_scope(&env).await? {
                 return Ok(());
             }
@@ -1329,9 +1331,12 @@ impl UctpCoordinator {
                 .map(|profile| (Arc::clone(handler), handler.profile() == profile))
         });
         if let Some((handler, profile_matches)) = profile_request {
-            if !self.require_authenticated(&env).await?
-                || !self.require_resource_authorization(&env).await?
-            {
+            if !self.require_authenticated(&env).await? {
+                return Ok(());
+            }
+            // Application-profile traffic keeps the peer reachable too.
+            self.peer_seen().await?;
+            if !self.require_resource_authorization(&env).await? {
                 return Ok(());
             }
             if !profile_matches {
@@ -1839,6 +1844,13 @@ impl UctpCoordinator {
         reachability.reachable = true;
     }
 
+    fn authenticated_participant_id(&self) -> Option<String> {
+        match &*self.peer_auth.lock() {
+            PeerAuthState::Authenticated { participant_id, .. } => Some(participant_id.clone()),
+            PeerAuthState::Unauthenticated => None,
+        }
+    }
+
     /// Refresh liveness for an authenticated peer and report a return from
     /// unreachable.
     async fn peer_seen(&self) -> Result<()> {
@@ -1852,6 +1864,7 @@ impl UctpCoordinator {
             self.emit_event(UctpSessionEvent::ReachabilityChanged {
                 reachable: true,
                 last_seen: now,
+                participant_id: self.authenticated_participant_id(),
             })
             .await?;
         }
@@ -1883,6 +1896,7 @@ impl UctpCoordinator {
             self.emit_event(UctpSessionEvent::ReachabilityChanged {
                 reachable: false,
                 last_seen,
+                participant_id: self.authenticated_participant_id(),
             })
             .await?;
         }

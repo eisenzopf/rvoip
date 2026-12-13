@@ -388,3 +388,23 @@ mod tests {
         assert!(out_rx.try_recv().is_err());
     }
 }
+
+/// `detail` of the `uctp.reachability` native adapter event: a JSON object
+/// naming the state, the peer's participant ID and the core Connection IDs
+/// that peer carries, for example
+/// `{"reachable":false,"participant_id":"part_1","connection_ids":["conn_1"]}`.
+pub fn reachability_detail(
+    reachable: bool,
+    participant_id: Option<&str>,
+    connection_ids: impl IntoIterator<Item = String>,
+) -> String {
+    let mut connection_ids: Vec<String> = connection_ids.into_iter().collect();
+    connection_ids.sort();
+    connection_ids.dedup();
+    serde_json::json!({
+        "reachable": reachable,
+        "participant_id": participant_id,
+        "connection_ids": connection_ids,
+    })
+    .to_string()
+}

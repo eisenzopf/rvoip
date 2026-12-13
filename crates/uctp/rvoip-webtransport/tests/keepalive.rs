@@ -137,8 +137,21 @@ fn keepalive(token: &str) -> UctpEnvelope {
     )
 }
 
-fn reachability(detail: &'static str) -> impl FnMut(&AdapterEvent) -> bool {
-    move |event| matches!(event, AdapterEvent::Native { kind: "uctp.reachability", detail: d } if d == detail)
+/// Match a `uctp.reachability` event in the given state that names the
+/// authenticated peer.
+fn reachability(reachable: bool) -> impl FnMut(&AdapterEvent) -> bool {
+    move |event| match event {
+        AdapterEvent::Native {
+            kind: "uctp.reachability",
+            detail,
+        } => {
+            let detail: serde_json::Value = serde_json::from_str(detail).expect("json detail");
+            detail["reachable"] == serde_json::json!(reachable)
+                && detail["participant_id"].is_string()
+                && detail["connection_ids"].is_array()
+        }
+        _ => false,
+    }
 }
 
 #[tokio::test]
@@ -179,10 +192,10 @@ async fn keepalive_is_acked_and_reachability_is_reported_over_webtransport() {
     let payload: rvoip_uctp::payloads::control::Error = error.decode_payload().unwrap();
     assert_eq!(payload.code, 401);
 
-    next_event(&mut events, reachability("unreachable")).await;
+    next_event(&mut events, reachability(false)).await;
     client
         .send(keepalive(&token))
         .await
         .expect("send keepalive");
-    next_event(&mut events, reachability("reachable")).await;
+    next_event(&mut events, reachability(true)).await;
 }

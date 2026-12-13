@@ -202,3 +202,72 @@ async fn no_reachability_events_without_idle_timeout() {
         );
     }
 }
+
+/// Acks every command of one application profile.
+struct AckProfile;
+
+#[async_trait::async_trait]
+impl rvoip_uctp::application::ApplicationHandler for AckProfile {
+    fn profile(&self) -> &'static str {
+        "example/control-v1"
+    }
+
+    async fn handle(
+        &self,
+        _context: rvoip_uctp::application::ApplicationContext,
+        _request: UctpEnvelope,
+    ) -> Result<UctpEnvelope, rvoip_uctp::application::ApplicationError> {
+        Ok(UctpEnvelope::new(MessageType::Ack, serde_json::json!({})))
+    }
+}
+
+#[tokio::test]
+async fn application_profile_traffic_keeps_the_peer_reachable() {
+    let mut peer = authenticated_peer(
+        UctpCoordinatorCaps::default().with_keepalive_idle_timeout(Duration::from_millis(200)),
+    )
+    .await;
+    peer.coord.set_application_handler(Arc::new(AckProfile));
+
+    // Profile commands only, no keepalive: well past the idle timeout.
+    for _ in 0..12 {
+        let mut command = UctpEnvelope::new(
+            MessageType::MessageSend,
+            serde_json::json!({ "profile": "example/control-v1", "body": "ping" }),
+        );
+        command.cid = Some("conv_profile".into());
+        peer.in_tx.send(command).await.unwrap();
+        next_out(&mut peer.out_rx, MessageType::Ack).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    while let Ok(event) = peer.events_rx.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                UctpSessionEvent::ReachabilityChanged {
+                    reachable: false,
+                    ..
+                }
+            ),
+            "an active profile peer was reported unreachable"
+        );
+    }
+
+    // Once the traffic stops, the idle timeout still applies and the event
+    // names the peer.
+    let lost = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let UctpSessionEvent::ReachabilityChanged {
+                reachable: false,
+                participant_id,
+                ..
+            } = peer.events_rx.recv().await.expect("events closed")
+            {
+                break participant_id;
+            }
+        }
+    })
+    .await
+    .expect("unreachable event");
+    assert!(lost.is_some());
+}

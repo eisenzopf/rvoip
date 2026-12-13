@@ -239,6 +239,8 @@ pub enum UctpSessionEvent {
     ReachabilityChanged {
         reachable: bool,
         last_seen: std::time::Instant,
+        /// The authenticated peer's participant ID.
+        participant_id: Option<String>,
     },
 }
 
