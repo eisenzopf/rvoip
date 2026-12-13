@@ -1,16 +1,20 @@
-//! Wire vectors for `connection.update` action `subscriber-track`
-//! (CONVERSATION_PROTOCOL.md §7.7), shared with `sdk/uctp-js`.
+//! Wire vectors for server-initiated renegotiation and `connection.update`
+//! action `subscriber-track` (CONVERSATION_PROTOCOL.md §7.7), shared with
+//! `sdk/uctp-js/test/subscriber-track.test.mjs`.
 //!
-//! No adapter emits the action yet; this suite pins the wire format through
-//! the crate's own envelope and `ConnectionUpdate` payload types so the
-//! WebRTC fallback implementation has a fixed target.
+//! The vectors pin the wire format for the WebSocket+WebRTC fallback before
+//! the adapter emits it. Every envelope is parsed through the crate's own
+//! envelope and payload types.
 use rvoip_uctp::{
-    envelope::UctpEnvelope, payloads::connection::ConnectionUpdate, types::MessageType,
+    envelope::UctpEnvelope,
+    payloads::{connection::ConnectionUpdate, control::Error as ErrorPayload},
+    types::MessageType,
 };
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-const ACTION: &str = "subscriber-track";
+type Check<T> = Result<T, String>;
 
 /// Lines of the SDP media section whose `a=mid` equals `mid`.
 fn media_section<'a>(sdp: &'a str, mid: &str) -> Option<Vec<&'a str>> {
@@ -29,36 +33,28 @@ fn media_section<'a>(sdp: &'a str, mid: &str) -> Option<Vec<&'a str>> {
         .find(|lines| lines.contains(&wanted.as_str()))
 }
 
-fn validate_setup(setup: &Value) -> Result<&str, String> {
+fn sdp_of(setup: &Value) -> Check<String> {
     if setup["kind"] != "websocket+webrtc" {
         return Err("substrate_setup.kind must be websocket+webrtc".into());
     }
     setup["sdp"]
         .as_str()
         .filter(|sdp| !sdp.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| "substrate_setup.sdp must be a nonempty string".into())
 }
 
-fn validate_announce(env: &UctpEnvelope) -> Result<ConnectionUpdate, String> {
-    if env.msg_type != MessageType::ConnectionUpdate {
-        return Err("type must be connection.update".into());
-    }
-    if env.connid.as_deref().is_none_or(str::is_empty) {
-        return Err("connid is required".into());
-    }
-    let update: ConnectionUpdate =
-        serde_json::from_value(env.payload.clone()).map_err(|e| e.to_string())?;
-    if update.action != ACTION {
-        return Err("action must be subscriber-track".into());
-    }
+struct Track {
+    mid: String,
+    ssrc: u64,
+    removed: bool,
+}
+
+fn validate_track(update: &ConnectionUpdate) -> Check<Track> {
     if update.streams.len() != 1 || update.streams[0].is_empty() {
         return Err("streams must have exactly one entry".into());
     }
     let details = &update.details;
-    let op = details["op"].as_str().unwrap_or_default();
-    if op != "add" && op != "remove" {
-        return Err("op must be add or remove".into());
-    }
     let mid = details["mid"]
         .as_str()
         .filter(|mid| !mid.is_empty())
@@ -71,65 +67,139 @@ fn validate_announce(env: &UctpEnvelope) -> Result<ConnectionUpdate, String> {
         .as_u64()
         .filter(|id| *id <= u64::from(u16::MAX))
         .ok_or("stream_local_id must be an unsigned 16-bit integer")?;
-    if let Some(kind) = details.get("kind") {
-        if !matches!(kind.as_str(), Some("audio" | "video" | "screenshare")) {
-            return Err("kind must be audio, video or screenshare".into());
-        }
-    }
-    if let Some(from) = details.get("from_participant") {
-        if from.as_str().is_none_or(str::is_empty) {
-            return Err("from_participant must be a nonempty string".into());
-        }
-    }
-    if let Some(setup) = details.get("substrate_setup") {
-        let sdp = validate_setup(setup)?;
-        let section = media_section(sdp, mid).ok_or("sdp has no m-line for mid")?;
-        let ok = if op == "add" {
-            let prefix = format!("a=ssrc:{ssrc} ");
-            section.iter().any(|line| line.starts_with(&prefix))
-        } else {
-            section.contains(&"a=inactive")
-        };
-        if !ok {
-            return Err(format!("sdp m-line for mid does not match {op}"));
-        }
-    }
-    Ok(update)
+    let removed = match details.get("removed") {
+        None => false,
+        Some(flag) => flag.as_bool().ok_or("removed must be a boolean")?,
+    };
+    Ok(Track {
+        mid: mid.to_owned(),
+        ssrc,
+        removed,
+    })
 }
 
-/// Classify the client's correlated reply the way a server must act on it.
-fn reply_outcome(
-    announce: &UctpEnvelope,
-    update: &ConnectionUpdate,
-    reply: &UctpEnvelope,
-) -> Result<&'static str, String> {
-    if reply.in_reply_to.as_deref() != Some(announce.id.as_str()) {
-        return Err("reply must correlate to the announcement".into());
-    }
-    let offered = update.details.get("substrate_setup").is_some();
-    match reply.msg_type {
-        MessageType::Error => Ok("rejected"),
-        // A peer that does not know the action acks it; with an offer
-        // outstanding that means subscriber tracks are unsupported.
-        MessageType::Ack => Ok(if offered {
-            "unsupported"
+/// Checks one exchange and returns the server's outcome.
+fn check_exchange(steps: &[Value]) -> Check<Option<&'static str>> {
+    let mut offers: HashMap<String, String> = HashMap::new();
+    let mut announced: HashSet<String> = HashSet::new();
+    let mut client_offers: HashMap<String, bool> = HashMap::new();
+    let mut refused: HashSet<String> = HashSet::new();
+    let (mut pending, mut applied): (Option<String>, Option<String>) = (None, None);
+    let (mut unsupported, mut outcome) = (false, None);
+    for step in steps {
+        let frame: UctpEnvelope =
+            serde_json::from_value(step["envelope"].clone()).map_err(|e| e.to_string())?;
+        let update: Option<ConnectionUpdate> = if frame.msg_type == MessageType::ConnectionUpdate {
+            Some(serde_json::from_value(frame.payload.clone()).map_err(|e| e.to_string())?)
         } else {
-            "acknowledged"
-        }),
-        MessageType::ConnectionUpdate => {
-            let answer: ConnectionUpdate =
-                serde_json::from_value(reply.payload.clone()).map_err(|e| e.to_string())?;
-            if !offered {
-                return Err("an SDP answer requires an offer".into());
+            None
+        };
+        let action = update.as_ref().map(|u| u.action.as_str());
+        let setup = update
+            .as_ref()
+            .and_then(|u| u.details.get("substrate_setup"));
+        let reply_to = frame.in_reply_to.clone();
+        if step["from"] == "server" {
+            match action {
+                Some("renegotiate-media") => {
+                    if let Some(to) = reply_to {
+                        if client_offers.get(&to) == Some(&true) {
+                            return Err(
+                                "impolite server must not answer a colliding client offer".into()
+                            );
+                        }
+                        continue;
+                    }
+                    let sdp = sdp_of(setup.ok_or("a re-offer carries substrate_setup")?)?;
+                    offers.insert(frame.id.clone(), sdp);
+                    pending = Some(frame.id.clone());
+                }
+                Some("subscriber-track") => {
+                    let track = validate_track(update.as_ref().unwrap())?;
+                    if unsupported {
+                        return Err("no subscriber-track after an unsupported reply".into());
+                    }
+                    if pending.is_some() {
+                        return Err("subscriber-track must follow the applied answer".into());
+                    }
+                    let sdp = applied
+                        .as_deref()
+                        .ok_or("subscriber-track must follow a server re-offer")?;
+                    let section = media_section(sdp, &track.mid)
+                        .ok_or("announced mid is not in the re-offer")?;
+                    if track.removed {
+                        if !section.contains(&"a=inactive") {
+                            return Err("a removed track m-line must be inactive".into());
+                        }
+                    } else {
+                        let ssrc = format!("a=ssrc:{} ", track.ssrc);
+                        if !section.contains(&"a=sendonly")
+                            || !section.iter().any(|line| line.starts_with(&ssrc))
+                        {
+                            return Err("an added track m-line must be sendonly with a=ssrc".into());
+                        }
+                    }
+                    announced.insert(frame.id.clone());
+                    outcome = Some(if track.removed { "removed" } else { "added" });
+                }
+                _ if frame.msg_type == MessageType::Error
+                    && reply_to
+                        .as_ref()
+                        .is_some_and(|to| client_offers.get(to) == Some(&true)) =>
+                {
+                    let error: ErrorPayload =
+                        serde_json::from_value(frame.payload.clone()).map_err(|e| e.to_string())?;
+                    if error.code != 409 {
+                        return Err("a colliding offer is refused with 409".into());
+                    }
+                    refused.insert(reply_to.unwrap());
+                }
+                _ => return Err(format!("unexpected server envelope {:?}", frame.msg_type)),
             }
-            if answer.action != ACTION || answer.streams != update.streams {
-                return Err("answer must repeat the action and streams".into());
-            }
-            validate_setup(&answer.details["substrate_setup"])?;
-            Ok("answered")
+            continue;
         }
-        _ => Err("reply must be ack, error or connection.update".into()),
+        if action == Some("subscriber-track") {
+            return Err("clients never send subscriber-track".into());
+        }
+        match reply_to {
+            None => {
+                if action != Some("renegotiate-media") {
+                    return Err("unexpected client envelope".into());
+                }
+                sdp_of(setup.ok_or("a client offer carries substrate_setup")?)?;
+                client_offers.insert(frame.id.clone(), pending.is_some());
+            }
+            Some(to) if pending.as_deref() == Some(to.as_str()) => {
+                pending = None;
+                if frame.msg_type == MessageType::Error {
+                    let _: ErrorPayload =
+                        serde_json::from_value(frame.payload.clone()).map_err(|e| e.to_string())?;
+                    outcome = Some("rejected");
+                } else if let (Some("renegotiate-media"), Some(setup)) = (action, setup) {
+                    sdp_of(setup)?;
+                    applied = offers.get(&to).cloned();
+                } else if frame.msg_type == MessageType::Ack || action == Some("renegotiate-media")
+                {
+                    unsupported = true;
+                    outcome = Some("unsupported");
+                } else {
+                    return Err("unexpected reply to a re-offer".into());
+                }
+            }
+            Some(to) if announced.contains(&to) => {
+                if frame.msg_type != MessageType::Ack {
+                    return Err("subscriber-track is acknowledged with ack".into());
+                }
+            }
+            Some(_) => return Err("client reply must correlate to a server envelope".into()),
+        }
     }
+    for (id, collided) in &client_offers {
+        if *collided && !refused.contains(id) {
+            return Err("a colliding client offer must be refused with 409".into());
+        }
+    }
+    Ok(outcome)
 }
 
 #[test]
@@ -142,31 +212,30 @@ fn subscriber_track_vectors() {
         .collect();
     files.sort();
     assert!(
-        files.len() >= 21,
+        files.len() >= 29,
         "vector files missing from {}",
         dir.display()
     );
     for file in files {
         let vector: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         let name = vector["name"].as_str().unwrap();
-        let announce: UctpEnvelope = serde_json::from_value(vector["announce"].clone()).unwrap();
-        // Every vector survives an envelope round trip unchanged.
-        assert_eq!(
-            serde_json::to_value(&announce).unwrap(),
-            vector["announce"],
-            "{name}"
-        );
-        let result = validate_announce(&announce);
-        if vector["valid"] != true {
-            assert!(result.is_err(), "{name}: accepted an invalid announcement");
-            continue;
+        let steps = vector["steps"].as_array().unwrap();
+        // Every envelope survives a round trip through the crate's types.
+        for step in steps {
+            let frame: UctpEnvelope = serde_json::from_value(step["envelope"].clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&frame).unwrap(),
+                step["envelope"],
+                "{name}"
+            );
         }
-        let update = result.unwrap_or_else(|e| panic!("{name}: {e}"));
-        if let Some(reply) = vector.get("reply") {
-            let reply: UctpEnvelope = serde_json::from_value(reply.clone()).unwrap();
-            let outcome =
-                reply_outcome(&announce, &update, &reply).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(outcome, vector["reply_outcome"], "{name}");
+        let result = check_exchange(steps);
+        if vector["valid"] == true {
+            let outcome = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(outcome, vector["outcome"].as_str(), "{name}");
+        } else {
+            let error = result.expect_err(name);
+            assert!(!error.is_empty(), "{name}");
         }
     }
 }

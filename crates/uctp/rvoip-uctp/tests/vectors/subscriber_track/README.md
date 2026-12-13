@@ -1,15 +1,20 @@
-# `connection.update` action `subscriber-track` vectors
+# Subscriber-track vectors (WebSocket+WebRTC)
 
-Wire vectors for the WebSocket+WebRTC subscriber-track announcement specified
-in `docs/CONVERSATION_PROTOCOL.md` §7.7. They pin the wire format before any
-adapter emits it.
+Wire vectors for the server-initiated renegotiation and the `connection.update`
+action `subscriber-track` specified in `docs/CONVERSATION_PROTOCOL.md` §7.7.
 
-Each file has `name`, `description`, `valid`, the server's `announce` envelope,
-and optionally the client's correlated `reply` with its `reply_outcome`:
-`answered` (SDP answer), `acknowledged` (plain `ack`, no SDP was offered),
-`unsupported` (plain `ack` to an offer, so the server must not forward the
-Stream) or `rejected` (`error`). Invalid vectors name the
-broken rule in `violation`; a conforming receiver rejects them. Two suites run
-every file: `crates/uctp/rvoip-uctp/tests/subscriber_track_vectors.rs` (Rust,
-through the crate's `ConnectionUpdate` payload type) and
+Each file is one exchange on a subscriber's Connection: `steps` lists the
+envelopes in order, each with `from` (`server` or `client`). Valid vectors give
+the server's resulting `outcome`:
+
+- `added`: the track was announced after an applied SDP answer.
+- `removed`: a `removed: true` announcement followed an `inactive` re-offer.
+- `unsupported`: the re-offer was answered without SDP, so the server must
+  roll back and announce nothing.
+- `rejected`: the client refused the re-offer with an error.
+
+Invalid vectors name the broken rule in `violation`; a conforming checker
+rejects them. Two suites run every file:
+`crates/uctp/rvoip-uctp/tests/subscriber_track_vectors.rs` (Rust, through the
+crate's envelope, `ConnectionUpdate` and `Error` payload types) and
 `sdk/uctp-js/test/subscriber-track.test.mjs`.

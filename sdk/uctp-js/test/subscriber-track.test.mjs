@@ -1,5 +1,5 @@
-// Wire vectors for connection.update action subscriber-track
-// (CONVERSATION_PROTOCOL.md §7.7), shared with
+// Wire vectors for server-initiated renegotiation and connection.update
+// action subscriber-track (CONVERSATION_PROTOCOL.md §7.7), shared with
 // crates/uctp/rvoip-uctp/tests/subscriber_track_vectors.rs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,6 +12,7 @@ const vectors = readdirSync(dir).filter(name => name.endsWith('.json')).sort()
 
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const uint = (value, max) => Number.isSafeInteger(value) && value >= 0 && value <= max;
+const fail = message => { throw new Error(message); };
 
 function mediaSection(sdp, mid) {
   const sections = [];
@@ -22,71 +23,91 @@ function mediaSection(sdp, mid) {
   return sections.find(lines => lines.includes(`a=mid:${mid}`));
 }
 
-function validateSetup(setup) {
-  if (setup?.kind !== 'websocket+webrtc') throw new Error('substrate_setup.kind must be websocket+webrtc');
-  if (!nonempty(setup.sdp)) throw new Error('substrate_setup.sdp must be a nonempty string');
+function sdpOf(setup) {
+  if (setup?.kind !== 'websocket+webrtc') fail('substrate_setup.kind must be websocket+webrtc');
+  if (!nonempty(setup.sdp)) fail('substrate_setup.sdp must be a nonempty string');
   return setup.sdp;
 }
 
-/** Validates a subscriber-track announcement; returns its payload. */
-function validateAnnounce(frame) {
-  if (frame.type !== 'connection.update') throw new Error('type must be connection.update');
-  if (!nonempty(frame.connid)) throw new Error('connid is required');
-  const { action, streams, details = {} } = frame.payload;
-  if (action !== 'subscriber-track') throw new Error('action must be subscriber-track');
-  if (!Array.isArray(streams) || streams.length !== 1 || !nonempty(streams[0])) throw new Error('streams must have exactly one entry');
-  if (!['add', 'remove'].includes(details.op)) throw new Error('op must be add or remove');
-  if (!nonempty(details.mid)) throw new Error('mid must be a nonempty string');
-  if (!uint(details.ssrc, 0xffffffff)) throw new Error('ssrc must be an unsigned 32-bit integer');
-  if (!uint(details.stream_local_id, 0xffff)) throw new Error('stream_local_id must be an unsigned 16-bit integer');
-  if ('kind' in details && !['audio', 'video', 'screenshare'].includes(details.kind)) throw new Error('kind must be audio, video or screenshare');
-  if ('from_participant' in details && !nonempty(details.from_participant)) throw new Error('from_participant must be a nonempty string');
-  if ('substrate_setup' in details) {
-    const section = mediaSection(validateSetup(details.substrate_setup), details.mid);
-    if (!section) throw new Error('sdp has no m-line for mid');
-    const ok = details.op === 'add'
-      ? section.some(line => line.startsWith(`a=ssrc:${details.ssrc} `))
-      : section.includes('a=inactive');
-    if (!ok) throw new Error(`sdp m-line for mid does not match ${details.op}`);
+function validateTrack(payload) {
+  const { streams, details = {} } = payload;
+  if (!Array.isArray(streams) || streams.length !== 1 || !nonempty(streams[0])) fail('streams must have exactly one entry');
+  if (!nonempty(details.mid)) fail('mid must be a nonempty string');
+  if (!uint(details.ssrc, 0xffffffff)) fail('ssrc must be an unsigned 32-bit integer');
+  if (!uint(details.stream_local_id, 0xffff)) fail('stream_local_id must be an unsigned 16-bit integer');
+  if ('removed' in details && typeof details.removed !== 'boolean') fail('removed must be a boolean');
+  return details;
+}
+
+/** Checks one exchange and returns the server's outcome. */
+function checkExchange(steps) {
+  const offers = new Map(); const announced = new Set();
+  const clientOffers = new Map(); const refused = new Set();
+  let pending = null, applied = null, unsupported = false, outcome = null;
+  for (const { from, envelope: frame } of steps) {
+    const update = frame.type === 'connection.update' ? frame.payload : null;
+    const setup = update?.details?.substrate_setup;
+    if (from === 'server') {
+      if (update?.action === 'renegotiate-media') {
+        if (frame.in_reply_to) {
+          if (clientOffers.get(frame.in_reply_to)) fail('impolite server must not answer a colliding client offer');
+          continue;
+        }
+        offers.set(frame.id, sdpOf(setup)); pending = frame.id;
+      } else if (update?.action === 'subscriber-track') {
+        const details = validateTrack(update);
+        if (unsupported) fail('no subscriber-track after an unsupported reply');
+        if (pending) fail('subscriber-track must follow the applied answer');
+        if (!applied) fail('subscriber-track must follow a server re-offer');
+        const section = mediaSection(applied, details.mid) ?? fail('announced mid is not in the re-offer');
+        if (details.removed) {
+          if (!section.includes('a=inactive')) fail('a removed track m-line must be inactive');
+        } else if (!section.includes('a=sendonly') || !section.some(line => line.startsWith(`a=ssrc:${details.ssrc} `))) {
+          fail('an added track m-line must be sendonly with a=ssrc');
+        }
+        announced.add(frame.id); outcome = details.removed ? 'removed' : 'added';
+      } else if (frame.type === 'error' && clientOffers.get(frame.in_reply_to)) {
+        if (frame.payload.code !== 409) fail('a colliding offer is refused with 409');
+        refused.add(frame.in_reply_to);
+      } else fail(`unexpected server envelope ${frame.type}`);
+      continue;
+    }
+    if (update?.action === 'subscriber-track') fail('clients never send subscriber-track');
+    if (!frame.in_reply_to) {
+      if (update?.action !== 'renegotiate-media') fail('unexpected client envelope');
+      sdpOf(setup); clientOffers.set(frame.id, pending !== null);
+    } else if (frame.in_reply_to === pending) {
+      pending = null;
+      if (frame.type === 'error') outcome = 'rejected';
+      else if (update?.action === 'renegotiate-media' && setup) { sdpOf(setup); applied = offers.get(frame.in_reply_to); }
+      else if (frame.type === 'ack' || update?.action === 'renegotiate-media') { unsupported = true; outcome = 'unsupported'; }
+      else fail('unexpected reply to a re-offer');
+    } else if (announced.has(frame.in_reply_to)) {
+      if (frame.type !== 'ack') fail('subscriber-track is acknowledged with ack');
+    } else fail('client reply must correlate to a server envelope');
   }
-  return frame.payload;
+  for (const [id, collided] of clientOffers) if (collided && !refused.has(id)) fail('a colliding client offer must be refused with 409');
+  return outcome;
 }
 
-function replyOutcome(announce, reply) {
-  if (reply.in_reply_to !== announce.id) throw new Error('reply must correlate to the announcement');
-  const offered = 'substrate_setup' in announce.payload.details;
-  if (reply.type === 'error') return 'rejected';
-  if (reply.type === 'ack') return offered ? 'unsupported' : 'acknowledged';
-  if (reply.type !== 'connection.update') throw new Error('reply must be ack, error or connection.update');
-  if (!offered) throw new Error('an SDP answer requires an offer');
-  assert.equal(reply.payload.action, 'subscriber-track');
-  assert.deepEqual(reply.payload.streams, announce.payload.streams);
-  validateSetup(reply.payload.details?.substrate_setup);
-  return 'answered';
-}
-
-test('subscriber-track vector files are present', () => assert.ok(vectors.length >= 21));
+test('subscriber-track vector files are present', () => assert.ok(vectors.length >= 29));
 
 for (const vector of vectors) {
   test(`subscriber-track vector ${vector.name}`, () => {
-    if (!vector.valid) {
-      assert.throws(() => validateAnnounce(vector.announce));
-      return;
-    }
-    validateAnnounce(vector.announce);
-    if (vector.reply) assert.equal(replyOutcome(vector.announce, vector.reply), vector.reply_outcome);
+    if (vector.valid) assert.equal(checkExchange(vector.steps), vector.outcome);
+    else assert.throws(() => checkExchange(vector.steps));
   });
 }
 
-test('the client surfaces a server-initiated subscriber-track update to observers and can answer it', async t => {
+test('the client surfaces server-initiated re-offers and announcements to observers', async t => {
   const Socket = class extends EventTarget {
     static last;
     constructor() {
-      super(); this.readyState = 0; this.sent = []; Socket.last = this;
+      super(); this.readyState = 0; Socket.last = this;
       queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')); });
     }
     send(serialized) {
-      const request = JSON.parse(serialized); this.sent.push(request);
+      const request = JSON.parse(serialized);
       const answer = (type, payload) => queueMicrotask(() => this.emit(envelope(type, payload, { in_reply_to: request.id })));
       if (request.type === 'auth.hello') answer('auth.challenge', { accepted_methods: ['bearer'], server_capabilities: {} });
       if (request.type === 'auth.response') answer('auth.session', { identity_id: 'participant' });
@@ -99,11 +120,8 @@ test('the client surfaces a server-initiated subscriber-track update to observer
   await client.connect();
   const seen = [];
   client.onEvent(frame => seen.push(frame));
-  const { announce, reply } = vectors.find(vector => vector.reply_outcome === 'answered');
-  Socket.last.emit(announce);
-  assert.deepEqual(seen, [announce]);
-  // The reply is a correlated envelope the application sends without awaiting a response.
-  const { v, type, id, ts, in_reply_to, payload, ...ids } = reply;
-  const frame = envelope(type, payload, { ...ids, in_reply_to });
-  assert.equal(replyOutcome(announce, frame), 'answered');
+  const serverFrames = vectors.find(vector => vector.name === '01_add').steps
+    .filter(step => step.from === 'server').map(step => step.envelope);
+  for (const frame of serverFrames) Socket.last.emit(frame);
+  assert.deepEqual(seen, serverFrames);
 });

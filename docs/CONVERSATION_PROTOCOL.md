@@ -1091,77 +1091,91 @@ Removes routing-table entries for the listed Streams toward this Connection. Ide
 
 `active_participant: null` indicates silence / no dominant speaker. Detection algorithm is implementation-policy; servers may emit at any cadence or not at all.
 
-#### `connection.update` action `subscriber-track` (S→C, WebSocket+WebRTC)
+#### Subscriber tracks on WebSocket+WebRTC (S→C renegotiation and `subscriber-track`)
 
 On QUIC and WebTransport a subscriber learns which media belongs to which
 Stream from `stream_local_id` in each datagram (§10.1). On the WebSocket
 fallback (§10.2) media arrives as WebRTC tracks on the subscriber's
-PeerConnection instead, so the server announces each track it adds or removes
-for a subscription with a `connection.update` on the **subscriber's**
-Connection:
+PeerConnection instead. When a subscription (above) adds or removes a
+publisher's Stream, the server changes the subscriber's PeerConnection itself
+and then says which track carries which Stream. The browser's initial
+`connection.offer` is unchanged.
+
+**1. Server re-offer.** The server adds a `sendonly` track (or, for removal,
+sets its m-line `inactive`) and sends a new SDP offer on the subscriber's
+Connection with the existing renegotiation action:
 
 ```json
 {
   "type": "connection.update",
-  "id": "env_...",
-  "cid": "conv_...",
+  "id": "env_offer",
   "sid": "sess_...",
   "connid": "conn_subscriber",
   "payload": {
-    "action": "subscriber-track",
-    "streams": ["strm_publisher_audio"],
+    "action": "renegotiate-media",
     "details": {
-      "op": "add",
-      "mid": "1",
-      "ssrc": 305419896,
-      "stream_local_id": 7,
-      "from_participant": "part_publisher",
-      "kind": "audio",
       "substrate_setup": { "kind": "websocket+webrtc", "sdp": "<complete SDP offer>" }
     }
   }
 }
 ```
 
+The offer is a complete §10.2.1 SDP. For an added track, its m-line carries
+`a=sendonly` and `a=ssrc:<ssrc> ...` for the SSRC the server will send.
+
+**2. Client answer.** The client applies the offer and replies with a
+correlated `connection.update` with `action: "renegotiate-media"` and
+`details.substrate_setup` holding its complete SDP answer. A client that
+cannot accept the offer replies `error 488` `incompatible-capabilities`.
+
+**3. Announcement.** Only after the answer is applied does the server send:
+
+```json
+{
+  "type": "connection.update",
+  "id": "env_track",
+  "sid": "sess_...",
+  "connid": "conn_subscriber",
+  "payload": {
+    "action": "subscriber-track",
+    "streams": ["strm_publisher_audio"],
+    "details": { "mid": "1", "ssrc": 305419896, "stream_local_id": 7 }
+  }
+}
+```
+
 | Field | Rule |
 |---|---|
-| `streams` | Exactly one entry: the publisher's `strm_id` this track carries. |
-| `details.op` | `"add"` (a track now carries the Stream) or `"remove"` (it no longer does). |
-| `details.mid` | Nonempty string: the `a=mid` of the m-line in the subscriber's PeerConnection that carries the track. |
+| `streams` | Exactly one entry: the publisher's `strm_id` the track carries. |
+| `details.mid` | Nonempty string: the `a=mid` of the m-line in the subscriber's PeerConnection. |
 | `details.ssrc` | Integer 0–4294967295: the RTP SSRC the server sends on that m-line for this Stream. |
 | `details.stream_local_id` | Integer 0–65535: the subscriber peer's handle for this Stream, the same value its `stream.opened` (§7.4) announces, so applications can join track events to Stream events. |
-| `details.from_participant` | Optional. The publishing Participant. |
-| `details.kind` | Optional. `audio`, `video` or `screenshare`, matching the m-line's media type. |
-| `details.substrate_setup` | Present when the change needs SDP renegotiation: a complete §10.2.1 offer whose m-line `details.mid` carries `a=ssrc:<details.ssrc>` (for `add`), or is set `inactive` (for `remove`). Absent when the track reuses an m-line already negotiated with the same `mid` and SSRC. |
+| `details.removed` | Optional boolean. `true` announces that the track no longer carries the Stream; the preceding re-offer set the m-line `inactive`. Absent or `false` announces an added track; the preceding re-offer's m-line for `mid` is `sendonly` with `a=ssrc:<ssrc>`. |
 
-Rules:
+The client replies `ack`. One announcement covers one track. A new
+announcement for a `mid` replaces the earlier mapping for that `mid`. The
+server forwards media on the SSRC only after it has sent the announcement.
 
-- The server sends `subscriber-track` only on `websocket+webrtc` Connections,
-  and only for Streams the Connection subscribed to (§7.7). The server sends
-  `add` before it forwards media on that SSRC, and `remove` when it stops.
-  One envelope announces one track.
-- A `(mid, ssrc)` pair identifies at most one Stream on a Connection at a time.
-  A new `add` for a `mid` replaces the previous mapping for that `mid`.
-- With `substrate_setup`, the client applies the offer and replies with a
-  correlated `connection.update` with `action: "subscriber-track"`, the same
-  `streams`, and `details.substrate_setup` holding its complete SDP answer.
-  Without it, the client replies `ack`.
-- A client that cannot apply the change replies `error`: `488`
-  `incompatible-capabilities` for an SDP it cannot accept, `404` for an
-  unknown `mid`, `501` when it does not implement subscriber tracks.
-- Backward compatibility: a peer that does not know this action replies with
-  a plain `ack`, as rvoip's coordinator does for every `connection.update`
-  action it does not recognize. Therefore an
-  `add` that carried `substrate_setup` and got only an `ack`, with no SDP
-  answer, means the client does not support subscriber tracks. The server
-  MUST NOT forward media for that Stream on that Connection. It SHOULD send
-  no further `subscriber-track` updates there.
-- Clients MUST NOT send `subscriber-track` except as the reply above.
+**Glare.** Renegotiation follows WebRTC *perfect negotiation*. The server is
+the impolite peer and the client the polite one. If the client has its own
+`renegotiate-media` offer outstanding when a server offer arrives, the client
+rolls back its own offer and answers the server's. The server does not apply a
+client offer that collides with its own pending offer; it replies to that
+offer with `error 409` `conflict` / `renegotiation-glare`. After the server's
+negotiation completes, the client may send its change again under a new
+envelope id.
 
-Wire vectors (valid and invalid announcements and replies) live in
+**Backward compatibility.** A peer that does not implement server-initiated
+renegotiation replies to the re-offer with a plain `ack` and no SDP answer;
+rvoip's coordinator acks every `connection.update` it cannot act on in this
+way. The server then rolls back its offer, does not forward the Stream on that
+Connection, sends no `subscriber-track`, and SHOULD NOT re-offer there again.
+Clients never send `subscriber-track`.
+
+Wire vectors for these exchanges, both valid and invalid, live in
 `crates/uctp/rvoip-uctp/tests/vectors/subscriber_track/`. The Rust tests and
-the `sdk/uctp-js` tests both run them. This revision defines the wire format
-only; the `rvoip-websocket` fallback does not emit it yet.
+the `sdk/uctp-js` tests both run them. This revision defines the wire format;
+the `rvoip-websocket` fallback implementation follows it separately.
 
 ---
 
