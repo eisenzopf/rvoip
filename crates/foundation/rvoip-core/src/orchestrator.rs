@@ -7431,6 +7431,9 @@ impl Orchestrator {
     ///    gone away counts as [`ConnectionShutdownOutcome::Ended`](crate::session::ConnectionShutdownOutcome::Ended); an
     ///    adapter that does not answer in time is abandoned and reported as
     ///    [`ConnectionShutdownOutcome::TimedOut`](crate::session::ConnectionShutdownOutcome::TimedOut).
+    ///    An inbound Connection not yet published to the application (still
+    ///    being admitted) cannot be ended through its adapter yet and is
+    ///    reported as [`ConnectionShutdownOutcome::Failed`](crate::session::ConnectionShutdownOutcome::Failed).
     /// 3. The Session is finalized exactly as [`Self::end_session`] does it
     ///    (vCon, recording links, AI teardown, `SessionEnded`), whatever the
     ///    Connection outcomes were.
