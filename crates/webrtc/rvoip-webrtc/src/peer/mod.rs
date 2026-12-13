@@ -10,4 +10,4 @@ pub use builder::{
 pub use data_channel::{DataChannelOptions, RvoipDataChannel};
 pub use handler::{ConnectionHandler, HandlerChannels, LocalIceEvent};
 pub use ice::{IceCandidateLog, WebRtcFeatureSupport};
-pub use session::{connect_loopback, PeerRole, RvoipPeerConnection};
+pub use session::{connect_loopback, LocalAudioTrack, PeerRole, RvoipPeerConnection};

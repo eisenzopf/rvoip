@@ -98,6 +98,45 @@ impl PeerRole {
     }
 }
 
+/// An additional local audio sender added with
+/// [`RvoipPeerConnection::add_local_audio_track_with_id`].
+///
+/// Each one is its own `m=audio` section with its own SSRC. The primary audio
+/// track ([`RvoipPeerConnection::local_audio_track`]) is not one of these.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct LocalAudioTrack {
+    /// The caller's id for this track. It is also the track's
+    /// `a=msid` stream id, so the remote side sees it as
+    /// `TrackRemote::stream_id`.
+    pub stream_id: String,
+    /// The local RTP track. Pass it to [`crate::media::from_tracks`] with
+    /// [`Self::ssrc`] to get a media stream that writes into it.
+    pub track: Arc<TrackLocalStaticRTP>,
+    /// The SSRC this track sends with.
+    pub ssrc: u32,
+    /// The codec the track was created for.
+    pub codec: CodecInfo,
+}
+
+impl std::fmt::Debug for LocalAudioTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalAudioTrack")
+            .field("stream_id", &self.stream_id)
+            .field("ssrc", &self.ssrc)
+            .field("codec", &self.codec)
+            .finish_non_exhaustive()
+    }
+}
+
+struct AdditionalAudioSender {
+    info: LocalAudioTrack,
+    track_id: String,
+    // Kept alive so `from_tracks` on this track and SSRC reuses one RTP
+    // sequence/timestamp owner.
+    _writer: Arc<OutboundAudioRtpWriter>,
+}
+
 /// One Participant's WebRTC attach — wraps `Arc<dyn PeerConnection>` plus
 /// signaling state and handler channels.
 pub struct RvoipPeerConnection {
@@ -132,6 +171,7 @@ pub struct RvoipPeerConnection {
     drops: Arc<HandlerDropCounters>,
     audio_capabilities: Vec<CodecInfo>,
     local_audio_codec: SyncMutex<Option<CodecInfo>>,
+    additional_audio: SyncMutex<Vec<AdditionalAudioSender>>,
     audio_media_started: AtomicBool,
     audio_send_enabled: AtomicBool,
 }
@@ -214,6 +254,7 @@ impl RvoipPeerConnection {
             drops,
             audio_capabilities: config.capabilities.audio_codecs.clone(),
             local_audio_codec: SyncMutex::new(None),
+            additional_audio: SyncMutex::new(Vec::new()),
             audio_media_started: AtomicBool::new(false),
             audio_send_enabled: AtomicBool::new(true),
         }))
@@ -531,6 +572,181 @@ impl RvoipPeerConnection {
             *self.local_dtmf_codec.lock() = Some(codec);
         }
         Ok(())
+    }
+
+    /// Add another local audio sender, identified by `stream_id`, next to
+    /// the primary audio track.
+    ///
+    /// Each call adds one more `m=audio` section (send and receive) with its
+    /// own SSRC; the remote side sees it as a new remote track whose stream
+    /// id is `stream_id`. Use it to send several audio sources to one peer,
+    /// for example one track per publisher in a multi-party call. The new
+    /// section is announced by the next offer, so after the session is up,
+    /// follow this with a renegotiation
+    /// ([`Self::renegotiate_as_offerer`], or a fresh remote offer on the
+    /// answerer).
+    ///
+    /// The primary audio track must already exist, so it keeps the first
+    /// audio section and existing single-track behaviour does not change.
+    /// `codec` must be one of the configured audio codecs. Additional tracks
+    /// carry no RFC 4733 DTMF. A `stream_id` already in use is refused.
+    pub async fn add_local_audio_track_with_id(
+        self: &Arc<Self>,
+        stream_id: impl Into<String>,
+        codec: CodecInfo,
+    ) -> Result<LocalAudioTrack> {
+        let stream_id = stream_id.into();
+        if stream_id.is_empty() {
+            return Err(WebRtcError::Adapter(
+                "additional audio track needs a non-empty stream id".into(),
+            ));
+        }
+        let primary = self.local_audio_track().ok_or_else(|| {
+            WebRtcError::Adapter(
+                "add the primary audio track before additional audio tracks".into(),
+            )
+        })?;
+        let encoding_codec = audio_encoding_codec(&codec)?;
+        if !self.audio_capabilities.iter().any(|cap| {
+            audio_encoding_codec(cap).is_ok_and(|cap| {
+                cap.mime_type
+                    .eq_ignore_ascii_case(&encoding_codec.mime_type)
+                    && cap.clock_rate == encoding_codec.clock_rate
+            })
+        }) {
+            return Err(WebRtcError::IncompatibleCapabilities);
+        }
+        let primary_stream_id = primary.track().await.stream_id().to_string();
+        let primary_ssrc = self.local_audio_ssrc();
+        let ssrc = {
+            let extra = self.additional_audio.lock();
+            if stream_id == primary_stream_id
+                || extra.iter().any(|entry| entry.info.stream_id == stream_id)
+            {
+                return Err(WebRtcError::Adapter(format!(
+                    "audio stream id {stream_id} is already in use"
+                )));
+            }
+            let mut ssrc = rand_ssrc();
+            while Some(ssrc) == primary_ssrc
+                || self.local_video_ssrc() == Some(ssrc)
+                || extra.iter().any(|entry| entry.info.ssrc == ssrc)
+            {
+                ssrc = ssrc.wrapping_add(2) | 1;
+            }
+            ssrc
+        };
+        let clock_rate = encoding_codec.clock_rate;
+        let track_id = format!("rvoip-track-{ssrc}");
+        let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            stream_id.clone(),
+            track_id.clone(),
+            "rvoip-audio".into(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(ssrc),
+                    ..Default::default()
+                },
+                codec: encoding_codec,
+                ..Default::default()
+            }],
+        )));
+        self.pc
+            .add_track(track.clone() as Arc<dyn TrackLocal>)
+            .await?;
+        let info = LocalAudioTrack {
+            stream_id,
+            track: Arc::clone(&track),
+            ssrc,
+            codec,
+        };
+        let writer = OutboundAudioRtpWriter::new(track, ssrc, clock_rate);
+        let mut extra = self.additional_audio.lock();
+        if extra
+            .iter()
+            .any(|entry| entry.info.stream_id == info.stream_id)
+        {
+            // A concurrent call won the id; the sender we just added has no
+            // owner, so leave it idle rather than surfacing two tracks.
+            return Err(WebRtcError::Adapter(format!(
+                "audio stream id {} is already in use",
+                info.stream_id
+            )));
+        }
+        extra.push(AdditionalAudioSender {
+            info: info.clone(),
+            track_id,
+            _writer: writer,
+        });
+        Ok(info)
+    }
+
+    /// The additional audio track added with `stream_id`, if any.
+    #[must_use]
+    pub fn local_audio_track_with_id(&self, stream_id: &str) -> Option<LocalAudioTrack> {
+        self.additional_audio
+            .lock()
+            .iter()
+            .find(|entry| entry.info.stream_id == stream_id)
+            .map(|entry| entry.info.clone())
+    }
+
+    /// Every additional audio track, in the order they were added. The
+    /// primary audio track is not included.
+    #[must_use]
+    pub fn local_audio_tracks(&self) -> Vec<LocalAudioTrack> {
+        self.additional_audio
+            .lock()
+            .iter()
+            .map(|entry| entry.info.clone())
+            .collect()
+    }
+
+    /// The negotiated SDP `mid` of the additional audio track `stream_id`.
+    ///
+    /// `None` until a local description has assigned the section a mid, or
+    /// when there is no such track.
+    pub async fn local_audio_mid_with_id(&self, stream_id: &str) -> Option<String> {
+        let track_id = self
+            .additional_audio
+            .lock()
+            .iter()
+            .find(|entry| entry.info.stream_id == stream_id)
+            .map(|entry| entry.track_id.clone())?;
+        for transceiver in self.pc.get_transceivers().await {
+            let Ok(Some(sender)) = transceiver.sender().await else {
+                continue;
+            };
+            if sender.track().track().await.track_id().as_str() == track_id {
+                return transceiver.mid().await.ok().flatten();
+            }
+        }
+        None
+    }
+
+    /// Remove the additional audio track `stream_id`.
+    ///
+    /// The sender is detached and its section stops sending at the next
+    /// renegotiation. Returns `false` when there was no such track.
+    pub async fn remove_local_audio_track_with_id(&self, stream_id: &str) -> Result<bool> {
+        let removed = {
+            let mut extra = self.additional_audio.lock();
+            extra
+                .iter()
+                .position(|entry| entry.info.stream_id == stream_id)
+                .map(|index| extra.remove(index))
+        };
+        let Some(removed) = removed else {
+            return Ok(false);
+        };
+        for sender in self.pc.get_senders().await {
+            if sender.track().track().await.track_id().as_str() == removed.track_id {
+                self.pc.remove_track(&sender).await?;
+                break;
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn selected_audio_payload(
