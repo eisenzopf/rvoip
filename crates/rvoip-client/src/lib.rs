@@ -58,10 +58,12 @@
 
 use rvoip_core_traits::ids::{ConnectionId, ConversationId, MessageId, SessionId};
 use rvoip_core_traits::DataMessage;
+use std::collections::HashMap;
 #[cfg(feature = "uctp")]
 use std::net::SocketAddr;
-use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{mpsc, watch, RwLock};
 
 /// Per-protocol native client surface re-exports. Per
 /// `INTERFACE_DESIGN.md` §15.3, developers who don't want the
@@ -217,6 +219,94 @@ impl std::error::Error for ClientError {}
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// Connection state of a [`Client`], observed with [`Client::state`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientState {
+    /// Authenticated and connected to the server.
+    Connected,
+    /// The transport closed or [`Client::close`] was called.
+    Disconnected,
+}
+
+/// State of one Session, observed with [`SessionHandle::state`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionState {
+    /// Outbound: `session.invite` sent, waiting for the peer to accept.
+    Calling,
+    /// Inbound: the peer invited us; [`SessionHandle::accept`] or
+    /// [`SessionHandle::reject`] it.
+    Ringing,
+    /// The call is up.
+    Active,
+    /// This side put the call on hold ([`SessionHandle::hold`]).
+    Held,
+    /// The peer put the call on hold.
+    HeldByPeer,
+    /// The Session ended, was rejected, or the transport closed.
+    Ended,
+}
+
+/// Per-Session state shared between a [`SessionHandle`] and the client's
+/// wire event pump.
+struct SessionShared {
+    state: watch::Sender<SessionState>,
+    answered: AtomicBool,
+    held_local: AtomicBool,
+    held_remote: AtomicBool,
+    muted: AtomicBool,
+}
+
+impl SessionShared {
+    fn new(initial: SessionState) -> Arc<Self> {
+        let (state, _) = watch::channel(initial);
+        Arc::new(Self {
+            state,
+            answered: AtomicBool::new(false),
+            held_local: AtomicBool::new(false),
+            held_remote: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+        })
+    }
+
+    fn is_ended(&self) -> bool {
+        *self.state.borrow() == SessionState::Ended
+    }
+
+    /// Recompute the state from the flags, unless the Session has ended.
+    fn refresh(&self) {
+        let next = if !self.answered.load(Ordering::Acquire) {
+            return;
+        } else if self.held_local.load(Ordering::Acquire) {
+            SessionState::Held
+        } else if self.held_remote.load(Ordering::Acquire) {
+            SessionState::HeldByPeer
+        } else {
+            SessionState::Active
+        };
+        self.state.send_if_modified(|state| {
+            if *state == SessionState::Ended || *state == next {
+                return false;
+            }
+            *state = next;
+            true
+        });
+    }
+
+    fn mark_answered(&self) {
+        self.answered.store(true, Ordering::Release);
+        self.refresh();
+    }
+
+    fn mark_ended(&self) {
+        self.state.send_replace(SessionState::Ended);
+    }
+}
+
+/// Sessions the client knows about, keyed by wire Session ID.
+type SessionRegistry = Arc<StdMutex<HashMap<String, Arc<SessionShared>>>>;
+
 /// Inbound event from the connected substrate — consumer pumps
 /// `Client::incoming()` to receive these.
 #[non_exhaustive]
@@ -279,6 +369,8 @@ pub struct SessionHandle {
     /// `connection.offer`. Inbound handles remain `None` until their accept
     /// path establishes a concrete substrate Connection.
     connection_id: Option<ConnectionId>,
+    shared: Arc<SessionShared>,
+    registry: SessionRegistry,
     // `inner` holds per-substrate state. The dispatch lives behind a
     // dyn-trait so the SessionHandle's surface is substrate-agnostic.
     // For v1 this is a stub; concrete impls come from the per-
@@ -287,8 +379,6 @@ pub struct SessionHandle {
 }
 
 struct SessionInner {
-    #[allow(dead_code)] // call-hold state: written, not yet read
-    held: bool,
     transport: SessionTransport,
     participant_id: String,
 }
@@ -305,7 +395,6 @@ enum SessionTransport {
 impl Default for SessionInner {
     fn default() -> Self {
         Self {
-            held: false,
             transport: SessionTransport::Unsupported,
             participant_id: String::new(),
         }
@@ -335,49 +424,163 @@ impl SessionHandle {
     pub fn connection_id(&self) -> Option<&ConnectionId> {
         self.connection_id.as_ref()
     }
+    /// Watch this Session's state. The receiver sees every change made by
+    /// this handle and by the server (accept, hold, end).
+    pub fn state(&self) -> watch::Receiver<SessionState> {
+        self.shared.state.subscribe()
+    }
+
+    /// Whether [`Self::mute`] is in effect.
+    pub fn is_muted(&self) -> bool {
+        self.shared.muted.load(Ordering::Acquire)
+    }
+
+    /// Accept an inbound Session: sends `session.accept`.
     pub async fn accept(self) -> Result<Self> {
-        // v1 surface — per-substrate dispatch lands as consumers
-        // exercise the path.
+        if self.shared.is_ended() {
+            return Err(ClientError::SessionNotFound);
+        }
+        let participant_id = self.inner.read().await.participant_id.clone();
+        let payload = payload_session_accept(participant_id)?;
+        self.send_envelope(UctpMessage::SessionAccept, payload, false)
+            .await?;
+        self.shared.mark_answered();
         Ok(self)
     }
-    pub async fn reject(self, _reason: &str) -> Result<()> {
-        Err(ClientError::NotImplemented("SessionHandle::reject"))
+
+    /// Refuse an inbound Session: sends `session.reject`. `reason` is sent as
+    /// the wire reason; `"busy"` maps to code 486, anything else to 603
+    /// (decline).
+    pub async fn reject(self, reason: &str) -> Result<()> {
+        if self.shared.is_ended() {
+            return Err(ClientError::SessionNotFound);
+        }
+        let participant_id = self.inner.read().await.participant_id.clone();
+        let reason_code = if reason.eq_ignore_ascii_case("busy") {
+            486
+        } else {
+            603
+        };
+        let payload = payload_session_reject(
+            participant_id,
+            reason_code,
+            if reason.is_empty() { "decline" } else { reason },
+        )?;
+        self.send_envelope(UctpMessage::SessionReject, payload, false)
+            .await?;
+        self.shared.mark_ended();
+        unregister_session(&self.registry, self.session_id.as_str());
+        Ok(())
     }
+
     pub async fn end(&self) -> Result<()> {
+        let participant_id = self.inner.read().await.participant_id.clone();
+        let payload = payload_session_end(participant_id)?;
+        self.send_envelope(UctpMessage::SessionEnd, payload, false)
+            .await?;
+        self.shared.mark_ended();
+        unregister_session(&self.registry, self.session_id.as_str());
+        Ok(())
+    }
+
+    /// Put the call on hold: sends `connection.update { action: "hold" }`.
+    pub async fn hold(&self) -> Result<()> {
+        self.send_hold(true).await
+    }
+
+    /// Take the call off hold: sends `connection.update { action: "resume" }`.
+    pub async fn resume(&self) -> Result<()> {
+        self.send_hold(false).await
+    }
+
+    async fn send_hold(&self, hold: bool) -> Result<()> {
+        let action = if hold { "hold" } else { "resume" };
+        self.send_connection_update(action).await?;
+        self.shared.held_local.store(hold, Ordering::Release);
+        self.shared.refresh();
+        Ok(())
+    }
+
+    /// Mute this side: sends `connection.update { action: "mute" }` and
+    /// closes the local send gate reported by [`Self::is_muted`].
+    pub async fn mute(&self) -> Result<()> {
+        self.shared.muted.store(true, Ordering::Release);
+        if let Err(error) = self.send_connection_update("mute").await {
+            self.shared.muted.store(false, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Undo [`Self::mute`]: sends `connection.update { action: "unmute" }`.
+    /// Servers that do not know the action acknowledge it and ignore it.
+    pub async fn unmute(&self) -> Result<()> {
+        self.send_connection_update("unmute").await?;
+        self.shared.muted.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Send DTMF digits as `dtmf.send` (RFC 4733 method, 100 ms each).
+    pub async fn send_dtmf(&self, digits: &str) -> Result<()> {
+        self.send_dtmf_with_duration(digits, 100).await
+    }
+
+    /// Send DTMF digits as `dtmf.send` with an explicit per-digit duration.
+    pub async fn send_dtmf_with_duration(&self, digits: &str, duration_ms: u32) -> Result<()> {
+        if digits.is_empty()
+            || !digits
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '*' | '#' | 'A'..='D' | 'a'..='d'))
+        {
+            return Err(ClientError::Protocol("invalid DTMF digits".into()));
+        }
+        let payload = payload_dtmf(digits, duration_ms)?;
+        self.send_envelope(UctpMessage::DtmfSend, payload, true)
+            .await
+    }
+
+    async fn send_connection_update(&self, action: &str) -> Result<()> {
+        let payload = payload_connection_update(action)?;
+        self.send_envelope(UctpMessage::ConnectionUpdate, payload, true)
+            .await
+    }
+
+    /// Send one Session-scoped envelope. `needs_connection` envelopes carry
+    /// the wire Connection ID and fail when the Session has none.
+    async fn send_envelope(
+        &self,
+        message: UctpMessage,
+        payload: UctpPayload,
+        needs_connection: bool,
+    ) -> Result<()> {
+        if needs_connection && self.connection_id.is_none() {
+            return Err(ClientError::NotImplemented(
+                "this Session operation requires an established Connection",
+            ));
+        }
         let inner = self.inner.read().await;
         match &inner.transport {
             #[cfg(feature = "uctp")]
             SessionTransport::UctpQuic { client } => {
-                let payload = rvoip_uctp::payloads::session::SessionEnd {
-                    by: inner.participant_id.clone(),
-                    reason_code: 200,
-                    reason: "normal-clearing".into(),
-                };
-                let env = rvoip_uctp::envelope::UctpEnvelope::new(
-                    rvoip_uctp::types::MessageType::SessionEnd,
-                    serde_json::to_value(payload)
-                        .map_err(|e| ClientError::Protocol(e.to_string()))?,
-                )
-                .with_sid(self.session_id.to_string());
+                let mut env = rvoip_uctp::envelope::UctpEnvelope::new(message.wire(), payload)
+                    .with_sid(self.session_id.to_string());
+                if needs_connection {
+                    if let Some(connection_id) = self.connection_id.as_ref() {
+                        env = env.with_connid(connection_id.to_string());
+                    }
+                }
                 client
                     .send(env)
                     .await
                     .map_err(|e| ClientError::ConnectFailed(e.to_string()))
             }
-            SessionTransport::Unsupported => Err(ClientError::NotImplemented("SessionHandle::end")),
+            SessionTransport::Unsupported => {
+                let _ = (message, payload);
+                Err(ClientError::NotImplemented(
+                    "SessionHandle operations need a connected substrate",
+                ))
+            }
         }
-    }
-    pub async fn hold(&self) -> Result<()> {
-        Err(ClientError::NotImplemented("SessionHandle::hold"))
-    }
-    pub async fn resume(&self) -> Result<()> {
-        Err(ClientError::NotImplemented("SessionHandle::resume"))
-    }
-    pub async fn mute(&self) -> Result<()> {
-        Err(ClientError::NotImplemented("SessionHandle::mute"))
-    }
-    pub async fn send_dtmf(&self, _digits: &str) -> Result<()> {
-        Err(ClientError::NotImplemented("SessionHandle::send_dtmf"))
     }
 
     /// Send application data over this Session's established Connection.
@@ -413,12 +616,130 @@ impl SessionHandle {
     }
 }
 
+/// Session-scoped envelope kinds a [`SessionHandle`] sends.
+#[derive(Clone, Copy)]
+enum UctpMessage {
+    SessionAccept,
+    SessionReject,
+    SessionEnd,
+    ConnectionUpdate,
+    DtmfSend,
+}
+
+#[cfg(feature = "uctp")]
+type UctpPayload = serde_json::Value;
+#[cfg(not(feature = "uctp"))]
+type UctpPayload = ();
+
+#[cfg(feature = "uctp")]
+impl UctpMessage {
+    fn wire(self) -> rvoip_uctp::types::MessageType {
+        use rvoip_uctp::types::MessageType;
+        match self {
+            Self::SessionAccept => MessageType::SessionAccept,
+            Self::SessionReject => MessageType::SessionReject,
+            Self::SessionEnd => MessageType::SessionEnd,
+            Self::ConnectionUpdate => MessageType::ConnectionUpdate,
+            Self::DtmfSend => MessageType::DtmfSend,
+        }
+    }
+}
+
+#[cfg(feature = "uctp")]
+fn to_payload(
+    value: std::result::Result<serde_json::Value, serde_json::Error>,
+) -> Result<UctpPayload> {
+    value.map_err(|error| ClientError::Protocol(error.to_string()))
+}
+
+#[cfg(feature = "uctp")]
+fn payload_session_accept(by: String) -> Result<UctpPayload> {
+    to_payload(serde_json::to_value(
+        rvoip_uctp::payloads::session::SessionAccept {
+            by,
+            capabilities_answer: serde_json::Value::Object(Default::default()),
+        },
+    ))
+}
+
+#[cfg(feature = "uctp")]
+fn payload_session_reject(by: String, reason_code: u16, reason: &str) -> Result<UctpPayload> {
+    to_payload(serde_json::to_value(
+        rvoip_uctp::payloads::session::SessionReject {
+            by,
+            reason_code,
+            reason: reason.into(),
+        },
+    ))
+}
+
+#[cfg(feature = "uctp")]
+fn payload_session_end(by: String) -> Result<UctpPayload> {
+    to_payload(serde_json::to_value(
+        rvoip_uctp::payloads::session::SessionEnd {
+            by,
+            reason_code: 200,
+            reason: "normal-clearing".into(),
+        },
+    ))
+}
+
+#[cfg(feature = "uctp")]
+fn payload_dtmf(digits: &str, duration_ms: u32) -> Result<UctpPayload> {
+    to_payload(serde_json::to_value(
+        rvoip_uctp::payloads::control::DtmfSend {
+            digits: digits.into(),
+            duration_ms,
+            method: "rfc4733".into(),
+        },
+    ))
+}
+
+#[cfg(feature = "uctp")]
+fn payload_connection_update(action: &str) -> Result<UctpPayload> {
+    to_payload(serde_json::to_value(
+        rvoip_uctp::payloads::connection::ConnectionUpdate {
+            action: action.into(),
+            streams: Vec::new(),
+            codec_preferences: Vec::new(),
+            details: serde_json::Value::Null,
+        },
+    ))
+}
+
+#[cfg(not(feature = "uctp"))]
+fn payload_session_accept(_by: String) -> Result<UctpPayload> {
+    Ok(())
+}
+
+#[cfg(not(feature = "uctp"))]
+fn payload_session_reject(_by: String, _reason_code: u16, _reason: &str) -> Result<UctpPayload> {
+    Ok(())
+}
+
+#[cfg(not(feature = "uctp"))]
+fn payload_session_end(_by: String) -> Result<UctpPayload> {
+    Ok(())
+}
+
+#[cfg(not(feature = "uctp"))]
+fn payload_dtmf(_digits: &str, _duration_ms: u32) -> Result<UctpPayload> {
+    Ok(())
+}
+
+#[cfg(not(feature = "uctp"))]
+fn payload_connection_update(_action: &str) -> Result<UctpPayload> {
+    Ok(())
+}
+
 /// The single-Identity client. Holds the chosen substrate's
 /// connection plus a private inbound event channel.
 pub struct Client {
     server_uri: String,
     inbound_tx: mpsc::Sender<InboundEvent>,
     inbound_rx: tokio::sync::Mutex<Option<mpsc::Receiver<InboundEvent>>>,
+    state: watch::Sender<ClientState>,
+    sessions: SessionRegistry,
     inner: ClientInner,
 }
 
@@ -487,16 +808,22 @@ impl Client {
                         .unwrap_or_else(|| auth_session.participant_id.clone());
 
                     let (tx, rx) = mpsc::channel(64);
+                    let (state, _) = watch::channel(ClientState::Connected);
+                    let sessions: SessionRegistry = Arc::default();
                     spawn_uctp_event_pump(
                         Arc::clone(&client),
                         wire_rx,
                         tx.clone(),
                         participant_id.clone(),
+                        state.clone(),
+                        Arc::clone(&sessions),
                     );
                     Ok(Self {
                         server_uri: server_uri.into(),
                         inbound_tx: tx,
                         inbound_rx: tokio::sync::Mutex::new(Some(rx)),
+                        state,
+                        sessions,
                         inner: ClientInner::UctpQuic {
                             client,
                             identity_id: auth_session.identity_id,
@@ -514,6 +841,11 @@ impl Client {
 
     pub fn server_uri(&self) -> &str {
         &self.server_uri
+    }
+
+    /// Watch the client's connection state.
+    pub fn state(&self) -> watch::Receiver<ClientState> {
+        self.state.subscribe()
     }
 
     pub fn identity_id(&self) -> &str {
@@ -603,12 +935,15 @@ impl Client {
                     .send(offer)
                     .await
                     .map_err(|error| ClientError::ConnectFailed(error.to_string()))?;
+                let shared = SessionShared::new(SessionState::Calling);
+                register_session(&self.sessions, &session_id, &shared);
                 Ok(SessionHandle {
                     session_id,
                     conversation_id,
                     connection_id: Some(connection_id),
+                    shared,
+                    registry: Arc::clone(&self.sessions),
                     inner: Arc::new(RwLock::new(SessionInner {
-                        held: false,
                         transport: SessionTransport::UctpQuic {
                             client: Arc::clone(client),
                         },
@@ -619,9 +954,11 @@ impl Client {
         }
     }
 
-    /// Send a Message in a Conversation. v1 returns
-    /// `NotImplemented` until messaging is wired through the chosen
-    /// substrate.
+    /// Send a Message in a Conversation. Returns `NotImplemented`: UCTP
+    /// carries `message.send` on a Connection, and a Conversation-only
+    /// message has no Connection ID to address. Use
+    /// [`SessionHandle::send_data_message`] or [`Client::send_data_message`]
+    /// with a known Connection instead.
     pub async fn send_message(&self, _cid: ConversationId, _body: &str) -> Result<MessageId> {
         Err(ClientError::NotImplemented("Client::send_message"))
     }
@@ -674,6 +1011,8 @@ impl Client {
     /// the substrate connection. v1 stub.
     pub async fn close(self) -> Result<()> {
         drop(self.inbound_tx);
+        self.state.send_replace(ClientState::Disconnected);
+        end_all_sessions(&self.sessions);
         Ok(())
     }
 }
@@ -877,10 +1216,43 @@ fn spawn_uctp_event_pump(
     mut wire_rx: mpsc::Receiver<rvoip_uctp::envelope::UctpEnvelope>,
     inbound_tx: mpsc::Sender<InboundEvent>,
     participant_id: String,
+    state: watch::Sender<ClientState>,
+    sessions: SessionRegistry,
 ) {
     tokio::spawn(async move {
         while let Some(env) = wire_rx.recv().await {
+            let session = env
+                .sid
+                .as_deref()
+                .and_then(|sid| sessions.lock().ok()?.get(sid).cloned());
             match env.msg_type {
+                rvoip_uctp::types::MessageType::SessionAccept
+                | rvoip_uctp::types::MessageType::SessionStarted => {
+                    if let Some(session) = session {
+                        session.mark_answered();
+                    }
+                }
+                rvoip_uctp::types::MessageType::SessionReject
+                | rvoip_uctp::types::MessageType::SessionCancel => {
+                    if let (Some(session), Some(sid)) = (session, env.sid.as_deref()) {
+                        session.mark_ended();
+                        unregister_session(&sessions, sid);
+                    }
+                }
+                rvoip_uctp::types::MessageType::ConnectionUpdate => {
+                    let Some(session) = session else { continue };
+                    let Ok(update) =
+                        env.decode_payload::<rvoip_uctp::payloads::connection::ConnectionUpdate>()
+                    else {
+                        continue;
+                    };
+                    match update.action.as_str() {
+                        "hold" => session.held_remote.store(true, Ordering::Release),
+                        "resume" => session.held_remote.store(false, Ordering::Release),
+                        _ => continue,
+                    }
+                    session.refresh();
+                }
                 rvoip_uctp::types::MessageType::SessionInvite => {
                     let session_id = env
                         .sid
@@ -892,12 +1264,15 @@ fn spawn_uctp_event_pump(
                         .clone()
                         .map(ConversationId::from_string)
                         .unwrap_or_else(ConversationId::new);
+                    let shared = SessionShared::new(SessionState::Ringing);
+                    register_session(&sessions, &session_id, &shared);
                     let handle = SessionHandle {
                         session_id,
                         conversation_id,
                         connection_id: env.connid.clone().map(ConnectionId::from_string),
+                        shared,
+                        registry: Arc::clone(&sessions),
                         inner: Arc::new(RwLock::new(SessionInner {
-                            held: false,
                             transport: SessionTransport::UctpQuic {
                                 client: Arc::clone(&client),
                             },
@@ -908,6 +1283,10 @@ fn spawn_uctp_event_pump(
                 }
                 rvoip_uctp::types::MessageType::SessionEnd
                 | rvoip_uctp::types::MessageType::SessionEnded => {
+                    if let (Some(session), Some(sid)) = (session, env.sid.as_deref()) {
+                        session.mark_ended();
+                        unregister_session(&sessions, sid);
+                    }
                     let _ = inbound_tx
                         .send(InboundEvent::Disconnected {
                             reason: "session ended".into(),
@@ -936,12 +1315,37 @@ fn spawn_uctp_event_pump(
                 _ => {}
             }
         }
+        state.send_replace(ClientState::Disconnected);
+        end_all_sessions(&sessions);
         let _ = inbound_tx
             .send(InboundEvent::Disconnected {
                 reason: "transport closed".into(),
             })
             .await;
     });
+}
+
+#[cfg_attr(not(feature = "uctp"), allow(dead_code))]
+fn register_session(sessions: &SessionRegistry, sid: &SessionId, shared: &Arc<SessionShared>) {
+    if let Ok(mut map) = sessions.lock() {
+        map.insert(sid.to_string(), Arc::clone(shared));
+    }
+}
+
+fn unregister_session(sessions: &SessionRegistry, sid: &str) {
+    if let Ok(mut map) = sessions.lock() {
+        map.remove(sid);
+    }
+}
+
+fn end_all_sessions(sessions: &SessionRegistry) {
+    let drained: Vec<_> = match sessions.lock() {
+        Ok(mut map) => map.drain().map(|(_, shared)| shared).collect(),
+        Err(_) => return,
+    };
+    for shared in drained {
+        shared.mark_ended();
+    }
 }
 
 #[cfg(test)]

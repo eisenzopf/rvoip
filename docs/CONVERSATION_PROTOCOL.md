@@ -847,6 +847,7 @@ Mirrors `offer`; selects codecs from the offerer's preferences within the answer
 - Hold: `payload.action = "hold"` — sets all media Streams to `sendonly`/`recvonly` per direction.
 - Resume: `payload.action = "resume"` — restores `sendrecv`.
 - Mute: `payload.action = "mute"` with `payload.streams = ["strm_..."]`.
+- Unmute: `payload.action = "unmute"`, the inverse of `mute`. A receiver that does not know an action acknowledges and ignores it.
 - Codec re-negotiation: `payload.action = "codec-renegotiate"` with new `codec_preferences`.
 
 #### `connection.end`
