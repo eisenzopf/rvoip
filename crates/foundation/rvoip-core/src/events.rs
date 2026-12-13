@@ -176,6 +176,39 @@ impl VconFailure {
     }
 }
 
+/// Why a prepared peer handoff did not commit. Carries no media or
+/// content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerHandoffFailure {
+    /// The prepared handoff was abandoned or dropped before commit.
+    Abandoned,
+    /// The retiring peer's transport deliveries did not drain within the
+    /// commit timeout; the original bridge is undisturbed.
+    TimedOut,
+    /// A non-suspending commit found a transport delivery in flight.
+    DeliveryInFlight,
+    /// A concurrent replacement retired the bridge generation first.
+    Superseded,
+    /// The commit was refused for another reason: an endpoint or the
+    /// bridge's data route ended, or the handoff belongs to another
+    /// Orchestrator.
+    Rejected,
+}
+
+impl PeerHandoffFailure {
+    /// Stable lowercase name, used by the cross-crate projection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Abandoned => "abandoned",
+            Self::TimedOut => "timed_out",
+            Self::DeliveryInFlight => "delivery_in_flight",
+            Self::Superseded => "superseded",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// Normalized event vocabulary emitted by rvoip-core. Adapters produce
 /// `AdapterEvent`s, which are translated into these by the orchestrator.
 ///
@@ -301,6 +334,26 @@ pub enum Event {
     },
     ConnectionsUnbridged {
         bridge_id: BridgeId,
+        at: DateTime<Utc>,
+    },
+    /// A peer handoff was prepared: the replacement routes for `target` are
+    /// installed but silent, and the bridge still forwards to `source`. It
+    /// is followed by exactly one [`Self::PeerHandoffCommitted`] or
+    /// [`Self::PeerHandoffFailed`] for the same `previous_bridge_id` and
+    /// `target`.
+    PeerHandoffStarted {
+        previous_bridge_id: BridgeId,
+        retained: ConnectionId,
+        source: ConnectionId,
+        target: ConnectionId,
+        at: DateTime<Utc>,
+    },
+    /// A prepared peer handoff was rolled back; the bridge keeps forwarding
+    /// to its original peer.
+    PeerHandoffFailed {
+        previous_bridge_id: BridgeId,
+        target: ConnectionId,
+        reason: PeerHandoffFailure,
         at: DateTime<Utc>,
     },
     /// Published after ownership commit, before compatibility bridge events.
@@ -670,6 +723,11 @@ impl fmt::Debug for Event {
                 .finish(),
             Self::ConnectionsBridged { .. } => formatter.write_str("ConnectionsBridged"),
             Self::ConnectionsUnbridged { .. } => formatter.write_str("ConnectionsUnbridged"),
+            Self::PeerHandoffStarted { .. } => formatter.write_str("PeerHandoffStarted"),
+            Self::PeerHandoffFailed { reason, .. } => formatter
+                .debug_struct("PeerHandoffFailed")
+                .field("reason", reason)
+                .finish(),
             Self::PeerHandoffCommitted { .. } => formatter.write_str("PeerHandoffCommitted"),
             Self::ConnectionTransferred { .. } => formatter.write_str("ConnectionTransferred"),
             Self::ConnectionTransferStatus { status, .. } => formatter
@@ -1021,6 +1079,28 @@ impl Event {
                     bridge_id: bridge_id.to_string(),
                 }
             }
+            PeerHandoffStarted {
+                previous_bridge_id,
+                retained,
+                source,
+                target,
+                ..
+            } => RvoipCoreCrossCrateEvent::PeerHandoffStarted {
+                previous_bridge_id: previous_bridge_id.to_string(),
+                retained: retained.to_string(),
+                source: source.to_string(),
+                target: target.to_string(),
+            },
+            PeerHandoffFailed {
+                previous_bridge_id,
+                target,
+                reason,
+                ..
+            } => RvoipCoreCrossCrateEvent::PeerHandoffFailed {
+                previous_bridge_id: previous_bridge_id.to_string(),
+                target: target.to_string(),
+                reason: reason.as_str().to_string(),
+            },
             PeerHandoffCommitted {
                 previous_bridge_id,
                 bridge_id,
@@ -1469,6 +1549,52 @@ mod credential_diagnostic_tests {
             } => {
                 assert_eq!(id, session_id.to_string());
                 assert_eq!(reason, "encode_failed");
+            }
+            other => panic!("unexpected projection: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handoff_start_and_failure_project_exact_identity_and_reason() {
+        let previous = BridgeId::new();
+        let retained = ConnectionId::new();
+        let source = ConnectionId::new();
+        let target = ConnectionId::new();
+        match projected_core(Event::PeerHandoffStarted {
+            previous_bridge_id: previous.clone(),
+            retained: retained.clone(),
+            source: source.clone(),
+            target: target.clone(),
+            at: Utc::now(),
+        }) {
+            RvoipCoreCrossCrateEvent::PeerHandoffStarted {
+                previous_bridge_id,
+                retained: r,
+                source: s,
+                target: t,
+            } => {
+                assert_eq!(previous_bridge_id, previous.to_string());
+                assert_eq!(
+                    (r, s, t),
+                    (retained.to_string(), source.to_string(), target.to_string())
+                );
+            }
+            other => panic!("unexpected projection: {other:?}"),
+        }
+        match projected_core(Event::PeerHandoffFailed {
+            previous_bridge_id: previous.clone(),
+            target: target.clone(),
+            reason: PeerHandoffFailure::Superseded,
+            at: Utc::now(),
+        }) {
+            RvoipCoreCrossCrateEvent::PeerHandoffFailed {
+                previous_bridge_id,
+                target: t,
+                reason,
+            } => {
+                assert_eq!(previous_bridge_id, previous.to_string());
+                assert_eq!(t, target.to_string());
+                assert_eq!(reason, "superseded");
             }
             other => panic!("unexpected projection: {other:?}"),
         }
