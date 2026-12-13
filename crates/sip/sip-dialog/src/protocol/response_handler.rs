@@ -531,8 +531,8 @@ mod nat_discovery_tests {
             }
             assert_eq!(extract_nat_discovery(local(), &response), None, "{host}");
         }
-        assert!(!is_invalid_host("invalid"));
-        assert!(!is_invalid_host("example.com"));
+        assert!(!super::is_invalid_host("invalid"));
+        assert!(!super::is_invalid_host("example.com"));
     }
 
     #[test]
