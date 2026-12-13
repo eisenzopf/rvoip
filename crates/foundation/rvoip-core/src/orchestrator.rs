@@ -1564,6 +1564,20 @@ pub struct PeerHandoffReceipt {
     pub committed_at: chrono::DateTime<Utc>,
 }
 
+/// What a peer handoff commit does with the retired source Connection.
+///
+/// Used by [`Orchestrator::commit_peer_handoff_with_disposition`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum HandoffSourceDisposition {
+    /// Leave the source Connection up, unbridged; the caller decides what
+    /// happens to it (the behaviour of the other commit methods).
+    Keep,
+    /// End the source Connection with this reason once the replacement
+    /// bridge is published.
+    End(EndReason),
+}
+
 /// A handoff whose ownership-fenced commit was refused. The prepared routes
 /// and the target reservation are handed back so the caller can retire them
 /// in the same order as a pre-commit rollback.
@@ -15178,6 +15192,54 @@ impl Orchestrator {
         timeout: Duration,
     ) -> Result<PeerHandoffReceipt> {
         self.commit_peer_handoff_bounded(handoff, timeout).await
+    }
+
+    /// [`Self::commit_peer_handoff_with_timeout_and_receipt`], then apply
+    /// `disposition` to the retired source Connection in the same operation.
+    ///
+    /// With [`HandoffSourceDisposition::End`] the source is ended only after
+    /// the replacement bridge is published, so the retained Connection hears
+    /// the target with no gap. The end runs under the lifecycle supervisor,
+    /// bounded by `timeout`, and is requested exactly once; the receipt is
+    /// returned as soon as the bridge is published, so cancelling this future
+    /// after commit cannot hide the cutover. Watch for the source's
+    /// [`Event::ConnectionEnded`] to observe completion. A failed commit
+    /// leaves the source untouched.
+    pub async fn commit_peer_handoff_with_disposition(
+        &self,
+        handoff: PreparedPeerHandoff,
+        timeout: Duration,
+        disposition: HandoffSourceDisposition,
+    ) -> Result<PeerHandoffReceipt> {
+        let receipt = self.commit_peer_handoff_bounded(handoff, timeout).await?;
+        if let HandoffSourceDisposition::End(reason) = disposition {
+            self.end_handoff_source(receipt.source.clone(), reason, timeout);
+        }
+        Ok(receipt)
+    }
+
+    /// End a handoff's retired source under the lifecycle supervisor,
+    /// bounded by `timeout`.
+    fn end_handoff_source(&self, source: ConnectionId, reason: EndReason, timeout: Duration) {
+        let adapter = match self.adapter_for_cleanup(&source) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                debug!(source = %source, %error, "handoff source already gone");
+                return;
+            }
+        };
+        let spawned = self.connection_lifecycle_tasks.spawn(async move {
+            match tokio::time::timeout(timeout, adapter.end(source.clone(), reason)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(source = %source, %error, "ending the handoff source failed")
+                }
+                Err(_) => warn!(source = %source, "ending the handoff source timed out"),
+            }
+        });
+        if !spawned {
+            warn!("handoff source end was not admitted while lifecycle tasks drain");
+        }
     }
 
     /// Commit a prepared handoff without suspending.
