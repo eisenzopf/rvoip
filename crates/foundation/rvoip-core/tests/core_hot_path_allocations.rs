@@ -5,11 +5,12 @@
 //! pause fence, and the listener's forwarding loop) allocates nothing. The
 //! frames still pass through known allocation sites outside the observers:
 //!
-//! - `rvoip_core::media_graph::route_source_frame` routes each source frame
-//!   to its sinks; any allocation it makes per frame is counted here.
 //! - `rvoip_core_traits::harness::RecordingSink::write` is an
 //!   `#[async_trait]` method, so every write boxes its future (recordings
 //!   only).
+//!
+//! `rvoip_core::media_graph::route_source_frame` routes a single-sink frame
+//! without allocating, so a Connection listener allocates nothing per frame.
 //!
 //! The budgets below are the measured values. An observer change that adds
 //! a per-frame allocation pushes the count over; tighten a budget when a
@@ -301,9 +302,9 @@ const WARMUP: usize = 64;
 const FRAMES: usize = 2_000;
 const PACE: usize = 16;
 /// Measured allocations per recorded frame; see the module docs.
-const RECORDING_PER_FRAME_BUDGET: u64 = 7;
+const RECORDING_PER_FRAME_BUDGET: u64 = 1;
 /// Measured allocations per listened frame; see the module docs.
-const LISTENER_PER_FRAME_BUDGET: u64 = 7;
+const LISTENER_PER_FRAME_BUDGET: u64 = 0;
 /// Background tasks (timers, runtime bookkeeping) may allocate a little.
 const BACKGROUND_SLACK: u64 = 200;
 
