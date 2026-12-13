@@ -414,7 +414,24 @@ impl std::fmt::Debug for SessionHandle {
     }
 }
 
+impl Drop for SessionHandle {
+    /// A dropped handle (including an incoming Session the app never
+    /// received) is no longer tracked, so the registry does not grow.
+    fn drop(&mut self) {
+        unregister_session(&self.registry, self.session_id.as_str(), &self.shared);
+    }
+}
+
 impl SessionHandle {
+    /// Refuse call control on a Session that has ended.
+    fn ensure_live(&self) -> Result<()> {
+        if self.shared.is_ended() {
+            Err(ClientError::SessionNotFound)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
     }
@@ -469,7 +486,7 @@ impl SessionHandle {
         self.send_envelope(UctpMessage::SessionReject, payload, false)
             .await?;
         self.shared.mark_ended();
-        unregister_session(&self.registry, self.session_id.as_str());
+        unregister_session(&self.registry, self.session_id.as_str(), &self.shared);
         Ok(())
     }
 
@@ -479,7 +496,7 @@ impl SessionHandle {
         self.send_envelope(UctpMessage::SessionEnd, payload, false)
             .await?;
         self.shared.mark_ended();
-        unregister_session(&self.registry, self.session_id.as_str());
+        unregister_session(&self.registry, self.session_id.as_str(), &self.shared);
         Ok(())
     }
 
@@ -494,6 +511,7 @@ impl SessionHandle {
     }
 
     async fn send_hold(&self, hold: bool) -> Result<()> {
+        self.ensure_live()?;
         let action = if hold { "hold" } else { "resume" };
         self.send_connection_update(action).await?;
         self.shared.held_local.store(hold, Ordering::Release);
@@ -502,8 +520,11 @@ impl SessionHandle {
     }
 
     /// Mute this side: sends `connection.update { action: "mute" }` and
-    /// closes the local send gate reported by [`Self::is_muted`].
+    /// records the muted flag reported by [`Self::is_muted`]. The client
+    /// sends no media itself, so the flag gates nothing locally; the
+    /// application stops sending audio while muted.
     pub async fn mute(&self) -> Result<()> {
+        self.ensure_live()?;
         self.shared.muted.store(true, Ordering::Release);
         if let Err(error) = self.send_connection_update("mute").await {
             self.shared.muted.store(false, Ordering::Release);
@@ -515,6 +536,7 @@ impl SessionHandle {
     /// Undo [`Self::mute`]: sends `connection.update { action: "unmute" }`.
     /// Servers that do not know the action acknowledge it and ignore it.
     pub async fn unmute(&self) -> Result<()> {
+        self.ensure_live()?;
         self.send_connection_update("unmute").await?;
         self.shared.muted.store(false, Ordering::Release);
         Ok(())
@@ -527,6 +549,7 @@ impl SessionHandle {
 
     /// Send DTMF digits as `dtmf.send` with an explicit per-digit duration.
     pub async fn send_dtmf_with_duration(&self, digits: &str, duration_ms: u32) -> Result<()> {
+        self.ensure_live()?;
         if digits.is_empty()
             || !digits
                 .chars()
@@ -1236,7 +1259,7 @@ fn spawn_uctp_event_pump(
                 | rvoip_uctp::types::MessageType::SessionCancel => {
                     if let (Some(session), Some(sid)) = (session, env.sid.as_deref()) {
                         session.mark_ended();
-                        unregister_session(&sessions, sid);
+                        unregister_session(&sessions, sid, &session);
                     }
                 }
                 rvoip_uctp::types::MessageType::ConnectionUpdate => {
@@ -1285,7 +1308,7 @@ fn spawn_uctp_event_pump(
                 | rvoip_uctp::types::MessageType::SessionEnded => {
                     if let (Some(session), Some(sid)) = (session, env.sid.as_deref()) {
                         session.mark_ended();
-                        unregister_session(&sessions, sid);
+                        unregister_session(&sessions, sid, &session);
                     }
                     let _ = inbound_tx
                         .send(InboundEvent::Disconnected {
@@ -1326,15 +1349,30 @@ fn spawn_uctp_event_pump(
 }
 
 #[cfg_attr(not(feature = "uctp"), allow(dead_code))]
+/// Track `shared` under `sid`. A live Session already registered under the
+/// same `sid` is superseded: it is marked ended so its handle stops acting.
 fn register_session(sessions: &SessionRegistry, sid: &SessionId, shared: &Arc<SessionShared>) {
-    if let Ok(mut map) = sessions.lock() {
-        map.insert(sid.to_string(), Arc::clone(shared));
+    let superseded = match sessions.lock() {
+        Ok(mut map) => map.insert(sid.to_string(), Arc::clone(shared)),
+        Err(_) => return,
+    };
+    if let Some(previous) = superseded {
+        if !Arc::ptr_eq(&previous, shared) {
+            previous.mark_ended();
+        }
     }
 }
 
-fn unregister_session(sessions: &SessionRegistry, sid: &str) {
+/// Stop tracking `sid`, but only if it still maps to `shared`: a Session
+/// that superseded it under the same `sid` stays registered.
+fn unregister_session(sessions: &SessionRegistry, sid: &str, shared: &Arc<SessionShared>) {
     if let Ok(mut map) = sessions.lock() {
-        map.remove(sid);
+        if map
+            .get(sid)
+            .is_some_and(|current| Arc::ptr_eq(current, shared))
+        {
+            map.remove(sid);
+        }
     }
 }
 

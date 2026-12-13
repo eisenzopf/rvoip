@@ -224,7 +224,7 @@ async fn call_control_round_trip_against_quic_server() {
 }
 
 #[tokio::test]
-async fn server_end_and_transport_close_update_state() {
+async fn server_end_and_client_close_update_state() {
     let (adapter, server_addr, cert_der) = quic_server().await;
     let mut events = adapter.subscribe_events();
     let client = connect_client(server_addr, &cert_der).await;
@@ -250,7 +250,12 @@ async fn server_end_and_transport_close_update_state() {
         .await
         .expect("server end");
     wait_state(&mut state, SessionState::Ended).await;
-    assert!(session.hold().await.is_ok() || *state.borrow() == SessionState::Ended);
+    // Call control on an ended Session is refused and leaves it ended.
+    assert!(matches!(
+        session.hold().await,
+        Err(rvoip_client::ClientError::SessionNotFound)
+    ));
+    assert!(session.send_dtmf("1").await.is_err());
     assert_eq!(*state.borrow(), SessionState::Ended, "ended is terminal");
 
     client.close().await.expect("close");
