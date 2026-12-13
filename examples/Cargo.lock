@@ -4627,6 +4627,7 @@ dependencies = [
  "dashmap",
  "futures",
  "hmac 0.13.0",
+ "metrics",
  "parking_lot 0.13.0",
  "rustls",
  "rvoip-auth-core",
