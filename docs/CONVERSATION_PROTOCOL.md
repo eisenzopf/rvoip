@@ -441,6 +441,32 @@ On success the server emits `identity.assurance-changed` and processes the origi
 
 ---
 
+### 5.9 Mobile push (`rvoip.push/1`)
+
+Mobile clients sleep, so a server must wake them through the platform's push service before it can offer a call. Push is an application profile: a server that supports it lists `"rvoip.push/1"` in `auth.challenge` `server_capabilities.application_profiles`, and every push command carries `"profile": "rvoip.push/1"` in its payload. Commands need the `uctp:push` scope.
+
+```json
+{ "type": "push.register",
+  "payload": { "profile": "rvoip.push/1", "platform": "apns",
+               "token": "<device token>", "app_id": "com.example.app" } }
+
+{ "type": "push.unregister",
+  "payload": { "profile": "rvoip.push/1", "registration_id": "preg_..." } }
+```
+
+- `platform` names the push service in lowercase letters, digits, `-` and `_` (for example `apns`, `fcm`, `webpush`). `token` is the device token from that service and is secret. `app_id` is optional.
+- Both commands are answered with `ack` carrying `registration_id`. Registering the same platform and token again returns the same registration; `push.unregister` answers with `"removed": true | false` and never reveals another principal's registrations. A malformed command is refused with `error` 400.
+- A server keeps a bounded number of registrations per principal and drops the oldest first. Registering again renews a registration; one not renewed within the server's registration lifetime expires, so clients re-register periodically (for example on each launch). A server whose registry is full refuses a new principal's registration with `error` 503. A replayed command is answered with the original outcome.
+
+When a call needs a sleeping device, the server's delivery hook sends the platform a payload of this shape, which the device receives unchanged:
+
+```json
+{ "profile": "rvoip.push/1", "kind": "incoming-session",
+  "cid": "conv_...", "sid": "sess_...", "from": "...", "expires_at": "..." }
+```
+
+The device then reconnects, resumes with its session token (§5.2 Session resume) or authenticates afresh, and answers the Session with `session.accept`. If the push service reports the token as no longer valid, the server removes the registration.
+
 ## 6. Envelope catalog (overview)
 
 The full v0 catalog. Each is detailed in §7–§11.
@@ -1520,7 +1546,7 @@ These need closure before v1.
 5. **Conversation persistence semantics.** voip-3 says Conversations are durable. Does the server hold them indefinitely? Per-tenant retention? Deletion semantics? Needs settling for compliance.
 6. **Presence beyond reachability.** `auth.session` returns reachability hints, but rich presence ("busy", "do-not-disturb", "in-meeting") is application-level today. Should UCTP define a small core (`available` / `busy` / `away` / `dnd`) and let applications extend?
 7. **Group Conversations & Sessions at scale.** Default policy for joining a Conversation that already has 1000+ Participants — invite-only, open, ACL? Out of scope for v0. (Note: §7.7 commits to N-Participant Sessions; this open question is about *very large* groups and per-tenant ACL policy, not the multi-party model itself.)
-8. **Push notifications.** Mobile clients sleep; UCTP server needs to wake them via APNs/FCM. The bridge (`push.register` / `push.deliver`) is needed but not specified here.
+8. **Push notifications.** Specified as the `rvoip.push/1` application profile in §5.9; vendor delivery stays outside the protocol.
 9. **Rate limiting and back-pressure.** Per-Connection envelope rate limits and how the substrate signals back-pressure (QUIC stream flow control vs. application-level pacing).
 
 ---
