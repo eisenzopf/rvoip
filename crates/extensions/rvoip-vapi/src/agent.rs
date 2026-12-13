@@ -1,6 +1,7 @@
 //! High-level caller-to-Vapi attachment and paired lifecycle supervision.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use rvoip_core::adapter::{
@@ -154,6 +155,14 @@ impl VapiAgentCall {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .unwrap_or_else(|| self.events.subscribe())
+    }
+
+    /// How many receivers this call's provider event stream has, including
+    /// the one held for the first [`Self::subscribe_events`]. A diagnostic
+    /// for checking per-call cost; not a stable API.
+    #[doc(hidden)]
+    pub fn event_receiver_count(&self) -> usize {
+        self.events.receiver_count()
     }
 
     /// Take this call's exclusive ordered event stream. Only calls created
@@ -397,9 +406,9 @@ impl VapiAdapter {
             .cloned();
         let initial_events = self.subscribe_call_events(&vapi_connection_id)?;
         let call_events = self.call_event_sender(&vapi_connection_id)?;
-        // The supervisor's own receiver, so the provider's `endedReason` is
-        // seen regardless of whether the application reads events.
-        let supervisor_provider_events = call_events.subscribe();
+        // The call's reader records the category of the provider's
+        // `endedReason` here, so the supervisor needs no event receiver.
+        let provider_failure = self.provider_failure_slot(&vapi_connection_id)?;
         // Opt-in AI activity is mapped inline by the call's reader, set before
         // the bridge so the first message's activity (often the greeting's
         // speech start) is kept. Off, nothing is added to the call.
@@ -440,7 +449,7 @@ impl VapiAdapter {
                 &supervisor_orchestrator,
                 &supervisor_adapter,
                 &mut core_events,
-                Some(supervisor_provider_events),
+                &provider_failure,
                 &supervisor_caller,
                 &supervisor_vapi,
                 &supervisor_bridge,
@@ -486,28 +495,31 @@ impl VapiAdapter {
     }
 }
 
-/// Record the failure category of any `endedReason` already queued on the
-/// call's event stream. Only the fixed category is kept.
-fn drain_provider_events(
-    provider_events: &mut Option<broadcast::Receiver<VapiEvent>>,
-    provider_failure: &mut Option<VapiAgentFailure>,
-) {
-    let Some(receiver) = provider_events.as_mut() else {
-        return;
-    };
-    loop {
-        match receiver.try_recv() {
-            Ok(event) => {
-                if let Some(failure) = event.ended_reason_failure() {
-                    *provider_failure = Some(failure);
-                }
-            }
-            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-            Err(broadcast::error::TryRecvError::Empty) => return,
-            Err(broadcast::error::TryRecvError::Closed) => {
-                *provider_events = None;
-                return;
-            }
+/// The latest failure category the provider reported as a call's
+/// `endedReason`, written by the call's reader before it publishes the event
+/// and read by the supervisor when the Vapi leg ends. Only the fixed category
+/// is kept.
+#[derive(Debug, Default)]
+pub(crate) struct ProviderFailureSlot(AtomicU8);
+
+impl ProviderFailureSlot {
+    pub(crate) fn record(&self, failure: VapiAgentFailure) {
+        let code = match failure {
+            VapiAgentFailure::ConnectionFailed => 1,
+            VapiAgentFailure::Failed => 2,
+            VapiAgentFailure::Timeout => 3,
+            VapiAgentFailure::ProviderError => 4,
+        };
+        self.0.store(code, Ordering::Release);
+    }
+
+    pub(crate) fn get(&self) -> Option<VapiAgentFailure> {
+        match self.0.load(Ordering::Acquire) {
+            1 => Some(VapiAgentFailure::ConnectionFailed),
+            2 => Some(VapiAgentFailure::Failed),
+            3 => Some(VapiAgentFailure::Timeout),
+            4 => Some(VapiAgentFailure::ProviderError),
+            _ => None,
         }
     }
 }
@@ -526,37 +538,17 @@ async fn supervise_pair(
     orchestrator: &Arc<Orchestrator>,
     adapter: &Arc<VapiAdapter>,
     events: &mut broadcast::Receiver<Event>,
-    mut provider_events: Option<broadcast::Receiver<VapiEvent>>,
+    provider_failure: &ProviderFailureSlot,
     caller: &ConnectionId,
     vapi: &ConnectionId,
     bridge: &BridgeId,
     peer_policy: VapiPeerFailurePolicy,
 ) -> VapiAgentOutcome {
-    // The adapter publishes a provider event before the terminal connection
-    // event it causes, so by the time the Vapi leg's end is seen here its
-    // `endedReason` is already queued on `provider_events`.
-    let mut provider_failure = None;
+    // The adapter's reader records a provider event's `endedReason` before
+    // the terminal connection event it causes, so by the time the Vapi leg's
+    // end is seen here the category is already in `provider_failure`.
     loop {
-        let received = tokio::select! {
-            received = events.recv() => received,
-            provider = async {
-                match provider_events.as_mut() {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match provider {
-                    Ok(event) => {
-                        if let Some(failure) = event.ended_reason_failure() {
-                            provider_failure = Some(failure);
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => provider_events = None,
-                }
-                continue;
-            }
-        };
+        let received = events.recv().await;
         let event = match received {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -578,14 +570,13 @@ async fn supervise_pair(
                 // failure cannot be told from a normal end; report the leg as
                 // ended unless Vapi reported a failure as its `endedReason`.
                 if !adapter.is_connection_live(vapi) {
-                    drain_provider_events(&mut provider_events, &mut provider_failure);
                     let _ = orchestrator.unbridge_connections(bridge.clone()).await;
                     if peer_policy == VapiPeerFailurePolicy::EndCaller {
                         let _ = orchestrator
                             .end_connection(caller.clone(), EndReason::BridgeTorn)
                             .await;
                     }
-                    return provider_end_outcome(provider_failure);
+                    return provider_end_outcome(provider_failure.get());
                 }
                 continue;
             }
@@ -658,8 +649,7 @@ async fn supervise_pair(
                 return VapiAgentOutcome::AgentFailed(failure);
             }
             if normal_end {
-                drain_provider_events(&mut provider_events, &mut provider_failure);
-                return provider_end_outcome(provider_failure);
+                return provider_end_outcome(provider_failure.get());
             }
             return VapiAgentOutcome::AgentEnded;
         }

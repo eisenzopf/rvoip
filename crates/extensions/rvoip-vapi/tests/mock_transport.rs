@@ -2290,6 +2290,23 @@ async fn agent_outcome(call: &rvoip_vapi::VapiAgentCall) -> VapiAgentOutcome {
         .expect("paired teardown timeout")
 }
 
+/// An attached agent call holds one receiver on its provider event stream:
+/// the one kept for the application's first subscribe. The supervisor and AI
+/// activity add none, with or without the opt-in.
+#[tokio::test]
+async fn an_agent_call_holds_one_event_receiver() {
+    for options in [
+        VapiCallOptions::new(VapiAssistant::saved("assistant-mock")),
+        activity_options(),
+    ] {
+        let (_state, server, _orchestrator, call) = attach_interactive_agent_with(options).await;
+        assert_eq!(call.event_receiver_count(), 1);
+        let _events = call.subscribe_events();
+        assert_eq!(call.event_receiver_count(), 1);
+        server.abort();
+    }
+}
+
 /// A provider that closes the call cleanly ends the pair as `AgentEnded`.
 #[tokio::test]
 async fn provider_normal_close_is_agent_ended() {

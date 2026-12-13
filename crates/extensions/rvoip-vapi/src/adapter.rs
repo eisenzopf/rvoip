@@ -90,6 +90,9 @@ struct Route {
     /// Set only for a call that opted in to AI activity events; the reader
     /// maps each event in place. Unset, a message costs one load.
     ai_activity: std::sync::OnceLock<crate::activity::AiActivityForward>,
+    /// The category of the provider's `endedReason`, recorded by the reader
+    /// for the agent supervisor.
+    provider_failure: Arc<crate::agent::ProviderFailureSlot>,
 }
 
 impl Route {
@@ -161,6 +164,7 @@ impl Route {
             ordered_events_tx: Mutex::new(ordered_events_tx),
             ordered_events_rx: Mutex::new(ordered_events_rx),
             ai_activity: std::sync::OnceLock::new(),
+            provider_failure: Arc::default(),
         })
     }
 
@@ -309,6 +313,18 @@ impl VapiAdapter {
                 caller,
             ))
             .map_err(|_| RvoipError::InvalidState("Vapi AI activity is already forwarded"))
+    }
+
+    /// Where this call's reader records the category of the provider's
+    /// `endedReason`.
+    pub(crate) fn provider_failure_slot(
+        &self,
+        connection_id: &ConnectionId,
+    ) -> RvoipResult<Arc<crate::agent::ProviderFailureSlot>> {
+        self.routes
+            .get(connection_id)
+            .map(|route| Arc::clone(&route.provider_failure))
+            .ok_or_else(|| RvoipError::ConnectionNotFound(connection_id.clone()))
     }
 
     pub(crate) fn call_event_sender(
@@ -1165,6 +1181,66 @@ mod ai_activity_default_tests {
         assert_eq!(route.events.receiver_count(), 1);
         assert!(route.ai_activity.get().is_none());
     }
+
+    /// With nobody subscribed to the adapter-wide stream, an event is not
+    /// copied onto it.
+    #[test]
+    fn the_adapter_wide_stream_is_skipped_without_subscribers() {
+        let (global, receiver) = broadcast::channel::<VapiEventEnvelope>(4);
+        drop(receiver);
+        let event = VapiEvent::parse(r#"{"type":"speech-update","status":"started"}"#);
+        assert!(!publish_global_vapi_event(
+            &global,
+            &ConnectionId::new(),
+            &event
+        ));
+        let mut receiver = global.subscribe();
+        assert!(publish_global_vapi_event(
+            &global,
+            &ConnectionId::new(),
+            &event
+        ));
+        assert!(receiver.try_recv().is_ok());
+    }
+
+    /// The reader records the category of a terminal `endedReason` on the
+    /// route; the latest one wins and other events leave it alone.
+    #[test]
+    fn the_reader_records_the_provider_failure_on_the_route() {
+        let config = VapiConfig::new(VapiApiKey::new("test-key").expect("key"));
+        let options = VapiCallOptions::new(VapiAssistant::saved("assistant"));
+        let route = Route::new(ConnectionId::new(), options, None, &config);
+        let (global, _receiver) = broadcast::channel(4);
+        assert_eq!(route.provider_failure.get(), None);
+        publish_vapi_event(
+            &global,
+            &route,
+            VapiEvent::parse(r#"{"type":"status-update","status":"in-progress"}"#),
+        );
+        assert_eq!(route.provider_failure.get(), None);
+        publish_vapi_event(
+            &global,
+            &route,
+            VapiEvent::parse(
+                r#"{"type":"status-update","status":"ended","endedReason":"silence-timed-out"}"#,
+            ),
+        );
+        assert_eq!(
+            route.provider_failure.get(),
+            Some(crate::VapiAgentFailure::Timeout)
+        );
+        publish_vapi_event(
+            &global,
+            &route,
+            VapiEvent::parse(
+                r#"{"type":"end-of-call-report","endedReason":"pipeline-error-openai-llm-failed"}"#,
+            ),
+        );
+        assert_eq!(
+            route.provider_failure.get(),
+            Some(crate::VapiAgentFailure::ProviderError)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2002,14 +2078,32 @@ fn publish_vapi_event(
     if matches!(event, VapiEvent::Malformed { .. }) {
         metrics::counter!("rvoip_vapi_malformed_events_total").increment(1);
     }
+    if let Some(failure) = event.ended_reason_failure() {
+        route.provider_failure.record(failure);
+    }
     if let Some(forward) = route.ai_activity.get() {
         forward.forward(&route.connection_id, &event);
     }
-    let _ = global_events.send(VapiEventEnvelope {
-        connection_id: route.connection_id.clone(),
-        event: event.clone(),
-    });
+    publish_global_vapi_event(global_events, &route.connection_id, &event);
     let _ = route.events.send(event);
+}
+
+/// Copy `event` onto the adapter-wide stream only when someone subscribes to
+/// it. Returns whether it was sent.
+fn publish_global_vapi_event(
+    global_events: &broadcast::Sender<VapiEventEnvelope>,
+    connection_id: &ConnectionId,
+    event: &VapiEvent,
+) -> bool {
+    if global_events.receiver_count() == 0 {
+        return false;
+    }
+    global_events
+        .send(VapiEventEnvelope {
+            connection_id: connection_id.clone(),
+            event: event.clone(),
+        })
+        .is_ok()
 }
 
 async fn finish_route(
