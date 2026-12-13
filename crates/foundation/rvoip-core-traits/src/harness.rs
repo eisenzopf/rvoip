@@ -195,10 +195,53 @@ impl fmt::Debug for RecordingArtifact {
     }
 }
 
+/// Outcome of [`RecordingSink::try_write_now`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RecordingWrite {
+    /// The sink took the frame (or refused it) without waiting.
+    Done(Result<()>),
+    /// The sink cannot take the frame without waiting; the caller hands it
+    /// back to [`RecordingSink::write`].
+    Pending(MediaFrame),
+}
+
+impl RecordingWrite {
+    /// `Ok(result)` when the write finished, `Err(frame)` when the frame
+    /// still has to go through [`RecordingSink::write`].
+    pub fn into_result(self) -> std::result::Result<Result<()>, MediaFrame> {
+        match self {
+            Self::Done(result) => Ok(result),
+            Self::Pending(frame) => Err(frame),
+        }
+    }
+}
+
 #[async_trait]
 pub trait RecordingSink: Send + Sync {
     async fn write(&self, frame: MediaFrame) -> Result<()>;
     async fn close(&self) -> Result<RecordingArtifact>;
+
+    /// Take `frame` without waiting, when the sink can. This is a fast path
+    /// for the per-frame recorder: a sink that answers here saves the boxed
+    /// future [`Self::write`] costs on every frame.
+    ///
+    /// The default returns [`RecordingWrite::Pending`], so every frame goes
+    /// through [`Self::write`] exactly as before.
+    ///
+    /// An implementation must never block: no file or network I/O, no
+    /// waiting on a contended lock. Accept the frame into memory you already
+    /// own (a buffer, or a bounded channel drained by your writer) and return
+    /// `Pending(frame)` when that is full. Frames taken here and frames
+    /// written through [`Self::write`] must land in the order they were
+    /// offered.
+    ///
+    /// The Orchestrator offers one connection's frames in order and awaits
+    /// [`Self::write`] for a `Pending` frame before it offers the next one,
+    /// so no later frame overtakes a pending one.
+    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
+        RecordingWrite::Pending(frame)
+    }
 }
 
 /// Opens one sink per recording.

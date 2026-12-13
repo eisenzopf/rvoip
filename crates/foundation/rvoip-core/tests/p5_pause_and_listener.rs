@@ -1060,6 +1060,61 @@ async fn a_failing_sink_write_emits_recording_failed_once() {
     }
 }
 
+/// Fails on the synchronous fast path; `write` would succeed, so a
+/// RecordingFailed event can only come from the fast-path error.
+struct FastPathFailingRecordingSink;
+
+#[async_trait::async_trait]
+impl RecordingSink for FastPathFailingRecordingSink {
+    fn try_write_now(&self, _frame: MediaFrame) -> rvoip_core::harness::RecordingWrite {
+        rvoip_core::harness::RecordingWrite::Done(Err(RvoipError::InvalidState(
+            "synthetic fast-path recording failure",
+        )))
+    }
+
+    async fn write(&self, _frame: MediaFrame) -> RvResult<()> {
+        Ok(())
+    }
+
+    async fn close(&self) -> RvResult<RecordingArtifact> {
+        Ok(RecordingArtifact {
+            url: "memory:rec/fast-path-failed".into(),
+            bytes_written: 0,
+            duration_ms: 0,
+            content_hash: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_failing_fast_path_write_emits_recording_failed() {
+    use rvoip_core::events::RecordingFailure;
+    let (orch, _events, stream, connid) = setup().await;
+    orch.register_recording_sink("fast-fail", Arc::new(FastPathFailingRecordingSink));
+    let mut normalized = orch.subscribe_events();
+    let recording_id = orch
+        .start_recording(RecordingTarget::Connection(connid), "fast-fail")
+        .await
+        .expect("recording starts");
+
+    for value in 0..8 {
+        stream
+            .inbound_tx
+            .send(frame(stream.id.clone(), value))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    let failed = wait_for_event(&mut normalized, |event| {
+        matches!(event, Event::RecordingFailed { recording_id: id, .. } if id == &recording_id)
+    })
+    .await;
+    let Event::RecordingFailed { reason, .. } = failed else {
+        unreachable!()
+    };
+    assert_eq!(reason, RecordingFailure::SinkWriteFailed);
+}
+
 #[tokio::test]
 async fn a_failing_sink_close_emits_recording_failed_on_stop() {
     use rvoip_core::events::RecordingFailure;
