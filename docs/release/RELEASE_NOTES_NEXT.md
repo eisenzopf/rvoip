@@ -1,7 +1,7 @@
 # rvoip 0.5.9 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.5.9 is a one-fix patch for `rvoip-amazon-a2a`: an adapter no longer refuses calls when more of them set up at once than its per-connection queue size, while connection slots are still free. Upgrade if you run the Amazon Connect A2A adapter under bursts of calls; nothing else changes.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +9,7 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- `rvoip-amazon-a2a` sizes its shared lifecycle event queue for the connection limit (four events per `max_connections` slot, and never below `queue_capacity`), so a burst of simultaneous call setups no longer fails with `A2aError::Capacity` while slots are free.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +50,7 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.5.9 is compatible with 0.5.8: no public API changes and no default behaviour changes. `AmazonA2aConfig` fields and their validation are unchanged; only the internal event queue bound grows with `max_connections`.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
