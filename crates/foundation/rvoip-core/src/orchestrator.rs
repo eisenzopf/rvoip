@@ -323,6 +323,8 @@ struct ConnectionSessionBinding {
     lifecycle: ConnectionLifecycleTicket,
     inserted: bool,
     activated_session: bool,
+    /// The bind closed the Session's grace window; a rollback reopens it.
+    resumed_grace: bool,
 }
 
 enum PrincipalEventDecision {
@@ -1888,6 +1890,12 @@ pub struct Orchestrator {
     transcriptions_draining: AtomicBool,
     /// Set by `drain_sessions`; `start_session` is refused afterwards.
     sessions_draining: AtomicBool,
+    /// Sessions waiting out `Config::session_grace_period` with no
+    /// Connection, keyed to the generation of their grace window. Written
+    /// under the Session's lock.
+    session_grace: Arc<DashMap<SessionId, u64>>,
+    /// Source of grace-window generations.
+    session_grace_generation: std::sync::atomic::AtomicU64,
     /// Recordings started under each Session, with the Connections each one
     /// taps. Drained when the Session's vCon is finalized so every recording
     /// can be linked to it with `Event::RecordingVconLinked`.
@@ -2475,6 +2483,8 @@ impl Orchestrator {
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
             sessions_draining: AtomicBool::new(false),
+            session_grace: Arc::new(DashMap::new()),
+            session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
@@ -2587,6 +2597,8 @@ impl Orchestrator {
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
             sessions_draining: AtomicBool::new(false),
+            session_grace: Arc::new(DashMap::new()),
+            session_grace_generation: std::sync::atomic::AtomicU64::new(0),
             session_recordings: Arc::new(DashMap::new()),
         });
         orchestrator
@@ -5121,6 +5133,7 @@ impl Orchestrator {
                 lifecycle: lifecycle.clone(),
                 inserted: false,
                 activated_session: false,
+                resumed_grace: false,
             });
         }
 
@@ -5137,6 +5150,7 @@ impl Orchestrator {
         }
         self.sessions_by_connection
             .insert(lifecycle.connection_id.clone(), session_id.clone());
+        let resumed_grace = self.resume_session_grace(session_id, &lifecycle.connection_id);
         Ok(ConnectionSessionBinding {
             connection_id: lifecycle.connection_id.clone(),
             session_id: session_id.clone(),
@@ -5144,29 +5158,45 @@ impl Orchestrator {
             lifecycle: lifecycle.clone(),
             inserted: true,
             activated_session,
+            resumed_grace,
         })
     }
 
     fn rollback_connection_session_binding(&self, binding: &ConnectionSessionBinding) {
+        // Re-arm a resumed grace window only after every lock is released, so
+        // `SessionGraceStarted` is never emitted under the registry or
+        // lifecycle locks.
+        if let Some((generation, grace)) = self.rollback_connection_session_binding_locked(binding)
+        {
+            self.start_session_grace(binding.session_id.clone(), generation, grace, Utc::now());
+        }
+    }
+
+    /// Body of [`Self::rollback_connection_session_binding`]. Returns the
+    /// grace window to re-arm when the rolled-back bind had resumed one.
+    fn rollback_connection_session_binding_locked(
+        &self,
+        binding: &ConnectionSessionBinding,
+    ) -> Option<(u64, Duration)> {
         if !binding.inserted {
-            return;
+            return None;
         }
         let Some(session) = self
             .sessions
             .get(&binding.session_id)
             .map(|entry| Arc::clone(entry.value()))
         else {
-            return;
+            return None;
         };
         let _registry = self
             .connection_registry_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(current) = self.connection_lifecycles.get(&binding.connection_id) else {
-            return;
+            return None;
         };
         if !Arc::ptr_eq(current.value(), &binding.lifecycle.state) {
-            return;
+            return None;
         }
         let state = binding
             .lifecycle
@@ -5178,14 +5208,14 @@ impl Orchestrator {
             || state.generation != binding.lifecycle.generation
             || !self.connections.contains_key(&binding.connection_id)
         {
-            return;
+            return None;
         }
         let current_session = self
             .sessions_by_connection
             .get(&binding.connection_id)
             .map(|entry| entry.value().clone());
         if current_session.as_ref() != Some(&binding.session_id) {
-            return;
+            return None;
         }
         let mut session_guard = session.write().expect("session lock poisoned");
         let same_binding = session_guard
@@ -5193,7 +5223,7 @@ impl Orchestrator {
             .get(&binding.connection_id)
             .is_some_and(|connection| connection.participant_id == binding.participant_id);
         if !same_binding {
-            return;
+            return None;
         }
         session_guard.connections.remove(&binding.connection_id);
         self.sessions_by_connection
@@ -5206,6 +5236,26 @@ impl Orchestrator {
         {
             session_guard.state = SessionState::Initiating;
         }
+        // The rolled-back bind had resumed a grace window; reopen it so the
+        // Session still ends if nothing else rejoins.
+        if binding.resumed_grace
+            && session_guard.state == SessionState::Active
+            && session_guard.connections.is_empty()
+        {
+            if let Some(grace) = self
+                .config
+                .session_grace_period
+                .filter(|grace| !grace.is_zero())
+            {
+                let generation = self
+                    .session_grace_generation
+                    .fetch_add(1, Ordering::Relaxed);
+                self.session_grace
+                    .insert(binding.session_id.clone(), generation);
+                return Some((generation, grace));
+            }
+        }
+        None
     }
 
     fn commit_outbound_connection(
@@ -5284,6 +5334,7 @@ impl Orchestrator {
         }
         self.sessions_by_connection
             .insert(lifecycle.connection_id.clone(), session_id.clone());
+        let resumed_grace = self.resume_session_grace(session_id, &lifecycle.connection_id);
         entry.inbound_publication = InboundPublicationState::Published;
         entry.normalized_lifecycle_was_visible = true;
         self.emit(Event::ConnectionOutbound {
@@ -5297,7 +5348,23 @@ impl Orchestrator {
             lifecycle: lifecycle.clone(),
             inserted: true,
             activated_session,
+            resumed_grace,
         })
+    }
+
+    /// Close `session_id`'s grace window because `connection_id` joined it,
+    /// reporting `SessionGraceRejoined`. Called under the Session's lock
+    /// right after the bind. Returns whether a window was open.
+    fn resume_session_grace(&self, session_id: &SessionId, connection_id: &ConnectionId) -> bool {
+        if self.session_grace.remove(session_id).is_none() {
+            return false;
+        }
+        self.emit(Event::SessionGraceRejoined {
+            session_id: session_id.clone(),
+            connection_id: connection_id.clone(),
+            at: Utc::now(),
+        });
+        true
     }
 
     /// If `conn` is currently in a cross-transport bridge, return the
@@ -7809,6 +7876,9 @@ impl Orchestrator {
         conv_id: ConversationId,
         now: chrono::DateTime<Utc>,
     ) {
+        // An explicit end during a grace window closes the window; its timer
+        // then finds nothing to do.
+        self.session_grace.remove(&session_id);
         // Recordings started under this Session; linked to its vCon below.
         let session_recordings = self
             .session_recordings
@@ -8319,21 +8389,44 @@ impl Orchestrator {
             return;
         };
         let now = Utc::now();
-        let (auto_end, conv_id) = {
+        let grace = self
+            .config
+            .session_grace_period
+            .filter(|grace| !grace.is_zero());
+        let (auto_end, grace_generation, conv_id) = {
             let mut sess = sess_arc.write().expect("session lock poisoned");
             sess.connections.remove(conn);
             // Transition under the same lock that removed the last member, so
             // a concurrent `end_session` sees `Ended` and the Session is
             // finalized exactly once.
-            let auto_end = sess.state == SessionState::Active && sess.connections.is_empty();
-            if auto_end {
-                sess.state = SessionState::Ended;
-                sess.ended_at = Some(now);
-                sess.end_reason = Some(EndReason::Normal);
-                self.release_session_admission(&sid);
+            let emptied = sess.state == SessionState::Active && sess.connections.is_empty();
+            let mut grace_generation = None;
+            if emptied {
+                if grace.is_some() {
+                    // Keep the Session open for a rejoin; a later bind or
+                    // the expiry timer settles it under this same lock.
+                    let generation = self
+                        .session_grace_generation
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.session_grace.insert(sid.clone(), generation);
+                    grace_generation = Some(generation);
+                } else {
+                    sess.state = SessionState::Ended;
+                    sess.ended_at = Some(now);
+                    sess.end_reason = Some(EndReason::Normal);
+                    self.release_session_admission(&sid);
+                }
             }
-            (auto_end, sess.conversation_id.clone())
+            (
+                emptied && grace_generation.is_none(),
+                grace_generation,
+                sess.conversation_id.clone(),
+            )
         };
+        if let (Some(generation), Some(grace)) = (grace_generation, grace) {
+            self.start_session_grace(sid, generation, grace, now);
+            return;
+        }
         if !auto_end {
             return;
         }
@@ -8342,6 +8435,86 @@ impl Orchestrator {
         // is written, recordings are linked to it, and per-Session rows are
         // cleared.
         self.finalize_ended_session(sid, conv_id, now);
+    }
+
+    /// When a grace window opened at `now` closes. Saturates at the latest
+    /// representable time, so a huge period never overflows.
+    fn grace_expiry(now: chrono::DateTime<Utc>, grace: Duration) -> chrono::DateTime<Utc> {
+        chrono::Duration::from_std(grace)
+            .ok()
+            .and_then(|grace| now.checked_add_signed(grace))
+            .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC)
+    }
+
+    /// Announce a Session's grace window and arm its expiry.
+    fn start_session_grace(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+        grace: Duration,
+        now: chrono::DateTime<Utc>,
+    ) {
+        let expires_at = Self::grace_expiry(now, grace);
+        self.emit(Event::SessionGraceStarted {
+            session_id: session_id.clone(),
+            expires_at,
+            at: now,
+        });
+        let Some(owner) = self.self_weak.get().cloned() else {
+            return;
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            // The Orchestrator may be gone; then there is nothing to end.
+            if let Some(core) = owner.upgrade() {
+                core.expire_session_grace(session_id, generation);
+            }
+        });
+    }
+
+    /// End a Session whose grace window `generation` passed with no
+    /// Connection rejoining. A rejoin, an explicit end or a newer window
+    /// makes this a no-op.
+    fn expire_session_grace(&self, session_id: SessionId, generation: u64) {
+        let Some(sess_arc) = self
+            .sessions
+            .get(&session_id)
+            .map(|e| Arc::clone(e.value()))
+        else {
+            self.session_grace.remove(&session_id);
+            return;
+        };
+        let now = Utc::now();
+        let conv_id = {
+            let mut sess = sess_arc.write().expect("session lock poisoned");
+            if self
+                .session_grace
+                .remove_if(&session_id, |_, current| *current == generation)
+                .is_none()
+            {
+                return;
+            }
+            if !(sess.state == SessionState::Active && sess.connections.is_empty()) {
+                return;
+            }
+            sess.state = SessionState::Ended;
+            sess.ended_at = Some(now);
+            sess.end_reason = Some(EndReason::Normal);
+            self.release_session_admission(&session_id);
+            sess.conversation_id.clone()
+        };
+        self.emit(Event::SessionGraceExpired {
+            session_id: session_id.clone(),
+            at: now,
+        });
+        self.drop_session_subscriptions(&session_id);
+        self.finalize_ended_session(session_id, conv_id, now);
+    }
+
+    /// Whether `session_id` is waiting out its grace window with no
+    /// Connection (see `Config::session_grace_period`).
+    pub fn session_in_grace(&self, session_id: &SessionId) -> bool {
+        self.session_grace.contains_key(session_id)
     }
 
     // --- Multi-party subscription routing (v0.x MP1) -------------------
@@ -16655,6 +16828,23 @@ mod bounded_lifecycle_tests {
             assert_eq!(core.connection_id_budget_usage(), (1, 1));
             assert!(core.capture_connection_lifecycles(&[replacement]).is_ok());
         }
+    }
+
+    #[test]
+    fn grace_expiry_saturates_instead_of_overflowing() {
+        let now = Utc::now();
+        assert_eq!(
+            Orchestrator::grace_expiry(now, Duration::MAX),
+            chrono::DateTime::<Utc>::MAX_UTC
+        );
+        assert_eq!(
+            Orchestrator::grace_expiry(chrono::DateTime::<Utc>::MAX_UTC, Duration::from_secs(1)),
+            chrono::DateTime::<Utc>::MAX_UTC
+        );
+        assert_eq!(
+            Orchestrator::grace_expiry(now, Duration::from_secs(30)),
+            now + chrono::Duration::seconds(30)
+        );
     }
 
     fn bind_outbound(core: &Orchestrator, id: &ConnectionId, session: &SessionId) {

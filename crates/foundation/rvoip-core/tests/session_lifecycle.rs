@@ -600,13 +600,15 @@ async fn accept_inbound(
     last.map(|_| connid)
 }
 
-async fn session_with_stub() -> (
+async fn session_with_stub_config(
+    config: Config,
+) -> (
     Arc<Orchestrator>,
     Arc<StubAdapter>,
     mpsc::Sender<AdapterEvent>,
     SessionId,
 ) {
-    let orch = Orchestrator::new(Config::default());
+    let orch = Orchestrator::new(config);
     let (adapter, inbound_tx) = StubAdapter::new();
     orch.register(adapter.clone()).expect("register");
     let cid = orch
@@ -622,6 +624,15 @@ async fn session_with_stub() -> (
         .await
         .expect("start_session");
     (orch, adapter, inbound_tx, sid)
+}
+
+async fn session_with_stub() -> (
+    Arc<Orchestrator>,
+    Arc<StubAdapter>,
+    mpsc::Sender<AdapterEvent>,
+    SessionId,
+) {
+    session_with_stub_config(Config::default()).await
 }
 
 #[tokio::test]
@@ -977,4 +988,243 @@ async fn start_session_racing_a_drain_never_leaves_a_live_session() {
             );
         }
     }
+}
+
+// ----------------------------------------------------------------------
+// Session grace window (`Config::session_grace_period`)
+// ----------------------------------------------------------------------
+
+async fn hang_up(inbound_tx: &mpsc::Sender<AdapterEvent>, connection_id: &ConnectionId) {
+    inbound_tx
+        .send(AdapterEvent::Ended {
+            connection_id: connection_id.clone(),
+            reason: EndReason::Normal,
+        })
+        .await
+        .expect("emit Ended");
+}
+
+/// Wait for the first event `pick` accepts, failing on any event `forbid`
+/// matches first.
+async fn wait_for<T>(
+    events: &mut Receiver<Event>,
+    mut pick: impl FnMut(&Event) -> Option<T>,
+    forbid: impl Fn(&Event) -> bool,
+) -> T {
+    loop {
+        let event = next_event(events).await;
+        assert!(!forbid(&event), "unexpected event: {event:?}");
+        if let Some(found) = pick(&event) {
+            return found;
+        }
+    }
+}
+
+fn is_grace(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::SessionGraceStarted { .. }
+            | Event::SessionGraceRejoined { .. }
+            | Event::SessionGraceExpired { .. }
+    )
+}
+
+#[tokio::test]
+async fn without_a_grace_period_the_last_leg_still_ends_the_session() {
+    let (orch, _adapter, inbound_tx, sid) = session_with_stub().await;
+    let leg = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let mut events = orch.subscribe_events();
+    hang_up(&inbound_tx, &leg).await;
+    wait_for(
+        &mut events,
+        |e| matches!(e, Event::SessionEnded { session_id, .. } if *session_id == sid).then_some(()),
+        is_grace,
+    )
+    .await;
+    assert!(!orch.session_in_grace(&sid));
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ended
+    );
+}
+
+#[tokio::test]
+async fn grace_window_expires_and_ends_the_session() {
+    let (orch, _adapter, inbound_tx, sid) = session_with_stub_config(
+        Config::default().with_session_grace_period(Duration::from_millis(200)),
+    )
+    .await;
+    let leg = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let mut events = orch.subscribe_events();
+    hang_up(&inbound_tx, &leg).await;
+
+    let expires_at = wait_for(
+        &mut events,
+        |e| match e {
+            Event::SessionGraceStarted {
+                session_id,
+                expires_at,
+                at,
+            } if *session_id == sid => Some((*expires_at, *at)),
+            _ => None,
+        },
+        |e| matches!(e, Event::SessionEnded { .. }),
+    )
+    .await;
+    assert!(expires_at.0 > expires_at.1);
+    assert!(orch.session_in_grace(&sid));
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Active,
+        "the Session outlives its last Connection during the window"
+    );
+
+    wait_for(
+        &mut events,
+        |e| {
+            matches!(e, Event::SessionGraceExpired { session_id, .. } if *session_id == sid)
+                .then_some(())
+        },
+        |e| matches!(e, Event::SessionEnded { .. }),
+    )
+    .await;
+    wait_for(
+        &mut events,
+        |e| matches!(e, Event::SessionEnded { session_id, .. } if *session_id == sid).then_some(()),
+        |_| false,
+    )
+    .await;
+    assert!(!orch.session_in_grace(&sid));
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ended
+    );
+}
+
+#[tokio::test]
+async fn a_connection_rejoining_during_grace_resumes_the_session() {
+    let (orch, _adapter, inbound_tx, sid) = session_with_stub_config(
+        Config::default().with_session_grace_period(Duration::from_millis(300)),
+    )
+    .await;
+    let leg = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let mut events = orch.subscribe_events();
+    hang_up(&inbound_tx, &leg).await;
+    wait_for(
+        &mut events,
+        |e| matches!(e, Event::SessionGraceStarted { .. }).then_some(()),
+        |_| false,
+    )
+    .await;
+
+    let rejoined = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("rejoin during grace");
+    let connection = wait_for(
+        &mut events,
+        |e| match e {
+            Event::SessionGraceRejoined {
+                session_id,
+                connection_id,
+                ..
+            } if *session_id == sid => Some(connection_id.clone()),
+            _ => None,
+        },
+        |e| {
+            matches!(
+                e,
+                Event::SessionGraceExpired { .. } | Event::SessionEnded { .. }
+            )
+        },
+    )
+    .await;
+    assert_eq!(connection, rejoined);
+    assert!(!orch.session_in_grace(&sid));
+
+    // The original window's timer fires and finds nothing to end.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                Event::SessionGraceExpired { .. } | Event::SessionEnded { .. }
+            ),
+            "the resumed Session must not end: {event:?}"
+        );
+    }
+    let session = orch.session(&sid).unwrap();
+    assert_eq!(session.read().unwrap().state, SessionState::Active);
+    assert!(session.read().unwrap().connections.contains_key(&rejoined));
+}
+
+#[tokio::test]
+async fn ending_a_session_during_grace_closes_the_window() {
+    let (orch, _adapter, inbound_tx, sid) = session_with_stub_config(
+        Config::default().with_session_grace_period(Duration::from_millis(200)),
+    )
+    .await;
+    let leg = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let mut events = orch.subscribe_events();
+    hang_up(&inbound_tx, &leg).await;
+    wait_for(
+        &mut events,
+        |e| matches!(e, Event::SessionGraceStarted { .. }).then_some(()),
+        |_| false,
+    )
+    .await;
+    orch.end_session(sid.clone(), EndReason::Normal)
+        .await
+        .unwrap();
+    assert!(!orch.session_in_grace(&sid));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut ended = 0;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, Event::SessionGraceExpired { .. }),
+            "an ended Session's window does not expire"
+        );
+        if matches!(event, Event::SessionEnded { .. }) {
+            ended += 1;
+        }
+    }
+    assert_eq!(ended, 1, "the Session ends exactly once");
+}
+
+#[tokio::test]
+async fn an_unbounded_grace_period_does_not_overflow() {
+    let (orch, _adapter, inbound_tx, sid) =
+        session_with_stub_config(Config::default().with_session_grace_period(Duration::MAX)).await;
+    let leg = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let mut events = orch.subscribe_events();
+    hang_up(&inbound_tx, &leg).await;
+    let expires_at = wait_for(
+        &mut events,
+        |e| match e {
+            Event::SessionGraceStarted {
+                session_id,
+                expires_at,
+                ..
+            } if *session_id == sid => Some(*expires_at),
+            _ => None,
+        },
+        |e| matches!(e, Event::SessionEnded { .. }),
+    )
+    .await;
+    assert_eq!(expires_at, chrono::DateTime::<Utc>::MAX_UTC);
+    assert!(orch.session_in_grace(&sid));
+    // An explicit end still closes the window.
+    orch.end_session(sid.clone(), EndReason::Normal)
+        .await
+        .unwrap();
+    assert!(!orch.session_in_grace(&sid));
 }
