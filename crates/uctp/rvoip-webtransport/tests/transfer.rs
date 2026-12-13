@@ -291,7 +291,10 @@ async fn transfer_round_trip_over_webtransport() {
     // The final status ended the transfer: a further report is acked but
     // unsolicited, so no event reaches subscribers.
     let stray = transfer_status_envelope(SID, WIRE_CONNID, 200, "OK");
-    client.send(stray).await.expect("send stray transfer-status");
+    client
+        .send(stray)
+        .await
+        .expect("send stray transfer-status");
     recv_type(&mut inbound, MessageType::Ack).await;
     let quiet = tokio::time::timeout(std::time::Duration::from_millis(300), async {
         loop {
@@ -312,7 +315,10 @@ async fn transfer_round_trip_over_webtransport() {
     // refused instead of leaking a core ID to the peer.
     assert!(matches!(
         adapter
-            .transfer(core.clone(), TransferTarget::Connection(ConnectionId::new()))
+            .transfer(
+                core.clone(),
+                TransferTarget::Connection(ConnectionId::new())
+            )
             .await,
         Err(rvoip_core::error::RvoipError::ConnectionNotFound(_))
     ));

@@ -378,7 +378,8 @@ mod tests {
         assert!(std::mem::size_of::<PeerTransferRequestSlot>() <= 3 * std::mem::size_of::<usize>());
         let slot = PeerTransferRequestSlot::new();
         assert!(slot.take().is_none());
-        let request = UctpTransferRequest::blind(UctpTransferTarget::Uri("sip:bob@example.com".into()));
+        let request =
+            UctpTransferRequest::blind(UctpTransferTarget::Uri("sip:bob@example.com".into()));
         slot.set(request.clone());
         assert!(slot.clone().take().is_none(), "a clone starts empty");
         assert_eq!(slot.take(), Some(request));
