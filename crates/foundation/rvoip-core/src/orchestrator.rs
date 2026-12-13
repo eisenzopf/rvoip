@@ -14427,9 +14427,9 @@ impl Orchestrator {
                 return;
             }
             let mut tasks = tokio::task::JoinSet::new();
-            let mut children: HashMap<ConnectionId, CancellationToken> = HashMap::new();
+            let mut children: HashMap<ConnectionId, tokio::task::AbortHandle> = HashMap::new();
             for cid in conns {
-                if let Some(stop) = me
+                if let Some(child) = me
                     .spawn_listener_child(
                         &lid_for_task,
                         cid.clone(),
@@ -14439,7 +14439,7 @@ impl Orchestrator {
                     )
                     .await
                 {
-                    children.insert(cid, stop);
+                    children.insert(cid, child);
                 }
             }
             loop {
@@ -14454,14 +14454,16 @@ impl Orchestrator {
                     }
                     Some((from, to)) = moves.recv() => {
                         // Make before break: tap the new Connection first.
-                        if let Some(stop) = me
+                        if let Some(child) = me
                             .spawn_listener_child(&lid_for_task, to.clone(), &tx_for_channel, &routes, &mut tasks)
                             .await
                         {
-                            children.insert(to, stop);
+                            children.insert(to, child);
                         }
-                        if let Some(stop) = children.remove(&from) {
-                            stop.cancel();
+                        if let Some(child) = children.remove(&from) {
+                            // Aborting drops the child's route, which removes
+                            // its tap.
+                            child.abort();
                         }
                     }
                 }
@@ -14502,7 +14504,7 @@ impl Orchestrator {
         channel: &Option<tokio::sync::mpsc::Sender<crate::stream::MediaFrame>>,
         routes: &Mutex<HashMap<ConnectionId, MediaRouteId>>,
         tasks: &mut tokio::task::JoinSet<()>,
-    ) -> Option<CancellationToken> {
+    ) -> Option<tokio::task::AbortHandle> {
         let (route, mut receiver) = self
             .media_tap_for_connection(connection_id.clone(), 64)
             .await
@@ -14514,19 +14516,13 @@ impl Orchestrator {
                 .insert(connection_id, status.id().clone());
             self.supervise_listener_route(listener_id.clone(), status);
         }
-        let stop = CancellationToken::new();
-        let child_stop = stop.clone();
         let channel = channel.clone();
-        tasks.spawn(async move {
+        // Stopped by aborting it, so the frame loop polls nothing extra.
+        Some(tasks.spawn(async move {
             // Holding the route in this task couples graph membership to the
             // task lifetime. JoinSet aborts children on drop.
             let _route = route;
-            loop {
-                let frame = tokio::select! {
-                    _ = child_stop.cancelled() => break,
-                    frame = receiver.recv() => frame,
-                };
-                let Some(frame) = frame else { break };
+            while let Some(frame) = receiver.recv().await {
                 if let Some(tx) = &channel {
                     if tx.send(frame).await.is_err() {
                         break;
@@ -14535,8 +14531,7 @@ impl Orchestrator {
                 // File/URL sinks drop the frame; full persistence is
                 // supplied by consumer crates.
             }
-        });
-        Some(stop)
+        }))
     }
 
     /// P5 — take the receiver for a `Channel` listener.
