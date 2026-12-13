@@ -76,7 +76,11 @@ impl ReplayState {
 /// Bounded, process-local [`SamlReplayStore`].
 ///
 /// Entries are kept until their `not_on_or_after` instant and pruned on the
-/// next call after it. When the store already holds `capacity` unexpired
+/// next call after it. An assertion with a very distant `NotOnOrAfter` (as
+/// some identity providers issue) therefore holds its slot until then, so a
+/// steady stream of such assertions can fill the store; the assertion
+/// verifier or identity-provider policy should keep assertion lifetimes
+/// short. When the store already holds `capacity` unexpired
 /// assertions it refuses new ones with an error rather than forgetting an
 /// entry early, because forgetting an unexpired assertion would allow it to
 /// be replayed.
