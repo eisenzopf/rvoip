@@ -4,17 +4,47 @@
   "private": true,
   "description": "Experimental browser and Node UCTP v1 WebSocket control client",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eisenzopf/rvoip.git",
+    "directory": "sdk/uctp-js"
+  },
+  "homepage": "https://github.com/eisenzopf/rvoip/tree/main/sdk/uctp-js#readme",
+  "bugs": {
+    "url": "https://github.com/eisenzopf/rvoip/issues"
+  },
+  "keywords": [
+    "uctp",
+    "rvoip",
+    "websocket",
+    "voip",
+    "conversation"
+  ],
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./index.d.ts",
       "import": "./client.mjs"
     }
   },
+  "files": [
+    "client.mjs",
+    "index.d.ts"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "test:types": "tsc --noEmit --strict --module NodeNext --moduleResolution NodeNext --target ES2022 test/types.ts"
+    "test:types": "tsc --noEmit --strict --module NodeNext --moduleResolution NodeNext --target ES2022 test/types.ts",
+    "pack:check": "node scripts/check-pack.mjs"
   },
-  "devDependencies": { "typescript": "5.9.3" },
-  "engines": { "node": ">=22" }
+  "devDependencies": {
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }
