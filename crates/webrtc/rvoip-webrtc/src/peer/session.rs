@@ -172,6 +172,10 @@ pub struct RvoipPeerConnection {
     audio_capabilities: Vec<CodecInfo>,
     local_audio_codec: SyncMutex<Option<CodecInfo>>,
     additional_audio: SyncMutex<Vec<AdditionalAudioSender>>,
+    /// `mid`s of sections whose additional audio track was removed. A later
+    /// additional track reuses one of them instead of adding a section, so
+    /// the SDP does not grow as tracks come and go.
+    freed_audio_mids: SyncMutex<Vec<String>>,
     audio_media_started: AtomicBool,
     audio_send_enabled: AtomicBool,
 }
@@ -255,6 +259,7 @@ impl RvoipPeerConnection {
             audio_capabilities: config.capabilities.audio_codecs.clone(),
             local_audio_codec: SyncMutex::new(None),
             additional_audio: SyncMutex::new(Vec::new()),
+            freed_audio_mids: SyncMutex::new(Vec::new()),
             audio_media_started: AtomicBool::new(false),
             audio_send_enabled: AtomicBool::new(true),
         }))
@@ -617,8 +622,11 @@ impl RvoipPeerConnection {
         }
         let primary_stream_id = primary.track().await.stream_id().to_string();
         let primary_ssrc = self.local_audio_ssrc();
-        let ssrc = {
-            let extra = self.additional_audio.lock();
+        let clock_rate = encoding_codec.clock_rate;
+        // Reserve the stream id and SSRC before any await: the entry is
+        // listed from here on, so a concurrent call cannot pick either.
+        let (info, track_id) = {
+            let mut extra = self.additional_audio.lock();
             if stream_id == primary_stream_id
                 || extra.iter().any(|entry| entry.info.stream_id == stream_id)
             {
@@ -633,61 +641,148 @@ impl RvoipPeerConnection {
             {
                 ssrc = ssrc.wrapping_add(2) | 1;
             }
-            ssrc
-        };
-        let clock_rate = encoding_codec.clock_rate;
-        let track_id = format!("rvoip-track-{ssrc}");
-        let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            stream_id.clone(),
-            track_id.clone(),
-            "rvoip-audio".into(),
-            RtpCodecKind::Audio,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
+            let track_id = format!("rvoip-track-{ssrc}");
+            let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+                stream_id.clone(),
+                track_id.clone(),
+                "rvoip-audio".into(),
+                RtpCodecKind::Audio,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
+                        ..Default::default()
+                    },
+                    codec: encoding_codec,
                     ..Default::default()
-                },
-                codec: encoding_codec,
-                ..Default::default()
-            }],
-        )));
+                }],
+            )));
+            let info = LocalAudioTrack {
+                stream_id,
+                track: Arc::clone(&track),
+                ssrc,
+                codec,
+            };
+            extra.push(AdditionalAudioSender {
+                info: info.clone(),
+                track_id: track_id.clone(),
+                _writer: OutboundAudioRtpWriter::new(track, ssrc, clock_rate),
+            });
+            (info, track_id)
+        };
+        if let Err(error) = self.attach_additional_audio_sender(&info).await {
+            self.additional_audio
+                .lock()
+                .retain(|entry| entry.track_id != track_id);
+            return Err(error);
+        }
+        // A concurrent remove may have dropped the reservation while the
+        // sender was being attached; detach the orphaned sender.
+        let still_listed = self
+            .additional_audio
+            .lock()
+            .iter()
+            .any(|entry| entry.track_id == track_id);
+        if !still_listed {
+            self.detach_audio_sender(&track_id).await?;
+            return Err(WebRtcError::Adapter(format!(
+                "audio stream id {} was removed while it was being added",
+                info.stream_id
+            )));
+        }
+        Ok(info)
+    }
+
+    /// Attach `info`'s track as a send-only sender: on a section a removed
+    /// additional track freed, else on a new section.
+    async fn attach_additional_audio_sender(&self, info: &LocalAudioTrack) -> Result<()> {
+        let track = Arc::clone(&info.track) as Arc<dyn TrackLocal>;
+        if self.only_freed_audio_sections_are_idle().await {
+            // `add_track` reuses the first idle audio section; every idle
+            // one is a section this connection freed, so the new track
+            // cannot land on a section the remote peer sends on.
+            let sender = self.pc.add_track(track).await?;
+            let track_id = sender.track().track().await.track_id().to_string();
+            for transceiver in self.pc.get_transceivers().await {
+                let Ok(Some(sender)) = transceiver.sender().await else {
+                    continue;
+                };
+                if sender.track().track().await.track_id().as_str() != track_id {
+                    continue;
+                }
+                transceiver
+                    .set_direction(RTCRtpTransceiverDirection::Sendonly)
+                    .await?;
+                if let Ok(Some(mid)) = transceiver.mid().await {
+                    self.freed_audio_mids.lock().retain(|freed| *freed != mid);
+                }
+                break;
+            }
+            return Ok(());
+        }
         // A send-only section: an additional track is a source the peer
         // only receives, so its section offers no receive direction.
         self.pc
             .add_transceiver_from_track(
-                track.clone() as Arc<dyn TrackLocal>,
+                track,
                 Some(RTCRtpTransceiverInit {
                     direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![stream_id.clone()],
+                    streams: vec![info.stream_id.clone()],
                     send_encodings: Vec::new(),
                 }),
             )
             .await?;
-        let info = LocalAudioTrack {
-            stream_id,
-            track: Arc::clone(&track),
-            ssrc,
-            codec,
-        };
-        let writer = OutboundAudioRtpWriter::new(track, ssrc, clock_rate);
-        let mut extra = self.additional_audio.lock();
-        if extra
-            .iter()
-            .any(|entry| entry.info.stream_id == info.stream_id)
-        {
-            // A concurrent call won the id; the sender we just added has no
-            // owner, so leave it idle rather than surfacing two tracks.
-            return Err(WebRtcError::Adapter(format!(
-                "audio stream id {} is already in use",
-                info.stream_id
-            )));
+        Ok(())
+    }
+
+    /// True when at least one audio section has no sender and every such
+    /// section is one a removed additional track freed.
+    async fn only_freed_audio_sections_are_idle(&self) -> bool {
+        let freed = self.freed_audio_mids.lock().clone();
+        if freed.is_empty() {
+            return false;
         }
-        extra.push(AdditionalAudioSender {
-            info: info.clone(),
-            track_id,
-            _writer: writer,
-        });
-        Ok(info)
+        let mut idle = 0usize;
+        for transceiver in self.pc.get_transceivers().await {
+            if matches!(transceiver.sender().await, Ok(Some(_))) {
+                continue;
+            }
+            if matches!(transceiver.mid().await, Ok(Some(mid)) if freed.contains(&mid)) {
+                idle += 1;
+                continue;
+            }
+            // Any other idle section must be video, which `add_track` with
+            // an audio track never picks.
+            let video = match transceiver.receiver().await {
+                Ok(Some(receiver)) => receiver.track().kind().await == RtpCodecKind::Video,
+                _ => false,
+            };
+            if !video {
+                return false;
+            }
+        }
+        idle > 0
+    }
+
+    /// Remove the sender whose track is `track_id`; record its section's
+    /// `mid` as free for a later additional track.
+    async fn detach_audio_sender(&self, track_id: &str) -> Result<()> {
+        for transceiver in self.pc.get_transceivers().await {
+            let Ok(Some(sender)) = transceiver.sender().await else {
+                continue;
+            };
+            if sender.track().track().await.track_id().as_str() != track_id {
+                continue;
+            }
+            self.pc.remove_track(&sender).await?;
+            if let Ok(Some(mid)) = transceiver.mid().await {
+                let mut freed = self.freed_audio_mids.lock();
+                if !freed.contains(&mid) {
+                    freed.push(mid);
+                }
+            }
+            break;
+        }
+        Ok(())
     }
 
     /// The additional audio track added with `stream_id`, if any.
@@ -748,12 +843,7 @@ impl RvoipPeerConnection {
         let Some(removed) = removed else {
             return Ok(false);
         };
-        for sender in self.pc.get_senders().await {
-            if sender.track().track().await.track_id().as_str() == removed.track_id {
-                self.pc.remove_track(&sender).await?;
-                break;
-            }
-        }
+        self.detach_audio_sender(&removed.track_id).await?;
         Ok(true)
     }
 

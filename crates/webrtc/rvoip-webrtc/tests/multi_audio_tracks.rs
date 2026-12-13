@@ -317,3 +317,127 @@ async fn answerer_adds_a_track_and_re_offers() {
     browser.close().await.ok();
     server.close().await.ok();
 }
+
+/// The lines of the media section whose `a=mid` is `mid`.
+fn section<'a>(sdp: &'a str, mid: &str) -> Vec<&'a str> {
+    let mid_line = format!("a=mid:{mid}");
+    sdp.split("\nm=")
+        .find(|section| section.lines().any(|line| line.trim() == mid_line))
+        .map(|section| section.lines().map(str::trim).collect())
+        .unwrap_or_default()
+}
+
+async fn renegotiate_offer(
+    offerer: &Arc<RvoipPeerConnection>,
+    answerer: &Arc<RvoipPeerConnection>,
+) -> String {
+    let offer = offerer.renegotiate_as_offerer().await.expect("re-offer");
+    let answer = answerer
+        .renegotiate_as_answerer(&offer)
+        .await
+        .expect("re-answer");
+    offerer.set_remote_answer(&answer).await.expect("answer");
+    offer
+}
+
+#[tokio::test]
+async fn a_track_added_after_a_removal_reuses_the_freed_section() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = WebRtcConfig::loopback();
+    let (offerer, answerer) = connect_loopback(&config).await.expect("loopback");
+
+    offerer
+        .add_local_audio_track_with_id("publisher-a", opus())
+        .await
+        .expect("track a");
+    let first = renegotiate_offer(&offerer, &answerer).await;
+    let sections = first.matches("\nm=").count();
+    let mid = offerer
+        .local_audio_mid_with_id("publisher-a")
+        .await
+        .expect("mid a");
+
+    assert!(offerer
+        .remove_local_audio_track_with_id("publisher-a")
+        .await
+        .expect("remove"));
+    let removed = renegotiate_offer(&offerer, &answerer).await;
+    assert!(
+        section(&removed, &mid).contains(&"a=inactive"),
+        "removed section must be inactive: {:?}",
+        section(&removed, &mid)
+    );
+
+    // Churn: add and remove several times. The section count must not grow
+    // and each new track lands on the freed section.
+    for round in 0..3 {
+        let id = format!("publisher-{round}");
+        let track = offerer
+            .add_local_audio_track_with_id(id.clone(), opus())
+            .await
+            .expect("re-add");
+        let offer = renegotiate_offer(&offerer, &answerer).await;
+        assert_eq!(offer.matches("\nm=").count(), sections, "round {round}");
+        assert_eq!(
+            offerer.local_audio_mid_with_id(&id).await.as_deref(),
+            Some(mid.as_str()),
+            "round {round}"
+        );
+        let lines = section(&offer, &mid);
+        assert!(lines.contains(&"a=sendonly"), "round {round}: {lines:?}");
+        let ssrc = format!("a=ssrc:{} ", track.ssrc);
+        assert!(
+            lines.iter().any(|line| line.starts_with(&ssrc)),
+            "round {round}: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with(&format!("a=msid:{id} "))),
+            "round {round}: {lines:?}"
+        );
+        assert!(offerer
+            .remove_local_audio_track_with_id(&id)
+            .await
+            .expect("remove"));
+        renegotiate_offer(&offerer, &answerer).await;
+    }
+
+    offerer.close().await.ok();
+    answerer.close().await.ok();
+}
+
+#[tokio::test]
+async fn concurrent_adds_with_one_id_yield_one_track() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let config = WebRtcConfig::loopback();
+    let (offerer, answerer) = connect_loopback(&config).await.expect("loopback");
+
+    let attempts: Vec<_> = (0..8)
+        .map(|_| {
+            let offerer = Arc::clone(&offerer);
+            tokio::spawn(async move {
+                offerer
+                    .add_local_audio_track_with_id("publisher-race", opus())
+                    .await
+            })
+        })
+        .collect();
+    let mut won = 0;
+    for attempt in attempts {
+        if attempt.await.expect("join").is_ok() {
+            won += 1;
+        }
+    }
+    assert_eq!(won, 1, "exactly one concurrent add may win the id");
+    assert_eq!(offerer.local_audio_tracks().len(), 1);
+    let offer = renegotiate_offer(&offerer, &answerer).await;
+    assert_eq!(
+        offer.matches("a=msid:publisher-race ").count(),
+        1,
+        "one section for the id: {offer}"
+    );
+
+    offerer.close().await.ok();
+    answerer.close().await.ok();
+}
