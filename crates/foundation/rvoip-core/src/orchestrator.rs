@@ -613,6 +613,29 @@ impl ConnectionLifecycleTaskSupervisor {
     }
 }
 
+/// Finalizes a Session whose [`Orchestrator::end_session_bounded`] future
+/// was dropped before it finished, so the Session never stays `Ending`.
+struct FinalizeOnDrop<'a> {
+    core: &'a Orchestrator,
+    /// `None` once the shutdown completed normally.
+    session_id: Option<SessionId>,
+    reason: EndReason,
+}
+
+impl Drop for FinalizeOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(session_id) = self.session_id.take() else {
+            return;
+        };
+        // Finalization may spawn vCon work; without a runtime the Session
+        // stays `Ending` and a later `end_session` finalizes it.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let _ = self.core.end_session_inner(session_id, self.reason.clone());
+    }
+}
+
 impl PreparedOutboundSupervisor {
     fn new(capacity: usize) -> Self {
         Self {
@@ -4831,7 +4854,10 @@ impl Orchestrator {
             .map(|entry| Arc::clone(entry.value()))
             .ok_or_else(|| RvoipError::SessionNotFound(session_id.clone()))?;
         let sess = sess_arc.read().expect("session lock poisoned");
-        if matches!(sess.state, SessionState::Ended | SessionState::Failed) {
+        if matches!(
+            sess.state,
+            SessionState::Ending | SessionState::Ended | SessionState::Failed
+        ) {
             return Err(RvoipError::InvalidState(
                 "originate_connection: target session is ended",
             ));
@@ -4898,7 +4924,7 @@ impl Orchestrator {
         let mut session_guard = session.write().expect("session lock poisoned");
         if matches!(
             session_guard.state,
-            SessionState::Ended | SessionState::Failed
+            SessionState::Ending | SessionState::Ended | SessionState::Failed
         ) {
             return Err(RvoipError::InvalidState(
                 "route_inbound_connection: target session is ended",
@@ -5065,7 +5091,7 @@ impl Orchestrator {
         let mut session_guard = session.write().expect("session lock poisoned");
         if matches!(
             session_guard.state,
-            SessionState::Ended | SessionState::Failed
+            SessionState::Ending | SessionState::Ended | SessionState::Failed
         ) {
             return Err(RvoipError::InvalidState(
                 "originate_connection: target session is ended",
@@ -7055,6 +7081,148 @@ impl Orchestrator {
     /// Ended or Failed Session returns `Ok(())`.
     #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
     pub async fn end_session(&self, session_id: SessionId, reason: EndReason) -> Result<()> {
+        self.end_session_inner(session_id, reason).map(|_| ())
+    }
+
+    /// End a Session and each of its transport Connections, within a time
+    /// bound, before finalizing it.
+    ///
+    /// The order is:
+    /// 1. The Session moves to [`SessionState::Ending`]. From here on it
+    ///    admits no new Connection or Participant (inbound accept, outbound
+    ///    originate and `join_session` are refused).
+    /// 2. Every member Connection is ended through its adapter, all at once,
+    ///    each under `per_connection_timeout`. A Connection that has already
+    ///    gone away counts as [`ConnectionShutdownOutcome::Ended`](crate::session::ConnectionShutdownOutcome::Ended); an
+    ///    adapter that does not answer in time is abandoned and reported as
+    ///    [`ConnectionShutdownOutcome::TimedOut`](crate::session::ConnectionShutdownOutcome::TimedOut).
+    /// 3. The Session is finalized exactly as [`Self::end_session`] does it
+    ///    (vCon, recording links, AI teardown, `SessionEnded`), whatever the
+    ///    Connection outcomes were.
+    ///
+    /// [`Self::end_session`] is unchanged and still leaves the Connections to
+    /// the caller. A Session that already ended returns a report with
+    /// `finalized == false` and no Connections. A Session that is already
+    /// `Ending` (another bounded shutdown is waiting on its Connections, or
+    /// one was abandoned) is finalized at once, with no Connections in the
+    /// report; the other shutdown then reports `finalized == false`.
+    /// If this future is dropped before it completes, the Session is
+    /// finalized on drop, so it never stays `Ending`.
+    #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
+    pub async fn end_session_bounded(
+        &self,
+        session_id: SessionId,
+        reason: EndReason,
+        per_connection_timeout: Duration,
+    ) -> Result<crate::session::SessionShutdownReport> {
+        use crate::session::{ConnectionShutdownOutcome, SessionShutdownReport};
+
+        let sess_arc = self
+            .sessions
+            .get(&session_id)
+            .map(|e| Arc::clone(e.value()))
+            .ok_or_else(|| RvoipError::SessionNotFound(session_id.clone()))?;
+        let members = {
+            let mut sess = sess_arc.write().expect("session lock poisoned");
+            match sess.state {
+                SessionState::Ended | SessionState::Failed => {
+                    return Ok(SessionShutdownReport {
+                        session_id,
+                        connections: Vec::new(),
+                        finalized: false,
+                    });
+                }
+                SessionState::Ending => None,
+                SessionState::Initiating | SessionState::Active => {
+                    // Binding commits check the state under this lock, so no
+                    // Connection joins after this snapshot.
+                    sess.state = SessionState::Ending;
+                    Some(sess.connections.keys().cloned().collect::<Vec<_>>())
+                }
+            }
+        };
+        let Some(members) = members else {
+            // Already Ending: finalize rather than wait on someone else's
+            // (possibly abandoned) shutdown.
+            let finalized = self.end_session_inner(session_id.clone(), reason)?;
+            return Ok(SessionShutdownReport {
+                session_id,
+                connections: Vec::new(),
+                finalized,
+            });
+        };
+        // Finalizes the Session if this future is dropped while the
+        // Connections are ending, so it never stays `Ending`.
+        let mut abandoned = FinalizeOnDrop {
+            core: self,
+            session_id: Some(session_id.clone()),
+            reason: reason.clone(),
+        };
+
+        let mut connections = Vec::with_capacity(members.len());
+        let mut ending = tokio::task::JoinSet::new();
+        for connection_id in members {
+            match self.adapter_for_cleanup(&connection_id) {
+                Ok(adapter) => {
+                    let reason = reason.clone();
+                    ending.spawn(async move {
+                        let outcome = match tokio::time::timeout(
+                            per_connection_timeout,
+                            adapter.end(connection_id.clone(), reason),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) | Ok(Err(RvoipError::ConnectionNotFound(_))) => {
+                                ConnectionShutdownOutcome::Ended
+                            }
+                            Ok(Err(error)) => ConnectionShutdownOutcome::Failed {
+                                error: error.to_string(),
+                            },
+                            Err(_) => ConnectionShutdownOutcome::TimedOut,
+                        };
+                        (connection_id, outcome)
+                    });
+                }
+                // Already forgotten: the Connection ended on its own.
+                Err(RvoipError::ConnectionNotFound(_)) => {
+                    connections.push((connection_id, ConnectionShutdownOutcome::Ended));
+                }
+                Err(error) => connections.push((
+                    connection_id,
+                    ConnectionShutdownOutcome::Failed {
+                        error: error.to_string(),
+                    },
+                )),
+            }
+        }
+        while let Some(joined) = ending.join_next().await {
+            match joined {
+                Ok(entry) => connections.push(entry),
+                Err(error) => warn!(%error, "bounded connection end task failed"),
+            }
+        }
+        for (connection_id, outcome) in &connections {
+            if *outcome != ConnectionShutdownOutcome::Ended {
+                warn!(
+                    connection_id = %connection_id,
+                    ?outcome,
+                    "connection did not end cleanly during bounded session shutdown"
+                );
+            }
+        }
+
+        abandoned.session_id = None;
+        let finalized = self.end_session_inner(session_id.clone(), reason)?;
+        Ok(SessionShutdownReport {
+            session_id,
+            connections,
+            finalized,
+        })
+    }
+
+    /// Body of [`Self::end_session`]. Returns `true` when this call
+    /// finalized the Session, `false` when it had already ended.
+    fn end_session_inner(&self, session_id: SessionId, reason: EndReason) -> Result<bool> {
         let sess_arc = self
             .sessions
             .get(&session_id)
@@ -7065,7 +7233,7 @@ impl Orchestrator {
         let (conv_id, members) = {
             let mut sess = sess_arc.write().expect("session lock poisoned");
             if matches!(sess.state, SessionState::Ended | SessionState::Failed) {
-                return Ok(());
+                return Ok(false);
             }
             sess.state = SessionState::Ended;
             sess.ended_at = Some(now);
@@ -7102,7 +7270,7 @@ impl Orchestrator {
         }
 
         self.finalize_ended_session(session_id, conv_id, now);
-        Ok(())
+        Ok(true)
     }
 
     /// Shared tail of every Session end, explicit or automatic: link the

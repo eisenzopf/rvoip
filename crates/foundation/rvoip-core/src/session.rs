@@ -65,3 +65,54 @@ impl fmt::Debug for Session {
             .finish()
     }
 }
+
+/// How one Connection ended during
+/// [`Orchestrator::end_session_bounded`](crate::orchestrator::Orchestrator::end_session_bounded).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ConnectionShutdownOutcome {
+    /// The adapter accepted the end request within the time bound, or the
+    /// Connection had already gone away.
+    Ended,
+    /// The adapter did not answer within the per-Connection time bound. The
+    /// end request was abandoned; the Session was finalized anyway.
+    TimedOut,
+    /// The adapter refused the end request.
+    Failed {
+        /// The adapter's error, rendered for logs.
+        error: String,
+    },
+}
+
+/// The outcome of
+/// [`Orchestrator::end_session_bounded`](crate::orchestrator::Orchestrator::end_session_bounded).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SessionShutdownReport {
+    /// The Session that was shut down.
+    pub session_id: SessionId,
+    /// One entry per Connection that was a member when shutdown began, in
+    /// no particular order.
+    pub connections: Vec<(ConnectionId, ConnectionShutdownOutcome)>,
+    /// `true` when this call finalized the Session (emitted `SessionEnded`).
+    /// `false` when the Session had already ended, or a concurrent
+    /// `end_session` finalized it while the Connections were ending.
+    pub finalized: bool,
+}
+
+impl SessionShutdownReport {
+    /// Connections that did not answer within the time bound.
+    pub fn timed_out(&self) -> impl Iterator<Item = &ConnectionId> {
+        self.connections
+            .iter()
+            .filter(|(_, outcome)| *outcome == ConnectionShutdownOutcome::TimedOut)
+            .map(|(id, _)| id)
+    }
+
+    /// `true` when every Connection ended within the time bound.
+    pub fn all_connections_ended(&self) -> bool {
+        self.connections
+            .iter()
+            .all(|(_, outcome)| *outcome == ConnectionShutdownOutcome::Ended)
+    }
+}
