@@ -7852,7 +7852,10 @@ impl Orchestrator {
     /// [`Self::set_ai_activity_content`] enabled it.
     ///
     /// Fails with [`RvoipError::ConnectionNotFound`] when the source
-    /// Connection has no Session or the speaker Connection is not in it.
+    /// Connection has no Session or the speaker Connection is not in it,
+    /// [`RvoipError::SessionNotFound`] when the Session ended while the
+    /// report was being resolved, and [`RvoipError::InvalidState`] when the
+    /// Session's lock is poisoned.
     pub fn report_ai_activity(&self, report: crate::ai_activity::AiActivityReport) -> Result<()> {
         use crate::ai_activity::{sanitize_tool_name, AiActivityKind};
         let crate::ai_activity::AiActivityReport {

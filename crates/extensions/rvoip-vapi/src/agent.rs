@@ -400,6 +400,9 @@ impl VapiAdapter {
         // The supervisor's own receiver, so the provider's `endedReason` is
         // seen regardless of whether the application reads events.
         let supervisor_provider_events = call_events.subscribe();
+        // Subscribed before the bridge, like `initial_events`, so the first
+        // message's activity (often the greeting's speech start) is kept.
+        let activity_events = call_events.subscribe();
 
         let bridge_id = match orchestrator
             .bridge_connections(caller_connection_id.clone(), vapi_connection_id.clone())
@@ -424,7 +427,7 @@ impl VapiAdapter {
         // core AI activity events until the pair ends.
         tokio::spawn(forward_ai_activity(
             Arc::downgrade(orchestrator),
-            call_events.subscribe(),
+            activity_events,
             completion.clone(),
             caller_connection_id.clone(),
             vapi_connection_id.clone(),
