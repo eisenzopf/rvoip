@@ -2004,6 +2004,10 @@ pub struct Orchestrator {
     /// Live Session-scoped recordings and transcriptions. While zero, a
     /// Connection joining a Session skips the coverage lookups entirely.
     session_observers: Arc<AtomicUsize>,
+    /// Live Connection-scoped recordings, transcriptions and listeners, the
+    /// observers a same-participant handoff can move. While zero, a handoff
+    /// commit skips the follow scan entirely.
+    connection_observers: Arc<AtomicUsize>,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -2038,8 +2042,8 @@ pub(crate) struct RecordingHandle {
     /// start time.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Counts this recording among the live Session observers while it is
-    /// Session-scoped.
-    pub _session_observer: Option<ObserverCount>,
+    /// Session-scoped, or among the Connection observers otherwise.
+    pub _observer: ObserverCount,
 }
 pub(crate) struct TranscriptionHandle {
     pub media: MediaTapHandle,
@@ -2054,8 +2058,8 @@ pub(crate) struct TranscriptionHandle {
     /// Each leg's own stop token, a child of the transcription's.
     pub leg_stops: HashMap<ConnectionId, CancellationToken>,
     /// Counts this transcription among the live Session observers while it
-    /// is Session-scoped.
-    pub _session_observer: Option<ObserverCount>,
+    /// is Session-scoped, or among the Connection observers otherwise.
+    pub _observer: ObserverCount,
 }
 
 /// One live observer in a count; dropping it takes it out again.
@@ -2436,6 +2440,8 @@ pub(crate) struct MediaTaskHandle {
     /// Present for a Connection-targeted listener, which moves with a
     /// same-participant handoff.
     follow: Option<ListenerFollow>,
+    /// Counts a Connection-targeted listener among the Connection observers.
+    _connection_observer: Option<ObserverCount>,
 }
 
 /// Lets a same-participant handoff move a Connection-targeted listener.
@@ -2826,6 +2832,7 @@ impl Orchestrator {
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
             session_observers: Arc::new(AtomicUsize::new(0)),
+            connection_observers: Arc::new(AtomicUsize::new(0)),
         });
         orchestrator
             .self_weak
@@ -2943,6 +2950,7 @@ impl Orchestrator {
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
             session_observers: Arc::new(AtomicUsize::new(0)),
+            connection_observers: Arc::new(AtomicUsize::new(0)),
         });
         orchestrator
             .self_weak
@@ -13206,9 +13214,11 @@ impl Orchestrator {
                 session_id: covered_session.clone(),
                 covered: Arc::new(Mutex::new(covered)),
                 _permit: permit,
-                _session_observer: covered_session
-                    .as_ref()
-                    .map(|_| ObserverCount::new(&self.session_observers)),
+                _observer: ObserverCount::new(if covered_session.is_some() {
+                    &self.session_observers
+                } else {
+                    &self.connection_observers
+                }),
             },
         );
         if let Some(session_id) = recording_session {
@@ -13515,9 +13525,11 @@ impl Orchestrator {
                 provider_name,
                 covered: Arc::new(Mutex::new(covered)),
                 leg_stops,
-                _session_observer: covered_session
-                    .as_ref()
-                    .map(|_| ObserverCount::new(&self.session_observers)),
+                _observer: ObserverCount::new(if covered_session.is_some() {
+                    &self.session_observers
+                } else {
+                    &self.connection_observers
+                }),
             },
         );
         if let Some(session_id) = &covered_session {
@@ -14483,6 +14495,9 @@ impl Orchestrator {
             MediaTaskHandle {
                 abort: task.abort_handle(),
                 connection_ids: connection_ids.clone(),
+                _connection_observer: follow
+                    .as_ref()
+                    .map(|_| ObserverCount::new(&self.connection_observers)),
                 follow,
             },
         );
@@ -15992,6 +16007,11 @@ impl Orchestrator {
     /// down) and the attachment names `target`. Tapping `target` and then
     /// retiring the source's routes runs in the background.
     fn begin_attachment_follow(&self, source: &ConnectionId, target: &ConnectionId) {
+        // With no Connection-scoped observer live anywhere, a handoff pays
+        // one atomic load here.
+        if self.connection_observers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
         if source == target || !self.same_participant(source, target) {
             return;
         }
