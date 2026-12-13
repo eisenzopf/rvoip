@@ -596,6 +596,23 @@ impl UctpCoordinator {
         Arc::clone(&self.pending)
     }
 
+    /// Reserve one more peer-local `stream_local_id` from this coordinator's
+    /// counter, for a Stream the adapter opens itself (for example a
+    /// subscriber Stream on a substrate without a datagram media router).
+    ///
+    /// The value never repeats on this peer and never collides with ids the
+    /// coordinator assigns to negotiated Streams. Coordinators whose media
+    /// ids come from an external binder (`BindMediaStreams`) must not use
+    /// this; they get [`UctpError::InvalidStreamBinding`].
+    pub fn allocate_stream_local_id(&self) -> Result<u16> {
+        if self.external_media_binding.load(Ordering::Acquire) {
+            return Err(UctpError::InvalidStreamBinding("external-media-binding"));
+        }
+        self.allocate_peer_stream_local_ids(1)?
+            .pop()
+            .ok_or(UctpError::StreamHandleExhausted)
+    }
+
     /// Install the peer's authenticated wire-to-core resource authority.
     ///
     /// Substrates must call this immediately after construction and before

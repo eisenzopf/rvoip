@@ -7640,10 +7640,14 @@ impl Orchestrator {
                     .and_then(|reg| reg.entry(sid, &strm_id.to_string()))
                     .and_then(|entry| entry.codec.clone())
                     .unwrap_or_else(crate::capability::default_audio_codec);
-                match adapter
-                    .allocate_subscriber_stream(subscriber_connid.clone(), frame.kind, codec)
-                    .await
-                {
+                let request = crate::adapter::SubscriberStreamRequest::new(
+                    subscriber_connid.clone(),
+                    publisher.clone(),
+                    key.3.clone(),
+                    frame.kind,
+                    codec,
+                );
+                match adapter.allocate_subscriber_stream_for(request).await {
                     Ok(stream) => {
                         self.subscriber_streams
                             .insert(key.clone(), Arc::clone(&stream));

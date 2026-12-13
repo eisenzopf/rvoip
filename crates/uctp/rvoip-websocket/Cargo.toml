@@ -51,6 +51,10 @@ name = "media_bridge_loopback"
 required-features = ["media-webrtc"]
 
 [[test]]
+name = "subscriber_tracks"
+required-features = ["media-webrtc"]
+
+[[test]]
 name = "ws_bridge_flow"
 required-features = ["media-webrtc"]
 
