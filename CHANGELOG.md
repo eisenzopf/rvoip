@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.9 — 2026-12-13
+
 ### Fixed
 
 - `rvoip-amazon-a2a` no longer refuses calls when many set up at once. All
