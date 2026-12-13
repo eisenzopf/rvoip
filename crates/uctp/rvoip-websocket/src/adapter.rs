@@ -118,6 +118,12 @@ pub struct UctpWsConfig {
     /// unchanged. Only enabled under the `wss` feature.
     #[cfg(feature = "wss")]
     pub tls: Option<Arc<rustls::ServerConfig>>,
+    /// Give each subscribed publisher Stream its own WebRTC track toward a
+    /// subscriber, announced with `connection.update` `subscriber-track`.
+    /// Off by default: subscribers then receive fanned-out media on their
+    /// primary audio track, as before. Takes effect with the `media-webrtc`
+    /// feature. See [`Self::with_webrtc_subscriber_tracks`].
+    pub webrtc_subscriber_tracks: bool,
 }
 
 impl UctpWsConfig {
@@ -134,7 +140,26 @@ impl UctpWsConfig {
             application_handler: None,
             #[cfg(feature = "wss")]
             tls: None,
+            webrtc_subscriber_tracks: false,
         }
+    }
+
+    /// Opt in to per-publisher WebRTC tracks for subscribers.
+    ///
+    /// With this on (and the `media-webrtc` feature), when the Orchestrator
+    /// fans a publisher's Stream out to a subscriber on this adapter, the
+    /// server adds a send-only audio track for that Stream to the
+    /// subscriber's PeerConnection, re-offers with `connection.update`
+    /// `renegotiate-media`, applies the client's answer, and announces the
+    /// track with `connection.update` `subscriber-track` (`mid`, `ssrc`,
+    /// `stream_local_id`) before forwarding media on it. A subscriber in a
+    /// room with several publishers can then tell them apart. A client that
+    /// acks the re-offer without answering keeps receiving on its primary
+    /// track. See CONVERSATION_PROTOCOL.md, "Subscriber tracks on
+    /// WebSocket+WebRTC".
+    pub fn with_webrtc_subscriber_tracks(mut self) -> Self {
+        self.webrtc_subscriber_tracks = true;
+        self
     }
 
     pub fn with_application_handler(
@@ -208,6 +233,9 @@ pub struct UctpWsAdapter {
     events_rx: StdMutex<Option<mpsc::Receiver<OrchestratorAdapterEvent>>>,
     local_addr: SocketAddr,
     client_url: Option<Url>,
+    #[cfg(feature = "media-webrtc")]
+    subscriber_tracks:
+        Option<Arc<DashMap<ConnectionId, Arc<crate::subscriber_tracks::SubscriberTrackRoute>>>>,
 }
 
 impl UctpWsAdapter {
@@ -248,6 +276,10 @@ impl UctpWsAdapter {
             events_rx: StdMutex::new(Some(events_rx)),
             local_addr,
             client_url: config.client_url,
+            #[cfg(feature = "media-webrtc")]
+            subscriber_tracks: config
+                .webrtc_subscriber_tracks
+                .then(|| Arc::new(DashMap::new())),
         }))
     }
 
@@ -573,6 +605,54 @@ impl ConnectionAdapter for UctpWsAdapter {
         Err(RvoipError::NotImplemented(
             "rvoip-websocket::allocate_subscriber_stream (pending webrtc-rs media plane)",
         ))
+    }
+
+    #[cfg(feature = "media-webrtc")]
+    async fn allocate_subscriber_stream_for(
+        &self,
+        request: rvoip_core::adapter::SubscriberStreamRequest,
+    ) -> RvoipResult<Arc<dyn MediaStream>> {
+        let Some(tracks) = self.subscriber_tracks.as_ref() else {
+            return self
+                .allocate_subscriber_stream(request.subscriber, request.kind, request.codec)
+                .await;
+        };
+        let route = self
+            .route(&request.subscriber)
+            .ok_or_else(|| RvoipError::ConnectionNotFound(request.subscriber.clone()))?;
+        if route.route_cancel.is_cancelled() {
+            return Err(RvoipError::InvalidState("UCTP route is ending"));
+        }
+        // Forget per-Connection state for routes that have ended.
+        tracks.retain(|conn, _| self.routes.contains_key(conn));
+        let state = tracks
+            .entry(request.subscriber.clone())
+            .or_default()
+            .clone();
+        // A client without subscriber tracks keeps the primary-track path.
+        if state.unsupported() || request.kind != rvoip_core::stream::StreamKind::Audio {
+            return Err(RvoipError::NotImplemented(
+                "rvoip-websocket::allocate_subscriber_stream (no subscriber tracks on this connection)",
+            ));
+        }
+        let bridge = route.bridge.lock().clone().ok_or(RvoipError::InvalidState(
+            "WebSocket connection has no WebRTC media yet",
+        ))?;
+        let local_id = route
+            .coordinator
+            .allocate_stream_local_id()
+            .map_err(|error| RvoipError::Adapter(format!("allocate stream_local_id: {error}")))?;
+        let stream = crate::subscriber_tracks::start(
+            request.subscriber,
+            route,
+            bridge,
+            state,
+            request.publisher_stream,
+            request.kind,
+            request.codec,
+            local_id,
+        );
+        Ok(stream as Arc<dyn MediaStream>)
     }
 
     async fn send_message(&self, conn: ConnectionId, message: Message) -> RvoipResult<()> {

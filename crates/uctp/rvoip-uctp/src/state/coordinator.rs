@@ -300,6 +300,13 @@ enum PeerAuthState {
     },
 }
 
+/// Bookkeeping for [`UctpCoordinator::allocate_stream_local_id`].
+#[derive(Default)]
+struct AdapterStreamLocalIds {
+    outstanding: std::collections::HashSet<u16>,
+    released: Vec<u16>,
+}
+
 impl std::fmt::Debug for PeerAuthState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -368,6 +375,10 @@ pub struct UctpCoordinator {
     /// Entries intentionally survive Connection teardown so delayed datagrams
     /// can never target a newly rebound Stream.
     announced_stream_local_ids: Mutex<HashMap<u16, ConnectionId>>,
+    /// Ids handed out by [`Self::allocate_stream_local_id`] that are still
+    /// held, and those given back unused with
+    /// [`Self::release_stream_local_id`], which are handed out again first.
+    adapter_stream_local_ids: Mutex<AdapterStreamLocalIds>,
     /// Per-peer auth state (plan §7 G1). Transitions
     /// `Unauthenticated → Authenticated { .. }` in [`handle_auth_response`]
     /// on a successful bearer validation; consulted by every non-auth
@@ -563,6 +574,7 @@ impl UctpCoordinator {
             external_media_binding: AtomicBool::new(false),
             next_stream_local_id: Mutex::new(1),
             announced_stream_local_ids: Mutex::new(HashMap::new()),
+            adapter_stream_local_ids: Mutex::new(AdapterStreamLocalIds::default()),
             peer_auth: Arc::new(Mutex::new(PeerAuthState::Unauthenticated)),
             replay_cache: caps
                 .replay_protection
@@ -594,6 +606,43 @@ impl UctpCoordinator {
     /// matched responses via `Pending::deliver`. Drained on `shutdown()`.
     pub fn pending(&self) -> Arc<Pending> {
         Arc::clone(&self.pending)
+    }
+
+    /// Reserve one more peer-local `stream_local_id` from this coordinator's
+    /// counter, for a Stream the adapter opens itself (for example a
+    /// subscriber Stream on a substrate without a datagram media router).
+    ///
+    /// The value never repeats on this peer and never collides with ids the
+    /// coordinator assigns to negotiated Streams. Coordinators whose media
+    /// ids come from an external binder (`BindMediaStreams`) must not use
+    /// this; they get [`UctpError::InvalidStreamBinding`].
+    pub fn allocate_stream_local_id(&self) -> Result<u16> {
+        if self.external_media_binding.load(Ordering::Acquire) {
+            return Err(UctpError::InvalidStreamBinding("external-media-binding"));
+        }
+        let mut held = self.adapter_stream_local_ids.lock();
+        let local_id = match held.released.pop() {
+            Some(local_id) => local_id,
+            None => self
+                .allocate_peer_stream_local_ids(1)?
+                .pop()
+                .ok_or(UctpError::StreamHandleExhausted)?,
+        };
+        held.outstanding.insert(local_id);
+        Ok(local_id)
+    }
+
+    /// Give back an id from [`Self::allocate_stream_local_id`] that was
+    /// never sent to the peer, so the next allocation reuses it.
+    ///
+    /// Only call this when no envelope carrying `local_id` went on the wire:
+    /// an id the peer has seen must not be reused. Ids this method did not
+    /// hand out, and ids already released, are ignored.
+    pub fn release_stream_local_id(&self, local_id: u16) {
+        let mut held = self.adapter_stream_local_ids.lock();
+        if held.outstanding.remove(&local_id) {
+            held.released.push(local_id);
+        }
     }
 
     /// Install the peer's authenticated wire-to-core resource authority.
@@ -661,6 +710,7 @@ impl UctpCoordinator {
             external_media_binding: AtomicBool::new(false),
             next_stream_local_id: Mutex::new(1),
             announced_stream_local_ids: Mutex::new(HashMap::new()),
+            adapter_stream_local_ids: Mutex::new(AdapterStreamLocalIds::default()),
             peer_auth: Arc::new(Mutex::new(PeerAuthState::Unauthenticated)),
             replay_cache: caps
                 .replay_protection
@@ -761,6 +811,7 @@ impl UctpCoordinator {
             external_media_binding: AtomicBool::new(false),
             next_stream_local_id: Mutex::new(1),
             announced_stream_local_ids: Mutex::new(HashMap::new()),
+            adapter_stream_local_ids: Mutex::new(AdapterStreamLocalIds::default()),
             peer_auth: Arc::new(Mutex::new(PeerAuthState::Unauthenticated)),
             replay_cache: caps
                 .replay_protection

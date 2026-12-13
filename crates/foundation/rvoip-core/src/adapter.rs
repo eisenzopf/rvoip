@@ -322,6 +322,46 @@ pub fn legacy_normalized_event_receiver(
     receiver
 }
 
+/// What [`ConnectionAdapter::allocate_subscriber_stream_for`] is asked to
+/// allocate: a stream on `subscriber`'s Connection carrying `publisher`'s
+/// Stream `publisher_stream`.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct SubscriberStreamRequest {
+    /// The subscribing Connection the stream is allocated on.
+    pub subscriber: ConnectionId,
+    /// The publishing Connection.
+    pub publisher: ConnectionId,
+    /// The publisher Stream the new stream carries. For a layered source
+    /// this is the source's id.
+    pub publisher_stream: crate::ids::StreamId,
+    /// The media kind.
+    pub kind: crate::stream::StreamKind,
+    /// The codec the publisher negotiated, or the default audio codec.
+    pub codec: crate::capability::CodecInfo,
+}
+
+impl SubscriberStreamRequest {
+    /// A request for `subscriber` to receive `publisher`'s
+    /// `publisher_stream`.
+    #[must_use]
+    pub fn new(
+        subscriber: ConnectionId,
+        publisher: ConnectionId,
+        publisher_stream: crate::ids::StreamId,
+        kind: crate::stream::StreamKind,
+        codec: crate::capability::CodecInfo,
+    ) -> Self {
+        Self {
+            subscriber,
+            publisher,
+            publisher_stream,
+            kind,
+            codec,
+        }
+    }
+}
+
 /// The cross-transport adapter contract. Every transport-specific crate
 /// (rvoip-sip, rvoip-webrtc, rvoip-quic, rvoip-webtransport, rvoip-websocket)
 /// implements this so the [`crate::Orchestrator`] can dispatch generically.
@@ -594,6 +634,22 @@ pub trait ConnectionAdapter: Send + Sync {
         Err(RvoipError::NotImplemented(
             "ConnectionAdapter::allocate_subscriber_stream",
         ))
+    }
+
+    /// Allocate a per-subscription MediaStream knowing which publisher
+    /// Stream it carries.
+    ///
+    /// [`crate::Orchestrator::fanout_frame`] calls this. The default
+    /// forwards to [`Self::allocate_subscriber_stream`], so adapters that
+    /// only implement that keep working. Adapters that must tell the
+    /// subscriber which publisher Stream a new track carries (the WebSocket
+    /// fallback's `subscriber-track` announcement) override this one.
+    async fn allocate_subscriber_stream_for(
+        &self,
+        request: SubscriberStreamRequest,
+    ) -> Result<Arc<dyn MediaStream>> {
+        self.allocate_subscriber_stream(request.subscriber, request.kind, request.codec)
+            .await
     }
 
     async fn send_message(&self, conn: ConnectionId, message: Message) -> Result<()>;

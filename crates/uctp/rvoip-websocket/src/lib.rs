@@ -25,6 +25,8 @@ pub mod client;
 pub mod errors;
 pub mod media_bridge;
 pub mod server;
+#[cfg(feature = "media-webrtc")]
+mod subscriber_tracks;
 
 pub use adapter::{ConversationCreateHook, UctpWsAdapter, UctpWsConfig, ADAPTER_EVENT_CAP};
 pub use client::UctpWsClient;
