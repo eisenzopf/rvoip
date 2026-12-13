@@ -1,0 +1,55 @@
+{
+  "name": "01_advertise_and_dispatch",
+  "description": "An installed handler advertises its profile in auth.challenge. A command whose string payload.profile matches is dispatched to the handler; the reply is correlated with in_reply_to and inherits the request's cid, sid and connid.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": {
+        "reply": {
+          "type": "ack",
+          "payload": {
+            "accepted": true
+          }
+        }
+      },
+      "replay": "compare-content"
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec01a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "type": "ack",
+        "payload": {
+          "accepted": true
+        },
+        "inherit_ids": true
+      }
+    }
+  ],
+  "handler_calls": {
+    "handle": 1,
+    "replay": 0
+  }
+}

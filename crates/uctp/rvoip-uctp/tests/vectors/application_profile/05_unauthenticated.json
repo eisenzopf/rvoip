@@ -1,0 +1,58 @@
+{
+  "name": "05_unauthenticated",
+  "description": "A profile command before authentication is refused with 401 and never reaches the handler.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": {
+        "reply": {
+          "type": "ack",
+          "payload": {
+            "accepted": true
+          }
+        }
+      },
+      "replay": "compare-content"
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "phase": "before_auth",
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec05a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "type": "error",
+        "payload": {
+          "code": 401,
+          "category": "auth",
+          "reason": "unauthenticated"
+        },
+        "inherit_ids": false
+      }
+    }
+  ],
+  "handler_calls": {
+    "handle": 0,
+    "replay": 0
+  }
+}

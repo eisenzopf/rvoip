@@ -1,0 +1,50 @@
+{
+  "name": "03_non_string_profile_is_data",
+  "description": "A payload.profile that is not a JSON string does not select a profile: the envelope keeps its ordinary dispatch path even with a handler installed.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": {
+        "reply": {
+          "type": "ack",
+          "payload": {
+            "accepted": true
+          }
+        }
+      },
+      "replay": "compare-content"
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec03a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": 7,
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": null,
+      "compare_with_profile_removed": true
+    }
+  ],
+  "handler_calls": {
+    "handle": 0,
+    "replay": 0
+  }
+}

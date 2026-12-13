@@ -1,0 +1,83 @@
+{
+  "name": "11_refusal_does_not_consume_id",
+  "description": "Refused commands (401, 403, 429, 501) do not record their envelope id, so the same id can be sent again and reaches handle, not replay.",
+  "server": {
+    "handler": {
+      "profile": "example/control-v1",
+      "on_handle": {
+        "reply": {
+          "type": "ack",
+          "payload": {
+            "accepted": true
+          }
+        }
+      },
+      "replay": "compare-content"
+    }
+  },
+  "advertisement": {
+    "application_profiles": [
+      "example/control-v1"
+    ]
+  },
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec11a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "uninstalled/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "type": "error",
+        "payload": {
+          "code": 501,
+          "category": "capability",
+          "reason": "unsupported-application-profile"
+        },
+        "inherit_ids": false
+      }
+    },
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec11a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": {
+        "type": "ack",
+        "payload": {
+          "accepted": true
+        },
+        "inherit_ids": true
+      }
+    }
+  ],
+  "handler_calls": {
+    "handle": 1,
+    "replay": 0
+  }
+}

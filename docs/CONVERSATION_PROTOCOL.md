@@ -1590,6 +1590,186 @@ UCTP uses a single integer version field (`v` on every envelope). The current re
 
 The version negotiation happens implicitly: each envelope declares its version. A receiver that cannot speak the offered version replies with `error` code `505` (`version-not-supported`) and the sender retries at a lower version.
 
+## 17. Application command profiles
+
+An application command profile lets a server host carry its own typed commands
+over the ordinary UCTP envelope (§3) without a new envelope type or wire
+version. This section specifies only the generic mechanism: advertisement,
+opt-in, the gates a profile command passes, how replies and errors are formed,
+and replay. It does **not** define any standard profile payload; each profile
+owns its command schema. The rvoip reference implementation is
+`rvoip_uctp::application::ApplicationHandler`, installed on the coordinator.
+
+Shared wire vectors for everything in this section live in
+`crates/uctp/rvoip-uctp/tests/vectors/application_profile/`. The Rust
+coordinator tests and the `sdk/uctp-js` client tests both run them.
+
+### 17.1 Profile names and advertisement
+
+A profile is named by an opaque, nonempty string chosen by the host, for
+example `example/control-v1`. Put a version in the name: a changed command
+schema is a new profile name. A server serves at most one profile per
+connection in this revision.
+
+A server that serves a profile lists it in the `auth.challenge` it sends in
+reply to `auth.hello` (§5.2):
+
+```json
+{
+  "type": "auth.challenge",
+  "in_reply_to": "<auth.hello.id>",
+  "payload": {
+    "nonce": "...",
+    "accepted_methods": ["bearer"],
+    "server_capabilities": {
+      "...": "...",
+      "application_profiles": ["example/control-v1"]
+    }
+  }
+}
+```
+
+A server that serves no profile omits `application_profiles` entirely.
+
+A client that needs a profile MAY list it in `auth.hello.payload.capabilities.application_profiles`;
+servers do not act on that list in this revision. The client MUST check the
+advertisement before it sends `auth.response`, and MUST NOT send its credential
+to a server that does not advertise the profile it needs. Clients that use no
+profile ignore the field.
+
+### 17.2 Opting in: `payload.profile`
+
+A client opts a single envelope into a profile by putting the profile name in
+a top-level **string** field `payload.profile`. Any envelope `type` may carry
+it; the profile, not the type, decides what the command means. Everything else
+in the envelope (`id`, `cid`, `sid`, `connid`, the rest of `payload`) is passed
+to the profile unchanged.
+
+```json
+{
+  "v": 1, "type": "message.send", "id": "env_...", "ts": "...",
+  "cid": "conv_...", "sid": "sess_...", "connid": "conn_...",
+  "payload": { "profile": "example/control-v1", "...": "profile-defined" }
+}
+```
+
+How a server routes an envelope:
+
+| Server state | `payload.profile` | Result |
+|---|---|---|
+| Serves no profile | anything, or absent | Ordinary dispatch. The field is plain data: the envelope gets exactly the reply it would get without it. |
+| Serves a profile | absent, or not a JSON string | Ordinary dispatch. |
+| Serves a profile | the served name | Profile dispatch (§17.3). |
+| Serves a profile | any other string | `error 501` `capability` / `unsupported-application-profile`. |
+
+A correlated reply to a request the server itself is waiting on (`in_reply_to`
+matching a pending server request) is delivered to that waiter and never
+reaches profile dispatch.
+
+### 17.3 Gates, in order
+
+A profile command passes these checks in this order. The first that fails
+answers the command and stops it; the handler never runs.
+
+1. Protocol version (§16): `505`.
+2. RFC 9421 signature, when the server verifies signatures (§5.5): `401`.
+3. Authentication: the peer has a live authenticated session, else `401` `auth` / `unauthenticated`.
+4. Stateful authority over a Session already bound on this connection, when
+   `sid` names one: the server's own `auth` error (for example `403`).
+5. Profile name (§17.2): `501`.
+6. Scope: the principal holds the profile's required scope, else `403` `auth` /
+   `insufficient-scope`. The default required scope is
+   **`uctp:conversation-control`**; a profile may name a different one. The
+   per-type scope policy for ordinary dispatch does not apply to profile
+   commands.
+7. Handler capacity, only when concurrent dispatch is on (§17.5): `429`.
+8. Replay check (§17.6), which picks `handle` or `replay`.
+
+After the gates the profile handler owns everything else: Conversation
+membership, authorization of every recipient or resource the command names,
+schema validation of its payload, and durable idempotency. Passing the gates
+proves who the peer is and that it may use the profile, not that it may act on
+the objects it names.
+
+### 17.4 Replies
+
+Every profile command gets exactly one correlated reply, except when the
+connection closes first.
+
+- **Success.** The reply is whatever envelope the profile returns (for example
+  `ack`, or a profile event type). The server sets `in_reply_to` to the
+  command's `id`, and copies the command's `cid`, `sid` and `connid` into the
+  reply wherever the profile left them unset.
+- **Profile error.** The reply is an `error` envelope (§11.1) with
+  `category: "application"` and the profile's own `code` and `reason`, with
+  the same `in_reply_to` and copied ids. Profiles SHOULD use §11.2 codes (for
+  example `409` for a conflict, `422` for an invalid command).
+- **Server-generated rejection** (§17.3, §17.5). An `error` envelope with
+  `in_reply_to` set. It may omit `cid`, `sid` and `connid`; clients correlate
+  on `in_reply_to` only.
+
+The profile may also send further, uncorrelated envelopes to the peer (events,
+progress) at any time while the connection is open.
+
+### 17.5 Time and concurrency limits
+
+Each handler call has an upper bound (rvoip default: 5 s,
+`UctpCoordinatorCaps::application_handler_timeout`). When it expires the
+server abandons the call and replies `error 504` `transient` /
+`application-handler-timeout`. The command's effect may or may not have
+happened; the client treats the outcome as unknown. Long work belongs on a
+background task that reports through uncorrelated envelopes, with the command
+answered early.
+
+By default a connection runs one handler call at a time, inline with its other
+signaling: a slow call delays every later envelope of the connection. A server
+may enable concurrent dispatch with a per-connection limit N
+(`application_handler_concurrency`). Then each call runs on its own, later
+envelopes (for example a cancel) are dispatched while it is pending, and its
+reply is sent when it completes, so replies may arrive out of order. A command
+that arrives while N calls are in flight is refused at once with `error 429`
+`transient` / `application-handler-busy` rather than queued. In concurrent mode
+a handler that crashes is answered with `error 500` `transient` /
+`application-handler-panic`.
+
+When the connection closes, in-flight calls are cancelled and their replies are
+dropped.
+
+### 17.6 Replay
+
+The server keeps a bounded, per-connection cache of envelope `id`s (rvoip
+default window: 5 minutes, `UctpCoordinatorCaps::replay_protection`). It is
+transport replay protection, not an idempotency store: it does not survive a
+reconnect.
+
+- An `id` is recorded only when the command passes every gate in §17.3. A
+  command refused with `401`, `403`, `429` or `501` leaves no record, so the
+  client may send the same `id` again.
+- The first accepted delivery of an `id` runs the profile's **handle**.
+- A later delivery of the same `id` inside the window runs the profile's
+  **replay** instead. Replay MUST NOT repeat any effect. It MAY return the
+  stored outcome of the first delivery, and only if the new envelope's content
+  (`payload`, `cid`, `sid`, `connid`) equals the stored command; otherwise it
+  answers `409`, for example `request-content-changed`. A profile that keeps no
+  outcomes answers every replay with `409` `application` / `duplicate-request`
+  (the rvoip default).
+- With replay protection disabled (a development configuration) there is no
+  cache and every delivery runs handle.
+
+Because the cache is per connection and bounded, a profile whose commands have
+effects MUST persist its own idempotency keyed on the command `id` (or a
+profile-defined key) before it acts, so a client may resend a command whose
+outcome it does not know after a timeout or a reconnect. Clients MUST NOT
+resend a command automatically. When an application resends one whose outcome
+is unknown, it MUST resend the exact envelope it first sent, with the same `id`
+and content.
+
+### 17.7 Compatibility
+
+This mechanism is additive (§16): no new envelope type and no version change.
+A server that serves no profile behaves exactly as before, and a client that
+sends no `payload.profile` sees ordinary dispatch on every server.
+
 ---
 
 **Reviewers:** §3 (envelope format), §5 (auth), §7 (lifecycle), §8 (capabilities), and §10 (media transport) are the load-bearing sections — those settle the wire shape. §12 (interop) pins down the gateway boundary, which is the unique architectural commitment of UCTP relative to SIP and WebRTC.

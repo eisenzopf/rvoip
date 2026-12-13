@@ -92,7 +92,9 @@ Licensed under the MIT License — see [LICENSE](https://github.com/eisenzopf/rv
 ## Opt-in application command profiles
 
 A host can implement `application::ApplicationHandler` to expose its command
-profile through the existing UCTP envelope. Install it on the coordinator before
+profile through the existing UCTP envelope. The wire behaviour is specified in
+[`docs/CONVERSATION_PROTOCOL.md` §17](https://github.com/eisenzopf/rvoip/blob/main/docs/CONVERSATION_PROTOCOL.md#17-application-command-profiles),
+with shared Rust/JavaScript vectors in `tests/vectors/application_profile/`. Install it on the coordinator before
 connecting ingress. The WebSocket and QUIC adapters provide
 `UctpWsConfig::with_application_handler` and
 `UctpQuicConfig::with_application_handler` and install the handler for each peer.

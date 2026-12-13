@@ -1,0 +1,35 @@
+{
+  "name": "02_no_handler_profile_is_data",
+  "description": "Without an installed handler nothing is advertised and payload.profile is ordinary data: the envelope gets exactly the reply it would get without the field, never 501.",
+  "server": {
+    "handler": null
+  },
+  "advertisement": null,
+  "steps": [
+    {
+      "send": {
+        "v": 1,
+        "type": "message.send",
+        "id": "env_vec02a",
+        "ts": "2026-01-01T00:00:00Z",
+        "cid": "conv_vector",
+        "sid": "sess_vector",
+        "connid": "conn_vector",
+        "payload": {
+          "profile": "example/control-v1",
+          "to": [
+            "part_recipient"
+          ],
+          "medium": "sms",
+          "body": "vector"
+        }
+      },
+      "expect": null,
+      "compare_with_profile_removed": true
+    }
+  ],
+  "handler_calls": {
+    "handle": 0,
+    "replay": 0
+  }
+}
