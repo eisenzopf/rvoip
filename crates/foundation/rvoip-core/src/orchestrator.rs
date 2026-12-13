@@ -6051,6 +6051,93 @@ impl Orchestrator {
         Ok(id)
     }
 
+    /// Restore Conversations from a versioned store after a restart.
+    ///
+    /// Opt-in: nothing calls this for you. Call it at start-up, before
+    /// traffic, with the store your application has been writing. Every
+    /// stored Conversation whose id this Orchestrator does not already hold
+    /// is restored as stored, state included. Each Session the record lists
+    /// as live is restored in the `Failed` state, with
+    /// [`RECOVERED_SESSION_FAILURE_DETAIL`](crate::store::RECOVERED_SESSION_FAILURE_DETAIL)
+    /// as its end reason, and an `Event::SessionFailed` is emitted for it:
+    /// its media and Connections died with the old process and are never
+    /// revived. A restored Conversation's `sessions` list can also name
+    /// Sessions that had already ended; those are not restored. Restored
+    /// Conversations emit no `ConversationOpened`. With
+    /// [`Config::conversation_store_mirroring`](crate::Config::conversation_store_mirroring)
+    /// on, each restored Conversation is written to the mirror store.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when it cannot list its records, and
+    /// `InvalidState` in bounded lifecycle mode, where identities need fresh
+    /// creation authority that stored identities cannot carry.
+    pub async fn recover_conversations(
+        &self,
+        store: &dyn crate::store::VersionedConversationStore,
+    ) -> Result<crate::store::ConversationRecovery> {
+        if self.bounded_connection_lifecycles_enabled() {
+            return Err(RvoipError::InvalidState(
+                "conversation recovery is not available with bounded lifecycles",
+            ));
+        }
+        let records = store.list_records().await?;
+        let mut recovery = crate::store::ConversationRecovery::default();
+        let now = Utc::now();
+        for record in records {
+            let id = record.conversation.id.clone();
+            let tenant_id = record.conversation.tenant_id.clone();
+            match self.conversations.entry(id.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(_) => {
+                    recovery.skipped.push(id);
+                    continue;
+                }
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    // As in `open_conversation_with_id`: queue the snapshot
+                    // before the Conversation becomes visible, so no later
+                    // change can be mirrored ahead of it.
+                    self.conversation_mirror.put(&record.conversation);
+                    slot.insert(Arc::new(RwLock::new(record.conversation)));
+                }
+            }
+            self.conversations_by_tenant
+                .entry(tenant_id)
+                .or_default()
+                .insert(id.clone());
+            for recorded in record.live_sessions {
+                if self.sessions.contains_key(&recorded.id) {
+                    continue;
+                }
+                let session = Session {
+                    id: recorded.id.clone(),
+                    conversation_id: id.clone(),
+                    state: SessionState::Failed,
+                    medium: recorded.medium,
+                    participants: HashSet::new(),
+                    connections: HashMap::new(),
+                    negotiated_capabilities: CapabilityIntersection::default(),
+                    started_at: recorded.started_at,
+                    ended_at: Some(now),
+                    end_reason: Some(EndReason::Failed {
+                        detail: crate::store::RECOVERED_SESSION_FAILURE_DETAIL.to_owned(),
+                    }),
+                };
+                self.sessions
+                    .insert(recorded.id.clone(), Arc::new(RwLock::new(session)));
+                recovery.failed_sessions.push(recorded.id);
+            }
+            recovery.restored.push(id);
+        }
+        for session_id in &recovery.failed_sessions {
+            self.emit(Event::SessionFailed {
+                session_id: session_id.clone(),
+                detail: crate::store::RECOVERED_SESSION_FAILURE_DETAIL.to_owned(),
+                at: now,
+            });
+        }
+        Ok(recovery)
+    }
+
     /// Snapshot of live Conversation ids. Used by UCTP `conversation.list`.
     pub fn live_conversation_ids(&self) -> Vec<ConversationId> {
         self.conversations.iter().map(|e| e.key().clone()).collect()
