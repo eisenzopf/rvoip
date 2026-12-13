@@ -151,6 +151,7 @@ use rvoip_sip_core::{Method, Request, Response, StatusCode};
 use super::{
     common::{CallHandle, DialogHandle},
     ApiError, ApiResult, DialogStats, RegisterDispatchError, RegisterDispatchKind,
+    RequestDispatchError, RequestDispatchKind,
 };
 use crate::config::DialogManagerConfig;
 use crate::diagnostics::safe_log::method_class;
@@ -1609,6 +1610,173 @@ impl UnifiedDialogApi {
             .await
     }
 
+    /// [`make_call`](Self::make_call) reporting a failure's stage as a typed
+    /// [`RequestDispatchKind`]. The error converts into the same [`ApiError`]
+    /// the untyped method returns.
+    pub async fn make_call_classified(
+        &self,
+        from_uri: &str,
+        to_uri: &str,
+        sdp_offer: Option<String>,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.make_call_with_id_classified(from_uri, to_uri, sdp_offer, None)
+            .await
+    }
+
+    /// [`make_call_with_id`](Self::make_call_with_id) reporting a failure's
+    /// stage as a typed [`RequestDispatchKind`].
+    pub async fn make_call_with_id_classified(
+        &self,
+        from_uri: &str,
+        to_uri: &str,
+        sdp_offer: Option<String>,
+        call_id: Option<String>,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.make_call_classified_inner(
+            None,
+            InviteRequestOptions {
+                from_uri: from_uri.to_string(),
+                to_uri: to_uri.to_string(),
+                sdp: sdp_offer,
+                call_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// [`make_call_for_session`](Self::make_call_for_session) reporting a
+    /// failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn make_call_for_session_classified(
+        &self,
+        session_id: &str,
+        from_uri: &str,
+        to_uri: &str,
+        sdp_offer: Option<String>,
+        call_id: Option<String>,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.make_call_classified_inner(
+            Some(session_id.to_string()),
+            InviteRequestOptions {
+                from_uri: from_uri.to_string(),
+                to_uri: to_uri.to_string(),
+                sdp: sdp_offer,
+                call_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// [`make_call_with_extra_headers`](Self::make_call_with_extra_headers)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn make_call_with_extra_headers_classified(
+        &self,
+        from_uri: &str,
+        to_uri: &str,
+        sdp_offer: Option<String>,
+        extra_headers: Vec<rvoip_sip_core::types::TypedHeader>,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.make_call_classified_inner(
+            None,
+            InviteRequestOptions {
+                from_uri: from_uri.to_string(),
+                to_uri: to_uri.to_string(),
+                sdp: sdp_offer,
+                extra_headers,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// [`make_call_with_extra_headers_for_session`](Self::make_call_with_extra_headers_for_session)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn make_call_with_extra_headers_for_session_classified(
+        &self,
+        session_id: &str,
+        from_uri: &str,
+        to_uri: &str,
+        sdp_offer: Option<String>,
+        call_id: Option<String>,
+        extra_headers: Vec<rvoip_sip_core::types::TypedHeader>,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.make_call_classified_inner(
+            Some(session_id.to_string()),
+            InviteRequestOptions {
+                from_uri: from_uri.to_string(),
+                to_uri: to_uri.to_string(),
+                sdp: sdp_offer,
+                call_id,
+                extra_headers,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// [`send_invite_with_options`](Self::send_invite_with_options) reporting
+    /// a failure's stage as a typed [`RequestDispatchKind`]: for example
+    /// [`RequestDispatchKind::DestinationUnresolved`] when the target host
+    /// does not resolve. The error converts into the same [`ApiError`] the
+    /// untyped method returns.
+    pub async fn send_invite_with_options_classified(
+        &self,
+        opts: InviteRequestOptions,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.manager
+            .send_invite_with_options_classified(None, opts)
+            .await
+    }
+
+    /// [`send_invite_with_options_for_session`](Self::send_invite_with_options_for_session)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_options_for_session_classified(
+        &self,
+        session_id: &str,
+        opts: InviteRequestOptions,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.manager
+            .send_invite_with_options_classified(Some(session_id.to_string()), opts)
+            .await
+    }
+
+    /// One path for every `make_call*_classified` twin, with the same
+    /// arguments the untyped `make_call*` methods pass to the manager.
+    async fn make_call_classified_inner(
+        &self,
+        session_id: Option<String>,
+        opts: InviteRequestOptions,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        self.manager
+            .make_call_inner_classified(
+                &opts.from_uri,
+                &opts.to_uri,
+                opts.sdp,
+                opts.call_id,
+                session_id,
+                opts.extra_headers,
+                opts.from_display,
+                opts.contact_uri,
+                opts.outbound_proxy_uri,
+                opts.supported_100rel,
+                opts.registered_flow_routes,
+            )
+            .await
+    }
+
+    /// [`plan_initial_invite`](Self::plan_initial_invite) reporting a
+    /// failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn plan_initial_invite_classified(
+        &self,
+        session_id: Option<String>,
+        opts: InviteRequestOptions,
+    ) -> Result<PlannedInitialInvite, RequestDispatchError> {
+        self.manager
+            .plan_initial_invite_classified(session_id, opts)
+            .await
+    }
+
     /// Plan an outbound initial INVITE without installing or emitting it.
     pub async fn plan_initial_invite(
         &self,
@@ -1757,6 +1925,96 @@ impl UnifiedDialogApi {
     ) -> ApiResult<TransactionKey> {
         self.manager
             .send_request_in_dialog(dialog_id, method, body)
+            .await
+    }
+
+    /// [`send_request_in_dialog`](Self::send_request_in_dialog) reporting a
+    /// failure's method and stage as a typed [`RequestDispatchKind`]. The
+    /// error converts into the same [`ApiError`] the untyped method returns.
+    pub async fn send_request_in_dialog_classified(
+        &self,
+        dialog_id: &DialogId,
+        method: Method,
+        body: Option<bytes::Bytes>,
+    ) -> Result<TransactionKey, RequestDispatchError> {
+        self.manager
+            .send_request_in_dialog_classified(dialog_id, method, body)
+            .await
+    }
+
+    /// [`send_invite_with_auth`](Self::send_invite_with_auth) reporting a
+    /// failure's stage as a typed [`RequestDispatchKind`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_invite_with_auth_classified(
+        &self,
+        dialog_id: &DialogId,
+        sdp: Option<String>,
+        auth_header_name: &str,
+        auth_header_value: String,
+        extras: Vec<rvoip_sip_core::types::TypedHeader>,
+        from_display: Option<String>,
+        contact_override: Option<String>,
+    ) -> Result<TransactionKey, RequestDispatchError> {
+        self.manager
+            .send_invite_with_auth_classified(
+                dialog_id,
+                sdp,
+                auth_header_name,
+                auth_header_value,
+                extras,
+                from_display,
+                contact_override,
+            )
+            .await
+    }
+
+    /// [`send_invite_with_auth_options`](Self::send_invite_with_auth_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_auth_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: InviteAuthRetryOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
+        self.manager
+            .send_invite_with_auth_options_classified(dialog_id, opts)
+            .await
+    }
+
+    /// [`send_invite_with_session_timer_override`](Self::send_invite_with_session_timer_override)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_session_timer_override_classified(
+        &self,
+        dialog_id: &DialogId,
+        sdp: Option<String>,
+        session_secs: u32,
+        min_se: u32,
+    ) -> Result<TransactionKey, RequestDispatchError> {
+        self.manager
+            .send_invite_with_session_timer_override_classified(
+                dialog_id,
+                sdp,
+                session_secs,
+                min_se,
+            )
+            .await
+    }
+
+    /// [`send_invite_with_session_timer_options`](Self::send_invite_with_session_timer_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_session_timer_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: InviteAuthRetryOptions,
+        session_secs: u32,
+        min_se: u32,
+    ) -> Result<TransactionKey, RequestDispatchError> {
+        self.manager
+            .send_invite_with_session_timer_options_classified(
+                dialog_id,
+                opts,
+                session_secs,
+                min_se,
+            )
             .await
     }
 
@@ -2905,9 +3163,45 @@ impl UnifiedDialogApi {
         from_tag: Option<String>,
         extra_headers: Vec<TypedHeader>,
     ) -> ApiResult<Response> {
+        self.send_message_out_of_dialog_with_extras_classified(
+            target_uri,
+            from_uri,
+            body,
+            content_type,
+            authorization,
+            cseq,
+            call_id,
+            from_tag,
+            extra_headers,
+        )
+        .await
+        .map_err(ApiError::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_message_out_of_dialog_with_extras_classified(
+        &self,
+        target_uri: &str,
+        from_uri: &str,
+        body: String,
+        content_type: Option<String>,
+        authorization: Option<String>,
+        cseq: u32,
+        call_id: Option<String>,
+        from_tag: Option<String>,
+        extra_headers: Vec<TypedHeader>,
+    ) -> Result<Response, RequestDispatchError> {
+        let fail = |kind: RequestDispatchKind, error: ApiError| {
+            RequestDispatchError::new(Method::Message, kind, error)
+        };
         let dest_uri = target_uri
             .parse::<rvoip_sip_core::Uri>()
-            .map_err(|_error| ApiError::protocol("Invalid MESSAGE target URI"))?;
+            .map_err(|_error| {
+                fail(
+                    RequestDispatchKind::RequestBuildFailed,
+                    ApiError::protocol("Invalid MESSAGE target URI"),
+                )
+            })?;
         let local_addr = self.manager.core().local_address_for_uri(&dest_uri);
         let extras_opt = if extra_headers.is_empty() {
             None
@@ -2926,17 +3220,33 @@ impl UnifiedDialogApi {
             from_tag,
             extras_opt,
         )
-        .map_err(|_error| ApiError::protocol("Failed to build MESSAGE request"))?;
+        .map_err(|_error| {
+            fail(
+                RequestDispatchKind::RequestBuildFailed,
+                ApiError::protocol("Failed to build MESSAGE request"),
+            )
+        })?;
 
         let destination = self
             .manager
             .inner_manager()
             .resolve_uri_to_socketaddr(&dest_uri)
             .await
-            .ok_or_else(|| ApiError::protocol("Failed to resolve MESSAGE target URI"))?;
+            .ok_or_else(|| {
+                fail(
+                    RequestDispatchKind::DestinationUnresolved,
+                    ApiError::protocol("Failed to resolve MESSAGE target URI"),
+                )
+            })?;
 
-        self.send_non_dialog_request(request, destination, std::time::Duration::from_secs(10))
-            .await
+        self.send_non_dialog_request_classified(
+            request,
+            destination,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map(|(response, _route)| response)
+        .map_err(|(kind, error)| fail(RequestDispatchKind::from_register_kind(kind), error))
     }
 
     /// Send NOTIFY for REFER implicit subscription (RFC 3515)
@@ -3237,13 +3547,24 @@ impl UnifiedDialogApi {
         &self,
         opts: MessageRequestOptions,
     ) -> ApiResult<Response> {
+        self.send_message_out_of_dialog_with_options_classified(opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_message_out_of_dialog_with_options`](Self::send_message_out_of_dialog_with_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`].
+    pub async fn send_message_out_of_dialog_with_options_classified(
+        &self,
+        opts: MessageRequestOptions,
+    ) -> Result<Response, RequestDispatchError> {
         let body_string = String::from_utf8_lossy(&opts.body).to_string();
         let content_type = if opts.content_type.is_empty() {
             None
         } else {
             Some(opts.content_type.clone())
         };
-        self.send_message_out_of_dialog_with_extras(
+        self.send_message_out_of_dialog_with_extras_classified(
             &opts.to_uri,
             &opts.from_uri,
             body_string,
@@ -3262,10 +3583,31 @@ impl UnifiedDialogApi {
         &self,
         opts: OptionsRequestOptions,
     ) -> ApiResult<Response> {
+        self.send_options_out_of_dialog_with_options_classified(opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_options_out_of_dialog_with_options`](Self::send_options_out_of_dialog_with_options)
+    /// reporting a failure's stage as a typed [`RequestDispatchKind`]: for
+    /// example [`RequestDispatchKind::DestinationUnresolved`] when the target
+    /// host does not resolve.
+    pub async fn send_options_out_of_dialog_with_options_classified(
+        &self,
+        opts: OptionsRequestOptions,
+    ) -> Result<Response, RequestDispatchError> {
+        let fail = |kind: RequestDispatchKind, error: ApiError| {
+            RequestDispatchError::new(Method::Options, kind, error)
+        };
         let dest_uri = opts
             .to_uri
             .parse::<rvoip_sip_core::Uri>()
-            .map_err(|_error| ApiError::protocol("Invalid OPTIONS target URI"))?;
+            .map_err(|_error| {
+                fail(
+                    RequestDispatchKind::RequestBuildFailed,
+                    ApiError::protocol("Invalid OPTIONS target URI"),
+                )
+            })?;
         let local_addr = self.manager.core().local_address_for_uri(&dest_uri);
         let extras_opt = if opts.extra_headers.is_empty() {
             None
@@ -3282,18 +3624,30 @@ impl UnifiedDialogApi {
             opts.from_tag,
             extras_opt,
         )
-        .map_err(|_error| ApiError::protocol("Failed to build OPTIONS request"))?;
+        .map_err(|_error| {
+            fail(
+                RequestDispatchKind::RequestBuildFailed,
+                ApiError::protocol("Failed to build OPTIONS request"),
+            )
+        })?;
 
         let destination = self
             .manager
             .inner_manager()
             .resolve_uri_to_socketaddr(&dest_uri)
             .await
-            .ok_or_else(|| ApiError::protocol("Failed to resolve OPTIONS target URI"))?;
+            .ok_or_else(|| {
+                fail(
+                    RequestDispatchKind::DestinationUnresolved,
+                    ApiError::protocol("Failed to resolve OPTIONS target URI"),
+                )
+            })?;
 
         let timeout = opts.timeout.unwrap_or_else(|| Duration::from_secs(8));
-        self.send_non_dialog_request(request, destination, timeout)
+        self.send_non_dialog_request_classified(request, destination, timeout)
             .await
+            .map(|(response, _route)| response)
+            .map_err(|(kind, error)| fail(RequestDispatchKind::from_register_kind(kind), error))
     }
 
     // ========================================

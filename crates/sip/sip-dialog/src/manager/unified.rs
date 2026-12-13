@@ -117,7 +117,7 @@ use rvoip_sip_core::{Method, Request, Response, StatusCode, Uri};
 
 use crate::api::{
     common::{CallHandle, DialogHandle},
-    ApiError, ApiResult,
+    ApiError, ApiResult, RequestDispatchError, RequestDispatchKind,
 };
 use crate::config::DialogManagerConfig;
 use crate::diagnostics::safe_log::method_class;
@@ -275,6 +275,7 @@ pub enum InitialInviteWireOutcome {
 pub struct InitialInviteDispatchError {
     owner: InitialInviteOwner,
     wire_outcome: InitialInviteWireOutcome,
+    dispatch_kind: RequestDispatchKind,
     error: ApiError,
 }
 
@@ -291,8 +292,18 @@ impl InitialInviteDispatchError {
         &self.error
     }
 
+    /// The fixed stage at which the INVITE dispatch failed.
+    pub fn dispatch_kind(&self) -> RequestDispatchKind {
+        self.dispatch_kind
+    }
+
     pub fn into_api_error(self) -> ApiError {
         self.error
+    }
+
+    /// Discard the owner and keep the typed dispatch failure.
+    pub fn into_request_dispatch_error(self) -> RequestDispatchError {
+        RequestDispatchError::new(Method::Invite, self.dispatch_kind, self.error)
     }
 }
 
@@ -302,6 +313,7 @@ impl std::fmt::Debug for InitialInviteDispatchError {
             .debug_struct("InitialInviteDispatchError")
             .field("owner", &self.owner)
             .field("wire_outcome", &self.wire_outcome)
+            .field("dispatch_kind", &self.dispatch_kind)
             .finish_non_exhaustive()
     }
 }
@@ -324,6 +336,7 @@ pub struct InitialInviteDispatchCompletion {
     wire_outcome: InitialInviteWireOutcome,
     transaction_id: Option<TransactionKey>,
     error: Option<ApiError>,
+    dispatch_kind: RequestDispatchKind,
 }
 
 impl InitialInviteDispatchCompletion {
@@ -343,6 +356,12 @@ impl InitialInviteDispatchCompletion {
         self.error.as_ref()
     }
 
+    /// The fixed stage at which dispatch failed, when [`error`](Self::error)
+    /// is present.
+    pub fn dispatch_kind(&self) -> Option<RequestDispatchKind> {
+        self.error.as_ref().map(|_| self.dispatch_kind)
+    }
+
     pub fn into_result(
         self,
     ) -> Result<(InitialInviteOwner, TransactionKey), InitialInviteDispatchError> {
@@ -351,11 +370,13 @@ impl InitialInviteDispatchCompletion {
             (_, Some(error)) => Err(InitialInviteDispatchError {
                 owner: self.owner,
                 wire_outcome: self.wire_outcome,
+                dispatch_kind: self.dispatch_kind,
                 error,
             }),
             _ => Err(InitialInviteDispatchError {
                 owner: self.owner,
                 wire_outcome: self.wire_outcome,
+                dispatch_kind: RequestDispatchKind::Other,
                 error: ApiError::internal(
                     "Initial INVITE dispatch completed without a transaction",
                 ),
@@ -405,6 +426,7 @@ impl InitialInviteDispatch {
                 error: Some(ApiError::internal(
                     "Initial INVITE dispatch completion was already consumed",
                 )),
+                dispatch_kind: RequestDispatchKind::Other,
             },
             InitialInviteDispatchTask::Running(completion) => match completion.await {
                 Ok(completion) => completion,
@@ -417,6 +439,7 @@ impl InitialInviteDispatch {
                         wire_outcome: InitialInviteWireOutcome::Unknown,
                         transaction_id: None,
                         error: Some(ApiError::internal("Initial INVITE dispatch task failed")),
+                        dispatch_kind: RequestDispatchKind::Other,
                     }
                 }
             },
@@ -1056,16 +1079,39 @@ impl UnifiedDialogManager {
     pub async fn plan_initial_invite(
         &self,
         pre_register_session_id: Option<String>,
-        mut options: crate::api::unified::InviteRequestOptions,
+        options: crate::api::unified::InviteRequestOptions,
     ) -> ApiResult<PlannedInitialInvite> {
+        self.plan_initial_invite_classified(pre_register_session_id, options)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`plan_initial_invite`](Self::plan_initial_invite) reporting the
+    /// failed stage as a typed [`RequestDispatchKind`].
+    pub async fn plan_initial_invite_classified(
+        &self,
+        pre_register_session_id: Option<String>,
+        mut options: crate::api::unified::InviteRequestOptions,
+    ) -> Result<PlannedInitialInvite, RequestDispatchError> {
         use rvoip_sip_core::types::header::HeaderName;
+        let build_failed = |error: ApiError| {
+            RequestDispatchError::new(
+                Method::Invite,
+                RequestDispatchKind::RequestBuildFailed,
+                error,
+            )
+        };
 
         if !self.config.supports_outgoing_calls() {
-            return Err(ApiError::Configuration {
-                message: "Outgoing calls not supported in Server mode".to_string(),
-            });
+            return Err(RequestDispatchError::new(
+                Method::Invite,
+                RequestDispatchKind::Other,
+                ApiError::Configuration {
+                    message: "Outgoing calls not supported in Server mode".to_string(),
+                },
+            ));
         }
-        crate::api::unified::validate_initial_invite_options(&options)?;
+        crate::api::unified::validate_initial_invite_options(&options).map_err(build_failed)?;
 
         if let Some(authorization) = options.precomputed_authorization.take() {
             options.extra_headers.insert(
@@ -1075,23 +1121,23 @@ impl UnifiedDialogManager {
                     authorization,
                 )
                 .map_err(|_| {
-                    ApiError::protocol("INVITE Authorization failed wire-safety validation")
+                    build_failed(ApiError::protocol(
+                        "INVITE Authorization failed wire-safety validation",
+                    ))
                 })?,
             );
         }
 
-        let local_uri: Uri = options
-            .from_uri
-            .parse()
-            .map_err(|_| ApiError::Configuration {
+        let local_uri: Uri = options.from_uri.parse().map_err(|_| {
+            build_failed(ApiError::Configuration {
                 message: "Invalid caller URI".to_string(),
-            })?;
-        let remote_uri: Uri = options
-            .to_uri
-            .parse()
-            .map_err(|_| ApiError::Configuration {
+            })
+        })?;
+        let remote_uri: Uri = options.to_uri.parse().map_err(|_| {
+            build_failed(ApiError::Configuration {
                 message: "Invalid target URI".to_string(),
-            })?;
+            })
+        })?;
         let call_id = options
             .call_id
             .clone()
@@ -1280,6 +1326,7 @@ impl UnifiedDialogManager {
                 error: Some(ApiError::internal(
                     "Initial INVITE dispatch requires a Tokio runtime",
                 )),
+                dispatch_kind: RequestDispatchKind::Other,
             })),
             Ok(runtime) => {
                 let accepting = self
@@ -1298,6 +1345,7 @@ impl UnifiedDialogManager {
                         error: Some(ApiError::Dialog {
                             message: "Initial INVITE dispatch admission is closed".to_string(),
                         }),
+                        dispatch_kind: RequestDispatchKind::AdmissionRefused,
                     }))
                 } else {
                     let task_token = Uuid::new_v4();
@@ -1379,6 +1427,7 @@ impl UnifiedDialogManager {
                 error: Some(ApiError::Dialog {
                     message: "Initial INVITE installation is not dispatchable".to_string(),
                 }),
+                dispatch_kind: RequestDispatchKind::AdmissionRefused,
             };
         }
         lease.disarm();
@@ -1434,25 +1483,31 @@ impl UnifiedDialogManager {
                     wire_outcome: InitialInviteWireOutcome::Sent,
                     transaction_id: Some(transaction_id),
                     error: None,
+                    dispatch_kind: RequestDispatchKind::Other,
                 }
             }
             Err(failure) => {
                 if failure.wire_was_attempted() {
                     self.mark_initial_invite_wire_unknown(&owner);
+                    let error = failure.into_dialog_error();
                     InitialInviteDispatchCompletion {
                         owner,
                         wire_outcome: InitialInviteWireOutcome::Unknown,
                         transaction_id: None,
-                        error: Some(ApiError::from(failure.into_dialog_error())),
+                        dispatch_kind: RequestDispatchKind::from_dialog_error(&error),
+                        error: Some(ApiError::from(error)),
                     }
                 } else {
-                    let error = ApiError::from(failure.into_dialog_error());
+                    let error = failure.into_dialog_error();
+                    let dispatch_kind = RequestDispatchKind::from_dialog_error(&error);
+                    let error = ApiError::from(error);
                     self.rollback_zero_wire_dispatch(&owner).await;
                     InitialInviteDispatchCompletion {
                         owner,
                         wire_outcome: InitialInviteWireOutcome::ZeroWire,
                         transaction_id: None,
                         error: Some(error),
+                        dispatch_kind,
                     }
                 }
             }
@@ -2313,9 +2368,28 @@ impl UnifiedDialogManager {
         pre_register_session_id: Option<String>,
         opts: crate::api::unified::InviteRequestOptions,
     ) -> ApiResult<CallHandle> {
-        use rvoip_sip_core::types::header::HeaderName;
+        self.send_invite_with_options_classified(pre_register_session_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
 
-        crate::api::unified::validate_initial_invite_options(&opts)?;
+    /// [`send_invite_with_options`](Self::send_invite_with_options) reporting
+    /// the failed stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_options_classified(
+        &self,
+        pre_register_session_id: Option<String>,
+        opts: crate::api::unified::InviteRequestOptions,
+    ) -> Result<CallHandle, RequestDispatchError> {
+        use rvoip_sip_core::types::header::HeaderName;
+        let build_failed = |error: ApiError| {
+            RequestDispatchError::new(
+                Method::Invite,
+                RequestDispatchKind::RequestBuildFailed,
+                error,
+            )
+        };
+
+        crate::api::unified::validate_initial_invite_options(&opts).map_err(build_failed)?;
 
         let mut extra_headers = opts.extra_headers;
         if let Some(auth) = opts.precomputed_authorization {
@@ -2329,12 +2403,14 @@ impl UnifiedDialogManager {
                     auth,
                 )
                 .map_err(|_| {
-                    ApiError::protocol("INVITE Authorization failed wire-safety validation")
+                    build_failed(ApiError::protocol(
+                        "INVITE Authorization failed wire-safety validation",
+                    ))
                 })?,
             );
         }
 
-        self.make_call_inner(
+        self.make_call_inner_classified(
             &opts.from_uri,
             &opts.to_uri,
             opts.sdp,
@@ -2365,9 +2441,44 @@ impl UnifiedDialogManager {
         supported_100rel: bool,
         registered_flow_routes: Vec<rvoip_sip_transport::TransportRoute>,
     ) -> ApiResult<CallHandle> {
+        self.make_call_inner_classified(
+            from_uri,
+            to_uri,
+            sdp_offer,
+            call_id,
+            pre_register_session_id,
+            extra_headers,
+            from_display,
+            contact_override,
+            outbound_proxy_uri,
+            supported_100rel,
+            registered_flow_routes,
+        )
+        .await
+        .map_err(ApiError::from)
+    }
+
+    /// Classified form of the `make_call_*` family: every public
+    /// `make_call*` method has a `*_classified` twin on the API that calls
+    /// this with the same arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn make_call_inner_classified(
+        &self,
+        from_uri: &str,
+        to_uri: &str,
+        sdp_offer: Option<String>,
+        call_id: Option<String>,
+        pre_register_session_id: Option<String>,
+        extra_headers: Vec<rvoip_sip_core::types::TypedHeader>,
+        from_display: Option<String>,
+        contact_override: Option<String>,
+        outbound_proxy_uri: Option<Uri>,
+        supported_100rel: bool,
+        registered_flow_routes: Vec<rvoip_sip_transport::TransportRoute>,
+    ) -> Result<CallHandle, RequestDispatchError> {
         info!("Making outgoing call with caller and target URIs present");
         let plan = self
-            .plan_initial_invite(
+            .plan_initial_invite_classified(
                 pre_register_session_id,
                 crate::api::unified::InviteRequestOptions {
                     from_uri: from_uri.to_string(),
@@ -2384,7 +2495,9 @@ impl UnifiedDialogManager {
                 },
             )
             .await?;
-        let installed = self.install_initial_invite(plan)?;
+        let installed = self.install_initial_invite(plan).map_err(|error| {
+            RequestDispatchError::new(Method::Invite, RequestDispatchKind::AdmissionRefused, error)
+        })?;
         let completion = self.dispatch_initial_invite(installed).wait().await;
         let (owner, _transaction_key) = match completion.into_result() {
             Ok(success) => success,
@@ -2392,7 +2505,7 @@ impl UnifiedDialogManager {
                 if error.wire_outcome() == InitialInviteWireOutcome::Unknown {
                     self.supervise_wire_unknown_cleanup(error.owner().clone());
                 }
-                return Err(error.into_api_error());
+                return Err(error.into_request_dispatch_error());
             }
         };
         let dialog_id = owner.dialog_id().clone();
@@ -2547,13 +2660,27 @@ impl UnifiedDialogManager {
         method: Method,
         body: Option<bytes::Bytes>,
     ) -> ApiResult<TransactionKey> {
+        self.send_request_in_dialog_classified(dialog_id, method, body)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_request_in_dialog`](Self::send_request_in_dialog) reporting
+    /// the failed stage as a typed [`RequestDispatchKind`].
+    pub async fn send_request_in_dialog_classified(
+        &self,
+        dialog_id: &DialogId,
+        method: Method,
+        body: Option<bytes::Bytes>,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         let method_label = method_class(&method);
         debug!("Sending {} request in dialog {}", method_label, dialog_id);
 
         self.core
-            .send_request(dialog_id, method, body)
+            .send_request(dialog_id, method.clone(), body)
             .await
             .map_err(|e| {
+                let kind = RequestDispatchKind::from_dialog_error(&e);
                 // Log SIP protocol validation errors as WARN (not ERROR) since they're often expected
                 if e.to_string().contains("requires remote tag")
                     || e.to_string().contains("protocol error")
@@ -2568,7 +2695,7 @@ impl UnifiedDialogManager {
                         method_label, dialog_id
                     );
                 }
-                if e.to_string().contains("requires remote tag")
+                let error = if e.to_string().contains("requires remote tag")
                     || e.to_string().contains("protocol error")
                 {
                     ApiError::Protocol {
@@ -2578,7 +2705,8 @@ impl UnifiedDialogManager {
                     ApiError::Dialog {
                         message: "SIP request send failed".to_string(),
                     }
-                }
+                };
+                RequestDispatchError::new(method, kind, error)
             })
     }
 
@@ -2916,6 +3044,32 @@ impl UnifiedDialogManager {
         from_display: Option<String>,
         contact_override: Option<String>,
     ) -> ApiResult<TransactionKey> {
+        self.send_invite_with_auth_classified(
+            dialog_id,
+            sdp,
+            auth_header_name,
+            auth_header_value,
+            extras,
+            from_display,
+            contact_override,
+        )
+        .await
+        .map_err(ApiError::from)
+    }
+
+    /// [`send_invite_with_auth`](Self::send_invite_with_auth) reporting the
+    /// failed stage as a typed [`RequestDispatchKind`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_invite_with_auth_classified(
+        &self,
+        dialog_id: &DialogId,
+        sdp: Option<String>,
+        auth_header_name: &str,
+        auth_header_value: String,
+        extras: Vec<rvoip_sip_core::types::TypedHeader>,
+        from_display: Option<String>,
+        contact_override: Option<String>,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         let body = sdp.map(bytes::Bytes::from);
         self.core
             .send_invite_with_auth(
@@ -2928,7 +3082,7 @@ impl UnifiedDialogManager {
                 contact_override,
             )
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Invite, error))
     }
 
     /// Authenticated initial-INVITE retry with accumulated origin/proxy
@@ -2938,10 +3092,22 @@ impl UnifiedDialogManager {
         dialog_id: &DialogId,
         opts: crate::api::unified::InviteAuthRetryOptions,
     ) -> ApiResult<TransactionKey> {
+        self.send_invite_with_auth_options_classified(dialog_id, opts)
+            .await
+            .map_err(ApiError::from)
+    }
+
+    /// [`send_invite_with_auth_options`](Self::send_invite_with_auth_options)
+    /// reporting the failed stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_auth_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: crate::api::unified::InviteAuthRetryOptions,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         self.core
             .send_invite_with_auth_options(dialog_id, opts)
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Invite, error))
     }
 
     /// RFC 4028 §6 — resend an INVITE with a per-call `Session-Expires` /
@@ -2956,11 +3122,30 @@ impl UnifiedDialogManager {
         session_secs: u32,
         min_se: u32,
     ) -> ApiResult<TransactionKey> {
+        self.send_invite_with_session_timer_override_classified(
+            dialog_id,
+            sdp,
+            session_secs,
+            min_se,
+        )
+        .await
+        .map_err(ApiError::from)
+    }
+
+    /// [`send_invite_with_session_timer_override`](Self::send_invite_with_session_timer_override)
+    /// reporting the failed stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_session_timer_override_classified(
+        &self,
+        dialog_id: &DialogId,
+        sdp: Option<String>,
+        session_secs: u32,
+        min_se: u32,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         let body = sdp.map(bytes::Bytes::from);
         self.core
             .send_invite_with_session_timer_override(dialog_id, body, session_secs, min_se)
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Invite, error))
     }
 
     /// Structural 422 retry retaining the original INVITE options and any
@@ -2972,10 +3157,29 @@ impl UnifiedDialogManager {
         session_secs: u32,
         min_se: u32,
     ) -> ApiResult<TransactionKey> {
+        self.send_invite_with_session_timer_options_classified(
+            dialog_id,
+            opts,
+            session_secs,
+            min_se,
+        )
+        .await
+        .map_err(ApiError::from)
+    }
+
+    /// [`send_invite_with_session_timer_options`](Self::send_invite_with_session_timer_options)
+    /// reporting the failed stage as a typed [`RequestDispatchKind`].
+    pub async fn send_invite_with_session_timer_options_classified(
+        &self,
+        dialog_id: &DialogId,
+        opts: crate::api::unified::InviteAuthRetryOptions,
+        session_secs: u32,
+        min_se: u32,
+    ) -> Result<TransactionKey, RequestDispatchError> {
         self.core
             .send_invite_with_session_timer_options(dialog_id, opts, session_secs, min_se)
             .await
-            .map_err(ApiError::from)
+            .map_err(|error| RequestDispatchError::from_dialog_error(Method::Invite, error))
     }
 
     /// Send CANCEL request to cancel a pending INVITE

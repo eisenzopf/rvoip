@@ -274,14 +274,14 @@ fn standalone_requests_have_one_wire_and_auth_implementation() {
     assert!(adapter.contains("async fn send_standalone_request("));
     assert_eq!(
         adapter
-            .matches(".send_message_out_of_dialog_with_options(")
+            .matches(".send_message_out_of_dialog_with_options_classified(")
             .count(),
         1,
         "MESSAGE regained a second standalone wire path"
     );
     assert_eq!(
         adapter
-            .matches(".send_options_out_of_dialog_with_options(")
+            .matches(".send_options_out_of_dialog_with_options_classified(")
             .count(),
         1,
         "OPTIONS regained a second standalone wire path"

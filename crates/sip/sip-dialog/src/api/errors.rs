@@ -503,6 +503,326 @@ impl From<RegisterDispatchError> for ApiError {
     }
 }
 
+/// Why a SIP request could not be dispatched by one of the `*_classified`
+/// send methods on
+/// [`UnifiedDialogApi`](crate::api::unified::UnifiedDialogApi), such as
+/// [`send_invite_with_options_classified`](crate::api::unified::UnifiedDialogApi::send_invite_with_options_classified)
+/// or
+/// [`send_request_in_dialog_classified`](crate::api::unified::UnifiedDialogApi::send_request_in_dialog_classified).
+///
+/// Each kind names a fixed stage of the send. None carries addresses, URIs
+/// or header values, so it is safe to show to a user or to record in
+/// metrics. [`RegisterDispatchKind`] is the REGISTER counterpart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RequestDispatchKind {
+    /// The request's next hop (target, proxy or route) did not resolve to an
+    /// address.
+    DestinationUnresolved,
+    /// The request could not be built from the supplied URIs, options,
+    /// headers or body.
+    RequestBuildFailed,
+    /// The dialog the request belongs to does not exist or is in a state that
+    /// does not allow the request.
+    DialogUnavailable,
+    /// The dialog layer refused to admit the request: it is shutting down,
+    /// at capacity, or the request's owner is already taken.
+    AdmissionRefused,
+    /// The client transaction for the request could not be created.
+    TransactionCreateFailed,
+    /// The transport did not send the request.
+    SendFailed,
+    /// No final response arrived before the transaction timed out.
+    Timeout,
+    /// Any other failure of the send.
+    Other,
+}
+
+impl RequestDispatchKind {
+    /// Stable lower-case label for logs and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DestinationUnresolved => "destination-unresolved",
+            Self::RequestBuildFailed => "request-build-failed",
+            Self::DialogUnavailable => "dialog-unavailable",
+            Self::AdmissionRefused => "admission-refused",
+            Self::TransactionCreateFailed => "transaction-create-failed",
+            Self::SendFailed => "send-failed",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    /// The same stage named by a REGISTER-shaped non-dialog send.
+    pub(crate) fn from_register_kind(kind: RegisterDispatchKind) -> Self {
+        match kind {
+            RegisterDispatchKind::DestinationUnresolved => Self::DestinationUnresolved,
+            RegisterDispatchKind::RequestBuildFailed => Self::RequestBuildFailed,
+            RegisterDispatchKind::TransactionCreateFailed => Self::TransactionCreateFailed,
+            RegisterDispatchKind::SendFailed => Self::SendFailed,
+            RegisterDispatchKind::Timeout => Self::Timeout,
+            RegisterDispatchKind::Other => Self::Other,
+        }
+    }
+
+    /// Classify a dialog-layer failure by its variant and the fixed,
+    /// address-free text the dialog layer writes for it.
+    pub(crate) fn from_dialog_error(error: &DialogError) -> Self {
+        match error {
+            DialogError::ConfigError { .. }
+            | DialogError::ProtocolError { .. }
+            | DialogError::SdpError { .. } => Self::RequestBuildFailed,
+            DialogError::RoutingError { message } => {
+                if message.starts_with(NO_ADDRESS_CANDIDATES_PREFIX) {
+                    Self::DestinationUnresolved
+                } else if message.contains("unusable Route header")
+                    || message.contains("non-SIPS Contact")
+                {
+                    Self::RequestBuildFailed
+                } else if message.starts_with("TLS proxy flow") {
+                    Self::SendFailed
+                } else {
+                    Self::Other
+                }
+            }
+            DialogError::DialogNotFound { .. }
+            | DialogError::InvalidState { .. }
+            | DialogError::DialogAlreadyExists { .. } => Self::DialogUnavailable,
+            DialogError::TransactionError { message } => {
+                let operation = message
+                    .strip_prefix("operation=")
+                    .and_then(|rest| rest.split(';').next())
+                    .unwrap_or_default();
+                if operation.ends_with("transaction_create") {
+                    Self::TransactionCreateFailed
+                } else if operation.contains("admission") {
+                    Self::AdmissionRefused
+                } else if operation.ends_with("_send") || message.ends_with("=transport_error") {
+                    Self::SendFailed
+                } else {
+                    Self::Other
+                }
+            }
+            DialogError::NetworkError { .. } => Self::SendFailed,
+            DialogError::TimeoutError { .. } => Self::Timeout,
+            DialogError::InternalError { .. } => Self::Other,
+        }
+    }
+}
+
+/// Fixed start of every dialog-layer routing error raised when a request's
+/// next hop resolves to no address.
+pub(crate) const NO_ADDRESS_CANDIDATES_PREFIX: &str = "No address candidates";
+
+impl fmt::Display for RequestDispatchKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A request send failure with its method and typed [`RequestDispatchKind`].
+///
+/// Converts into the same [`ApiError`] that the matching untyped send
+/// method returns.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct RequestDispatchError {
+    method: rvoip_sip_core::Method,
+    kind: RequestDispatchKind,
+    error: ApiError,
+}
+
+impl RequestDispatchError {
+    pub(crate) fn new(
+        method: rvoip_sip_core::Method,
+        kind: RequestDispatchKind,
+        error: ApiError,
+    ) -> Self {
+        Self {
+            method,
+            kind,
+            error,
+        }
+    }
+
+    pub(crate) fn from_dialog_error(method: rvoip_sip_core::Method, error: DialogError) -> Self {
+        let kind = RequestDispatchKind::from_dialog_error(&error);
+        Self::new(method, kind, ApiError::from(error))
+    }
+
+    /// The method of the request that failed.
+    pub fn method(&self) -> &rvoip_sip_core::Method {
+        &self.method
+    }
+
+    /// The stage at which the request failed.
+    pub fn kind(&self) -> RequestDispatchKind {
+        self.kind
+    }
+
+    /// The categorized API error for this failure.
+    pub fn api_error(&self) -> &ApiError {
+        &self.error
+    }
+
+    /// Discard the method and kind and keep the categorized API error.
+    pub fn into_api_error(self) -> ApiError {
+        self.error
+    }
+}
+
+impl fmt::Display for RequestDispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} dispatch failed (reason={}, class={})",
+            crate::transaction::safe_diagnostics::SafeMethod::new(&self.method),
+            self.kind,
+            self.error.diagnostic_class()
+        )
+    }
+}
+
+impl fmt::Debug for RequestDispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RequestDispatchError")
+            .field(
+                "method",
+                &format_args!(
+                    "{}",
+                    crate::transaction::safe_diagnostics::SafeMethod::new(&self.method)
+                ),
+            )
+            .field("kind", &self.kind)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl std::error::Error for RequestDispatchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<RequestDispatchError> for ApiError {
+    fn from(error: RequestDispatchError) -> Self {
+        error.error
+    }
+}
+
+#[cfg(test)]
+mod request_dispatch_kind_tests {
+    use super::*;
+    use rvoip_sip_core::Method;
+
+    #[test]
+    fn dialog_errors_classify_by_fixed_stage() {
+        for (error, kind) in [
+            (
+                DialogError::routing_error(
+                    "No address candidates for the exact initial-INVITE next hop",
+                ),
+                RequestDispatchKind::DestinationUnresolved,
+            ),
+            (
+                DialogError::routing_error("No address candidates for the exact request next hop"),
+                RequestDispatchKind::DestinationUnresolved,
+            ),
+            (
+                DialogError::routing_error("Initial INVITE contains an unusable Route header"),
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::routing_error(
+                    "TLS proxy flow preparation failed before request submission",
+                ),
+                RequestDispatchKind::SendFailed,
+            ),
+            (
+                DialogError::routing_error("INVITE candidate missing"),
+                RequestDispatchKind::Other,
+            ),
+            (
+                DialogError::protocol_error("BYE requires remote tag in established dialog"),
+                RequestDispatchKind::RequestBuildFailed,
+            ),
+            (
+                DialogError::DialogNotFound { id: "d".into() },
+                RequestDispatchKind::DialogUnavailable,
+            ),
+            (
+                DialogError::TransactionError {
+                    message: "operation=candidate_transaction_create; method=INVITE; error_class=transaction_error".into(),
+                },
+                RequestDispatchKind::TransactionCreateFailed,
+            ),
+            (
+                DialogError::TransactionError {
+                    message: "operation=candidate_request_send; method=INFO; error_class=transport_error".into(),
+                },
+                RequestDispatchKind::SendFailed,
+            ),
+            (
+                DialogError::TransactionError {
+                    message: "operation=invite_failover_admission; error_class=capacity".into(),
+                },
+                RequestDispatchKind::AdmissionRefused,
+            ),
+            (
+                DialogError::TimeoutError {
+                    operation: "operation=x; error_class=setup_deadline".into(),
+                },
+                RequestDispatchKind::Timeout,
+            ),
+            (
+                DialogError::NetworkError {
+                    message: "n".into(),
+                },
+                RequestDispatchKind::SendFailed,
+            ),
+        ] {
+            assert_eq!(RequestDispatchKind::from_dialog_error(&error), kind, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn request_dispatch_error_text_is_redacted() {
+        let secret = format!("dispatch-secret-{:016x}", rand::random::<u64>());
+        let error = RequestDispatchError::from_dialog_error(
+            Method::Extension(secret.clone()),
+            DialogError::routing_error(&format!("No address candidates for sip:{secret}")),
+        );
+        assert_eq!(error.kind(), RequestDispatchKind::DestinationUnresolved);
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(!rendered.contains(&secret), "{rendered}");
+        }
+        assert_eq!(
+            error.to_string(),
+            "extension dispatch failed (reason=destination-unresolved, class=protocol)"
+        );
+        assert_eq!(ApiError::from(error).diagnostic_class(), "protocol");
+    }
+
+    #[test]
+    fn register_kinds_map_to_matching_request_kinds() {
+        for kind in [
+            RegisterDispatchKind::DestinationUnresolved,
+            RegisterDispatchKind::RequestBuildFailed,
+            RegisterDispatchKind::TransactionCreateFailed,
+            RegisterDispatchKind::SendFailed,
+            RegisterDispatchKind::Timeout,
+            RegisterDispatchKind::Other,
+        ] {
+            assert_eq!(
+                RequestDispatchKind::from_register_kind(kind).as_str(),
+                kind.as_str()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

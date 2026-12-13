@@ -85,7 +85,10 @@ pub use config::{
 };
 
 // Re-export error types
-pub use errors::{ApiError, ApiResult, RegisterDispatchError, RegisterDispatchKind};
+pub use errors::{
+    ApiError, ApiResult, RegisterDispatchError, RegisterDispatchKind, RequestDispatchError,
+    RequestDispatchKind,
+};
 
 /// Shared trait for all dialog APIs
 ///
