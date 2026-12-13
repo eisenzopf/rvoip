@@ -34,25 +34,32 @@ impl KeyframeRelay {
     /// Relay requests that `egress`'s peer sends about the media it receives
     /// from this bridge to `ingress`, the leg whose sender produces that
     /// media. `directions` lists `(egress, ingress)` pairs that carry media.
-    /// Returns `None` when no egress leg surfaces keyframe requests.
-    pub(crate) fn start(
-        directions: Vec<(Arc<dyn MediaStream>, Arc<dyn MediaStream>)>,
+    /// Returns `None` when no egress leg surfaces keyframe requests, without
+    /// allocating, cloning a stream or spawning a task: bridges whose
+    /// transports do not surface keyframe requests (every audio transport
+    /// today) pay nothing beyond one `subscribe_keyframe_requests` call per
+    /// direction at setup.
+    pub(crate) fn start<'a>(
+        directions: impl IntoIterator<Item = (&'a Arc<dyn MediaStream>, &'a Arc<dyn MediaStream>)>,
         interval: Duration,
     ) -> Option<Self> {
-        let active = Arc::new(AtomicBool::new(false));
-        let tasks: Vec<_> = directions
-            .into_iter()
-            .filter_map(|(egress, ingress)| {
-                let requests = egress.subscribe_keyframe_requests()?;
-                Some(tokio::spawn(forward(
-                    requests,
-                    ingress,
-                    interval,
-                    Arc::clone(&active),
-                )))
-            })
-            .collect();
-        (!tasks.is_empty()).then_some(Self { active, tasks })
+        let mut relay: Option<Self> = None;
+        for (egress, ingress) in directions {
+            let Some(requests) = egress.subscribe_keyframe_requests() else {
+                continue;
+            };
+            let relay = relay.get_or_insert_with(|| Self {
+                active: Arc::new(AtomicBool::new(false)),
+                tasks: Vec::with_capacity(2),
+            });
+            relay.tasks.push(tokio::spawn(forward(
+                requests,
+                Arc::clone(ingress),
+                interval,
+                Arc::clone(&relay.active),
+            )));
+        }
+        relay
     }
 
     pub(crate) fn set_active(&self, active: bool) {
@@ -100,5 +107,82 @@ async fn forward(
             }
             Err(error) => debug!(%error, ?request, "ingress leg refused a keyframe request"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability::CodecInfo;
+    use crate::connection::Direction;
+    use crate::ids::StreamId;
+    use crate::stream::{MediaFrame, QualitySnapshot, StreamKind};
+    use tokio::sync::mpsc;
+
+    struct Leg {
+        requests: Option<broadcast::Sender<KeyframeRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaStream for Leg {
+        fn id(&self) -> StreamId {
+            StreamId::new()
+        }
+        fn kind(&self) -> StreamKind {
+            StreamKind::Audio
+        }
+        fn codec(&self) -> CodecInfo {
+            CodecInfo {
+                name: "PCMU".to_owned(),
+                clock_rate_hz: 8_000,
+                channels: 1,
+                fmtp: None,
+                payload_type: None,
+            }
+        }
+        fn direction(&self) -> Direction {
+            Direction::Inbound
+        }
+        fn frames_in(&self) -> mpsc::Receiver<MediaFrame> {
+            mpsc::channel(1).1
+        }
+        fn frames_out(&self) -> mpsc::Sender<MediaFrame> {
+            mpsc::channel(1).0
+        }
+        fn quality_snapshot(&self) -> QualitySnapshot {
+            QualitySnapshot::default()
+        }
+        fn subscribe_keyframe_requests(&self) -> Option<broadcast::Receiver<KeyframeRequest>> {
+            self.requests.as_ref().map(broadcast::Sender::subscribe)
+        }
+        async fn close(self: Arc<Self>) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn legs_without_keyframe_requests_start_nothing() {
+        let a: Arc<dyn MediaStream> = Arc::new(Leg { requests: None });
+        let b: Arc<dyn MediaStream> = Arc::new(Leg { requests: None });
+        let relay = KeyframeRelay::start([(&b, &a), (&a, &b)], DEFAULT_KEYFRAME_REQUEST_INTERVAL);
+        assert!(relay.is_none());
+        // No stream was cloned into a task.
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::strong_count(&b), 1);
+    }
+
+    #[tokio::test]
+    async fn only_surfacing_legs_get_a_task() {
+        let (requests, _) = broadcast::channel(4);
+        let a: Arc<dyn MediaStream> = Arc::new(Leg { requests: None });
+        let b: Arc<dyn MediaStream> = Arc::new(Leg {
+            requests: Some(requests),
+        });
+        let relay = KeyframeRelay::start([(&b, &a), (&a, &b)], DEFAULT_KEYFRAME_REQUEST_INTERVAL)
+            .expect("one leg surfaces keyframe requests");
+        assert_eq!(relay.tasks.len(), 1);
+        // The task holds the ingress leg `a`; `b` is only read at setup.
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert_eq!(Arc::strong_count(&b), 1);
     }
 }

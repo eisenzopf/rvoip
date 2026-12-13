@@ -173,6 +173,9 @@ pub const DEFAULT_JOURNAL_SUBSCRIBER_CAPACITY: usize = 256;
 /// Entries retained per Conversation by default.
 pub const DEFAULT_JOURNAL_RETENTION: usize = 10_000;
 
+/// Conversation logs a [`MemoryConversationJournal`] holds by default.
+pub const DEFAULT_JOURNAL_MAX_CONVERSATIONS: usize = 10_000;
+
 #[derive(Default)]
 struct ConversationLog {
     entries: VecDeque<JournalEntry>,
@@ -202,14 +205,26 @@ impl ConversationLog {
     }
 }
 
-/// In-process [`ConversationJournal`]: bounded history per Conversation and
-/// bounded per-subscriber buffers. A subscriber that falls more than
-/// `subscriber_capacity` entries behind is dropped and resumes from its
-/// cursor.
+/// In-process [`ConversationJournal`]: bounded history per Conversation,
+/// bounded per-subscriber buffers and a bounded number of Conversation logs.
+///
+/// - Retention is per Conversation: the newest `retention` entries of each
+///   log are kept.
+/// - A subscriber that falls more than `subscriber_capacity` entries behind
+///   is dropped and resumes from its cursor.
+/// - At most `max_conversations` logs exist at once (see
+///   [`Self::with_max_conversations`]). Appending to, or subscribing to, a
+///   Conversation without a log creates one; when the limit is reached, logs
+///   with no entries and no live subscriber are pruned first, and if none
+///   can be, the call fails.
+/// - Nothing removes a log with entries except [`Self::forget`]: call it
+///   when a Conversation is released. Sequence numbers restart at 1 for a
+///   Conversation journaled again after `forget`.
 pub struct MemoryConversationJournal {
     logs: Mutex<HashMap<ConversationId, ConversationLog>>,
     retention: usize,
     subscriber_capacity: usize,
+    max_conversations: usize,
 }
 
 impl Default for MemoryConversationJournal {
@@ -234,12 +249,48 @@ impl MemoryConversationJournal {
             logs: Mutex::new(HashMap::new()),
             retention: retention.max(1),
             subscriber_capacity: subscriber_capacity.max(1),
+            max_conversations: DEFAULT_JOURNAL_MAX_CONVERSATIONS,
         }
     }
 
-    /// Drop a Conversation's journal and end its subscriptions.
+    /// Hold at most `max_conversations` Conversation logs (at least 1).
+    pub fn with_max_conversations(mut self, max_conversations: usize) -> Self {
+        self.max_conversations = max_conversations.max(1);
+        self
+    }
+
+    /// Drop a Conversation's journal and end its subscriptions. A later
+    /// append for the same Conversation starts again at sequence 1.
     pub fn forget(&self, conversation_id: &ConversationId) {
         self.logs().remove(conversation_id);
+    }
+
+    /// The Conversation's log, created if absent and the limit allows.
+    fn log_mut<'a>(
+        &self,
+        logs: &'a mut HashMap<ConversationId, ConversationLog>,
+        conversation_id: &ConversationId,
+    ) -> Result<&'a mut ConversationLog> {
+        if !logs.contains_key(conversation_id) && logs.len() >= self.max_conversations {
+            logs.retain(|_, log| {
+                !log.entries.is_empty()
+                    || log
+                        .subscribers
+                        .iter()
+                        .any(|subscriber| !subscriber.is_closed())
+            });
+            if logs.len() >= self.max_conversations {
+                return Err(RvoipError::InvalidState(
+                    "journal conversation limit reached",
+                ));
+            }
+        }
+        Ok(logs
+            .entry(conversation_id.clone())
+            .or_insert_with(|| ConversationLog {
+                next_sequence: 1,
+                ..ConversationLog::default()
+            }))
     }
 
     fn logs(&self) -> std::sync::MutexGuard<'_, HashMap<ConversationId, ConversationLog>> {
@@ -254,6 +305,7 @@ impl fmt::Debug for MemoryConversationJournal {
             .field("conversations", &self.logs().len())
             .field("retention", &self.retention)
             .field("subscriber_capacity", &self.subscriber_capacity)
+            .field("max_conversations", &self.max_conversations)
             .finish()
     }
 }
@@ -267,12 +319,7 @@ impl ConversationJournal for MemoryConversationJournal {
         payload: serde_json::Value,
     ) -> Result<JournalEntry> {
         let mut logs = self.logs();
-        let log = logs
-            .entry(conversation_id.clone())
-            .or_insert_with(|| ConversationLog {
-                next_sequence: 1,
-                ..ConversationLog::default()
-            });
+        let log = self.log_mut(&mut logs, conversation_id)?;
         let entry = JournalEntry {
             conversation_id: conversation_id.clone(),
             sequence: log.next_sequence,
@@ -329,12 +376,7 @@ impl ConversationJournal for MemoryConversationJournal {
                 "journal cursor is ahead of the journal",
             ));
         }
-        let log = logs
-            .entry(conversation_id.clone())
-            .or_insert_with(|| ConversationLog {
-                next_sequence: 1,
-                ..ConversationLog::default()
-            });
+        let log = self.log_mut(&mut logs, conversation_id)?;
         log.check_retained(after)?;
         // History and registration under one lock: no entry can fall between
         // the backlog and the live channel.
@@ -460,6 +502,30 @@ mod tests {
             retained.iter().map(|e| e.sequence).collect::<Vec<_>>(),
             [3, 4, 5]
         );
+    }
+
+    #[tokio::test]
+    async fn the_number_of_logs_is_bounded() {
+        let journal = MemoryConversationJournal::new().with_max_conversations(2);
+        let (a, b, c) = (
+            ConversationId::new(),
+            ConversationId::new(),
+            ConversationId::new(),
+        );
+        journal.append(&a, "k".into(), json!(1)).await.unwrap();
+        // A subscription to an unknown id holds a log while it lives.
+        let idle = journal.subscribe(&b, JournalCursor::START).await.unwrap();
+        assert!(journal.append(&c, "k".into(), json!(1)).await.is_err());
+        assert!(journal.subscribe(&c, JournalCursor::START).await.is_err());
+        // Once that subscriber goes away its empty log is pruned for room.
+        drop(idle);
+        journal.append(&c, "k".into(), json!(1)).await.unwrap();
+        // Appending to an existing log never hits the limit.
+        journal.append(&a, "k".into(), json!(2)).await.unwrap();
+        // Sequence numbers restart after forget.
+        journal.forget(&a);
+        let entry = journal.append(&a, "k".into(), json!(3)).await.unwrap();
+        assert_eq!(entry.sequence, 1);
     }
 
     #[tokio::test]

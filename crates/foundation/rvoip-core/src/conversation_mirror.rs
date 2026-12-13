@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::conversation::Conversation;
 use crate::ids::ConversationId;
@@ -66,7 +66,9 @@ impl ConversationMirror {
     }
 
     /// Queue a snapshot. Call while holding the Conversation's lock so the
-    /// queue order matches the change order.
+    /// queue order matches the change order. With mirroring off this is one
+    /// branch on a bool set at construction: no clone, lock or allocation.
+    #[inline]
     pub(crate) fn put(&self, conversation: &Conversation) {
         if self.enabled {
             self.enqueue(MirrorOp::Put(Box::new(conversation.clone())));
@@ -74,6 +76,7 @@ impl ConversationMirror {
     }
 
     /// Queue removal of a Conversation the Orchestrator no longer holds.
+    #[inline]
     pub(crate) fn delete(&self, id: &ConversationId) {
         if self.enabled {
             self.enqueue(MirrorOp::Delete(id.clone()));
@@ -149,7 +152,8 @@ fn count_failures(failures: &AtomicU64, lost: u64) {
 
 /// The worker's queue end. If a store call panics, unwinding drops this
 /// while `in_flight` is set: the write in flight and everything still queued
-/// are lost and counted.
+/// are lost and counted. A worker dropped mid-write without a panic (the
+/// runtime shutting down) is not a store failure and is not counted.
 struct MirrorWorker {
     receiver: mpsc::Receiver<MirrorOp>,
     failures: Arc<AtomicU64>,
@@ -159,6 +163,10 @@ struct MirrorWorker {
 impl Drop for MirrorWorker {
     fn drop(&mut self) {
         if !self.in_flight {
+            return;
+        }
+        if !std::thread::panicking() {
+            debug!("conversation store mirror worker stopped mid-write");
             return;
         }
         // Refuse further sends so the count below is final; senders that

@@ -13773,15 +13773,12 @@ impl Orchestrator {
         // *sends*, which originates on the other leg: forward it there, only
         // for directions that carry media. Inactive until the handle's media
         // is activated at commit.
-        let mut keyframe_directions = Vec::with_capacity(2);
-        if media_plan.a_to_b() {
-            keyframe_directions.push((Arc::clone(&b_audio), Arc::clone(&a_audio)));
-        }
-        if media_plan.b_to_a() {
-            keyframe_directions.push((Arc::clone(&a_audio), Arc::clone(&b_audio)));
-        }
+        let keyframe_directions = [
+            media_plan.a_to_b().then_some((&b_audio, &a_audio)),
+            media_plan.b_to_a().then_some((&a_audio, &b_audio)),
+        ];
         handle.keyframe_relay = crate::bridge::keyframe_relay::KeyframeRelay::start(
-            keyframe_directions,
+            keyframe_directions.into_iter().flatten(),
             crate::bridge::keyframe_relay::DEFAULT_KEYFRAME_REQUEST_INTERVAL,
         );
         let media_statuses = handle.managed_media_route_statuses();
