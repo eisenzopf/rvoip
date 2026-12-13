@@ -26,9 +26,10 @@ use rvoip_core::ids::{ConnectionId, ParticipantId, SessionId, TenantId};
 use rvoip_core::message::Message;
 use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::participant::{ParticipantKind, ParticipantRole};
-use rvoip_core::session::{SessionMedium, SessionState};
+use rvoip_core::session::{ConnectionShutdownOutcome, SessionMedium, SessionState};
 use rvoip_core::stream::MediaStream;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast::Receiver, mpsc};
@@ -47,6 +48,9 @@ async fn next_event(rx: &mut Receiver<Event>) -> Event {
 
 struct StubAdapter {
     inbound: Mutex<Option<mpsc::Receiver<AdapterEvent>>>,
+    /// Connections whose adapter `end` never answers.
+    hang_end: Mutex<Vec<ConnectionId>>,
+    end_calls: AtomicUsize,
 }
 
 impl StubAdapter {
@@ -54,6 +58,8 @@ impl StubAdapter {
         let (tx, rx) = mpsc::channel(16);
         let adapter = Arc::new(Self {
             inbound: Mutex::new(Some(rx)),
+            hang_end: Mutex::new(Vec::new()),
+            end_calls: AtomicUsize::new(0),
         });
         (adapter, tx)
     }
@@ -76,7 +82,11 @@ impl ConnectionAdapter for StubAdapter {
     async fn reject(&self, _conn: ConnectionId, _reason: RejectReason) -> RvResult<()> {
         Ok(())
     }
-    async fn end(&self, _conn: ConnectionId, _reason: EndReason) -> RvResult<()> {
+    async fn end(&self, conn: ConnectionId, _reason: EndReason) -> RvResult<()> {
+        self.end_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hang_end.lock().unwrap().contains(&conn) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
     async fn hold(&self, _conn: ConnectionId) -> RvResult<()> {
@@ -552,4 +562,215 @@ async fn adapter_ended_auto_ends_session_when_last_connection_leaves() {
 
     // Reverse index cleared.
     assert_eq!(orch.session_of(&connid), None);
+}
+
+// ----------------------------------------------------------------------
+// Bounded Session shutdown (`end_session_bounded`)
+// ----------------------------------------------------------------------
+
+/// Track an inbound Connection on the stub adapter and accept it into `sid`.
+async fn accept_inbound(
+    orch: &Orchestrator,
+    inbound_tx: &mpsc::Sender<AdapterEvent>,
+    sid: &SessionId,
+) -> RvResult<ConnectionId> {
+    let connid = ConnectionId::new();
+    inbound_tx
+        .send(AdapterEvent::InboundConnection {
+            connection: make_inbound_connection(&connid),
+        })
+        .await
+        .expect("emit InboundConnection");
+    let mut last = Err(RvoipError::InvalidState("inbound connection not tracked"));
+    for _ in 0..100 {
+        last = orch
+            .route_inbound_connection(
+                connid.clone(),
+                InboundAction::Accept {
+                    session_id: sid.clone(),
+                    participant_id: ParticipantId::new(),
+                },
+            )
+            .await;
+        if !matches!(last, Err(RvoipError::ConnectionNotFound(_))) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    last.map(|_| connid)
+}
+
+async fn session_with_stub() -> (
+    Arc<Orchestrator>,
+    Arc<StubAdapter>,
+    mpsc::Sender<AdapterEvent>,
+    SessionId,
+) {
+    let orch = Orchestrator::new(Config::default());
+    let (adapter, inbound_tx) = StubAdapter::new();
+    orch.register(adapter.clone()).expect("register");
+    let cid = orch
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .expect("open");
+    let sid = orch
+        .start_session(cid, SessionMedium::Voice, vec![])
+        .await
+        .expect("start_session");
+    (orch, adapter, inbound_tx, sid)
+}
+
+#[tokio::test]
+async fn bounded_shutdown_ends_every_connection_then_finalizes() {
+    let (orch, adapter, inbound_tx, sid) = session_with_stub().await;
+    let a = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept a");
+    let b = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept b");
+    let mut events = orch.subscribe_events();
+
+    let report = orch
+        .end_session_bounded(sid.clone(), EndReason::Normal, Duration::from_secs(1))
+        .await
+        .expect("bounded shutdown");
+
+    assert!(report.finalized);
+    assert!(report.all_connections_ended(), "{report:?}");
+    let mut ended: Vec<_> = report
+        .connections
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    ended.sort_by_key(|id| id.to_string());
+    let mut expected = vec![a, b];
+    expected.sort_by_key(|id| id.to_string());
+    assert_eq!(ended, expected);
+    assert_eq!(adapter.end_calls.load(Ordering::SeqCst), 2);
+    let session = orch.session(&sid).unwrap();
+    assert_eq!(session.read().unwrap().state, SessionState::Ended);
+    loop {
+        if let Event::SessionEnded { session_id, .. } = next_event(&mut events).await {
+            assert_eq!(session_id, sid);
+            break;
+        }
+    }
+
+    // A second call is a no-op on an ended Session.
+    let again = orch
+        .end_session_bounded(sid, EndReason::Normal, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(!again.finalized);
+    assert!(again.connections.is_empty());
+}
+
+#[tokio::test]
+async fn bounded_shutdown_reports_hung_adapter_and_refuses_joins_meanwhile() {
+    let (orch, adapter, inbound_tx, sid) = session_with_stub().await;
+    let healthy = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    let hung = accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    adapter.hang_end.lock().unwrap().push(hung.clone());
+    let mut events = orch.subscribe_events();
+
+    let shutdown = tokio::spawn({
+        let orch = Arc::clone(&orch);
+        let sid = sid.clone();
+        async move {
+            orch.end_session_bounded(sid, EndReason::Normal, Duration::from_millis(300))
+                .await
+        }
+    });
+    // Wait until the shutdown has begun.
+    for _ in 0..100 {
+        if orch.session(&sid).unwrap().read().unwrap().state == SessionState::Ending {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ending
+    );
+
+    // A Connection or Participant joining during shutdown is refused.
+    assert!(matches!(
+        accept_inbound(&orch, &inbound_tx, &sid).await,
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert!(orch
+        .join_session(
+            sid.clone(),
+            ParticipantId::new(),
+            ParticipantKind::Human,
+            ParticipantRole::Customer,
+        )
+        .await
+        .is_err());
+    // A second bounded shutdown does not race the first.
+    assert!(matches!(
+        orch.end_session_bounded(sid.clone(), EndReason::Normal, Duration::from_millis(10))
+            .await,
+        Err(RvoipError::InvalidState(_))
+    ));
+
+    let report = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown stays bounded")
+        .unwrap()
+        .expect("bounded shutdown");
+    assert!(
+        report.finalized,
+        "the Session is finalized despite the hung adapter"
+    );
+    let outcome = |id: &ConnectionId| {
+        report
+            .connections
+            .iter()
+            .find(|(c, _)| c == id)
+            .map(|(_, o)| o.clone())
+            .expect("member reported")
+    };
+    assert_eq!(outcome(&healthy), ConnectionShutdownOutcome::Ended);
+    assert_eq!(outcome(&hung), ConnectionShutdownOutcome::TimedOut);
+    assert_eq!(report.timed_out().collect::<Vec<_>>(), vec![&hung]);
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ended
+    );
+    loop {
+        if let Event::SessionEnded { session_id, .. } = next_event(&mut events).await {
+            assert_eq!(session_id, sid);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_end_session_still_leaves_connections_to_the_caller() {
+    let (orch, adapter, inbound_tx, sid) = session_with_stub().await;
+    accept_inbound(&orch, &inbound_tx, &sid)
+        .await
+        .expect("accept");
+    orch.end_session(sid.clone(), EndReason::Normal)
+        .await
+        .expect("end_session");
+    assert_eq!(
+        adapter.end_calls.load(Ordering::SeqCst),
+        0,
+        "end_session does not end transport Connections"
+    );
+    assert_eq!(
+        orch.session(&sid).unwrap().read().unwrap().state,
+        SessionState::Ended
+    );
 }

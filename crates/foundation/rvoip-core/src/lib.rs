@@ -219,7 +219,9 @@ pub use rvoip_core_traits::data::{
     DataMessage, DataMessageValidationError, DataReliability, MAX_CONTENT_TYPE_BYTES,
     MAX_DATA_LABEL_BYTES, MAX_DATA_MESSAGE_BYTES, MAX_DATA_MESSAGE_ID_BYTES,
 };
-pub use session::{Session, SessionMedium, SessionState};
+pub use session::{
+    ConnectionShutdownOutcome, Session, SessionMedium, SessionShutdownReport, SessionState,
+};
 pub use store::{
     ConversationFilter, ConversationStore, MemoryConversationStore, MemoryMessageStore,
     MemoryVconStore, MessageFilter, MessagePage, MessageStore, PageCursor, VconStore,
