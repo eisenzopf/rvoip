@@ -1,7 +1,10 @@
 //! Configured / in-use / available reports for the recording and AI quotas.
 
-#[path = "support/one_stream.rs"]
-mod one_stream;
+#[path = "support/ai_providers.rs"]
+mod ai_providers;
+
+use ai_providers::RegisterAiProviders as _;
+use rvoip_testkit::accepted_inbound_call;
 
 use rvoip_core::commands::{AttachmentRef, RecordingTarget};
 use rvoip_core::config::{QuotaUsage, TenantQuotas};
@@ -28,7 +31,7 @@ fn ai_sessions(max: usize) -> TenantQuotas {
 
 #[tokio::test]
 async fn recording_usage_moves_on_start_stop_and_resize() {
-    let call = one_stream::call(Some(recordings(2))).await;
+    let call = accepted_inbound_call(Some(recordings(2))).await;
     let orch = &call.orch;
     orch.register_recording_sink("rec", Arc::new(VecRecordingSink::new("memory:rec/quota")));
     assert_eq!(
@@ -96,7 +99,7 @@ async fn recording_usage_moves_on_start_stop_and_resize() {
 
 #[tokio::test]
 async fn unlimited_recording_usage_counts_live_recordings() {
-    let call = one_stream::call(None).await;
+    let call = accepted_inbound_call(None).await;
     let orch = &call.orch;
     orch.register_recording_sink("rec", Arc::new(VecRecordingSink::new("memory:rec/open")));
     let rid = orch
@@ -124,7 +127,7 @@ async fn unlimited_recording_usage_counts_live_recordings() {
 
 #[tokio::test]
 async fn ai_usage_moves_on_attach_detach_and_resize() {
-    let call = one_stream::call(Some(ai_sessions(1))).await;
+    let call = accepted_inbound_call(Some(ai_sessions(1))).await;
     call.register_ai_providers();
     let orch = &call.orch;
     assert_eq!(
@@ -184,7 +187,7 @@ async fn ai_usage_moves_on_attach_detach_and_resize() {
 
 #[tokio::test]
 async fn unlimited_ai_usage_counts_live_attachments() {
-    let call = one_stream::call(None).await;
+    let call = accepted_inbound_call(None).await;
     call.register_ai_providers();
     let orch = &call.orch;
     let aid = orch

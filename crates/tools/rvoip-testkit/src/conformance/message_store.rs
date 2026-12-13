@@ -7,6 +7,8 @@ use rvoip_core::message::{ContentType, Message, MessageOrigin, MessageRecipients
 use rvoip_core::store::{MessageFilter, MessageStore, PageCursor};
 use std::collections::HashSet;
 
+use super::run_tag;
+
 fn message(
     conversation_id: ConversationId,
     id: &str,
@@ -54,21 +56,32 @@ async fn traverse<S: MessageStore + ?Sized>(
     ids
 }
 
-/// Shared pagination contract for memory and future durable MessageStore
-/// implementations. A backend test can call this function with its own store.
-pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S) {
-    let wanted = ParticipantId::from_string("participant-wanted");
-    let other = ParticipantId::from_string("participant-other");
+/// The [`MessageStore`] listing and pagination contract.
+///
+/// Checks that cursor traversal is deterministic and returns every matching
+/// Message once, in insertion order, whatever the page size and however many
+/// non-matching Messages come first; that an exact final page advertises no
+/// empty tail; that a zero page size is [`RvoipError::InvalidState`]; and
+/// that a Message appended after a page was read appears on the next page.
+///
+/// # Panics
+///
+/// When the store breaks one of these rules.
+pub async fn message_store<S: MessageStore + ?Sized>(store: &S) {
+    let tag = run_tag("message-store");
+    let id = |name: String| format!("{tag}-{name}");
+    let wanted = ParticipantId::from_string(id("participant-wanted".into()));
+    let other = ParticipantId::from_string(id("participant-other".into()));
 
     // Exercise zero, one, and many leading raw-log entries that do not match.
     for prefix_misses in 0..=3 {
         let conversation_id =
-            ConversationId::from_string(format!("pagination-prefix-{prefix_misses}"));
+            ConversationId::from_string(id(format!("pagination-prefix-{prefix_misses}")));
         for index in 0..prefix_misses {
             store
                 .put(message(
                     conversation_id.clone(),
-                    &format!("prefix-{prefix_misses}-miss-{index}"),
+                    &id(format!("prefix-{prefix_misses}-miss-{index}")),
                     other.clone(),
                     ContentType::Binary,
                     index as i64,
@@ -80,7 +93,7 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
             store
                 .put(message(
                     conversation_id.clone(),
-                    &format!("prefix-{prefix_misses}-match-{index}"),
+                    &id(format!("prefix-{prefix_misses}-match-{index}")),
                     wanted.clone(),
                     ContentType::Text,
                     (prefix_misses + index) as i64,
@@ -96,19 +109,19 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
         let first = traverse(store, &conversation_id, filter.clone()).await;
         let second = traverse(store, &conversation_id, filter).await;
         assert_eq!(first, second, "immutable traversal must be deterministic");
-        assert_eq!(first.len(), 5);
+        assert_eq!(first.len(), 5, "every matching Message is listed once");
         assert_eq!(first.iter().collect::<HashSet<_>>().len(), first.len());
     }
 
     // Sparse matches exercise page sizes one, exact multiple, below the match
     // count, and above it without duplicates, omissions, or an empty tail page.
-    let sparse_id = ConversationId::from_string("pagination-sparse");
+    let sparse_id = ConversationId::from_string(id("pagination-sparse".into()));
     for index in 0..12 {
         let is_match = matches!(index, 1 | 4 | 7 | 10);
         store
             .put(message(
                 sparse_id.clone(),
-                &format!("sparse-{index}"),
+                &id(format!("sparse-{index}")),
                 if is_match {
                     wanted.clone()
                 } else {
@@ -124,7 +137,10 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
             .await
             .expect("insert sparse fixture");
     }
-    let expected = vec!["sparse-1", "sparse-4", "sparse-7", "sparse-10"];
+    let expected: Vec<String> = [1, 4, 7, 10]
+        .iter()
+        .map(|index| id(format!("sparse-{index}")))
+        .collect();
     for page_size in [1, 2, 3, 4, 10] {
         let filter = MessageFilter {
             from_participant: Some(wanted.clone()),
@@ -132,7 +148,11 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
             page_size: Some(page_size),
             ..MessageFilter::default()
         };
-        assert_eq!(traverse(store, &sparse_id, filter).await, expected);
+        assert_eq!(
+            traverse(store, &sparse_id, filter).await,
+            expected,
+            "page size {page_size} lists every sparse match once, in order"
+        );
     }
 
     let exact_filter = MessageFilter {
@@ -172,12 +192,12 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
 
     // Appends are visible after the cursor because the memory model has no
     // removals and preserves insertion order.
-    let append_id = ConversationId::from_string("pagination-append");
+    let append_id = ConversationId::from_string(id("pagination-append".into()));
     for index in 0..3 {
         store
             .put(message(
                 append_id.clone(),
-                &format!("append-{index}"),
+                &id(format!("append-{index}")),
                 wanted.clone(),
                 ContentType::Text,
                 index,
@@ -196,7 +216,7 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
     store
         .put(message(
             append_id.clone(),
-            "append-3",
+            &id("append-3".into()),
             wanted,
             ContentType::Text,
             3,
@@ -213,7 +233,7 @@ pub async fn assert_message_store_pagination<S: MessageStore + ?Sized>(store: &S
             .iter()
             .map(|item| item.id.to_string())
             .collect::<Vec<_>>(),
-        ["append-2", "append-3"]
+        [id("append-2".into()), id("append-3".into())]
     );
     assert!(second.next.is_none());
 }
