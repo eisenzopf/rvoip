@@ -131,10 +131,10 @@ fn initial_rtp_timestamp() -> u32 {
         | 1
 }
 
-/// The single enqueue boundary for primary audio RTP.
 const SENDER_DISABLED: u8 = 0b01;
 const HELD: u8 = 0b10;
 
+/// The single enqueue boundary for primary audio RTP.
 pub(crate) struct OutboundAudioRtpWriter {
     track: Arc<TrackLocalStaticRTP>,
     ssrc: u32,
@@ -236,7 +236,19 @@ impl OutboundAudioRtpWriter {
             state if state & SENDER_DISABLED != 0 => {
                 Err(webrtc::error::Error::ErrRTPSenderNotExisted)
             }
-            _ => Ok(false),
+            _ => {
+                // Only UCTP's WebSocket hold sets HELD (through
+                // `WebRtcMediaStream::set_outbound_held`), so drops are
+                // counted under its datagram drop metric.
+                metrics::counter!(
+                    "uctp_datagram_drops_total",
+                    "direction" => "out",
+                    "transport" => "websocket",
+                    "reason" => "held"
+                )
+                .increment(1);
+                Ok(false)
+            }
         }
     }
 
@@ -350,6 +362,10 @@ impl OutboundAudioRtpWriter {
         let extension = mid.as_deref().map(sdes_mid_header_extension);
         loop {
             if !self.send_permitted()? {
+                // Put on hold while retrying: give the sequence number back
+                // (the state lock is still held, so nothing else took one),
+                // so a held packet never uses a sequence number.
+                state.next_sequence_number = state.next_sequence_number.wrapping_sub(1);
                 return Ok(());
             }
             let result = if let Some(extension) = extension.as_ref() {

@@ -8492,6 +8492,7 @@ dependencies = [
  "futures",
  "hmac 0.13.0",
  "hyper",
+ "metrics",
  "nokhwa",
  "openh264",
  "opus",

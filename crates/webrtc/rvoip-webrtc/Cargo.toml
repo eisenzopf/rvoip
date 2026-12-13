@@ -59,6 +59,7 @@ bridge-quic = [
 ]
 
 [dependencies]
+metrics.workspace = true
 rvoip-core.workspace = true
 rvoip-sip-core.workspace = true
 webrtc = { workspace = true, features = ["runtime-tokio"] }
