@@ -929,6 +929,10 @@ async fn process_invite_2xx_answer_exact_on_fresh_task(
     join_state_machine_task(task).await
 }
 
+/// Run `AuthRequired` on a fresh task. A challenge to an outbound BYE names
+/// its exact transaction in `outgoing_bye`, and is admitted only if that is
+/// still the latest retained BYE attempt when the session lane is held;
+/// `Ok(None)` reports a stale or foreign BYE challenge.
 async fn process_auth_required_on_fresh_task(
     state_machine: Arc<StateMachineExecutor>,
     handle: SessionRegistryHandle,
@@ -936,11 +940,28 @@ async fn process_auth_required_on_fresh_task(
     challenge: String,
     method: String,
     auth_required: AuthRequiredStateInput,
-) -> std::result::Result<AuthRequiredProcessOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    outgoing_bye: Option<rvoip_sip_dialog::transaction::TransactionKey>,
+) -> std::result::Result<Option<AuthRequiredProcessOutcome>, Box<dyn std::error::Error + Send + Sync>>
+{
     let task = AbortStateMachineTaskOnDrop::new(tokio::spawn(async move {
-        state_machine
-            .process_auth_required_exact(&handle, status_code, challenge, method, auth_required)
-            .await
+        match outgoing_bye {
+            Some(transaction) => {
+                state_machine
+                    .process_outgoing_bye_auth_required_exact(
+                        &handle,
+                        &transaction,
+                        status_code,
+                        challenge,
+                        method,
+                        auth_required,
+                    )
+                    .await
+            }
+            None => state_machine
+                .process_auth_required_exact(&handle, status_code, challenge, method, auth_required)
+                .await
+                .map(Some),
+        }
     }));
     task.join().await.map_err(|_| {
         Box::new(SessionError::InternalError(
@@ -5228,18 +5249,16 @@ impl SessionCrossCrateEventHandler {
                     }
                 }
             }
-        } else if method.eq_ignore_ascii_case("BYE")
-            && !exact_transaction.as_ref().is_some_and(|transaction| {
-                self.dialog_adapter
-                    .outgoing_bye_transaction_matches_exact(&handle, transaction)
-            })
-        {
-            debug!(
-                session_id = %session_id,
-                "Ignoring stale or foreign BYE authentication challenge"
-            );
-            return Ok(());
         }
+        // A BYE challenge is correlated with its retained transaction under
+        // the session lane (see `process_outgoing_bye_auth_required_exact`):
+        // the first BYE is retained only after it reached the wire, so a
+        // lane-free check here could drop a challenge that beat retention.
+        let outgoing_bye = if tracked_method.is_none() && method.eq_ignore_ascii_case("BYE") {
+            exact_transaction.clone()
+        } else {
+            None
+        };
 
         let is_session_refresh_request = match (tracked_method, exact_transaction.as_ref()) {
             (Some(TrackedInDialogMethod::Update), Some(transaction)) => self
@@ -5265,9 +5284,17 @@ impl SessionCrossCrateEventHandler {
                 exact_transaction_id,
                 exact_request_uri,
             ),
+            outgoing_bye,
         )
         .await
         .map_err(|_| anyhow::anyhow!("session lifetime ended before AuthRequired dispatch"))?;
+        let Some(outcome) = outcome else {
+            debug!(
+                session_id = %session_id,
+                "Ignoring stale or foreign BYE authentication challenge"
+            );
+            return Ok(());
+        };
 
         if let Err(e) = outcome.result {
             let failure_class = OutboundAuthTerminalClass::from_error(e.as_ref());
@@ -5639,6 +5666,17 @@ impl SessionCrossCrateEventHandler {
                 "outbound BYE completion does not identify a client BYE transaction"
             ));
         }
+        // The sending lane writes each BYE to the wire before it retains the
+        // transaction and commits its transition, so a loopback or LAN peer's
+        // final response can arrive first. Wait for that lane to publish
+        // before deciding anything from retained state:
+        // - an authentication retry is retained only after its wire send, so
+        //   checking earlier would see the challenged attempt still retained
+        //   and drop the retry's own 2xx as stale;
+        // - the end reason depends on the transition that sent this BYE: a
+        //   hangup moves the call to Terminating ("Local hangup"), a
+        //   builder-sent BYE leaves it where it was ("Local BYE").
+        self.await_sending_lane_publication(&handle).await;
         if !self
             .dialog_adapter
             .outgoing_bye_completion_is_current_or_unretained_exact(&handle, transaction)
@@ -5655,14 +5693,6 @@ impl SessionCrossCrateEventHandler {
             "Committing exact outbound BYE lifecycle completion"
         );
 
-        // The end reason depends on the transition that sent this BYE: a
-        // hangup moves the call to Terminating ("Local hangup"), a
-        // builder-sent BYE leaves it where it was ("Local BYE"). The sending
-        // lane writes the BYE before it commits that transition, so a
-        // loopback or LAN peer's 200 can arrive while the store still shows
-        // the pre-send state. Read the state only after that lane has
-        // published, so the reported reason never depends on timing.
-        self.await_sending_lane_publication(&handle).await;
         let (state_before_completion, local_end_reason) = self
             .state_machine
             .store
@@ -9743,6 +9773,59 @@ Content-Length: {}\r\n\r\n\
             .find("let (state_before_completion, local_end_reason)")
             .expect("end-reason state read");
         assert!(barrier < snapshot);
+    }
+
+    #[test]
+    fn outbound_bye_completion_checks_staleness_after_the_sending_lane() {
+        // An authenticated BYE retry is retained only after it reached the
+        // wire. Checking staleness before the sending lane published saw the
+        // challenged attempt still retained and dropped the retry's own fast
+        // 2xx, so the call never ended.
+        let source = include_str!("session_event_handler.rs");
+        let bye = source
+            .split("async fn handle_outbound_bye_completed_parts")
+            .nth(1)
+            .and_then(|tail| tail.split("\n    async fn ").next())
+            .expect("outbound BYE completion source");
+        let barrier = bye
+            .find("self.await_sending_lane_publication(&handle).await")
+            .expect("outbound BYE completion must wait for the sending lane");
+        let staleness = bye
+            .find(".outgoing_bye_completion_is_current_or_unretained_exact(")
+            .expect("outbound BYE staleness check");
+        assert!(barrier < staleness);
+    }
+
+    #[test]
+    fn bye_auth_challenge_is_correlated_under_the_session_lane() {
+        // The first BYE is retained only after it reached the wire, while its
+        // sender owns the session lane. A lane-free ownership check dropped a
+        // fast 401/407 as stale, so no retry was sent and BYE timed out.
+        let source = include_str!("session_event_handler.rs");
+        let handler = source
+            .split("async fn handle_auth_required_parts")
+            .nth(1)
+            .and_then(|tail| tail.split("\n    async fn ").next())
+            .expect("AuthRequired handler source");
+        assert!(!handler.contains("outgoing_bye_transaction_matches_exact"));
+        assert!(handler.contains("outgoing_bye,"));
+
+        let executor = include_str!("../state_machine/executor.rs");
+        let gate = executor
+            .split("async fn process_outgoing_bye_auth_required_exact")
+            .nth(1)
+            .and_then(|tail| tail.split("\n    async fn ").next())
+            .expect("lane-owned BYE challenge gate source");
+        let lane = gate
+            .find("self.acquire_state_machine_lane_exact(handle).await?")
+            .expect("BYE challenge gate must own the session lane");
+        let ownership = gate
+            .find(".outgoing_bye_transaction_matches_exact(handle, transaction)")
+            .expect("BYE challenge gate must check exact ownership");
+        let dispatch = gate
+            .find("self.process_auth_required_lane_owned(")
+            .expect("BYE challenge gate must dispatch in the same lane hold");
+        assert!(lane < ownership && ownership < dispatch);
     }
 
     #[test]

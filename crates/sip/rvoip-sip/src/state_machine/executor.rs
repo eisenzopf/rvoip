@@ -2786,6 +2786,52 @@ impl StateMachine {
         auth_required: AuthRequiredStateInput,
     ) -> Result<AuthRequiredProcessOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let _state_machine_lane = self.acquire_state_machine_lane_exact(handle).await?;
+        self.process_auth_required_lane_owned(handle, status_code, challenge, method, auth_required)
+            .await
+    }
+
+    /// [`Self::process_auth_required_exact`] for a 401/407 that challenged an
+    /// outbound BYE, admitted only while `transaction` is still the session's
+    /// latest retained BYE attempt.
+    ///
+    /// The first BYE is dispatched while its sender owns this session's
+    /// state-machine lane, and its transaction is retained only after the
+    /// dialog layer has put it on the wire. A challenge can therefore be
+    /// delivered before the retention it must be correlated with. Checking
+    /// ownership under the same lane waits out that dispatch, so a fast
+    /// challenge is answered instead of being mistaken for a stale one, and
+    /// the check and the retry happen in one lane hold.
+    ///
+    /// Returns `Ok(None)` when the challenge names a stale or foreign BYE.
+    pub(crate) async fn process_outgoing_bye_auth_required_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        transaction: &rvoip_sip_dialog::transaction::TransactionKey,
+        status_code: u16,
+        challenge: String,
+        method: String,
+        auth_required: AuthRequiredStateInput,
+    ) -> Result<Option<AuthRequiredProcessOutcome>, Box<dyn std::error::Error + Send + Sync>> {
+        let _state_machine_lane = self.acquire_state_machine_lane_exact(handle).await?;
+        if !self
+            .dialog_adapter
+            .outgoing_bye_transaction_matches_exact(handle, transaction)
+        {
+            return Ok(None);
+        }
+        self.process_auth_required_lane_owned(handle, status_code, challenge, method, auth_required)
+            .await
+            .map(Some)
+    }
+
+    async fn process_auth_required_lane_owned(
+        &self,
+        handle: &SessionRegistryHandle,
+        status_code: u16,
+        challenge: String,
+        method: String,
+        auth_required: AuthRequiredStateInput,
+    ) -> Result<AuthRequiredProcessOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let state_before_auth = self.store.get_session_snapshot_exact(handle)?.call_state;
         let event = EventType::AuthRequired {
             status_code,
