@@ -314,6 +314,15 @@
       ]
     },
     {
+      "gate": "feature-targets-core",
+      "patterns": [
+        "Cargo.lock",
+        "crates/foundation/rvoip-core/**",
+        "crates/foundation/rvoip-core-traits/**",
+        "crates/foundation/infra-common/**"
+      ]
+    },
+    {
       "gate": "feature-targets-moq",
       "patterns": [
         "Cargo.lock",
