@@ -2004,6 +2004,10 @@ pub struct Orchestrator {
     /// Live Session-scoped recordings and transcriptions. While zero, a
     /// Connection joining a Session skips the coverage lookups entirely.
     session_observers: Arc<AtomicUsize>,
+    /// Live Connection-scoped recordings, transcriptions and listeners, the
+    /// observers a same-participant handoff can move. While zero, a handoff
+    /// commit skips the follow scan entirely.
+    connection_observers: Arc<AtomicUsize>,
 }
 
 /// One Session's share of its tenant's `max_concurrent_sessions`. Dropping it
@@ -2038,8 +2042,8 @@ pub(crate) struct RecordingHandle {
     /// start time.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Counts this recording among the live Session observers while it is
-    /// Session-scoped.
-    pub _session_observer: Option<ObserverCount>,
+    /// Session-scoped, or among the Connection observers otherwise.
+    pub _observer: ObserverCount,
 }
 pub(crate) struct TranscriptionHandle {
     pub media: MediaTapHandle,
@@ -2054,8 +2058,8 @@ pub(crate) struct TranscriptionHandle {
     /// Each leg's own stop token, a child of the transcription's.
     pub leg_stops: HashMap<ConnectionId, CancellationToken>,
     /// Counts this transcription among the live Session observers while it
-    /// is Session-scoped.
-    pub _session_observer: Option<ObserverCount>,
+    /// is Session-scoped, or among the Connection observers otherwise.
+    pub _observer: ObserverCount,
 }
 
 /// One live observer in a count; dropping it takes it out again.
@@ -2433,6 +2437,17 @@ impl Drop for MediaTapHandle {
 pub(crate) struct MediaTaskHandle {
     abort: tokio::task::AbortHandle,
     connection_ids: Vec<ConnectionId>,
+    /// Present for a Connection-targeted listener, which moves with a
+    /// same-participant handoff.
+    follow: Option<ListenerFollow>,
+    /// Counts a Connection-targeted listener among the Connection observers.
+    _connection_observer: Option<ObserverCount>,
+}
+
+/// Lets a same-participant handoff move a Connection-targeted listener.
+pub(crate) struct ListenerFollow {
+    /// `(from, to)`: tap `to`, then stop tapping `from`.
+    moves: tokio::sync::mpsc::UnboundedSender<(ConnectionId, ConnectionId)>,
 }
 
 impl Drop for MediaTaskHandle {
@@ -2815,6 +2830,7 @@ impl Orchestrator {
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
             session_observers: Arc::new(AtomicUsize::new(0)),
+            connection_observers: Arc::new(AtomicUsize::new(0)),
         });
         orchestrator
             .self_weak
@@ -2932,6 +2948,7 @@ impl Orchestrator {
             session_transcriptions: Arc::new(DashMap::new()),
             retired_tap_routes: Arc::new(dashmap::DashSet::new()),
             session_observers: Arc::new(AtomicUsize::new(0)),
+            connection_observers: Arc::new(AtomicUsize::new(0)),
         });
         orchestrator
             .self_weak
@@ -13195,9 +13212,11 @@ impl Orchestrator {
                 session_id: covered_session.clone(),
                 covered: Arc::new(Mutex::new(covered)),
                 _permit: permit,
-                _session_observer: covered_session
-                    .as_ref()
-                    .map(|_| ObserverCount::new(&self.session_observers)),
+                _observer: ObserverCount::new(if covered_session.is_some() {
+                    &self.session_observers
+                } else {
+                    &self.connection_observers
+                }),
             },
         );
         if let Some(session_id) = recording_session {
@@ -13504,9 +13523,11 @@ impl Orchestrator {
                 provider_name,
                 covered: Arc::new(Mutex::new(covered)),
                 leg_stops,
-                _session_observer: covered_session
-                    .as_ref()
-                    .map(|_| ObserverCount::new(&self.session_observers)),
+                _observer: ObserverCount::new(if covered_session.is_some() {
+                    &self.session_observers
+                } else {
+                    &self.connection_observers
+                }),
             },
         );
         if let Some(session_id) = &covered_session {
@@ -14357,6 +14378,7 @@ impl Orchestrator {
         sink: crate::commands::ListenerSink,
     ) -> Result<crate::ids::ListenerId> {
         use crate::commands::{ListenerSink, ListenerTarget};
+        let connection_target = matches!(target, ListenerTarget::Connection(_));
         let conns: Vec<ConnectionId> = match target {
             ListenerTarget::Connection(c) => vec![c],
             ListenerTarget::Session(sid) => self
@@ -14404,41 +14426,67 @@ impl Orchestrator {
         let lid_for_task = lid.clone();
         let connection_ids = conns.clone();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let (moves_tx, mut moves) = tokio::sync::mpsc::unbounded_channel();
+        // The graph route currently tapping each Connection; only the
+        // listener's own task touches it.
+        let routes = Mutex::new(HashMap::new());
+        let follow = connection_target.then(|| ListenerFollow { moves: moves_tx });
         let task = tokio::spawn(async move {
             if start_rx.await.is_err() {
                 return;
             }
             let mut tasks = tokio::task::JoinSet::new();
+            let mut children: HashMap<ConnectionId, tokio::task::AbortHandle> = HashMap::new();
             for cid in conns {
-                let (route, mut receiver) = match me.media_tap_for_connection(cid, 64).await {
-                    Ok(tap) => tap,
-                    Err(_) => continue,
-                };
-                if let Some(status) = route.status() {
-                    me.supervise_listener_route(lid_for_task.clone(), status);
+                if let Some(child) = me
+                    .spawn_listener_child(
+                        &lid_for_task,
+                        cid.clone(),
+                        &tx_for_channel,
+                        &routes,
+                        &mut tasks,
+                    )
+                    .await
+                {
+                    children.insert(cid, child);
                 }
-                let tx_clone = tx_for_channel.clone();
-                let lid_clone = lid_for_task.clone();
-                tasks.spawn(async move {
-                    // Holding the route in this task couples graph membership
-                    // to the task lifetime. JoinSet aborts children on drop.
-                    let _route = route;
-                    while let Some(frame) = receiver.recv().await {
-                        if let Some(tx) = &tx_clone {
-                            if tx.send(frame).await.is_err() {
-                                break;
-                            }
-                        } else {
-                            // File/URL — drop after counting. Full persistence
-                            // is supplied by consumer crates.
-                            let _ = (frame, &lid_clone);
+            }
+            loop {
+                tokio::select! {
+                    joined = tasks.join_next() => {
+                        // Keep remaining source taps alive until each source
+                        // closes or detach aborts this parent (which drops
+                        // and aborts the JoinSet).
+                        if joined.is_none() {
+                            break;
                         }
                     }
-                });
-            }
-            while tasks.join_next().await.is_some() {
-                // Keep remaining source taps alive until each source closes or
-                // detach aborts this parent (which drops and aborts JoinSet).
+                    Some((from, to)) = moves.recv() => {
+                        // Make before break: tap the new Connection first.
+                        if let Some(child) = me
+                            .spawn_listener_child(&lid_for_task, to.clone(), &tx_for_channel, &routes, &mut tasks)
+                            .await
+                        {
+                            children.insert(to, child);
+                        }
+                        if let Some(child) = children.remove(&from) {
+                            // Mark the route moved before aborting, so its
+                            // supervisor does not take the listener down.
+                            // Done here rather than at commit: the source's
+                            // child may not have tapped it until now.
+                            if let Some(route_id) = routes
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remove(&from)
+                            {
+                                me.retired_tap_routes.insert(route_id);
+                            }
+                            // Aborting drops the child's route, which removes
+                            // its tap.
+                            child.abort();
+                        }
+                    }
+                }
             }
             me.remove_listener_owner(&lid_for_task);
         });
@@ -14455,6 +14503,10 @@ impl Orchestrator {
             MediaTaskHandle {
                 abort: task.abort_handle(),
                 connection_ids: connection_ids.clone(),
+                _connection_observer: follow
+                    .as_ref()
+                    .map(|_| ObserverCount::new(&self.connection_observers)),
+                follow,
             },
         );
         self.emit(Event::ListenerAttached {
@@ -14464,6 +14516,45 @@ impl Orchestrator {
         drop(lifecycle_guards);
         let _ = start_tx.send(());
         Ok(lid)
+    }
+
+    /// Tap one Connection for a listener and spawn its forwarding child.
+    /// Returns the child's own stop token.
+    async fn spawn_listener_child(
+        self: &Arc<Self>,
+        listener_id: &crate::ids::ListenerId,
+        connection_id: ConnectionId,
+        channel: &Option<tokio::sync::mpsc::Sender<crate::stream::MediaFrame>>,
+        routes: &Mutex<HashMap<ConnectionId, MediaRouteId>>,
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> Option<tokio::task::AbortHandle> {
+        let (route, mut receiver) = self
+            .media_tap_for_connection(connection_id.clone(), 64)
+            .await
+            .ok()?;
+        if let Some(status) = route.status() {
+            routes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(connection_id, status.id().clone());
+            self.supervise_listener_route(listener_id.clone(), status);
+        }
+        let channel = channel.clone();
+        // Stopped by aborting it, so the frame loop polls nothing extra.
+        Some(tasks.spawn(async move {
+            // Holding the route in this task couples graph membership to the
+            // task lifetime. JoinSet aborts children on drop.
+            let _route = route;
+            while let Some(frame) = receiver.recv().await {
+                if let Some(tx) = &channel {
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                // File/URL sinks drop the frame; full persistence is
+                // supplied by consumer crates.
+            }
+        }))
     }
 
     /// P5 — take the receiver for a `Channel` listener.
@@ -15893,7 +15984,263 @@ impl Orchestrator {
             );
         }
 
+        // Synchronous, so the receipt still returns without suspending.
+        self.begin_attachment_follow(&receipt.source, &receipt.target);
         Ok(receipt)
+    }
+
+    /// Whether two Connections are bound to the same participant of one
+    /// Session.
+    fn same_participant(&self, a: &ConnectionId, b: &ConnectionId) -> bool {
+        let Some(session_id) = self.session_of(a) else {
+            return false;
+        };
+        self.sessions.get(&session_id).is_some_and(|entry| {
+            let session = entry.value().read().expect("sess lock poisoned");
+            match (session.connections.get(a), session.connections.get(b)) {
+                (Some(a), Some(b)) => a.participant_id == b.participant_id,
+                _ => false,
+            }
+        })
+    }
+
+    /// After a committed handoff from `source` to `target` of the same
+    /// participant, move that participant's Connection-targeted recordings,
+    /// transcriptions and listeners to `target`. Session-targeted ones
+    /// already cover `target` as a Session member. A handoff between
+    /// different participants moves nothing.
+    ///
+    /// The ownership switch happens here, synchronously: the source's routes
+    /// are marked as moved (so the source ending cannot tear the attachment
+    /// down) and the attachment names `target`. Tapping `target` and then
+    /// retiring the source's routes runs in the background.
+    fn begin_attachment_follow(&self, source: &ConnectionId, target: &ConnectionId) {
+        // With no Connection-scoped observer live anywhere, a handoff pays
+        // one atomic load here.
+        if self.connection_observers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if source == target || !self.same_participant(source, target) {
+            return;
+        }
+        let mut recordings = Vec::new();
+        for mut entry in self.recordings.iter_mut() {
+            let handle = entry.value_mut();
+            if handle.session_id.is_some() || !handle.connection_ids.contains(source) {
+                continue;
+            }
+            for route_id in handle.media.route_ids_for(source) {
+                self.retired_tap_routes.insert(route_id);
+            }
+            handle.connection_ids.retain(|id| id != source);
+            if !handle.connection_ids.contains(target) {
+                handle.connection_ids.push(target.clone());
+            }
+            recordings.push(entry.key().clone());
+        }
+        let mut transcriptions = Vec::new();
+        for mut entry in self.transcriptions.iter_mut() {
+            let handle = entry.value_mut();
+            if handle.session_id.is_some() || !handle.connection_ids.contains(source) {
+                continue;
+            }
+            for route_id in handle.media.route_ids_for(source) {
+                self.retired_tap_routes.insert(route_id);
+            }
+            handle.connection_ids.retain(|id| id != source);
+            if !handle.connection_ids.contains(target) {
+                handle.connection_ids.push(target.clone());
+            }
+            transcriptions.push(entry.key().clone());
+        }
+        for mut entry in self.listener_tasks.iter_mut() {
+            let handle = entry.value_mut();
+            let Some(follow) = &handle.follow else {
+                continue;
+            };
+            if !handle.connection_ids.contains(source) {
+                continue;
+            }
+            // The listener's own task marks the source route moved when it
+            // handles this, so a send to a stopped listener leaves nothing.
+            if follow.moves.send((source.clone(), target.clone())).is_ok() {
+                handle.connection_ids.retain(|id| id != source);
+                if !handle.connection_ids.contains(target) {
+                    handle.connection_ids.push(target.clone());
+                }
+            }
+        }
+        // A Connection-targeted recording under a Session is linked to that
+        // Session's vCon; it now also covers `target`.
+        for mut entry in self.session_recordings.iter_mut() {
+            for (recording_id, connection_ids) in entry.value_mut().iter_mut() {
+                if recordings.contains(recording_id) && !connection_ids.contains(target) {
+                    connection_ids.push(target.clone());
+                }
+            }
+        }
+        if recordings.is_empty() && transcriptions.is_empty() {
+            return;
+        }
+        let Some(orchestrator) = self.self_weak.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let source = source.clone();
+        let target = target.clone();
+        let spawned = self.connection_lifecycle_tasks.spawn(async move {
+            for recording_id in recordings {
+                orchestrator
+                    .move_recording(&recording_id, &source, &target)
+                    .await;
+            }
+            for transcription_id in transcriptions {
+                orchestrator
+                    .move_transcription(&transcription_id, &source, &target)
+                    .await;
+            }
+        });
+        if !spawned {
+            warn!("handoff attachment move was not admitted while lifecycle tasks drain");
+        }
+    }
+
+    /// Tap `target` for a recording, then drain and retire its `source`
+    /// routes, so frames already accepted from `source` still reach the sink.
+    async fn move_recording(
+        self: &Arc<Self>,
+        recording_id: &crate::ids::RecordingId,
+        source: &ConnectionId,
+        target: &ConnectionId,
+    ) {
+        let Some((sink, pause, write_failed)) = self.recordings.get(recording_id).map(|entry| {
+            let handle = entry.value();
+            (
+                Arc::clone(&handle.sink),
+                Arc::clone(&handle.pause),
+                Arc::clone(&handle.write_failed),
+            )
+        }) else {
+            return;
+        };
+        let tapped = self.recording_tap_for_connection(target.clone(), 64).await;
+        let Some(mut entry) = self.recordings.get_mut(recording_id) else {
+            return;
+        };
+        let mut statuses = Vec::new();
+        match tapped {
+            Ok((route, receiver)) => {
+                statuses.extend(route.status());
+                let task = self.spawn_recording_pump(
+                    recording_id.clone(),
+                    receiver,
+                    sink,
+                    pause,
+                    write_failed,
+                );
+                entry
+                    .value_mut()
+                    .media
+                    .push_for(target.clone(), route, task);
+            }
+            Err(error) => warn!(
+                recording_id = %recording_id,
+                %error,
+                "recording could not tap the handoff target"
+            ),
+        }
+        entry
+            .value()
+            .covered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(target.clone());
+        let retired = entry.value_mut().media.take_for(source);
+        drop(entry);
+        self.supervise_recording_routes(recording_id.clone(), statuses);
+        for (mut route, task) in retired {
+            if let Some(route) = route.take() {
+                let _ = route.drain().await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+    }
+
+    /// Give a transcription an ASR stream on `target`, then stop its
+    /// `source` stream.
+    async fn move_transcription(
+        self: &Arc<Self>,
+        transcription_id: &crate::ids::TranscriptionId,
+        source: &ConnectionId,
+        target: &ConnectionId,
+    ) {
+        let Some((provider, provider_name, stop)) =
+            self.transcriptions.get(transcription_id).map(|entry| {
+                let handle = entry.value();
+                (
+                    Arc::clone(&handle.provider),
+                    handle.provider_name.clone(),
+                    handle.media.shutdown_token(),
+                )
+            })
+        else {
+            return;
+        };
+        if stop.is_cancelled() {
+            return;
+        }
+        let leg_stop = stop.child_token();
+        let opened = self
+            .open_transcription_leg(
+                transcription_id,
+                target.clone(),
+                &provider,
+                &provider_name,
+                leg_stop.clone(),
+            )
+            .await;
+        let Some(mut entry) = self.transcriptions.get_mut(transcription_id) else {
+            leg_stop.cancel();
+            return;
+        };
+        let mut statuses = Vec::new();
+        let handle = entry.value_mut();
+        match opened {
+            Ok((route, task)) => {
+                statuses.extend(route.status());
+                handle.media.push_for(target.clone(), route, task);
+                handle.leg_stops.insert(target.clone(), leg_stop);
+                handle
+                    .covered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(target.clone());
+            }
+            Err(error) => warn!(
+                transcription_id = %transcription_id,
+                %error,
+                "transcription could not open a stream for the handoff target"
+            ),
+        }
+        if let Some(stop) = handle.leg_stops.remove(source) {
+            stop.cancel();
+        }
+        let retired = handle.media.take_for(source);
+        drop(entry);
+        self.supervise_transcription_routes(transcription_id.clone(), statuses);
+        let deadline = tokio::time::Instant::now() + self.provider_teardown_timeout();
+        for (mut route, mut task) in retired {
+            if let Some(route) = route.take() {
+                let _ = route.remove().await;
+            }
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                task.abort();
+                self.emit(Event::TranscriptionFailed {
+                    transcription_id: transcription_id.clone(),
+                    reason: TranscriptionFailure::TeardownTimedOut,
+                    at: Utc::now(),
+                });
+            }
+        }
     }
 
     /// Prepare installed but silent media routes and bounded data workers

@@ -5209,3 +5209,290 @@ async fn handoff_with_keep_disposition_or_a_failed_commit_leaves_the_source_up()
         .expect("cleanup");
     orch.drain_connection_lifecycle_tasks().await;
 }
+
+/// Connections bound to one real Session. `owners[i]` picks the participant
+/// of Connection `i`, so tests can make two Connections one participant.
+async fn setup_participant_session_orchestrator(
+    owners: &[usize],
+) -> (
+    Arc<Orchestrator>,
+    Vec<Arc<MockMediaStream>>,
+    Vec<ConnectionId>,
+    Arc<MockAdapter>,
+) {
+    let adapter = MockAdapter::new(Transport::Quic);
+    let connections = owners
+        .iter()
+        .map(|_| ConnectionId::new())
+        .collect::<Vec<_>>();
+    let streams = owners
+        .iter()
+        .map(|_| MockMediaStream::new(DEFAULT_TEST_CODEC))
+        .collect::<Vec<_>>();
+    for (connection_id, stream) in connections.iter().zip(&streams) {
+        adapter.register_connection(connection_id.clone(), Arc::clone(stream));
+    }
+    let orchestrator = Orchestrator::new(Config::default());
+    orchestrator
+        .register(adapter.clone() as Arc<dyn ConnectionAdapter>)
+        .expect("register adapter");
+    let conversation = orchestrator
+        .open_conversation(
+            rvoip_core::ids::TenantId::new(),
+            rvoip_core::conversation::ConversationPolicy::default(),
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("conversation");
+    let session = orchestrator
+        .start_session(
+            conversation,
+            rvoip_core::session::SessionMedium::Voice,
+            vec![],
+        )
+        .await
+        .expect("session");
+    let participants = (0..=owners.iter().copied().max().unwrap_or(0))
+        .map(|_| ParticipantId::new())
+        .collect::<Vec<_>>();
+    for (connection_id, owner) in connections.iter().zip(owners) {
+        adapter
+            .announce(connection_id.clone(), session.clone())
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while orchestrator
+                .route_inbound_connection(
+                    connection_id.clone(),
+                    rvoip_core::commands::InboundAction::Accept {
+                        session_id: session.clone(),
+                        participant_id: participants[*owner].clone(),
+                    },
+                )
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Connection bound to the Session");
+    }
+    (orchestrator, streams, connections, adapter)
+}
+
+/// Counts ASR pushes per Connection.
+#[derive(Default)]
+struct PerConnectionAsr {
+    pushed: Arc<StdMutex<std::collections::HashMap<ConnectionId, usize>>>,
+}
+
+struct PerConnectionStream {
+    connection_id: ConnectionId,
+    pushed: Arc<StdMutex<std::collections::HashMap<ConnectionId, usize>>>,
+}
+
+#[async_trait]
+impl AsrStream for PerConnectionStream {
+    async fn push(&self, _frame: MediaFrame) -> rvoip_core::error::Result<()> {
+        *self
+            .pushed
+            .lock()
+            .unwrap()
+            .entry(self.connection_id.clone())
+            .or_default() += 1;
+        Ok(())
+    }
+    async fn next(&self) -> Option<AsrResult> {
+        std::future::pending().await
+    }
+    async fn close(&self) -> rvoip_core::error::Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AsrProvider for PerConnectionAsr {
+    async fn open_stream(
+        &self,
+        connection_id: ConnectionId,
+        _config: AsrConfig,
+    ) -> rvoip_core::error::Result<Box<dyn AsrStream>> {
+        Ok(Box::new(PerConnectionStream {
+            connection_id,
+            pushed: Arc::clone(&self.pushed),
+        }))
+    }
+}
+
+impl PerConnectionAsr {
+    fn pushed(&self, connection_id: &ConnectionId) -> usize {
+        self.pushed
+            .lock()
+            .unwrap()
+            .get(connection_id)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Record, transcribe and listen to `observed`, hand `retained`'s bridge
+/// from `source` to `target`, and return what each observer received from
+/// frames injected on `source` and `target` after the commit.
+async fn observe_across_handoff(owners: &[usize]) -> (Vec<u8>, usize, usize, Vec<u8>) {
+    let (orch, streams, connections, _adapter) =
+        setup_participant_session_orchestrator(owners).await;
+    let (b, c) = (&streams[1], &streams[2]);
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let recording = Arc::new(VecRecordingSink::new("memory:rec/follow"));
+    orch.register_recording_sink("follow", recording.clone());
+    let asr = Arc::new(PerConnectionAsr::default());
+    orch.register_asr_provider("follow", asr.clone());
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let recording_id = orch
+        .start_recording(RecordingTarget::Connection(cb.clone()), "follow")
+        .await
+        .expect("record the source");
+    let transcription_id = orch
+        .start_transcription(RecordingTarget::Connection(cb.clone()), "follow")
+        .await
+        .expect("transcribe the source");
+    let listener_id = orch
+        .attach_listener(
+            ListenerTarget::Connection(cb.clone()),
+            ListenerSink::Channel,
+        )
+        .expect("listen to the source");
+    let mut heard = orch
+        .listener_channel(&listener_id)
+        .expect("listener channel");
+
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+
+    // Let the background move settle, then speak on both devices.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    b.inject(mk_frame(b.id(), 21)).await;
+    c.inject(mk_frame(c.id(), 22)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut listened = Vec::new();
+    while let Ok(frame) = heard.try_recv() {
+        listened.push(frame.payload[0]);
+    }
+    let pushed_source = asr.pushed(cb);
+    let pushed_target = asr.pushed(cc);
+    orch.stop_transcription(transcription_id)
+        .await
+        .expect("transcription still live");
+    let recorded = orch
+        .stop_recording(recording_id)
+        .await
+        .expect("recording still live");
+    let _ = recorded;
+    let written = recording.bytes();
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+    (written, pushed_source, pushed_target, listened)
+}
+
+#[tokio::test]
+async fn same_participant_handoff_moves_connection_observers_to_the_new_connection() {
+    // a is one participant; b and c are two devices of another.
+    let (recorded, pushed_source, pushed_target, listened) =
+        observe_across_handoff(&[0, 1, 1]).await;
+    assert_eq!(
+        recorded,
+        vec![22],
+        "recording follows to the new device only"
+    );
+    assert_eq!(
+        (pushed_source, pushed_target),
+        (0, 1),
+        "transcription follows"
+    );
+    assert_eq!(listened, vec![22], "listener follows");
+}
+
+#[tokio::test]
+async fn different_participant_handoff_leaves_connection_observers_on_the_source() {
+    let (recorded, pushed_source, pushed_target, listened) =
+        observe_across_handoff(&[0, 1, 2]).await;
+    assert_eq!(recorded, vec![21], "recording stays on the source");
+    assert_eq!(
+        (pushed_source, pushed_target),
+        (1, 0),
+        "transcription stays"
+    );
+    assert_eq!(listened, vec![21], "listener stays");
+}
+
+#[tokio::test]
+async fn a_listener_attached_just_before_a_handoff_commit_still_follows() {
+    // a is one participant; b and c are two devices of another.
+    let (orch, streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let c = &streams[2];
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+
+    // Attach and commit without yielding, so the commit lands before the
+    // listener's task has tapped the source.
+    let listener_id = orch
+        .attach_listener(
+            ListenerTarget::Connection(cb.clone()),
+            ListenerSink::Channel,
+        )
+        .expect("listen to the source");
+    let mut heard = orch
+        .listener_channel(&listener_id)
+        .expect("listener channel");
+    let receipt = orch
+        .commit_peer_handoff_with_receipt(staged)
+        .expect("commit");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.inject(mk_frame(c.id(), 22)).await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+        .await
+        .expect("the listener hears the new device")
+        .expect("the listener is still attached");
+    assert_eq!(frame.payload[0], 22);
+
+    orch.detach(rvoip_core::commands::AttachmentRef::Listener(listener_id))
+        .await
+        .expect("listener still live");
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
