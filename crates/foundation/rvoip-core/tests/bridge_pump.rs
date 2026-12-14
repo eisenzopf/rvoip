@@ -78,6 +78,8 @@ struct MockMediaStream {
     peer_keyframe_requests: tokio::sync::broadcast::Sender<KeyframeRequest>,
     /// Keyframe requests issued on this leg (towards its sender).
     keyframes_requested: StdMutex<Vec<KeyframeRequest>>,
+    /// A generation-aware transport queue, if offered.
+    peer_queue: StdMutex<Option<mpsc::Sender<rvoip_core::peer_media::PeerMediaFrame>>>,
 }
 
 impl MockMediaStream {
@@ -123,6 +125,7 @@ impl MockMediaStream {
             feedback: StdMutex::new(None),
             peer_keyframe_requests: tokio::sync::broadcast::channel(16).0,
             keyframes_requested: StdMutex::new(Vec::new()),
+            peer_queue: StdMutex::new(None),
         })
     }
 
@@ -154,6 +157,14 @@ impl MockMediaStream {
         });
         *self.landing_probe.lock().unwrap() = Some(Arc::clone(&probe));
         probe
+    }
+
+    /// Offer a generation-aware transport queue, so a route into this stream
+    /// carries a delivery fence the test can hold open.
+    fn offer_peer_queue(&self) -> mpsc::Receiver<rvoip_core::peer_media::PeerMediaFrame> {
+        let (sender, receiver) = mpsc::channel(64);
+        *self.peer_queue.lock().unwrap() = Some(sender);
+        receiver
     }
 
     /// Push a frame from "outside" — the bridge sees it via `frames_in()`.
@@ -246,6 +257,17 @@ impl MediaStream for MockMediaStream {
                 "mock media stream is not activated",
             ))
         }
+    }
+    fn try_peer_frames_out(
+        &self,
+    ) -> rvoip_core::error::Result<mpsc::Sender<rvoip_core::peer_media::PeerMediaFrame>> {
+        self.peer_queue
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(RvoipError::NotImplemented(
+                "MediaStream::try_peer_frames_out",
+            ))
     }
     fn try_gated_frames_out(&self) -> Option<Arc<dyn GatedFrameInput>> {
         self.landing_probe
@@ -4796,4 +4818,238 @@ async fn bridge_still_refuses_amr_wb_without_a_negotiated_payload_type() {
         bridge_two_streams(unlabelled, pcmu).await,
         Err(RvoipError::UnsupportedCodec(codec)) if codec == "AMR-WB"
     ));
+}
+
+/// The next handoff lifecycle event (started, committed or failed).
+async fn next_handoff_event(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Event {
+    next_event_matching(events, |event| {
+        matches!(
+            event,
+            Event::PeerHandoffStarted { .. }
+                | Event::PeerHandoffCommitted { .. }
+                | Event::PeerHandoffFailed { .. }
+        )
+    })
+    .await
+}
+
+async fn expect_handoff_started(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    bridge: &BridgeId,
+    retained: &ConnectionId,
+    source: &ConnectionId,
+    target: &ConnectionId,
+) {
+    match next_handoff_event(events).await {
+        Event::PeerHandoffStarted {
+            previous_bridge_id,
+            retained: r,
+            source: s,
+            target: t,
+            ..
+        } => {
+            assert_eq!(&previous_bridge_id, bridge);
+            assert_eq!((&r, &s, &t), (retained, source, target));
+        }
+        other => panic!("expected PeerHandoffStarted, got {other:?}"),
+    }
+}
+
+async fn expect_handoff_failed(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    bridge: &BridgeId,
+    target: &ConnectionId,
+    expected: rvoip_core::events::PeerHandoffFailure,
+) {
+    match next_handoff_event(events).await {
+        Event::PeerHandoffFailed {
+            previous_bridge_id,
+            target: t,
+            reason,
+            ..
+        } => {
+            assert_eq!(&previous_bridge_id, bridge);
+            assert_eq!(&t, target);
+            assert_eq!(reason, expected);
+        }
+        other => panic!("expected PeerHandoffFailed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn committed_peer_handoff_emits_started_then_committed() {
+    let (orch, _streams, connections, _adapter) = setup_shared_session_orchestrator(3).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let mut events = orch.subscribe_events();
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge.clone(),
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+    expect_handoff_started(&mut events, &bridge, ca, cb, cc).await;
+    match next_handoff_event(&mut events).await {
+        Event::PeerHandoffCommitted {
+            previous_bridge_id,
+            bridge_id,
+            ..
+        } => {
+            assert_eq!(previous_bridge_id, bridge);
+            assert_eq!(bridge_id, receipt.bridge_id);
+        }
+        other => panic!("expected PeerHandoffCommitted, got {other:?}"),
+    }
+    assert!(
+        !matches!(events.try_recv(), Ok(Event::PeerHandoffFailed { .. })),
+        "a committed handoff never reports failure"
+    );
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn timed_out_peer_handoff_commit_emits_started_then_failed() {
+    use rvoip_core::events::PeerHandoffFailure;
+    let (orch, streams, connections, _adapter) = setup_shared_session_orchestrator(3).await;
+    let (a, b) = (&streams[0], &streams[1]);
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    // The retiring peer's transport holds one delivery open.
+    let mut b_peer = b.offer_peer_queue();
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    a.inject(mk_frame(a.id(), 31)).await;
+    let queued = tokio::time::timeout(Duration::from_secs(2), b_peer.recv())
+        .await
+        .expect("frame reached the retiring peer's transport")
+        .expect("peer queue open");
+    let (_frame, delivery) = queued.into_delivery().expect("current generation");
+
+    let mut events = orch.subscribe_events();
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge.clone(),
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let result = orch
+        .commit_peer_handoff_with_timeout(staged, Duration::from_millis(50))
+        .await;
+    assert!(
+        matches!(result, Err(RvoipError::InvalidState(_))),
+        "an undrained delivery times the commit out: {result:?}"
+    );
+    expect_handoff_started(&mut events, &bridge, ca, cb, cc).await;
+    expect_handoff_failed(&mut events, &bridge, cc, PeerHandoffFailure::TimedOut).await;
+
+    drop(delivery);
+    orch.unbridge_connections(bridge).await.expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn glare_lost_peer_handoff_emits_started_then_failed() {
+    use rvoip_core::events::PeerHandoffFailure;
+    for bounded in [false, true] {
+        let (orch, _streams, connections, _adapter) = setup_shared_session_orchestrator(4).await;
+        let (ca, cb, cc, cd) = (
+            &connections[0],
+            &connections[1],
+            &connections[2],
+            &connections[3],
+        );
+        let original = orch
+            .bridge_connections(ca.clone(), cb.clone())
+            .await
+            .expect("original bridge");
+        let mut events = orch.subscribe_events();
+        let staged = orch
+            .prepare_peer_handoff(
+                original.clone(),
+                ca.clone(),
+                cc.clone(),
+                bidirectional_plan(),
+                Arc::new(SelectiveDataPolicy::default()),
+            )
+            .await
+            .expect("stage the first contender");
+        expect_handoff_started(&mut events, &original, ca, cb, cc).await;
+
+        let winner = orch
+            .replace_bridge_destination(original.clone(), ca.clone(), cb.clone(), cd.clone())
+            .await
+            .expect("concurrent one-shot replacement");
+        // The winner reports its own started/committed pair.
+        expect_handoff_started(&mut events, &original, ca, cb, cd).await;
+        assert!(matches!(
+            next_handoff_event(&mut events).await,
+            Event::PeerHandoffCommitted { target, .. } if target == *cd
+        ));
+
+        let result = if bounded {
+            orch.commit_peer_handoff_with_timeout(staged, Duration::from_secs(1))
+                .await
+        } else {
+            orch.commit_peer_handoff(staged)
+        };
+        assert!(matches!(result, Err(RvoipError::BridgeNotFound(_))));
+        expect_handoff_failed(&mut events, &original, cc, PeerHandoffFailure::Superseded).await;
+
+        orch.unbridge_connections(winner.bridge_id)
+            .await
+            .expect("cleanup");
+        orch.drain_connection_lifecycle_tasks().await;
+    }
+}
+
+#[tokio::test]
+async fn abandoned_peer_handoff_emits_started_then_failed() {
+    use rvoip_core::events::PeerHandoffFailure;
+    let (orch, _streams, connections, _adapter) = setup_shared_session_orchestrator(3).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let mut events = orch.subscribe_events();
+    for abandon in [true, false] {
+        let staged = orch
+            .prepare_peer_handoff(
+                bridge.clone(),
+                ca.clone(),
+                cc.clone(),
+                bidirectional_plan(),
+                Arc::new(SelectiveDataPolicy::default()),
+            )
+            .await
+            .expect("stage");
+        if abandon {
+            staged.abandon().await;
+        } else {
+            drop(staged);
+        }
+        expect_handoff_started(&mut events, &bridge, ca, cb, cc).await;
+        expect_handoff_failed(&mut events, &bridge, cc, PeerHandoffFailure::Abandoned).await;
+    }
+    orch.unbridge_connections(bridge).await.expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
 }

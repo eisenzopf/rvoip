@@ -2828,6 +2828,21 @@ pub enum RvoipCoreCrossCrateEvent {
     ConnectionsUnbridged {
         bridge_id: String,
     },
+    /// A peer handoff was prepared; followed by exactly one
+    /// `PeerHandoffCommitted` or `PeerHandoffFailed`.
+    PeerHandoffStarted {
+        previous_bridge_id: String,
+        retained: String,
+        source: String,
+        target: String,
+    },
+    /// A prepared peer handoff was rolled back. `reason` is a stable
+    /// lowercase name.
+    PeerHandoffFailed {
+        previous_bridge_id: String,
+        target: String,
+        reason: String,
+    },
     PeerHandoffCommitted {
         previous_bridge_id: String,
         bridge_id: String,
@@ -3099,6 +3114,8 @@ impl RvoipCoreCrossCrateEvent {
             Self::ConnectionFailed { .. } => "rvoip_core.connection_failed",
             Self::ConnectionsBridged { .. } => "rvoip_core.connections_bridged",
             Self::ConnectionsUnbridged { .. } => "rvoip_core.connections_unbridged",
+            Self::PeerHandoffStarted { .. } => "rvoip_core.peer_handoff_started",
+            Self::PeerHandoffFailed { .. } => "rvoip_core.peer_handoff_failed",
             Self::PeerHandoffCommitted { .. } => "rvoip_core.peer_handoff_committed",
             Self::ConnectionTransferred { .. } => "rvoip_core.connection_transferred",
             Self::ConnectionTransferStatus { .. } => "rvoip_core.connection_transfer_status",
@@ -3168,6 +3185,8 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.connection_failed",
         "rvoip_core.connections_bridged",
         "rvoip_core.connections_unbridged",
+        "rvoip_core.peer_handoff_started",
+        "rvoip_core.peer_handoff_failed",
         "rvoip_core.peer_handoff_committed",
         "rvoip_core.connection_transferred",
         "rvoip_core.connection_transfer_status",
@@ -3326,6 +3345,17 @@ mod tests {
                 retained: "conn-r".into(),
                 source: "conn-s".into(),
                 target: "conn-t".into(),
+            },
+            RvoipCoreCrossCrateEvent::PeerHandoffStarted {
+                previous_bridge_id: "bridge-0".into(),
+                retained: "conn-r".into(),
+                source: "conn-s".into(),
+                target: "conn-t".into(),
+            },
+            RvoipCoreCrossCrateEvent::PeerHandoffFailed {
+                previous_bridge_id: "bridge-0".into(),
+                target: "conn-t".into(),
+                reason: "timed_out".into(),
             },
             RvoipCoreCrossCrateEvent::AiTeardownFailed {
                 attachment_id: "ai-1".into(),

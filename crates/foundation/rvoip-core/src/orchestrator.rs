@@ -26,8 +26,8 @@ use crate::connection::{Direction, Transport};
 use crate::conversation::{Conversation, ConversationPolicy, ConversationState};
 use crate::error::{Result, RvoipError};
 use crate::events::{
-    AiTerminalFailure, AiTerminalOutcome, Event, ProviderTeardownFailure, RecordingFailure,
-    TranscriptionFailure, VconFailure,
+    AiTerminalFailure, AiTerminalOutcome, Event, PeerHandoffFailure, ProviderTeardownFailure,
+    RecordingFailure, TranscriptionFailure, VconFailure,
 };
 use crate::identity::AuthenticatedPrincipal;
 use crate::ids::{
@@ -1456,6 +1456,54 @@ pub struct PreparedPeerHandoff {
     target: ConnectionId,
     expected_peer: crate::bridge::peer_switch::PeerRouteTicket,
     replacement_peer: crate::bridge::peer_switch::PeerRouteTicket,
+    // Last, so `PeerHandoffFailed` is published after the rollback above.
+    outcome: PeerHandoffOutcome,
+}
+
+/// Publishes `PeerHandoffFailed` for a prepared handoff that is dropped
+/// without committing. Commit disarms it; a refused commit records why.
+struct PeerHandoffOutcome {
+    events: broadcast::Sender<Event>,
+    cross_crate_publisher: Option<Arc<CrossCrateEventPublisher>>,
+    previous_bridge_id: BridgeId,
+    target: ConnectionId,
+    failure: Option<PeerHandoffFailure>,
+}
+
+impl PeerHandoffOutcome {
+    fn fail(&mut self, reason: PeerHandoffFailure) {
+        if self.failure.is_some() {
+            self.failure = Some(reason);
+        }
+    }
+
+    fn fail_with(&mut self, error: &RvoipError) {
+        self.fail(match error {
+            RvoipError::BridgeNotFound(_) => PeerHandoffFailure::Superseded,
+            _ => PeerHandoffFailure::Rejected,
+        });
+    }
+
+    fn committed(&mut self) {
+        self.failure = None;
+    }
+}
+
+impl Drop for PeerHandoffOutcome {
+    fn drop(&mut self) {
+        if let Some(reason) = self.failure.take() {
+            let _ = Orchestrator::emit_to_channels(
+                &self.events,
+                self.cross_crate_publisher.as_deref(),
+                Event::PeerHandoffFailed {
+                    previous_bridge_id: self.previous_bridge_id.clone(),
+                    target: self.target.clone(),
+                    reason,
+                    at: Utc::now(),
+                },
+            );
+        }
+    }
 }
 
 impl PreparedPeerHandoff {
@@ -1492,10 +1540,12 @@ impl PreparedPeerHandoff {
         let Self {
             prepared,
             reservation,
+            outcome,
             ..
         } = self;
         prepared.stop().await;
         drop(reservation);
+        drop(outcome);
     }
 }
 
@@ -1521,6 +1571,7 @@ struct RejectedPeerHandoff {
     error: RvoipError,
     prepared: PreparedCrossBridge,
     reservation: ReplacementDestinationReservation,
+    outcome: PeerHandoffOutcome,
 }
 
 impl RejectedPeerHandoff {
@@ -1529,9 +1580,11 @@ impl RejectedPeerHandoff {
             error,
             prepared,
             reservation,
+            outcome,
         } = self;
         prepared.stop().await;
         drop(reservation);
+        drop(outcome);
         error
     }
 }
@@ -15145,9 +15198,11 @@ impl Orchestrator {
         &self,
         handoff: PreparedPeerHandoff,
     ) -> Result<PeerHandoffReceipt> {
+        let mut handoff = handoff;
         if let Err(error) = self.check_peer_handoff_owner(&handoff) {
             // A foreign handoff must roll back on its own Orchestrator; only
             // its reservation and route owners know that Orchestrator.
+            handoff.outcome.fail(PeerHandoffFailure::Rejected);
             drop(handoff);
             return Err(error);
         }
@@ -15155,10 +15210,12 @@ impl Orchestrator {
         let quiescence = match poll_once(handoff.expected_peer.quiesce()) {
             Some(Some(guard)) => guard,
             Some(None) => {
+                handoff.outcome.fail(PeerHandoffFailure::Superseded);
                 self.abandon_peer_handoff_in_background(handoff);
                 return Err(RvoipError::BridgeNotFound(previous_bridge_id));
             }
             None => {
+                handoff.outcome.fail(PeerHandoffFailure::DeliveryInFlight);
                 self.abandon_peer_handoff_in_background(handoff);
                 return Err(RvoipError::InvalidState(
                     "bridge transport delivery is in flight; use a bounded handoff commit",
@@ -15172,8 +15229,9 @@ impl Orchestrator {
                 error,
                 prepared,
                 reservation,
+                outcome,
             } = rejected;
-            self.stop_prepared_bridge_in_background(prepared, reservation);
+            self.stop_prepared_bridge_in_background(prepared, reservation, outcome);
             error
         })
     }
@@ -15183,7 +15241,9 @@ impl Orchestrator {
         handoff: PreparedPeerHandoff,
         timeout: Duration,
     ) -> Result<PeerHandoffReceipt> {
+        let mut handoff = handoff;
         if let Err(error) = self.check_peer_handoff_owner(&handoff) {
+            handoff.outcome.fail(PeerHandoffFailure::Rejected);
             handoff.abandon().await;
             return Err(error);
         }
@@ -15195,10 +15255,12 @@ impl Orchestrator {
         {
             Ok(Some(guard)) => guard,
             Ok(None) => {
+                handoff.outcome.fail(PeerHandoffFailure::Superseded);
                 handoff.abandon().await;
                 return Err(RvoipError::BridgeNotFound(previous_bridge_id));
             }
             Err(_) => {
+                handoff.outcome.fail(PeerHandoffFailure::TimedOut);
                 handoff.abandon().await;
                 return Err(RvoipError::InvalidState(
                     "bridge transport delivery did not quiesce before replacement",
@@ -15227,26 +15289,31 @@ impl Orchestrator {
         let PreparedPeerHandoff {
             prepared,
             reservation,
+            outcome,
             ..
         } = handoff;
-        self.stop_prepared_bridge_in_background(prepared, reservation);
+        self.stop_prepared_bridge_in_background(prepared, reservation, outcome);
     }
 
     /// Retire a prepared-but-unpublished bridge from a synchronous context.
     /// The target reservation is released now, exactly as dropping a
     /// [`PreparedPeerHandoff`] would; route removal converges under the
-    /// lifecycle supervisor. If the supervisor refuses the task, dropping the
-    /// future drops the route owners, whose `Drop` implementations remove the
-    /// routes and abort the data workers as the fail-closed fallback.
+    /// lifecycle supervisor, and `outcome` reports the failure once it has.
+    /// If the supervisor refuses the task, dropping the future drops the
+    /// route owners, whose `Drop` implementations remove the routes and abort
+    /// the data workers as the fail-closed fallback, and the outcome with
+    /// them.
     fn stop_prepared_bridge_in_background(
         &self,
         prepared: PreparedCrossBridge,
         reservation: ReplacementDestinationReservation,
+        outcome: PeerHandoffOutcome,
     ) {
         let bridge_id = prepared.handle.id.clone();
-        let spawned = self
-            .connection_lifecycle_tasks
-            .spawn(async move { prepared.stop().await });
+        let spawned = self.connection_lifecycle_tasks.spawn(async move {
+            prepared.stop().await;
+            drop(outcome);
+        });
         if !spawned {
             debug!(
                 bridge_id = %bridge_id,
@@ -15480,6 +15547,20 @@ impl Orchestrator {
             return Err(RvoipError::BridgeNotFound(expected_bridge_id));
         }
 
+        self.emit(Event::PeerHandoffStarted {
+            previous_bridge_id: expected_bridge_id.clone(),
+            retained: retained.clone(),
+            source: source.clone(),
+            target: target.clone(),
+            at: Utc::now(),
+        });
+        let outcome = PeerHandoffOutcome {
+            events: self.events.clone(),
+            cross_crate_publisher: self.cross_crate_publisher.clone(),
+            previous_bridge_id: expected_bridge_id.clone(),
+            target: target.clone(),
+            failure: Some(PeerHandoffFailure::Abandoned),
+        };
         Ok(PreparedPeerHandoff {
             prepared,
             reservation,
@@ -15492,6 +15573,7 @@ impl Orchestrator {
             target,
             expected_peer,
             replacement_peer,
+            outcome,
         })
     }
 
@@ -15513,6 +15595,7 @@ impl Orchestrator {
             target,
             expected_peer,
             replacement_peer,
+            mut outcome,
         } = handoff;
         let bridge_id = prepared.handle.id.clone();
         let new_a = prepared.handle.a.clone();
@@ -15524,6 +15607,9 @@ impl Orchestrator {
         );
         let mut prepared = Some(prepared);
         let mut reservation = Some(reservation);
+        // Set when the commit is refused because a fenced transport still
+        // holds a delivery guard.
+        let mut delivery_in_flight = false;
         // Keep the non-Send std::sync lifecycle guards inside this entirely
         // synchronous scope so the public commit futures remain Send.
         let commit = match self.lock_connection_lifecycles(&lifecycle_tickets) {
@@ -15571,6 +15657,7 @@ impl Orchestrator {
                             // generation change. Without it, a fenced
                             // transport may still hold a delivery guard.
                             return Err(if expected_peer.is_current() {
+                                delivery_in_flight = true;
                                 RvoipError::InvalidState(
                                     "bridge transport delivery is in flight; use a bounded handoff commit",
                                 )
@@ -15664,9 +15751,18 @@ impl Orchestrator {
         };
 
         let (mut old_handle, mut old_data_route, receipt) = match commit {
-            Ok(committed) => committed,
+            Ok(committed) => {
+                outcome.committed();
+                committed
+            }
             Err(error) => {
+                if delivery_in_flight {
+                    outcome.fail(PeerHandoffFailure::DeliveryInFlight);
+                } else {
+                    outcome.fail_with(&error);
+                }
                 return Err(RejectedPeerHandoff {
+                    outcome,
                     error,
                     prepared: prepared
                         .take()
