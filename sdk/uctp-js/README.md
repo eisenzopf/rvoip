@@ -1,7 +1,7 @@
 # Experimental UCTP WebSocket client
 
-A dependency-free ESM control client for browsers and Node 22+, extracted from
-Parley's UCTP application integration. It implements the UCTP v1 bearer handshake,
+A dependency-free ESM control client for browsers and Node 22+. It implements
+the UCTP v1 bearer handshake,
 request/reply correlation, unsolicited events, bounded request capacity, deadlines,
 explicit reconnect, and redacted trace hooks. TypeScript declarations accompany
 the JavaScript implementation.
