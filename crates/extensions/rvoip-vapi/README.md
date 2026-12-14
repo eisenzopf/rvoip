@@ -8,7 +8,7 @@ The primary API attaches an agent to a caller connection that is already bound
 to an active rvoip session. `attach_agent` creates a new Conversation
 Participant (`kind=Ai`, `role=Agent`) and originates the Vapi Connection
 under that id — it does **not** reuse the caller's `participant_id`. Use
-`attach_agent_for_participant` when Parley (or another Conversation server)
+`attach_agent_for_participant` when a Conversation server
 already allocated the AI Participant. `VapiAgentCall::ai_participant_id()`
 returns that id.
 

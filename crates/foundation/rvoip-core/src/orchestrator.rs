@@ -7887,7 +7887,7 @@ impl Orchestrator {
         Ok(true)
     }
 
-    /// Re-open a Closed Conversation so Parley identity match can continue
+    /// Re-open a Closed Conversation so an application's identity match can continue
     /// the same `cid` inside the reopen window. No-op if already Open.
     pub async fn reopen_conversation(&self, id: ConversationId) -> Result<()> {
         let conv_arc = self
