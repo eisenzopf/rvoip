@@ -88,7 +88,7 @@ FEATURE_TARGET_GATES: dict[str, tuple[FeatureRun, ...]] = {
         FeatureRun(
             "rvoip-core",
             "alloc-counting-tests",
-            tests=("core_hot_path_allocations",),
+            tests=("core_hot_path_allocations", "media_graph_allocations"),
         ),
     ),
     "feature-targets-moq": (
