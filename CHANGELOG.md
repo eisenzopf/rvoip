@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.10 — 2026-12-14
+
 ### Added
 
 - `rvoip-auth-core` adds `parse_bearer_authorization`, a strict parser for HTTP

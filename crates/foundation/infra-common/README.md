@@ -30,7 +30,7 @@ protocol-agnostic.
 
 ```toml
 [dependencies]
-rvoip-infra-common = "0.5.9"
+rvoip-infra-common = "0.5.10"
 ```
 
 ## Cargo features

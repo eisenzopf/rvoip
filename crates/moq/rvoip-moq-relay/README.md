@@ -12,7 +12,7 @@ relay admission can depend on the crate as-is and omit the relay and metrics
 runtime:
 
 ```toml
-rvoip-moq-relay = "0.5.9"
+rvoip-moq-relay = "0.5.10"
 ```
 
 This admission-only surface exports `SessionAdmission`, `AdmissionLease`,
