@@ -438,6 +438,8 @@ struct MockAdapter {
     data_send_gates: dashmap::DashMap<ConnectionId, Arc<DataSendGate>>,
     sent_data_messages: StdMutex<Vec<(ConnectionId, DataMessage)>>,
     renegotiated_audio: StdMutex<Option<CodecInfo>>,
+    /// Connections the orchestrator asked this adapter to end.
+    ended: StdMutex<Vec<ConnectionId>>,
 }
 
 struct StreamLookupGate {
@@ -497,7 +499,12 @@ impl MockAdapter {
             data_send_gates: dashmap::DashMap::new(),
             sent_data_messages: StdMutex::new(Vec::new()),
             renegotiated_audio: StdMutex::new(None),
+            ended: StdMutex::new(Vec::new()),
         })
+    }
+
+    fn ended(&self) -> Vec<ConnectionId> {
+        self.ended.lock().unwrap().clone()
     }
 
     fn register_connection(&self, id: ConnectionId, stream: Arc<MockMediaStream>) {
@@ -580,7 +587,8 @@ impl ConnectionAdapter for MockAdapter {
     async fn reject(&self, _c: ConnectionId, _r: RejectReason) -> rvoip_core::error::Result<()> {
         Ok(())
     }
-    async fn end(&self, _c: ConnectionId, _r: AdapterEndReason) -> rvoip_core::error::Result<()> {
+    async fn end(&self, c: ConnectionId, _r: AdapterEndReason) -> rvoip_core::error::Result<()> {
+        self.ended.lock().unwrap().push(c);
         Ok(())
     }
     async fn hold(&self, _c: ConnectionId) -> rvoip_core::error::Result<()> {
@@ -5051,5 +5059,153 @@ async fn abandoned_peer_handoff_emits_started_then_failed() {
         expect_handoff_failed(&mut events, &bridge, cc, PeerHandoffFailure::Abandoned).await;
     }
     orch.unbridge_connections(bridge).await.expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn handoff_with_end_disposition_ends_the_source_once_without_a_gap() {
+    use rvoip_core::HandoffSourceDisposition;
+    let (orch, streams, connections, adapter) = setup_shared_session_orchestrator(3).await;
+    let (a, b, c) = (&streams[0], &streams[1], &streams[2]);
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let mut a_out = a.take_external_out();
+    let mut b_out = b.take_external_out();
+    let mut c_out = c.take_external_out();
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    a.inject(mk_frame(a.id(), 11)).await;
+    expect_frame(&mut b_out, 11).await;
+
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge.clone(),
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_disposition(
+            staged,
+            Duration::from_secs(1),
+            HandoffSourceDisposition::End(AdapterEndReason::Normal),
+        )
+        .await
+        .expect("commit");
+    assert_eq!(receipt.source, *cb);
+
+    // The retained Connection hears the target immediately, before and
+    // after the source is ended.
+    a.inject(mk_frame(a.id(), 12)).await;
+    c.inject(mk_frame(c.id(), 13)).await;
+    expect_frame(&mut c_out, 12).await;
+    expect_frame(&mut a_out, 13).await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !adapter.ended().contains(cb) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the source was ended");
+    orch.drain_connection_lifecycle_tasks().await;
+    assert_eq!(
+        adapter.ended().iter().filter(|id| *id == cb).count(),
+        1,
+        "the source is ended exactly once"
+    );
+    assert!(
+        !adapter.ended().iter().any(|id| id == ca || id == cc),
+        "only the source is ended"
+    );
+
+    a.inject(mk_frame(a.id(), 14)).await;
+    c.inject(mk_frame(c.id(), 15)).await;
+    expect_frame(&mut c_out, 14).await;
+    expect_frame(&mut a_out, 15).await;
+    expect_silence(&mut b_out).await;
+    assert_eq!(
+        active_bridge_count(&orch),
+        1,
+        "the replacement bridge stays"
+    );
+
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn handoff_with_keep_disposition_or_a_failed_commit_leaves_the_source_up() {
+    use rvoip_core::HandoffSourceDisposition;
+    let (orch, _streams, connections, adapter) = setup_shared_session_orchestrator(4).await;
+    let (ca, cb, cc, cd) = (
+        &connections[0],
+        &connections[1],
+        &connections[2],
+        &connections[3],
+    );
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge.clone(),
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_disposition(
+            staged,
+            Duration::from_secs(1),
+            HandoffSourceDisposition::Keep,
+        )
+        .await
+        .expect("commit");
+
+    // A losing contender must not end its source.
+    let losing = orch
+        .prepare_peer_handoff(
+            receipt.bridge_id.clone(),
+            ca.clone(),
+            cd.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage a contender");
+    let winner = orch
+        .replace_bridge_destination(
+            receipt.bridge_id.clone(),
+            ca.clone(),
+            cc.clone(),
+            cb.clone(),
+        )
+        .await
+        .expect("winner");
+    assert!(orch
+        .commit_peer_handoff_with_disposition(
+            losing,
+            Duration::from_secs(1),
+            HandoffSourceDisposition::End(AdapterEndReason::Normal),
+        )
+        .await
+        .is_err());
+    orch.drain_connection_lifecycle_tasks().await;
+    assert!(adapter.ended().is_empty(), "no Connection was ended");
+
+    orch.unbridge_connections(winner.bridge_id)
+        .await
+        .expect("cleanup");
     orch.drain_connection_lifecycle_tasks().await;
 }

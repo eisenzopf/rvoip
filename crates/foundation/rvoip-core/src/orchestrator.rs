@@ -84,6 +84,10 @@ const CROSS_CRATE_EVENT_QUEUE_CAPACITY: usize = 256;
 const INBOUND_ADMISSION_ADAPTER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const INBOUND_ADMISSION_ADAPTER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
 const STAGED_INBOUND_DATA_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// The least time a handoff's retired source gets to end, however little
+/// of the commit timeout is left, so its hangup is sent rather than
+/// cancelled and the leg is not left up.
+const HANDOFF_SOURCE_END_MIN: Duration = Duration::from_secs(5);
 const PREPARED_OUTBOUND_PENDING: u8 = 0;
 const PREPARED_OUTBOUND_COMMITTING: u8 = 1;
 const PREPARED_OUTBOUND_ABORTING: u8 = 2;
@@ -1562,6 +1566,20 @@ pub struct PeerHandoffReceipt {
     pub source: ConnectionId,
     pub target: ConnectionId,
     pub committed_at: chrono::DateTime<Utc>,
+}
+
+/// What a peer handoff commit does with the retired source Connection.
+///
+/// Used by [`Orchestrator::commit_peer_handoff_with_disposition`].
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum HandoffSourceDisposition {
+    /// Leave the source Connection up, unbridged; the caller decides what
+    /// happens to it (the behaviour of the other commit methods).
+    Keep,
+    /// End the source Connection with this reason once the replacement
+    /// bridge is published.
+    End(EndReason),
 }
 
 /// A handoff whose ownership-fenced commit was refused. The prepared routes
@@ -15178,6 +15196,77 @@ impl Orchestrator {
         timeout: Duration,
     ) -> Result<PeerHandoffReceipt> {
         self.commit_peer_handoff_bounded(handoff, timeout).await
+    }
+
+    /// [`Self::commit_peer_handoff_with_timeout_and_receipt`], then apply
+    /// `disposition` to the retired source Connection in the same operation.
+    ///
+    /// With [`HandoffSourceDisposition::End`] the source is ended only after
+    /// the replacement bridge is published, so the retained Connection hears
+    /// the target with no gap. The end runs under the lifecycle supervisor
+    /// and is requested exactly once. The end gets whatever the commit left
+    /// of `timeout`, and never less than a few seconds, so the source's
+    /// hangup is sent rather than cut off. The
+    /// receipt is normally returned as soon as the bridge is published; only
+    /// if the lifecycle supervisor is at capacity or draining does the end
+    /// run before this returns. Cancelling this future after commit cannot
+    /// hide the cutover. Watch for the source's
+    /// [`Event::ConnectionEnded`] to observe completion. A failed commit
+    /// leaves the source untouched.
+    pub async fn commit_peer_handoff_with_disposition(
+        &self,
+        handoff: PreparedPeerHandoff,
+        timeout: Duration,
+        disposition: HandoffSourceDisposition,
+    ) -> Result<PeerHandoffReceipt> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let receipt = self.commit_peer_handoff_bounded(handoff, timeout).await?;
+        if let HandoffSourceDisposition::End(reason) = disposition {
+            self.end_handoff_source(receipt.source.clone(), reason, deadline)
+                .await;
+        }
+        Ok(receipt)
+    }
+
+    /// End a handoff's retired source under the lifecycle supervisor, by
+    /// `deadline` or [`HANDOFF_SOURCE_END_MIN`] from now, whichever is later.
+    /// If the supervisor is at capacity or draining, the end runs inline
+    /// instead, so it is never silently skipped.
+    async fn end_handoff_source(
+        &self,
+        source: ConnectionId,
+        reason: EndReason,
+        deadline: tokio::time::Instant,
+    ) {
+        let adapter = match self.adapter_for_cleanup(&source) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                debug!(source = %source, %error, "handoff source already gone");
+                return;
+            }
+        };
+        let deadline = deadline.max(tokio::time::Instant::now() + HANDOFF_SOURCE_END_MIN);
+        let task_source = source.clone();
+        let end = async move {
+            match tokio::time::timeout_at(deadline, adapter.end(task_source.clone(), reason)).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(source = %task_source, %error, "ending the handoff source failed")
+                }
+                Err(_) => warn!(
+                    source = %task_source,
+                    "ending the handoff source did not finish in time"
+                ),
+            }
+        };
+        if let Err(end) = self.connection_lifecycle_tasks.try_spawn(end) {
+            debug!(
+                source = %source,
+                "lifecycle supervisor refused the handoff source end; ending it inline"
+            );
+            end.await;
+        }
     }
 
     /// Commit a prepared handoff without suspending.

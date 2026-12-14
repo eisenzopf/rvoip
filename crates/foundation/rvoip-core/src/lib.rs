@@ -222,8 +222,8 @@ pub use operational_events::{
     OperationalTransferTarget,
 };
 pub use orchestrator::{
-    Orchestrator, OutboundPeerLease, PeerHandoffReceipt, PreparedOutboundConnection,
-    PreparedPeerHandoff,
+    HandoffSourceDisposition, Orchestrator, OutboundPeerLease, PeerHandoffReceipt,
+    PreparedOutboundConnection, PreparedPeerHandoff,
 };
 pub use participant::{Participant, ParticipantKind, ParticipantRole};
 pub use rvoip_core_traits::data::{
