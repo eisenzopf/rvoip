@@ -213,6 +213,94 @@ async fn refer_notify_info_and_update_auth_int_sign_exact_bodies() {
     }
 }
 
+/// Both BYEs reach the wire before their transactions are retained. With
+/// retention held back, the 407 arrives before the first BYE is retained and
+/// the retry's 200 arrives before the retry is retained. The 407 must still
+/// be answered, and the retry's 200 must still end the call: neither may be
+/// mistaken for a response to a stale attempt.
+#[cfg(feature = "test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bye_407_and_retry_200_that_beat_retention_still_end_the_call() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
+
+    let uas = spawn_raw_auth_uas(ChallengedMethod::Bye, ChallengeKind::Proxy407).await;
+    let uas_port = uas.port;
+    let coord = UnifiedCoordinator::new(Config::local("alice", 0))
+        .await
+        .expect("UAC coordinator");
+    let mut events = coord.events().await.expect("UAC events");
+    sleep(Duration::from_millis(150)).await;
+
+    let call_id = coord
+        .invite(
+            Some("sip:alice@127.0.0.1".to_string()),
+            format!("sip:bob@127.0.0.1:{uas_port}"),
+        )
+        .with_credentials(Credentials::new("alice", "password").with_realm(REALM))
+        .send()
+        .await
+        .expect("invite.send()");
+    wait_until_active(&coord, &call_id).await;
+
+    // Loopback answers in well under this, so each response is processed
+    // while its BYE is still unretained.
+    coord.delay_outgoing_bye_retention_for_testing(Duration::from_millis(300));
+
+    // Timer F is 32 s; a dropped 407 or 200 leaves the BYE waiting for it,
+    // so a bound well below it turns that hang into a prompt failure.
+    timeout(
+        Duration::from_secs(10),
+        coord
+            .bye(&call_id)
+            .with_raw_header(
+                HeaderName::Other(TRACE_HEADER_NAME.to_string()),
+                BYE_TRACE_VALUE,
+            )
+            .expect("X-Trace on BYE")
+            .send(),
+    )
+    .await
+    .expect("BYE never completed: a response that beat retention was dropped")
+    .expect("bye.send()");
+
+    let captures = uas.wait_for_two().await;
+    assert_eq!(
+        captures.len(),
+        2,
+        "expected initial BYE + authenticated retry"
+    );
+    assert_initial_request(&captures[0], ChallengedMethod::Bye);
+    assert!(captures[1].cseq > captures[0].cseq);
+    assert_retry_request(
+        &captures[1],
+        ChallengedMethod::Bye,
+        ChallengeKind::Proxy407,
+        uas_port,
+    );
+
+    let ended = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.next().await {
+                Some(rvoip_sip::Event::CallEnded { call_id: ended, .. }) if ended == call_id => {
+                    return;
+                }
+                Some(_) => {}
+                None => panic!("UAC event stream closed"),
+            }
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the authenticated BYE's 200 did not end the call"
+    );
+
+    uas.shutdown();
+}
+
 async fn run_in_dialog_auth_retry(method: ChallengedMethod, challenge_kind: ChallengeKind) {
     let _ = tracing_subscriber::fmt()
         .with_test_writer()

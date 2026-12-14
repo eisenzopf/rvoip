@@ -15154,6 +15154,17 @@ impl UnifiedCoordinator {
         self.helpers.get_state(session_id).await
     }
 
+    /// Test-only: pause every outbound BYE between reaching the wire and the
+    /// retention of its transaction, so a loopback peer's final response
+    /// deterministically arrives first. `Duration::ZERO` turns it off.
+    /// Exists only with the `test-hooks` feature.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn delay_outgoing_bye_retention_for_testing(&self, delay: std::time::Duration) {
+        self.dialog_adapter
+            .delay_outgoing_bye_retention_for_testing(delay);
+    }
+
     /// Committed call-state changes of one exact session lifetime.
     pub(crate) fn subscribe_call_state_exact(
         &self,

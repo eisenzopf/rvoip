@@ -1706,6 +1706,11 @@ pub struct DialogAdapter {
     /// while this exact session has at least one such owner.
     outgoing_bye_wait_intents: Arc<DashMap<SessionRegistryHandle, OutgoingByeWaitIntentState>>,
     next_outgoing_bye_generation: Arc<AtomicU64>,
+    /// Test-only pause, in milliseconds, between a BYE reaching the wire and
+    /// its transaction being retained, so a peer's final response
+    /// deterministically wins that race. Absent from ordinary builds.
+    #[cfg(feature = "test-hooks")]
+    outgoing_bye_retention_delay_ms_for_testing: Arc<AtomicU64>,
     /// Timer F / configured non-INVITE transaction horizon used by the
     /// retained local-BYE cleanup owner.
     non_invite_transaction_timeout: Duration,
@@ -1840,6 +1845,8 @@ impl DialogAdapter {
             outgoing_bye_generation_watch: Arc::new(DashMap::new()),
             outgoing_bye_wait_intents: Arc::new(DashMap::new()),
             next_outgoing_bye_generation: Arc::new(AtomicU64::new(1)),
+            #[cfg(feature = "test-hooks")]
+            outgoing_bye_retention_delay_ms_for_testing: Arc::new(AtomicU64::new(0)),
             non_invite_transaction_timeout,
             outbound_request_tracker: OutboundInDialogRequestTracker::new(
                 non_invite_transaction_timeout,
@@ -3929,6 +3936,15 @@ impl DialogAdapter {
             .send_bye_with_options_and_completion_classified(dialog_id, opts)
             .await
             .map_err(|error| request_dispatch_session_error(&error))?;
+        #[cfg(feature = "test-hooks")]
+        {
+            let delay_ms = self
+                .outgoing_bye_retention_delay_ms_for_testing
+                .load(Ordering::Relaxed);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+        }
         self.retain_outgoing_bye_transaction(
             handle,
             generation,
@@ -3937,6 +3953,16 @@ impl DialogAdapter {
             request_uri,
         );
         Ok(())
+    }
+
+    /// Pause every BYE dispatch between its wire send and the retention of
+    /// its transaction. Test-only; absent from ordinary builds.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn delay_outgoing_bye_retention_for_testing(&self, delay: Duration) {
+        self.outgoing_bye_retention_delay_ms_for_testing.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     fn next_outgoing_bye_generation(&self) -> u64 {
@@ -6199,6 +6225,10 @@ impl Clone for DialogAdapter {
             outgoing_bye_generation_watch: self.outgoing_bye_generation_watch.clone(),
             outgoing_bye_wait_intents: self.outgoing_bye_wait_intents.clone(),
             next_outgoing_bye_generation: self.next_outgoing_bye_generation.clone(),
+            #[cfg(feature = "test-hooks")]
+            outgoing_bye_retention_delay_ms_for_testing: self
+                .outgoing_bye_retention_delay_ms_for_testing
+                .clone(),
             non_invite_transaction_timeout: self.non_invite_transaction_timeout,
             outbound_request_tracker: self.outbound_request_tracker.clone(),
             transfer_notify_dispatch_lanes: self.transfer_notify_dispatch_lanes.clone(),
