@@ -23,11 +23,11 @@ use rvoip_core::stream::{MediaFrame, MediaStream, QualitySnapshot, StreamKind};
 use rvoip_harness::{
     AsrConfig, AsrProvider, AsrResult, AsrStream, RecordingArtifact, RecordingSink, RecordingWrite,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 struct TestStream {
     id: StreamId,
@@ -671,4 +671,185 @@ async fn an_aborted_pump_does_not_hold_up_a_later_pause() {
         started.elapsed()
     );
     call.orch.stop_recording(recording_id).await.unwrap();
+}
+
+/// Opens and closes ASR streams, holding back the open or the close of any
+/// Connection outside `free` until it is released.
+struct GatedAsr {
+    free: HashSet<ConnectionId>,
+    hold_opens: bool,
+    hold_closes: bool,
+    opens: Arc<Semaphore>,
+    closes: Arc<Semaphore>,
+    opened: Mutex<Vec<ConnectionId>>,
+    closed: Arc<Mutex<Vec<ConnectionId>>>,
+}
+
+impl GatedAsr {
+    fn new(
+        free: impl IntoIterator<Item = ConnectionId>,
+        hold_opens: bool,
+        hold_closes: bool,
+    ) -> Self {
+        Self {
+            free: free.into_iter().collect(),
+            hold_opens,
+            hold_closes,
+            opens: Arc::new(Semaphore::new(0)),
+            closes: Arc::new(Semaphore::new(0)),
+            opened: Mutex::new(Vec::new()),
+            closed: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+    /// Connections whose open has begun, held or not.
+    fn opened(&self) -> Vec<ConnectionId> {
+        self.opened.lock().unwrap().clone()
+    }
+    fn closed(&self) -> Vec<ConnectionId> {
+        self.closed.lock().unwrap().clone()
+    }
+    fn release_opens(&self) {
+        self.opens.add_permits(Semaphore::MAX_PERMITS / 2);
+    }
+    fn release_closes(&self) {
+        self.closes.add_permits(Semaphore::MAX_PERMITS / 2);
+    }
+}
+
+struct GatedStream {
+    connection_id: ConnectionId,
+    gate: Option<Arc<Semaphore>>,
+    closed: Arc<Mutex<Vec<ConnectionId>>>,
+}
+
+#[async_trait::async_trait]
+impl AsrStream for GatedStream {
+    async fn push(&self, _frame: MediaFrame) -> RvResult<()> {
+        Ok(())
+    }
+    async fn next(&self) -> Option<AsrResult> {
+        std::future::pending().await
+    }
+    async fn close(&self) -> RvResult<()> {
+        if let Some(gate) = &self.gate {
+            let _permit = gate.acquire().await.expect("gate open");
+        }
+        self.closed.lock().unwrap().push(self.connection_id.clone());
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AsrProvider for GatedAsr {
+    async fn open_stream(
+        &self,
+        connection_id: ConnectionId,
+        _config: AsrConfig,
+    ) -> RvResult<Box<dyn AsrStream>> {
+        self.opened.lock().unwrap().push(connection_id.clone());
+        let held = !self.free.contains(&connection_id);
+        if held && self.hold_opens {
+            let _permit = self.opens.acquire().await.expect("gate open");
+        }
+        Ok(Box::new(GatedStream {
+            connection_id,
+            gate: (held && self.hold_closes).then(|| Arc::clone(&self.closes)),
+            closed: Arc::clone(&self.closed),
+        }))
+    }
+}
+
+fn spawn_drain(orch: &Arc<Orchestrator>) -> tokio::task::JoinHandle<usize> {
+    let orch = Arc::clone(orch);
+    tokio::spawn(async move { orch.drain_transcriptions().await })
+}
+
+#[tokio::test]
+async fn a_drain_waits_for_a_late_joiners_transcription_leg_to_close() {
+    let call = Call::new().await;
+    let first = call.join().await;
+    let asr = Arc::new(GatedAsr::new([first], false, true));
+    call.orch.register_asr_provider("gated", asr.clone());
+    call.orch
+        .start_session_transcription_per_member(call.session_id.clone(), "gated")
+        .await
+        .unwrap();
+    let late = call.join().await;
+    eventually(
+        || asr.opened().contains(&late),
+        "the late joiner's stream opened",
+    )
+    .await;
+
+    // Hanging up retires the late joiner's leg; its ASR close is held.
+    call.leave(&late).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let drain = spawn_drain(&call.orch);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !drain.is_finished(),
+        "the drain waits for a late joiner's leg that is still closing"
+    );
+
+    asr.release_closes();
+    let still_running = tokio::time::timeout(Duration::from_secs(3), drain)
+        .await
+        .expect("the drain finishes once the close does")
+        .unwrap();
+    assert_eq!(still_running, 0, "nothing left running at the deadline");
+    assert!(
+        asr.closed().contains(&late),
+        "the late joiner's stream closed"
+    );
+}
+
+#[tokio::test]
+async fn a_late_joiner_during_a_drain_is_refused_and_not_left_transcribing() {
+    let call = Call::new().await;
+    let first = call.join().await;
+    let asr = Arc::new(GatedAsr::new([first], true, false));
+    call.orch.register_asr_provider("gated", asr.clone());
+    call.orch
+        .start_session_transcription_per_member(call.session_id.clone(), "gated")
+        .await
+        .unwrap();
+
+    // A late joiner's stream is still opening when the drain begins.
+    let late = call.join().await;
+    eventually(
+        || asr.opened().contains(&late),
+        "the late joiner's open began",
+    )
+    .await;
+    let drain = spawn_drain(&call.orch);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !drain.is_finished(),
+        "the drain waits for a late joiner's leg still opening"
+    );
+    asr.release_opens();
+    let still_running = tokio::time::timeout(Duration::from_secs(3), drain)
+        .await
+        .expect("the drain finishes once the open does")
+        .unwrap();
+    assert_eq!(still_running, 0, "nothing left running at the deadline");
+    assert!(
+        asr.closed().contains(&late),
+        "the leg opened during the drain was closed, not kept"
+    );
+
+    // A Connection that joins once the drain has begun gets no stream.
+    let after = call.join().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !asr.opened().contains(&after),
+        "no ASR stream opens for a Connection that joins after the drain"
+    );
+    assert!(
+        call.orch
+            .start_session_transcription_per_member(call.session_id.clone(), "gated")
+            .await
+            .is_err(),
+        "a new transcription is refused after the drain"
+    );
 }
