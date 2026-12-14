@@ -6050,7 +6050,8 @@ impl Orchestrator {
         let transcription_id = transcription_id.clone();
         let events = self.events.clone();
         let cross_crate_publisher = self.cross_crate_publisher.clone();
-        tokio::spawn(async move {
+        // Tracked, so a shutdown drain waits for this leg's close as well.
+        self.transcription_teardown_tasks.spawn(async move {
             let deadline = tokio::time::Instant::now() + timeout;
             let mut timed_out = false;
             for (mut route, mut task) in legs {
@@ -13726,6 +13727,12 @@ impl Orchestrator {
         else {
             return;
         };
+        // Counted like a `start_transcription` in flight, so a shutdown
+        // drain waits for this leg or sees it refused.
+        let _admission = self.transcription_teardown_tasks.admit();
+        if self.transcriptions_draining.load(Ordering::SeqCst) {
+            return;
+        }
         if stop.is_cancelled() || !Self::claim_coverage(&covered, connection_id) {
             return;
         }
@@ -13769,7 +13776,14 @@ impl Orchestrator {
                 Self::release_coverage(&covered, connection_id);
                 leg_stop.cancel();
                 drop(route);
-                drop(task);
+                // Tracked, so a shutdown drain waits for this close too.
+                let timeout = self.provider_teardown_timeout();
+                let mut task = task;
+                self.transcription_teardown_tasks.spawn(async move {
+                    if tokio::time::timeout(timeout, &mut task).await.is_err() {
+                        task.abort();
+                    }
+                });
                 return;
             };
             let statuses = route.status().into_iter().collect::<Vec<_>>();
