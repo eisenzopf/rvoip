@@ -4059,12 +4059,11 @@ has before/after code for each.
   `crates/sip/rvoip-sip/docs/` is unchanged. See
   `docs/AWS_RELEASE_WORKERS.md`.
 
-### Cloudflare Tunnel (Parley demo)
+### Demo tunnel configuration
 
-- `deploy/cloudflare/config.yml` and `scripts/run-cloudflare-tunnel.sh` front a
-  localhost Parley process through `parley.rudeless.ai` (HTTP `/v1`, widget,
-  desk, webhooks) and `parley-uctp.rudeless.ai` (UCTP WebSocket). SIP/UDP is
-  not in the ingress. Requires a named tunnel or `CLOUDFLARE_TUNNEL_TOKEN`.
+- Added a Cloudflare Tunnel example for fronting a localhost demo application's
+  HTTP and UCTP WebSocket listeners. SIP/UDP is not in the ingress. (Since
+  removed from the repository.)
 
 ### UCTP conversation dispatch
 

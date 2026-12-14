@@ -52,7 +52,7 @@ is not a durable effect store. Keep provider credentials and endpoint resolution
 inside the host, not in application clients.
 
 `example.echo/1` is deliberately an example profile, not a new standard UCTP
-operation or the experimental Parley Conversation schema. There are no carrier,
+operation or an application-specific Conversation schema. There are no carrier,
 AI-provider, SQLite, browser media, QUIC or WebTransport dependencies in this
 scenario. It demonstrates the smallest authenticated application control path;
 it does not qualify telephone/WebRTC audio or durable recovery.

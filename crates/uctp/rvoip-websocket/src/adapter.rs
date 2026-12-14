@@ -41,7 +41,7 @@ use crate::server::UctpWsServer;
 
 pub const ADAPTER_EVENT_CAP: usize = 256;
 
-/// Parley (and other apps) intercept `conversation.create` so identity match
+/// Applications can intercept `conversation.create` so identity match
 /// can reuse a Conversation id before the adapter opens one.
 #[async_trait]
 pub trait ConversationCreateHook: Send + Sync {
