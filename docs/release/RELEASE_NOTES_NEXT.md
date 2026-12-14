@@ -1,7 +1,7 @@
 # rvoip 0.5.10 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.5.10 is a large additive patch. It adds graceful shutdown that drains Sessions, AI attachments and transcriptions; peer handoff with recordings that follow the participant to a new device; SIP over WebSocket toward an outbound proxy (RFC 7118); UCTP call control (hold, resume, transfer, session resume, keepalive, mutual TLS, mobile push and the `conversation-control/1` profile); and multi-party media work (per-subscriber tracks and layers, broadcast from a Connection or a conference mix). It also removes per-frame allocations from media routing, recording and fan-out, and fixes several recording, vCon and SAML replay issues. A few defaults change where the old behaviour was wrong or undocumented; read Compatibility before upgrading.
 
 The workspace publishes all 49 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +9,14 @@ The workspace publishes all 49 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- Graceful shutdown: `RvoipApp::drain_for_shutdown` and `Orchestrator::drain_sessions` end calls, stop recordings and drain AI and transcription work within a budget. `RvoipApp::drain` is unchanged.
+- Peer handoff: `PeerHandoffStarted`/`PeerHandoffFailed` events, `commit_peer_handoff_with_disposition`, and recordings, transcriptions and listeners that move with a participant who changes device, with `RecordingParticipantProvenance` saying who each recording heard.
+- SIP over WebSocket (RFC 7118) toward an outbound proxy with `Config::with_websocket_outbound`, using a stable `.invalid` Via and Contact host as the RFC describes. Off unless set.
+- UCTP: hold, resume and transfer on the QUIC, WebTransport and WebSocket adapters; session-token resume; `auth.keepalive` with an optional idle check; opt-in mutual TLS; the `rvoip.push/1` and `conversation-control/1` profiles; `rvoip-client` call control over QUIC.
+- Multi-party media: one WebRTC track per subscribed publisher, per-subscriber layer choice, and broadcast publishing from a Connection or a conference mix.
+- Session recordings now cover Connections that join later, and `pause_recording` is strict. Lost recording, transcription and vCon output is reported as events.
+- Hot paths: a single-sink bridge routes a frame with no allocation, recording sinks get a non-blocking fast path, and fan-out no longer allocates per subscriber lookup. New allocation-count tests hold these in place.
+- Identity: shared SAML replay stores, durable SCIM groups, LDAP TLS policy, strict bearer parsing, and 503 (retryable) SCIM replies on store failures.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +57,18 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.5.10 is source-compatible with 0.5.9: every API change is additive (new methods, new `#[non_exhaustive]` types and variants, and trait methods with defaults). New capabilities are off by default unless noted below.
+
+These defaults change:
+
+- UCTP hold: a peer that sends `connection.update` `action: "hold"` now stops receiving server media until it sends `resume`; before, the update was acknowledged and media kept flowing. (#611)
+- UCTP `auth.keepalive` with a missing or stale session token is answered with `401 auth/invalid-session-token`; before, it was dropped silently. (#614)
+- The UCTP coordinator handles `session.reject` for an unanswered Session (ending it with reason `rejected`) instead of dropping it. (#612)
+- `rvoip-vapi`: a call that Vapi ends with a provider-side failure reason now resolves to `AgentFailed(ProviderError)`, and a silence or maximum-duration end to `AgentFailed(Timeout)`, instead of `AgentEnded`. (#582)
+- When a peer handoff commits to the same participant on a new device, recordings, transcriptions and listeners on the source Connection move to the new one; before, they stopped when the source ended. (#624)
+- Session recordings now cover Connections that join after the recording starts and keep running when a member hangs up, as documented. `pause_recording` now waits (up to 3 seconds) for in-progress writes and drops queued frames, so nothing reaches the sink after it returns. (#605)
+- A Session that ends because its last Connection left now finalizes its vCon (`VconReady`, then `RecordingVconLinked`) as `end_session` does. (#588)
+- `rvoip-scim` answers `/Users` and `/Groups` store failures with `503` instead of `400`. (#618, #647)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
