@@ -538,6 +538,23 @@ pub enum Event {
         handle: VconHandle,
         at: DateTime<Utc>,
     },
+    /// Who a recording heard, and through which Connection, for one
+    /// stretch of time. Follows the recording's [`Self::RecordingVconLinked`]
+    /// with the same `handle`: one event per Connection the recording
+    /// tapped, attributed to that Connection's participant. A participant
+    /// who changed Connection during the recording has one event per
+    /// Connection. `ended_at` is `None` if the recording was still running
+    /// when the vCon was finalized.
+    RecordingParticipantProvenance {
+        recording_id: RecordingId,
+        session_id: SessionId,
+        handle: VconHandle,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        started_at: DateTime<Utc>,
+        ended_at: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    },
     VconRedacted {
         session_id: SessionId,
         old: VconHandle,
@@ -805,6 +822,9 @@ impl fmt::Debug for Event {
                 .debug_struct("RecordingVconLinked")
                 .field("connections", &connection_ids.len())
                 .finish(),
+            Self::RecordingParticipantProvenance { .. } => {
+                formatter.write_str("RecordingParticipantProvenance")
+            }
             Self::VconRedacted { .. } => formatter.write_str("VconRedacted"),
             Self::VconFailed { reason, .. } => formatter
                 .debug_struct("VconFailed")
@@ -1310,6 +1330,25 @@ impl Event {
                 connection_ids: connection_ids.iter().map(ToString::to_string).collect(),
                 handle_url: handle.url.clone(),
                 content_hash: handle.content_hash.clone(),
+            },
+            RecordingParticipantProvenance {
+                recording_id,
+                session_id,
+                handle,
+                participant_id,
+                connection_id,
+                started_at,
+                ended_at,
+                ..
+            } => RvoipCoreCrossCrateEvent::RecordingParticipantProvenance {
+                recording_id: recording_id.to_string(),
+                session_id: session_id.to_string(),
+                handle_url: handle.url.clone(),
+                content_hash: handle.content_hash.clone(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+                started_at: started_at.to_rfc3339(),
+                ended_at: ended_at.map(|at| at.to_rfc3339()),
             },
             VconRedacted {
                 session_id,
