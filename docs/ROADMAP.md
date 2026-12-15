@@ -466,12 +466,14 @@ experimental payloads.
 **Goal:** `rvoip-client` is a usable native UCTP endpoint for desktop and
 mobile apps.
 
-**Exists:** the crate and its UCTP connection. `reject`, `hold`, `resume`, `mute`,
-`dtmf` and `send_message` return `NotImplemented`.
+**Exists:** the crate and its UCTP connection, call control (`accept`,
+`reject`, `hold`, `resume`, `mute`, DTMF), `send_message` in a Conversation
+with one live Connection, observable client and Session state, and end-to-end
+tests against the UCTP QUIC server adapter.
 
 **Gap:**
-- [ ] Implement each of the methods above.
-- [ ] A client state model that apps can observe.
+- [x] Implement each of the methods above.
+- [x] A client state model that apps can observe.
 - [ ] End-to-end tests against the UCTP server adapters.
 
 **Depends on:** UCTP call control; UCTP reconnect.
