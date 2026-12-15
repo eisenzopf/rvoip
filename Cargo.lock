@@ -7328,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "axum",
@@ -7361,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-amazon-a2a"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7386,7 +7386,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-amazon-connect"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -7421,7 +7421,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-audio-device"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "cpal",
@@ -7432,7 +7432,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-audio-send-queue"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -7440,7 +7440,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-audit"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "reqwest 0.13.4",
@@ -7456,7 +7456,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-auth-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-bench-uas"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7513,7 +7513,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-client"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7536,7 +7536,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-codec-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "criterion",
  "opus",
@@ -7548,7 +7548,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7585,7 +7585,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-core-traits"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7601,7 +7601,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-harness"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7615,7 +7615,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-ice-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "hmac 0.13.0",
  "rand 0.10.4",
@@ -7627,7 +7627,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-identity"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "rvoip-core",
@@ -7636,7 +7636,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-ims-aka"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "aes 0.9.4",
  "async-trait",
@@ -7657,7 +7657,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-infra-common"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7687,7 +7687,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-keycloak"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "reqwest 0.13.4",
@@ -7703,7 +7703,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-ldap"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "ldap3",
@@ -7718,7 +7718,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-media-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "apodize",
@@ -7752,7 +7752,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-moq"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7784,7 +7784,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-moq-native"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "clap",
@@ -7812,7 +7812,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-moq-relay"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7838,7 +7838,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-moq-transport"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "bytes",
  "futures",
@@ -7856,7 +7856,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-oidc"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "reqwest 0.13.4",
@@ -7872,7 +7872,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-quic"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7898,7 +7898,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-redis"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7918,7 +7918,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-rtc"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "bytes",
@@ -7956,7 +7956,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-rtp-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -7998,7 +7998,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-saml"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8013,7 +8013,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-scim"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8035,7 +8035,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8107,7 +8107,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -8127,7 +8127,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip-dialog"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8154,7 +8154,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip-policy"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "arc-swap",
  "hmac 0.13.0",
@@ -8167,7 +8167,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip-proxy"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -8186,7 +8186,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip-registrar"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8207,7 +8207,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-sip-transport"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8241,7 +8241,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-stir-shaken"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8268,7 +8268,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-testkit"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8280,7 +8280,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-uctp"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8321,7 +8321,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-users-core"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "argon2",
@@ -8363,7 +8363,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-vapi"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "axum",
@@ -8391,7 +8391,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-vcon"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -8414,7 +8414,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-vcon-postgres"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8432,7 +8432,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-webauthn"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "chrono",
  "parking_lot 0.13.0",
@@ -8449,7 +8449,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-webex-byova"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8482,7 +8482,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-webrtc"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "axum",
@@ -8541,7 +8541,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-webrtc-stack"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8568,7 +8568,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-websocket"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -8599,7 +8599,7 @@ dependencies = [
 
 [[package]]
 name = "rvoip-webtransport"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "async-trait",
  "bytes",

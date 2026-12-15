@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.11 — 2026-12-15
+
 ### Added
 
 - `rvoip-testkit` is now published to crates.io. Add it as a dev-dependency to
