@@ -442,6 +442,109 @@ async fn speech_after_a_finished_reply_is_not_a_barge_in() {
     assert_eq!(fixture.abandoned_waits(), 0);
 }
 
+/// Where a result finds the attachment busy with the reply to "first".
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    Turn,
+    Synthesis,
+    Playback,
+}
+
+const STAGES: [Stage; 3] = [Stage::Turn, Stage::Synthesis, Stage::Playback];
+
+impl Fixture {
+    /// Attached and held at `stage` until its gate opens.
+    async fn held_at(stage: Stage) -> Self {
+        let fixture = Self::attach().await;
+        close(fixture.gate(stage));
+        fixture.say("first", true);
+        let reached = match stage {
+            Stage::Turn => turn("first"),
+            Stage::Synthesis => Step::Synthesize,
+            Stage::Playback => Step::Playing,
+        };
+        fixture.script.wait_for(reached, 1).await;
+        fixture
+    }
+
+    fn gate(&self, stage: Stage) -> &Semaphore {
+        match stage {
+            Stage::Turn => &self.script.turn_gate,
+            Stage::Synthesis => &self.script.synthesis_gate,
+            Stage::Playback => &self.script.playback_gate,
+        }
+    }
+}
+
+/// Some providers report silence as results without text.
+#[tokio::test]
+async fn an_empty_result_leaves_the_reply_alone() {
+    for stage in STAGES {
+        for (text, is_final) in [("", false), (" \n", false), ("", true), (" \n", true)] {
+            let mut fixture = Fixture::held_at(stage).await;
+            fixture.say(text, is_final);
+            tokio::time::sleep(SETTLE).await;
+            fixture.gate(stage).add_permits(OPEN);
+
+            let mut expected = reply_to("first");
+            expected.push(Step::PlaybackCompleted);
+            if is_final {
+                // Its turn comes after the reply, as it did before.
+                expected.extend(reply_to(text));
+                expected.push(Step::PlaybackCompleted);
+            }
+            let replies = 1 + usize::from(is_final);
+            fixture
+                .script
+                .wait_for(Step::PlaybackCompleted, replies)
+                .await;
+            tokio::time::sleep(SETTLE).await;
+            assert_eq!(fixture.script.steps(), expected, "{stage:?} {is_final}");
+            assert_eq!(fixture.barge_ins(), 0);
+            assert_eq!(fixture.abandoned_waits(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn speech_after_empty_results_interrupts_once_with_every_turn_in_order() {
+    for stage in STAGES {
+        let mut fixture = Fixture::held_at(stage).await;
+        fixture.say("", true);
+        fixture.say("", false);
+        fixture.say(" ", true);
+        tokio::time::sleep(SETTLE).await;
+        fixture.say("second", true);
+        if stage == Stage::Playback {
+            fixture.script.wait_for(Step::PlaybackCancelled, 1).await;
+        } else {
+            tokio::time::sleep(SETTLE).await;
+        }
+        fixture.gate(stage).add_permits(OPEN);
+        fixture.script.wait_for(Step::PlaybackCompleted, 1).await;
+        tokio::time::sleep(SETTLE).await;
+
+        let mut expected = match stage {
+            Stage::Turn => reply_to("first")[..2].to_vec(),
+            Stage::Synthesis => reply_to("first")[..3].to_vec(),
+            Stage::Playback => [reply_to("first"), vec![Step::PlaybackCancelled]].concat(),
+        };
+        // Replies to the empty results are dropped: the caller has spoken.
+        for text in ["", " "] {
+            expected.extend([turn(text), Step::TurnFinished]);
+        }
+        expected.extend(reply_to("second"));
+        expected.push(Step::PlaybackCompleted);
+        assert_eq!(fixture.script.steps(), expected, "{stage:?}");
+        assert_eq!(
+            fixture.barge_ins(),
+            usize::from(stage == Stage::Playback),
+            "{stage:?}"
+        );
+        assert_eq!(fixture.abandoned_waits(), 0);
+    }
+}
+
 /// The reply being prepared or played is heard in full, then the attachment
 /// ends.
 #[tokio::test]

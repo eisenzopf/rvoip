@@ -14071,8 +14071,14 @@ impl Orchestrator {
     /// the dialog loop, where a final result gets its `turn`. A result that
     /// arrives earlier, while the reply is being decided or synthesized,
     /// drops the reply without that event, because nothing was playing.
-    /// Every result counts as speech, including an echo of the agent's own
-    /// audio that the ASR provider transcribes.
+    /// An echo of the agent's own audio that the ASR provider transcribes
+    /// counts as speech.
+    ///
+    /// A result whose text is empty or only whitespace is not speech: it
+    /// leaves the reply alone, and a final one gets its `turn` after the
+    /// reply, in order. At most 64 such finals are held; a further one is
+    /// dropped and counted in `rvoip_ai_input_dropped_total`
+    /// (`kind="empty_transcript"`).
     ///
     /// DTMF: when the DialogManager's `supports_input` accepts it, each key
     /// the caller presses is delivered once to `on_input`, in order and never
