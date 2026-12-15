@@ -990,13 +990,34 @@ fn datagram_refused(error: &std::io::Error) -> bool {
 /// slots) per packet, and a call that never receives media (signaling-only,
 /// one-way, early teardown) pays it for every frame. Skipping an equal store
 /// is observably identical. Returns whether it stored.
+///
+/// A seed only fills in for an address nobody has set: `authoritative` says
+/// whether signalling or the latch owns the slot. Their writers raise that
+/// flag before they store, and this reads it between the load and a
+/// compare-and-swap against the loaded value. So a send that resolved its
+/// destination before such a writer ran either sees the flag, loses the swap,
+/// or is overwritten; it can never put the old address back.
 #[inline]
-fn seed_prelatch_destination(slot: &ArcSwapOption<SocketAddr>, dest: SocketAddr) -> bool {
-    if slot.load().as_deref() == Some(&dest) {
+fn seed_prelatch_destination(
+    slot: &ArcSwapOption<SocketAddr>,
+    dest: SocketAddr,
+    authoritative: impl FnOnce() -> bool,
+) -> bool {
+    let current = slot.load();
+    if current.as_deref() == Some(&dest) || authoritative() {
         return false;
     }
-    slot.store(Some(Arc::new(dest)));
-    true
+    let previous = slot.compare_and_swap(&current, Some(Arc::new(dest)));
+    same_allocation(&previous, &current)
+}
+
+/// Whether two loads of one address slot saw the same stored value.
+fn same_allocation(a: &Option<Arc<SocketAddr>>, b: &Option<Arc<SocketAddr>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Cancellation guard for the narrow interval between reserving allocator
@@ -1138,6 +1159,14 @@ pub struct UdpRtpTransport {
     /// Remote RTCP address — same lock-free swap discipline as
     /// [`Self::remote_rtp_addr`].
     remote_rtcp_addr: Arc<ArcSwapOption<SocketAddr>>,
+
+    /// Set once [`Self::set_remote_rtp_addr`] has named the peer: from then
+    /// on sends no longer seed `remote_rtp_addr`.
+    remote_rtp_addr_set: AtomicBool,
+
+    /// As `remote_rtp_addr_set`, for [`Self::set_remote_rtcp_addr`] and
+    /// `remote_rtcp_addr`.
+    remote_rtcp_addr_set: AtomicBool,
 
     /// Event broadcaster
     event_tx: broadcast::Sender<RtpEvent>,
@@ -1411,6 +1440,8 @@ impl UdpRtpTransport {
             symmetric_rtp_latch: Arc::new(LatchPolicyCell::default()),
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
             remote_rtcp_addr: Arc::new(ArcSwapOption::from(None)),
+            remote_rtp_addr_set: AtomicBool::new(false),
+            remote_rtcp_addr_set: AtomicBool::new(false),
             event_tx,
             media_runtime,
             inline_ingress: Arc::new(HandoffSlot::new()),
@@ -1848,7 +1879,12 @@ impl UdpRtpTransport {
     /// the [`SymmetricRtpLatchPolicy`]. The same address again (a re-INVITE
     /// or refresh that did not move the media) keeps an established latch,
     /// so signalling refreshes never reopen the latch window.
+    ///
+    /// From the first call on, sends to another destination no longer change
+    /// the remote address; only signalling and the latch do.
     pub async fn set_remote_rtp_addr(&self, addr: SocketAddr) {
+        // Before the store: see `seed_prelatch_destination`.
+        self.remote_rtp_addr_set.store(true, Ordering::Release);
         if self.signalled_rtp_addr.load().as_deref() == Some(&addr)
             && self.symmetric_rtp_latched.load(Ordering::Acquire)
         {
@@ -1863,17 +1899,26 @@ impl UdpRtpTransport {
         self.ring_hot_doorbell();
     }
 
-    /// Seed the pre-latch RTP destination for a send to `dest`. With nothing
-    /// signalled yet, the first such destination also becomes the signalled
+    /// Seed the pre-latch RTP destination for a send to `dest` while nothing
+    /// is signalled. The first such destination also becomes the signalled
     /// address the latch policy compares sources with (the caller is telling
     /// the transport where its peer is). Rings the doorbell on any change.
     fn seed_prelatch_rtp_destination(&self, dest: SocketAddr) {
-        if !seed_prelatch_destination(&self.remote_rtp_addr, dest) {
+        if !seed_prelatch_destination(&self.remote_rtp_addr, dest, || {
+            self.remote_rtp_addr_set.load(Ordering::Acquire)
+                || self.symmetric_rtp_latched.load(Ordering::Acquire)
+        }) {
             return;
         }
-        if self.signalled_rtp_addr.load().is_none() {
-            self.signalled_rtp_addr.store(Some(Arc::new(dest)));
-            self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
+        let signalled = self.signalled_rtp_addr.load();
+        if signalled.is_none() {
+            // A swap, so an address signalled meanwhile is kept.
+            let previous = self
+                .signalled_rtp_addr
+                .compare_and_swap(&signalled, Some(Arc::new(dest)));
+            if previous.is_none() {
+                self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
+            }
         }
         // Hot call state: only a changed destination rings.
         self.ring_hot_doorbell();
@@ -1915,9 +1960,10 @@ impl UdpRtpTransport {
         }
     }
 
-    /// Set the remote RTCP address
+    /// Set the remote RTCP address. From the first call on, sends to another
+    /// destination no longer change it.
     pub async fn set_remote_rtcp_addr(&self, addr: SocketAddr) {
-        self.remote_rtcp_addr.store(Some(Arc::new(addr)));
+        self.store_remote_rtcp_addr(addr);
     }
 
     /// The current (signalled or latched) remote RTP address, without
@@ -1945,6 +1991,8 @@ impl UdpRtpTransport {
 
     /// Set the remote RTCP address without awaiting; the store is atomic.
     pub(crate) fn store_remote_rtcp_addr(&self, addr: SocketAddr) {
+        // Before the store: see `seed_prelatch_destination`.
+        self.remote_rtcp_addr_set.store(true, Ordering::Release);
         self.remote_rtcp_addr.store(Some(Arc::new(addr)));
     }
 
@@ -2447,7 +2495,10 @@ impl UdpRtpTransport {
     /// media is received.
     fn seed_prelatch_rtcp_destination(&self, dest: SocketAddr) {
         if self.config.symmetric_rtp && !self.symmetric_rtp_latched.load(Ordering::Acquire) {
-            seed_prelatch_destination(&self.remote_rtcp_addr, dest);
+            seed_prelatch_destination(&self.remote_rtcp_addr, dest, || {
+                self.remote_rtcp_addr_set.load(Ordering::Acquire)
+                    || self.symmetric_rtp_latched.load(Ordering::Acquire)
+            });
         }
     }
 
@@ -3562,13 +3613,32 @@ mod tests {
         let slot = ArcSwapOption::<SocketAddr>::from(None);
         let a: SocketAddr = "192.0.2.10:4000".parse().unwrap();
         let b: SocketAddr = "192.0.2.11:4002".parse().unwrap();
-        assert!(seed_prelatch_destination(&slot, a));
+        assert!(seed_prelatch_destination(&slot, a, || false));
         let first = slot.load_full().expect("seeded");
-        assert!(!seed_prelatch_destination(&slot, a));
+        assert!(!seed_prelatch_destination(&slot, a, || false));
         // The equal re-seed kept the very same allocation: no store happened.
         assert!(Arc::ptr_eq(&first, &slot.load_full().expect("kept")));
-        assert!(seed_prelatch_destination(&slot, b));
+        assert!(seed_prelatch_destination(&slot, b, || false));
         assert_eq!(slot.load().as_deref(), Some(&b));
+        // An address signalling or the latch owns is never replaced.
+        assert!(!seed_prelatch_destination(&slot, a, || true));
+        assert_eq!(slot.load().as_deref(), Some(&b));
+    }
+
+    /// The narrowest overlap: the address changes after the seed decided it
+    /// may store and before it stores.
+    #[test]
+    fn prelatch_seed_loses_to_an_address_stored_while_it_decides() {
+        let old: SocketAddr = "192.0.2.10:4000".parse().unwrap();
+        let new: SocketAddr = "192.0.2.11:4002".parse().unwrap();
+        for initial in [None, Some("192.0.2.9:4000".parse().unwrap())] {
+            let slot = ArcSwapOption::<SocketAddr>::from(initial.map(Arc::new));
+            assert!(!seed_prelatch_destination(&slot, old, || {
+                slot.store(Some(Arc::new(new)));
+                false
+            }));
+            assert_eq!(slot.load().as_deref(), Some(&new));
+        }
     }
 
     #[tokio::test]
@@ -3725,6 +3795,11 @@ mod tests {
         let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let a = signalled.local_addr().unwrap();
         let b = other.local_addr().unwrap();
+        transport
+            .send_rtp_bytes(b"\x80\x00\x00\x00payload", b)
+            .await
+            .unwrap();
+        rang("a pre-latch seed of a new destination", true);
         transport.set_remote_rtp_addr(a).await;
         rang("a signalled destination", true);
         transport
@@ -3736,7 +3811,7 @@ mod tests {
             .send_rtp_bytes(b"\x80\x00\x00\x02payload", b)
             .await
             .unwrap();
-        rang("a pre-latch seed of a new destination", true);
+        rang("a send elsewhere once a destination is signalled", false);
         // The receive loop latches an inbound source: another port of the
         // signalled IP, so after the latch policy's probation run.
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();

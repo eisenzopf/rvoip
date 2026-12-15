@@ -2670,20 +2670,28 @@ impl RtpSession {
             return;
         };
         let separate = udp.local_rtcp_socket_addr().is_some() && !udp.rtcp_mux();
-        let destination = if separate {
+        if separate {
             let signalled = *self.signalled_remote_rtcp_addr.lock();
-            match signalled {
+            let destination = match signalled {
                 Some(addr) => addr,
                 None => match rtp_peer.port().checked_add(1) {
                     Some(port) => SocketAddr::new(rtp_peer.ip(), port),
                     None => return,
                 },
+            };
+            udp.store_remote_rtcp_addr(destination);
+            return;
+        }
+        // Multiplexed RTCP follows the RTP destination, latched or not. The
+        // latch stores the RTP address, then the RTCP one; if it moved the
+        // RTP address meanwhile, this store may have undone the second.
+        loop {
+            let rtp = udp.current_remote_rtp_addr();
+            udp.store_remote_rtcp_addr(rtp.unwrap_or(rtp_peer));
+            if udp.current_remote_rtp_addr() == rtp {
+                return;
             }
-        } else {
-            // Multiplexed RTCP follows the RTP destination, latched or not.
-            udp.current_remote_rtp_addr().unwrap_or(rtp_peer)
-        };
-        udp.store_remote_rtcp_addr(destination);
+        }
     }
 
     /// Get the local address
