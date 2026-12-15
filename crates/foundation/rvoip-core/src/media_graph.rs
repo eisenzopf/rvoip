@@ -2666,6 +2666,10 @@ fn adjust_gauge(name: &'static str, old: usize, new: usize) {
 
 /// Ensures an aborted actor retains an accurate terminal snapshot.
 struct SnapshotTerminalGuard {
+    /// Owned here so `Drop` can refuse new commands before it terminates the
+    /// registered routes. A route registered in between would otherwise be
+    /// queued to an actor that is gone and stay `Pending` forever.
+    commands: mpsc::Receiver<Command>,
     snapshot: RetainedSnapshot,
     sink_tasks: SinkTaskRegistry,
     completion: watch::Sender<Option<MediaGraphSourceState>>,
@@ -2674,6 +2678,10 @@ struct SnapshotTerminalGuard {
 
 impl Drop for SnapshotTerminalGuard {
     fn drop(&mut self) {
+        // A route registers its status before queueing its `Add`, so once the
+        // queue is closed every accepted route is in the registry below and
+        // every later one is refused.
+        self.commands.close();
         let mut snapshot = (*read_snapshot(&self.snapshot)).clone();
         if snapshot.source_state == MediaGraphSourceState::Open {
             snapshot.source_state = MediaGraphSourceState::Aborted;
@@ -2885,20 +2893,22 @@ fn start_media_graph_placed(
     let route_statuses_for_actor = Arc::clone(&route_statuses);
     let sink_admission = Arc::new(SinkAdmissionState::new(policy.max_sinks));
     let graph_id_for_task = graph_id.clone();
-    let (command_tx, mut command_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+    let (command_tx, command_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
     let (sink_event_tx, mut sink_event_rx) =
         mpsc::channel::<MediaRouteId>(SINK_EVENT_QUEUE_CAPACITY);
 
     // Construct the guard before spawning. If the task is aborted before its
     // first poll, dropping the unpolled future still terminalizes every route.
     let terminal_guard = SnapshotTerminalGuard {
+        commands: command_rx,
         snapshot: Arc::clone(&snapshot_for_task),
         sink_tasks: Arc::clone(&sink_tasks_for_actor),
         completion: completion_tx,
         route_statuses: Arc::clone(&route_statuses_for_actor),
     };
     let actor = async move {
-        let _terminal_guard = terminal_guard;
+        let mut terminal_guard = terminal_guard;
+        let commands = &mut terminal_guard.commands;
         let mut aggregate_metrics = AggregateMetricsGuard::new();
         let mut source_codec = source_codec;
         let mut source_pt = initial_source_pt;
@@ -3005,7 +3015,7 @@ fn start_media_graph_placed(
                         );
                     }
                 }
-                command = command_rx.recv() => {
+                command = commands.recv() => {
                     let Some(command) = command else {
                         source_state = MediaGraphSourceState::Shutdown;
                         break;
@@ -4869,6 +4879,64 @@ mod tests {
         assert!(matches!(removed, Ok(None) | Err(_)));
         assert_eq!(b_rx.recv().await.unwrap().payload[0], 9);
         graph.shutdown();
+    }
+
+    /// Runs its action once, synchronously, from inside the wake-up.
+    struct RunOnWake<F: FnOnce() + Send>(Mutex<Option<F>>);
+
+    impl<F: FnOnce() + Send> std::task::Wake for RunOnWake<F> {
+        fn wake(self: Arc<Self>) {
+            let action = self.0.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn route_added_while_the_graph_terminates_is_refused_not_left_pending() {
+        let (_source_tx, source_rx) = mpsc::channel(8);
+        let graph = start_media_graph(source_rx, codec("PCMU", 8_000), MediaGraphPolicy::default())
+            .unwrap();
+        let (first_tx, _first_rx) = mpsc::channel(8);
+        let first = graph
+            .add_managed_sink(codec("PCMU", 8_000), first_tx)
+            .unwrap();
+        first.wait_active().await.unwrap();
+
+        // The actor wakes this waiter while it terminates its routes, after
+        // it emptied the route registry: the exact point where a late route
+        // used to be accepted although nobody would ever activate it.
+        let late = Arc::new(Mutex::new(None));
+        let (late_tx, _late_rx) = mpsc::channel(8);
+        let waker = {
+            let graph = graph.clone();
+            let late = Arc::clone(&late);
+            std::task::Waker::from(Arc::new(RunOnWake(Mutex::new(Some(move || {
+                let added = graph.add_managed_sink(codec("PCMU", 8_000), late_tx);
+                *late.lock().unwrap() = Some(added);
+            })))))
+        };
+        let status = first.status();
+        let terminal = status.wait_terminal();
+        tokio::pin!(terminal);
+        assert!(std::future::Future::poll(
+            terminal.as_mut(),
+            &mut std::task::Context::from_waker(&waker)
+        )
+        .is_pending());
+
+        graph.shutdown_and_wait().await.unwrap();
+
+        let late = late
+            .lock()
+            .unwrap()
+            .take()
+            .expect("late route was attempted");
+        assert!(
+            matches!(late, Err(RvoipError::InvalidState(GRAPH_CLOSED))),
+            "a terminating graph accepted a route that can never become active"
+        );
     }
 
     #[tokio::test]
