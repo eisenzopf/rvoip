@@ -19,8 +19,9 @@ depends on, and roughly when it is expected.
   - **later**: wanted, additive, no release picked yet.
   - **needs design**: the contract must be agreed before code is written.
 
-"Gap" checklists describe the state of `main` at the time of writing: 0.5.4,
-or 0.5.5 for the items that note it.
+"Gap" checklists describe 0.5.10. A ticked item has shipped; "Shipped in
+0.5.10" says what that release added, with its pull requests. The "Exists"
+text above it describes the state before that release.
 
 ## Contents
 
@@ -79,16 +80,21 @@ can ask for a tool call, wait for the typed result, and continue the same turn.
 failure, connection failure, timeout) in the same way for every provider, so
 they can fall back to another provider or a human.
 
-**Exists:** core emits `AiAttached` and `AiDetached`. The Vapi adapter reports
+**Exists (before 0.5.10):** core emits `AiAttached` and `AiDetached`. The Vapi adapter reports
 `AgentEnded` for a normal end and, since 0.5.8, a distinct
 `VapiAgentOutcome::AgentFailed` with a fixed, redacted `VapiAgentFailure`
 (connection failed, failed, timeout) when the provider connection fails or the
 leg is ended with a failure or timeout (0.5.8).
 
+**Shipped in 0.5.10:** `Event::AiTerminated` reports once, just before
+`AiDetached`, whether an attachment `Ended`, `Failed` (provider or media) or
+`TimedOut`, with no provider text. (#616)
+
 **Gap:**
 - [x] First slice: a distinct `VapiAgentOutcome::AgentFailed`.
-- [ ] A provider-neutral terminal outcome on AI detach (ended, failed, timed out,
-      cancelled), with a redacted reason.
+- [x] A provider-neutral terminal outcome on AI detach (ended, failed, timed
+      out), with a redacted reason.
+- [ ] A `Cancelled` outcome.
 - [ ] Harness and Vapi both report through it.
 - [ ] Tests for each terminal path, including cleanup ordering.
 
@@ -96,8 +102,7 @@ leg is ended with a failure or timeout (0.5.8).
 
 **Decision (2026-12-12):** Add a separate additive `Event::AiTerminated { attachment_id, outcome }` with a `#[non_exhaustive]` outcome type in 0.5.x, instead of waiting to put the outcome on `AiDetached`. A `Cancelled` outcome for an application's own `end()` changes what callers receive today, so it waits for 0.6.
 
-**Target:** 0.6 (breaking) for the shared outcome type; the Vapi slice can land
-earlier if it is additive.
+**Target:** 0.6 (breaking) for a `Cancelled` outcome; the rest is additive.
 
 ### AI attachment modes: observer, pause and queryable state (was #97)
 
@@ -130,7 +135,7 @@ exhaustive enums to change.
 **Goal:** every AI provider stream is closed cleanly, within a bound, however
 its attachment ends.
 
-**Exists (0.5.5):** explicit detach and Connection end signal the attachment,
+**Exists (before 0.5.10):** explicit detach and Connection end signal the attachment,
 cancel TTS playback, and await `AsrStream::close` under a bounded timeout
 (`Orchestrator::set_provider_teardown_timeout`, default 5 seconds), aborting
 only on timeout. A failed or slow close emits `Event::AiTeardownFailed`.
@@ -139,8 +144,12 @@ conversation-close paths have dedicated tests, and ending a Session (including
 `close_conversation(.., true)`) now tears down the AI attachments on its
 Connections, which it previously left running (0.5.8).
 
+**Shipped in 0.5.10:** `Orchestrator::drain_ai_attachments`,
+`drain_transcriptions` and `RvoipApp::drain_for_shutdown` tear down every live
+provider stream at shutdown. (#590)
+
 **Gap:**
-- [ ] Hook Orchestrator-wide graceful shutdown, once an Orchestrator shutdown
+- [x] Hook Orchestrator-wide graceful shutdown, once an Orchestrator shutdown
       entry point exists.
 - [x] Dedicated tests for the route-failure and conversation-close paths, which
       already share the teardown code.
@@ -156,11 +165,15 @@ entry point (see bounded Session shutdown).
 **Goal:** a crash after Vapi accepts a call, but before the application records
 it, never leads to a second paid call.
 
-**Exists (0.5.5):** `VapiAgentCall::external_reference` (redacted unless
+**Exists (before 0.5.10):** `VapiAgentCall::external_reference` (redacted unless
 revealed), `VapiAdapter::get_call`, `attach_existing_agent` with
 `VapiCallInfo::existing_call`, and `VapiAdapter::terminate_call`. Vapi has no
 idempotent create, so `VapiCallOptions::with_operation_key` fails with
 `IdempotencyUnsupported` before any request is sent.
+
+**Shipped in 0.5.10:** `VapiAdapter::list_calls` lists calls by assistant,
+creation window and metadata. A match is only probable, so creation is still not
+exactly-once. (#597)
 
 **Gap:**
 - [ ] Exactly-once creation. It needs a provider primitive (create
@@ -223,13 +236,17 @@ through one interface, and each provider states plainly what it supports.
 "the agent asked for this tool", tied to the canonical Session and Participant,
 so an application can act on an explicit intent rather than on what was heard.
 
-**Exists:** `Event::TranscriptTurn`. Only the built-in ASR emits it. Vapi speech,
+**Exists (before 0.5.10):** `Event::TranscriptTurn`. Only the built-in ASR emits it. Vapi speech,
 transcript and tool-call messages stay inside the Vapi adapter.
 
+**Shipped in 0.5.10:** `AiSpeechStarted`, `AiSpeechStopped`, `AiTranscript` and
+`AiToolIntent`, attributed to the speaker's Participant. Vapi agents publish
+them when a call opts in. (#617, #636)
+
 **Gap:**
-- [ ] Agree the event set: speech started and stopped, transcript (partial and
+- [x] Agree the event set: speech started and stopped, transcript (partial and
       final), tool intent.
-- [ ] Attribute each to Session, Participant and AI attachment.
+- [x] Attribute each to Session, Participant and AI attachment.
 - [ ] Emit from the Vapi adapter and the Harness.
 - [ ] Document ordering and delivery guarantees.
 
@@ -238,7 +255,7 @@ tool intent).
 
 **Decision (2026-12-12):** New `Event` variants for AI speech start and stop, transcript and tool intent, attributed by `ParticipantId`, which both Vapi agents and Harness attachments have. Vapi maps its parsed events first; Harness tool intent follows #81.
 
-**Target:** needs design.
+**Target:** later. Harness tool intent follows the stateful dialog sessions.
 
 ---
 
@@ -250,13 +267,17 @@ tool intent).
 another (browser to SIP phone, for example) without dropping the call or losing
 recordings, transcriptions or listeners.
 
-**Exists:** the bridge half: the two-phase peer handoff in the orchestrator and
+**Exists (before 0.5.10):** the bridge half: the two-phase peer handoff in the orchestrator and
 the `PeerHandoffCommitted` event.
 
+**Shipped in 0.5.10:** recordings, transcriptions and listeners move with a
+participant who changes Connection, and `PeerHandoffStarted` and
+`PeerHandoffFailed` join the committed event. (#606, #624)
+
 **Gap:**
-- [ ] Recordings, transcriptions and listeners follow the new Connection.
+- [x] Recordings, transcriptions and listeners follow the new Connection.
 - [ ] An `operation_id` for each replacement.
-- [ ] `Started` and `Failed` events, not only the committed one.
+- [x] `Started` and `Failed` events, not only the committed one.
 - [ ] A continuity test across the switch.
 
 **Depends on:** loss-observable recording (for continuity guarantees).
@@ -270,11 +291,14 @@ the `PeerHandoffCommitted` event.
 **Goal:** make-before-break handoff between participants (AI to human, human to
 AI, human to human) with no unbridge and rebridge gap.
 
-**Exists:** mostly done: two-phase prepare and commit, and the
+**Exists (before 0.5.10):** mostly done: two-phase prepare and commit, and the
 `PeerHandoffCommitted` event.
 
+**Shipped in 0.5.10:** `commit_peer_handoff_with_disposition` keeps or ends the
+source Connection as part of the commit. (#607)
+
 **Gap:**
-- [ ] Choose what happens to the source Connection (`source_disposition`) in the
+- [x] Choose what happens to the source Connection (`source_disposition`) in the
       same operation.
 - [ ] Harness observer topology during the handoff.
 - [ ] Vapi transfer (returns `NotImplemented` today).
@@ -293,37 +317,45 @@ loss-observable recording.
 Every participant is covered, pause and resume are strict, and failures are
 reported.
 
-**Exists:** the recording, transcription and vCon APIs.
+**Exists (before 0.5.10):** the recording, transcription and vCon APIs.
+
+**Shipped in 0.5.10:** Session recordings cover Connections that join later,
+`pause_recording` is strict, `start_session_transcription_per_member`
+transcribes every Connection, and lost output is reported as events. (#604,
+#605)
 
 **Gap:**
-- [ ] Cover Connections that join after recording starts (today a snapshot is
+- [x] Cover Connections that join after recording starts (today a snapshot is
       taken at start).
-- [ ] Transcribe every Connection, not only the first.
-- [ ] Make the pause flag a strict fence (no media after pause is acknowledged).
-- [ ] `RecordingFailed`, `TranscriptionFailed` and `VconFailed` events.
+- [x] Transcribe every Connection, not only the first.
+- [x] Make the pause flag a strict fence (no media after pause is acknowledged).
+- [x] `RecordingFailed`, `TranscriptionFailed` and `VconFailed` events.
 
 **Depends on:** nothing.
 
-**Target:** 0.6 (breaking) if new events need exhaustive enums to change;
-otherwise later.
+**Target:** done in 0.5.10.
 
 ### Complete recording-to-vCon provenance (was #87)
 
 **Goal:** every recording can be tied to its finalized vCon and to who was
 recorded, without an application-side index, across redaction and device moves.
 
-**Exists (0.5.5):** `Event::RecordingVconLinked` is emitted once per recording,
+**Exists (before 0.5.10):** `Event::RecordingVconLinked` is emitted once per recording,
 right after its Session's `VconReady`, with the Session id, the tapped
 Connections and the same vCon handle. The cross-crate stream carries it as
 `rvoip_core.recording_vcon_linked`.
 
+**Shipped in 0.5.10:** `RecordingParticipantProvenance` says who each recording
+heard, with one event per Connection, and a Session that ends by itself
+finalizes its vCon. (#588, #625)
+
 **Gap:**
-- [ ] Participant-level provenance on the link.
+- [x] Participant-level provenance on the link.
 - [ ] Multi-file recording sets and device moves.
 - [ ] Redaction lineage: a `VconRedacted` replacement re-emits or updates links.
 - [ ] Fill `RecordingComplete.vcon_ref` itself (breaking, or the vCon must be
       finalized before the recording completes).
-- [ ] Finalize the vCon, and so emit links, when a Session ends automatically
+- [x] Finalize the vCon, and so emit links, when a Session ends automatically
       as its last Connection leaves.
 
 **Depends on:** loss-observable recording and vCon; bounded Session shutdown
@@ -338,7 +370,7 @@ Connections and the same vCon handle. The cross-crate stream carries it as
 **Goal:** applications can see configured, in-use and available capacity for
 every tenant quota, and a process drain returns every quota slot.
 
-**Exists (0.5.5):** per-tenant Session admission is atomic. A Session holds
+**Exists (before 0.5.10):** per-tenant Session admission is atomic. A Session holds
 its slot from `Initiating` through `Ending` and returns it exactly once, and
 `Orchestrator::tenant_session_usage` reports it. Recording and AI quota resizes
 track configured capacity separately from available permits (0.4.0).
@@ -346,37 +378,44 @@ track configured capacity separately from available permits (0.4.0).
 `tenant_quota_usage` report configured, in-use and available capacity for the
 recording and AI quotas (0.5.8).
 
+**Shipped in 0.5.10:** `Orchestrator::drain_sessions` ends every Session within
+a budget and lists any tenant still holding a quota slot. (#591)
+
 **Gap:**
 - [x] A public configured / in-use / available report for recording and AI
       quotas.
-- [ ] An explicit process-drain contract, once an Orchestrator shutdown entry
+- [x] An explicit process-drain contract, once an Orchestrator shutdown entry
       point exists.
 
 **Depends on:** bounded Session shutdown.
 
-**Target:** later.
+**Target:** done in 0.5.10.
 
 ### Bounded Session shutdown that ends transport Connections (was #269)
 
 **Goal:** ending a Session also ends each transport Connection, within a time
 bound, before the Session is finalized.
 
-**Exists:** `Orchestrator::end_session` finalizes Session state, subscriptions,
+**Exists (before 0.5.10):** `Orchestrator::end_session` finalizes Session state, subscriptions,
 indexes and vCon work, but does not end adapter Connections. Applications end
 each Connection themselves first.
 
+**Shipped in 0.5.10:** `Orchestrator::end_session_bounded` stops admission, ends
+each Connection under a time bound, finalizes the Session and reports each
+outcome. (#589)
+
 **Gap:**
-- [ ] Define the order: stop admitting new Connections, end each Connection,
+- [x] Define the order: stop admitting new Connections, end each Connection,
       then finalize.
-- [ ] A per-adapter time bound, and what happens when an adapter does not answer.
-- [ ] Report the outcome per Connection.
+- [x] A per-adapter time bound, and what happens when an adapter does not answer.
+- [x] Report the outcome per Connection.
 - [ ] Tests for the race where a Connection joins during shutdown.
 
 **Depends on:** nothing.
 
 **Decision (2026-12-12):** `end_session` keeps its current behaviour in 0.5.x; `end_session_bounded` is the opt-in path. Making `end_session` end transport Connections by default is a 0.6 change.
 
-**Target:** needs design.
+**Target:** 0.6 (breaking) to make this the default `end_session` behaviour; the remaining test is additive.
 
 ---
 
@@ -387,13 +426,17 @@ each Connection themselves first.
 **Goal:** a UCTP client that briefly loses its network can reconnect and resume
 the same Session within a grace period.
 
-**Exists:** the wire model names a session token for reconnect, but the resume
+**Exists (before 0.5.10):** the wire model names a session token for reconnect, but the resume
 token is not kept, and `AuthKeepalive` is not dispatched.
 
+**Shipped in 0.5.10:** single-use session tokens with `session-resume`,
+`auth.keepalive` with an optional idle check, and an opt-in Session grace period
+with started, rejoined and expired events. (#596, #614, #623)
+
 **Gap:**
-- [ ] Issue and keep a resume token.
-- [ ] Dispatch keepalives and track reachability.
-- [ ] A Session grace period on transport loss, with events for lost, resumed
+- [x] Issue and keep a resume token.
+- [x] Dispatch keepalives and track reachability.
+- [x] A Session grace period on transport loss, with events for lost, resumed
       and expired.
 - [ ] Reconnect tests for QUIC, WebTransport and WebSocket.
 
@@ -408,14 +451,18 @@ token is not kept, and `AuthKeepalive` is not dispatched.
 **Goal:** browser and native clients get the same call control as SIP (hold,
 resume, transfer), and attended transfer works across UCTP and SIP legs.
 
-**Exists:** on QUIC, WebTransport and WebSocket, hold, resume and transfer return
+**Exists (before 0.5.10):** on QUIC, WebTransport and WebSocket, hold, resume and transfer return
 `NotImplemented`. SIP rejects `TransferTarget::Connection` and
 `TransferTarget::Session`.
 
+**Shipped in 0.5.10:** hold, resume, and blind and attended transfer on the
+QUIC, WebTransport and WebSocket adapters, with the consult Connection named in
+`details.replaces`. (#611, #621)
+
 **Gap:**
-- [ ] Hold and resume on the UCTP adapters.
-- [ ] Blind and attended transfer on the UCTP adapters.
-- [ ] Portable attended-transfer semantics, with correlation of the consult leg.
+- [x] Hold and resume on the UCTP adapters.
+- [x] Blind and attended transfer on the UCTP adapters.
+- [x] Portable attended-transfer semantics, with correlation of the consult leg.
 - [ ] SIP support for Connection and Session transfer targets.
 
 **Depends on:** nothing.
@@ -428,12 +475,16 @@ resume, transfer), and attended transfer works across UCTP and SIP legs.
 
 **Goal:** a sleeping native client can be woken for an inbound call.
 
-**Exists:** not started. `CONVERSATION_PROTOCOL.md` lists mobile push as an
+**Exists (before 0.5.10):** not started. `CONVERSATION_PROTOCOL.md` lists mobile push as an
 open item.
 
+**Shipped in 0.5.10:** the `rvoip.push/1` profile with `push.register`,
+`push.unregister` and the `PushDeliveryHook` trait. rvoip ships no APNs or FCM
+implementation. (#626)
+
 **Gap:**
-- [ ] `push.register` and push delivery messages.
-- [ ] A pluggable push-delivery hook (no vendor SDK in core).
+- [x] `push.register` and push delivery messages.
+- [x] A pluggable push-delivery hook (no vendor SDK in core).
 - [ ] Wake, reconnect and answer flow.
 
 **Depends on:** UCTP reconnect.
@@ -448,28 +499,37 @@ open item.
 messaging and voice in one Conversation over UCTP, so applications stop copying
 experimental payloads.
 
-**Exists:** the dispatch code shipped in 0.4.0.
+**Exists (before 0.5.10):** the dispatch code shipped in 0.4.0.
+
+**Shipped in 0.5.10:** `conversation-control/1`, specified in
+`CONVERSATION_PROTOCOL.md` §18 with a migration section and vectors run by the
+Rust and JavaScript tests. (#602)
 
 **Gap:**
-- [ ] A wire specification for the profile.
-- [ ] A migration table from the experimental payloads.
-- [ ] Test vectors in Rust and JavaScript.
+- [x] A wire specification for the profile.
+- [x] A migration table from the experimental payloads.
+- [x] Test vectors in Rust and JavaScript.
 
 **Depends on:** nothing.
 
 **Decision (2026-12-12):** The existing experimental conversation payloads are frozen as the versioned standard profile `conversation-control/1`, with a migration table from the experimental names.
 
-**Target:** needs design.
+**Target:** done in 0.5.10.
 
 ### Complete the `rvoip-client` UCTP surface (was #96)
 
 **Goal:** `rvoip-client` is a usable native UCTP endpoint for desktop and
 mobile apps.
 
-**Exists:** the crate and its UCTP connection, call control (`accept`,
-`reject`, `hold`, `resume`, `mute`, DTMF), `send_message` in a Conversation
-with one live Connection, observable client and Session state, and end-to-end
-tests against the UCTP QUIC server adapter.
+**Exists (before 0.5.10):** the crate and its UCTP connection. `reject`, `hold`, `resume`, `mute`,
+`dtmf` and `send_message` return `NotImplemented`.
+
+**Shipped in 0.5.10:** `accept`, `reject`, `hold`, `resume`, `mute` and
+`send_dtmf` over QUIC, and observable client and Session state.
+(#612)
+
+**Since 0.5.10:** `Client::send_message` sends on the Conversation's one live
+Connection.
 
 **Gap:**
 - [x] Implement each of the methods above.
@@ -486,11 +546,15 @@ tests against the UCTP QUIC server adapter.
 `rvoip.webrtc.v1` and `rvoip.data.v1`, so each application does not build its
 own.
 
-**Exists:** a private, experimental `sdk/uctp-js`.
+**Exists (before 0.5.10):** a private, experimental `sdk/uctp-js`.
+
+**Shipped in 0.5.10:** npm packaging metadata and a CI pack check for
+`sdk/uctp-js`, and wire vectors shared with the Rust tests. The package stays
+private. (#581, #586)
 
 **Gap:**
 - [ ] Package the wire codecs and the WebRTC/WSS client.
-- [ ] Shared test vectors with the Rust side.
+- [x] Shared test vectors with the Rust side.
 - [ ] Publish to npm as part of the release train.
 
 **Depends on:** UCTP application profile (for its payloads).
@@ -508,24 +572,30 @@ own.
 **Goal:** multi-party calls still work in browsers when WebTransport is not
 available.
 
-**Exists:** multi-publisher subscriber streams over WebTransport. The
+**Exists (before 0.5.10):** multi-publisher subscriber streams over WebTransport. The
 WebSocket and WebRTC fallback has a known gap in `rvoip-websocket`.
 
+**Shipped in 0.5.10:** one WebRTC audio track per subscribed publisher over
+WebSocket, behind `UctpWsConfig::with_webrtc_subscriber_tracks`. (#610)
+
 **Gap:**
-- [ ] Subscriber streams with several publishers on the fallback path.
+- [x] Subscriber streams with several publishers on the fallback path.
 
 **Depends on:** the webrtc-rs media plane work.
 
 **Decision (2026-12-12):** A renegotiated WebRTC track is announced with `connection.update` action `subscriber-track`, whose details carry the mid, the SSRC and the UCTP `stream_local_id`. The spec defines this before code uses it.
 
-**Target:** later.
+**Target:** done in 0.5.10.
 
 ### Multi-party SFU (was #91)
 
 **Goal:** large conferences and advanced multi-party contact-center media
 through a selective forwarding unit.
 
-**Exists:** the MCU mixer. The SFU is marked V2 in `docs/GAP_PLAN.md`.
+**Exists (before 0.5.10):** the MCU mixer. The SFU is marked V2 in `docs/GAP_PLAN.md`.
+
+**Shipped in 0.5.10:** per-subscriber layer choice in core fan-out with
+`set_publisher_stream_layer` and `set_subscriber_layer`. (#622)
 
 **Gap:**
 - [ ] SFU forwarding with per-subscriber layer choice.
@@ -543,12 +613,17 @@ through a selective forwarding unit.
 **Goal:** quality feedback (loss, jitter, NACK, PLI and similar) means the right
 thing when a bridge changes SSRC, sequence numbers, timestamps or payload.
 
-**Exists:** RTCP parsing and generation, and an aggregate `QualitySnapshot`.
+**Exists (before 0.5.10):** RTCP parsing and generation, and an aggregate `QualitySnapshot`.
+
+**Shipped in 0.5.10:** per-Connection feedback through `connection_quality` and
+`connection_feedback_stats`, and the core relay for keyframe requests. Bridges
+connect only audio streams and no transport feeds the relay yet, so it has no
+effect on calls until video bridging exists. (#592, #627)
 
 **Gap:**
 - [ ] A bridge-level feedback contract that translates or terminates feedback
       when packet identity changes.
-- [ ] Expose per-leg feedback to applications.
+- [x] Expose per-leg feedback to applications.
 - [ ] Tests across transcoding and repacketization.
 
 **Depends on:** nothing.
@@ -562,19 +637,23 @@ thing when a bridge changes SSRC, sequence numbers, timestamps or payload.
 **Goal:** compose a broadcast from managed media routes and keep publication
 safe when several replicas could publish the same stream.
 
-**Exists:** `BroadcastPublisher`, managed MediaGraph routes and virtual
+**Exists (before 0.5.10):** `BroadcastPublisher`, managed MediaGraph routes and virtual
 publishers, and a read-only MoQ publication authority.
 
+**Shipped in 0.5.10:** `attach_broadcast_publisher` and
+`conference_attach_broadcast_publisher`, and a fenced, Redis-backed publication
+authority with failover tests. (#587, #609, #629)
+
 **Gap:**
-- [ ] Managed broadcast composition.
-- [ ] A replica-safe publication authority (one writer at a time, fenced).
-- [ ] Failover tests.
+- [x] Managed broadcast composition.
+- [x] A replica-safe publication authority (one writer at a time, fenced).
+- [x] Failover tests.
 
 **Depends on:** durable orchestration contracts (for the shared authority).
 
 **Decision (2026-12-12):** Mixed broadcasts compose the existing mixer with `attach_broadcast_publisher`, so a mix is one source to the publisher.
 
-**Target:** needs design.
+**Target:** done in 0.5.10.
 
 ---
 
@@ -585,14 +664,18 @@ publishers, and a read-only MoQ publication authority.
 **Goal:** optional, versioned storage contracts so Conversations and Sessions
 can survive a process restart and be recovered.
 
-**Exists:** a `ConversationStore` trait with `put`, `get`, `delete` and `list`.
+**Exists (before 0.5.10):** a `ConversationStore` trait with `put`, `get`, `delete` and `list`.
 `Config::conversation_store` is accepted but not used by the orchestrator.
 
+**Shipped in 0.5.10:** `VersionedConversationStore` with compare-and-swap
+writes, `recover_conversations` at start-up, and opt-in mirroring to the
+configured store. (#615, #630)
+
 **Gap:**
-- [ ] Revisions and atomic state transitions.
+- [x] Revisions and atomic state transitions.
 - [ ] Idempotency keys and recorded effects.
-- [ ] Recovery on start-up.
-- [ ] Wire the configured store into the orchestrator lifecycle.
+- [x] Recovery on start-up.
+- [x] Wire the configured store into the orchestrator lifecycle.
 
 **Depends on:** nothing.
 
@@ -605,7 +688,11 @@ can survive a process restart and be recovered.
 **Goal:** authorized clients can follow a Conversation's activity from a cursor
 and pick up where they left off after a reconnect.
 
-**Exists:** process-local event broadcast; no durable journal.
+**Exists (before 0.5.10):** process-local event broadcast; no durable journal.
+
+**Shipped in 0.5.10:** `ConversationJournal` with an in-memory implementation:
+read or subscribe from a cursor and continue without gaps or duplicates. It is
+in-process and not durable. (#631)
 
 **Gap:**
 - [ ] A journal with cursors, snapshots and history.
@@ -616,7 +703,7 @@ and pick up where they left off after a reconnect.
 
 **Decision (2026-12-12):** A journal entry is a per-Conversation sequence number, kind and payload; the cursor is that sequence number. An in-process `ConversationJournal` trait with a memory implementation lands in 0.5.x; UCTP subscribe and resume messages need 0.6 wire types.
 
-**Target:** needs design.
+**Target:** 0.6 (breaking) for the UCTP subscribe and resume messages.
 
 ### Durable messaging connectors (was #268)
 
@@ -627,7 +714,7 @@ any voice Session.
 **Exists:** nothing; a live `ConnectionAdapter` cannot express this.
 
 **Gap:**
-- [ ] Decide whether this belongs in rvoip or in an application.
+- [x] Decide whether this belongs in rvoip or in an application.
 - [ ] If in scope: a new extension crate with outbox, submission claims, receipts
       and inbound messages, and restart reconciliation.
 
@@ -675,7 +762,10 @@ directory and a placeholder `UctpConfig`.
 **Goal:** split deployments, where public edges handle signaling and media and
 workers run the calls, can treat a remote leg as a normal `ConnectionAdapter`.
 
-**Exists:** the UCTP transports and staged adapter primitives.
+**Exists (before 0.5.10):** the UCTP transports and staged adapter primitives.
+
+**Shipped in 0.5.10:** opt-in mutual TLS on the QUIC, WebTransport and WebSocket
+transports. (#628)
 
 **Gap:**
 - [ ] A control protocol over mutually authenticated UCTP.
@@ -697,31 +787,39 @@ workers run the calls, can treat a remote leg as a normal `ConnectionAdapter`.
 **Goal:** the enterprise identity extensions can be used in production
 directly, not only behind an external identity gateway.
 
-**Exists:** the extensions, with in-memory storage. LDAP has no TLS policy.
+**Exists (before 0.5.10):** the extensions, with in-memory storage. LDAP has no TLS policy.
+
+**Shipped in 0.5.10:** a shared SAML replay store in Redis, SCIM groups in
+SQLite and PostgreSQL, and an LDAP TLS policy. WebAuthn credentials are shared
+through users-core; its ceremonies need sticky routing. (#584, #585, #594, #598,
+#599)
 
 **Gap:**
-- [ ] Storage traits with persistent implementations for each extension.
-- [ ] A SAML replay store (can ship on its own).
-- [ ] An LDAP TLS policy (can ship on its own).
-- [ ] WebAuthn credential storage.
+- [x] Storage traits with persistent implementations for each extension.
+- [x] A SAML replay store (can ship on its own).
+- [x] An LDAP TLS policy (can ship on its own).
+- [x] WebAuthn credential storage.
 
 **Depends on:** nothing.
 
 **Decision (2026-12-12):** SCIM groups get a store trait with SQLite and Postgres implementations in users-core. A Redis SAML replay store lives in `rvoip-redis` behind a feature. WebAuthn ceremonies stay single-node, with sticky routing documented; webauthn-rs state serialisation stays off.
 
-**Target:** later.
+**Target:** done in 0.5.10.
 
 ### Trusted-network authentication and strict Bearer parsing (was #118)
 
 **Goal:** a first-class way to say "authenticated because it came from a
 trusted network", and shared strict HTTP Bearer parsing helpers.
 
-**Exists:** `PrincipalOwnershipKey`. `AuthenticationMethod` has no
+**Exists (before 0.5.10):** `PrincipalOwnershipKey`. `AuthenticationMethod` has no
 trusted-network variant.
+
+**Shipped in 0.5.10:** `parse_bearer_authorization` and
+`ensure_principal_binding` in `rvoip-auth-core`. (#583)
 
 **Gap:**
 - [ ] A trusted-network `AuthenticationMethod` variant, with the matching CIDR.
-- [ ] A strict Bearer header parser and principal-binding helpers.
+- [x] A strict Bearer header parser and principal-binding helpers.
 
 **Depends on:** nothing.
 
@@ -736,8 +834,12 @@ trusted-network variant.
 **Goal:** one dev-only crate of reusable fakes and conformance tests, so
 extension crates and applications test the same lifecycle rules.
 
-**Exists:** many hand-written fake adapters and media streams across the test
+**Exists (before 0.5.10):** many hand-written fake adapters and media streams across the test
 trees; the Harness test-reference feature is the closest shared piece.
+
+**Shipped in 0.5.10:** the unpublished `rvoip-testkit` crate: a fake
+`ConnectionAdapter` and `MediaStream`, and conformance suites for the message,
+Conversation and vCon stores. rvoip-core's tests use it. (#608, #619)
 
 **Gap:**
 - [ ] Fake `ConnectionAdapter`, `MediaStream`, signaling and store.
@@ -746,7 +848,7 @@ trees; the Harness test-reference feature is the closest shared piece.
 
 **Depends on:** nothing.
 
-**Target:** later.
+**Target:** 0.5.11 to publish the crate; later for the rest.
 
 ---
 
@@ -758,18 +860,22 @@ trees; the Harness test-reference feature is the closest shared piece.
 status, its reason, or the dispatch stage that failed) from the returned
 error, without turning off redaction of addresses and headers.
 
-**Exists (0.5.6):** `EndpointBuilder::trace_passthrough_for_development` turns
+**Exists (before 0.5.10):** `EndpointBuilder::trace_passthrough_for_development` turns
 on a verbatim SIP trace for lab use. The final status of a rejected call is
 available from the `CallFailedDetailed` event, and from 0.5.8 also from the
 returned error: `SessionError::call_rejection()` gives a `CallRejection` with the
 status code and its standard reason phrase, keeping the error text redacted.
 Typed REGISTER dispatch reasons are planned for a 0.5.x patch (#567).
 
+**Shipped in 0.5.10:** `SessionError::request_dispatch_reason()` gives a typed
+reason and method for failed calls, out-of-dialog requests and in-dialog BYE,
+REFER, INFO, UPDATE and NOTIFY. (#601, #633)
+
 **Gap:**
 - [ ] Typed rejection variants on `SessionError`, for example a call rejected
       with its status, instead of redacted `Other` text read through
       `call_rejection()`.
-- [ ] Typed dispatch reasons for every request, not only REGISTER, carried
+- [x] Typed dispatch reasons for every request, not only REGISTER, carried
       from sip-dialog without parsing message text.
 - [ ] Mark `SessionError` and sip-dialog's `ApiError` `#[non_exhaustive]` so
       later outcomes can be added without a breaking release.
@@ -785,38 +891,46 @@ are breaking changes.
 arrives, and drop, delay, reorder or duplicate packets it sends, to measure
 and deliberately degrade calls.
 
-**Exists:** decoded-frame audio (`send_audio`, `subscribe_to_audio`),
+**Exists (before 0.5.10):** decoded-frame audio (`send_audio`, `subscribe_to_audio`),
 aggregate `media_quality()`, and `rtp_diagnostics(true)` log lines.
 
+**Shipped in 0.5.10:** per-call receive taps and send interceptors on plaintext
+RTP, and the bounded `RtpTapRecorder`. They are off by default. RTCP is not
+covered. (#613, #620)
+
 **Gap:**
-- [ ] An opt-in receive tap per call: arrival time, SSRC, sequence number,
+- [x] An opt-in receive tap per call: arrival time, SSRC, sequence number,
       timestamp, payload type, marker and length, with the raw bytes optional
       (before and after SRTP).
-- [ ] An opt-in send-side hook between packetisation and the socket, after
+- [x] An opt-in send-side hook between packetisation and the socket, after
       sequence numbers are assigned, that can drop, delay, reorder or
       duplicate a packet.
-- [ ] Bounded queues and back-pressure, so a slow tap never stalls media, and
+- [x] Bounded queues and back-pressure, so a slow tap never stalls media, and
       no cost when the hooks are off.
 
 **Depends on:** nothing.
 
 **Decision (2026-12-12):** One tap per direction on plaintext RTP: after SRTP decryption on receive and before encryption on send, in the RTP session layer. It is opt-in through `Config`, held as an `Option` checked once per packet, so it costs nothing when off.
 
-**Target:** needs design.
+**Target:** done in 0.5.10 for RTP; RTCP later.
 
 ### Outbound SIP over WebSocket on `Endpoint` (was #370)
 
 **Goal:** an `Endpoint` can register and place calls through a PBX's SIP
 WebSocket listener, as browser softphones do (RFC 7118).
 
-**Exists:** WebSocket connections in the transport crate on the server side,
+**Exists (before 0.5.10):** WebSocket connections in the transport crate on the server side,
 and `send_raw_bytes`.
 
+**Shipped in 0.5.10:** `Config::with_websocket_outbound` and
+`EndpointBuilder::websocket_outbound`, with RFC 7118 `.invalid` Via and Contact
+hosts and verified `wss://`. (#632, #644)
+
 **Gap:**
-- [ ] `EndpointTransport` options for `ws://` and `wss://` outbound
+- [x] `EndpointTransport` options for `ws://` and `wss://` outbound
       connections with the `sip` subprotocol.
-- [ ] Keep the connection, with keep-alives, for registration and dialogs.
-- [ ] Contact and Via per RFC 7118, and TLS verification as for `Tls`.
+- [x] Keep the connection, with keep-alives, for registration and dialogs.
+- [x] Contact and Via per RFC 7118, and TLS verification as for `Tls`.
 - [ ] Interop tests against Asterisk, FreeSWITCH and Kamailio WebSocket
       listeners.
 
@@ -827,7 +941,7 @@ unless the enum becomes `#[non_exhaustive]` first.
 
 **Decision (2026-12-12):** The `ws://` or `wss://` URL is an outbound proxy: the registrar and request URIs stay SIP URIs, the URL becomes the first route, and the pool key is the URL authority and path. It ships as an `EndpointBuilder` method with a client-only WebSocket transport, without a new `EndpointTransport` variant.
 
-**Target:** 0.6 (breaking).
+**Target:** later, for the interop tests.
 
 ---
 
@@ -960,32 +1074,32 @@ stable specification and independent test evidence exist.
 | Exactly-once Vapi call creation | #103 | AI runtime | needs design |
 | AI Participant and provenance | #98 | AI runtime | 0.6 (breaking) |
 | AI input events, including DTMF | #101 | AI runtime | 0.6 (breaking) |
-| Attributed speech, transcript and tool-intent events | #270 | AI runtime | needs design |
+| Attributed speech, transcript and tool-intent events | #270 | AI runtime | later |
 | Same-participant Connection replacement | #79 | Session lifecycle | later |
 | Different-participant handoff | #92 | Session lifecycle | later |
-| Loss-observable recording and vCon | #99 | Session lifecycle | later / 0.6 |
+| Loss-observable recording and vCon | #99 | Session lifecycle | done (0.5.10) |
 | Recording-to-vCon provenance | #87 | Session lifecycle | later / 0.6 |
-| Quota reporting and process drain | #111 | Session lifecycle | later |
-| Bounded Session shutdown | #269 | Session lifecycle | needs design |
+| Quota reporting and process drain | #111 | Session lifecycle | done (0.5.10) |
+| Bounded Session shutdown | #269 | Session lifecycle | 0.6 (breaking) |
 | UCTP reconnect and grace | #83 | UCTP | later |
 | UCTP call control and attended transfer | #84 | UCTP | later |
 | UCTP mobile push | #89 | UCTP | later |
-| UCTP application profile | #266 | UCTP | needs design |
+| UCTP application profile | #266 | UCTP | done (0.5.10) |
 | `rvoip-client` UCTP surface | #96 | UCTP | later |
 | `@rvoip` TypeScript packages | #106 | UCTP | later |
-| Multi-publisher subscriber streams | #90 | Multi-party and media | later |
+| Multi-publisher subscriber streams | #90 | Multi-party and media | done (0.5.10) |
 | Multi-party SFU | #91 | Multi-party and media | later |
 | RTCP across transcoding bridges | #109 | Multi-party and media | needs design |
-| Managed broadcast and publication authority | #110 | Multi-party and media | needs design |
+| Managed broadcast and publication authority | #110 | Multi-party and media | done (0.5.10) |
 | Durable orchestration contracts | #112 | Orchestration | needs design |
-| Conversation journal subscriptions | #267 | Orchestration | needs design |
-| Durable messaging connectors | #268 | Orchestration | needs design |
+| Conversation journal subscriptions | #267 | Orchestration | 0.6 (breaking) |
+| Durable messaging connectors | #268 | Orchestration | out of scope |
 | `RvoipApp` multi-call runtime | #108 | Orchestration | 0.6 (breaking) |
 | `RvoipApp` routing and UCTP start-up | #113 | Orchestration | 0.6 (breaking) |
 | Remote `ConnectionAdapter` over UCTP | #114 | Orchestration | needs design |
-| Production identity storage | #94 | Identity and auth | later |
+| Production identity storage | #94 | Identity and auth | done (0.5.10) |
 | Trusted-network auth and Bearer parsing | #118 | Identity and auth | 0.6 (breaking) |
-| `rvoip-testkit` | #116 | Tooling | later |
+| `rvoip-testkit` | #116 | Tooling | 0.5.11 / later |
 | Typed SIP failure outcomes on `Endpoint` | #368 | SIP endpoint | 0.6 (breaking) |
-| Per-packet RTP tap and send interceptor | #369 | SIP endpoint | needs design |
-| Outbound SIP over WebSocket | #370 | SIP endpoint | 0.6 (breaking) |
+| Per-packet RTP tap and send interceptor | #369 | SIP endpoint | done (0.5.10) |
+| Outbound SIP over WebSocket | #370 | SIP endpoint | later |
