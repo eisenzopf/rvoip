@@ -293,6 +293,10 @@ pub trait DialogManager: Send + Sync {
     ///   reply off.
     /// - [`DialogAction::End`] ends the attachment; waiting inputs are
     ///   discarded.
+    /// - A bounded number of inputs can wait (64 keypresses in rvoip-core's
+    ///   `attach_ai`). When that many wait, a further one is dropped, logged
+    ///   as a warning without its content, and counted in
+    ///   `rvoip_ai_input_dropped_total`.
     /// - An error ends the attachment, as an error from [`Self::turn`] does.
     ///
     /// The default returns [`DialogAction::Listen`].

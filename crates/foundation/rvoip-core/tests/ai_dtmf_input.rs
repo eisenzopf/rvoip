@@ -4,14 +4,15 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use rvoip_core::adapter::AdapterEvent;
+use rvoip_core::adapter::{AdapterEvent, EndReason};
+use rvoip_core::commands::AttachmentRef;
 use rvoip_core::error::{Result as RvResult, RvoipError};
 use rvoip_core::events::{AiTerminalFailure, AiTerminalOutcome, Event};
 use rvoip_core::harness::{
     AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogInput, DialogInputEvent,
     DialogInputKind, DialogManager, TtsAudioFormat, TtsPlayback, TtsProvider, TtsRequest,
 };
-use rvoip_core::ids::{ConnectionId, StreamId};
+use rvoip_core::ids::{AiAttachmentId, ConnectionId, StreamId};
 use rvoip_core::stream::{MediaFrame, MediaStream as _};
 use rvoip_testkit::{accepted_inbound_call, AcceptedCall};
 use std::collections::{HashMap, VecDeque};
@@ -163,13 +164,14 @@ impl DialogManager for KeypadDialog {
 /// Written before DTMF input existed: implements `turn` only.
 struct SpeechOnlyDialog {
     log: Arc<Log>,
+    action: DialogAction,
 }
 
 #[async_trait]
 impl DialogManager for SpeechOnlyDialog {
     async fn turn(&self, _: &AsrResult) -> RvResult<DialogAction> {
         self.log.push(Step::TurnFinished);
-        Ok(DialogAction::Listen)
+        Ok(self.action.clone())
     }
 }
 
@@ -231,6 +233,7 @@ struct Fixture {
     events: broadcast::Receiver<Event>,
     speech: mpsc::UnboundedSender<AsrResult>,
     next_calls: Arc<AtomicUsize>,
+    attachment: AiAttachmentId,
 }
 
 impl Fixture {
@@ -253,7 +256,8 @@ impl Fixture {
                 endless: endless_tts,
             }),
         );
-        call.orch
+        let attachment = call
+            .orch
             .attach_ai(call.connection_id.clone(), "ai", HashMap::new())
             .await
             .expect("attach AI");
@@ -263,6 +267,7 @@ impl Fixture {
             events,
             speech,
             next_calls,
+            attachment,
         }
     }
 
@@ -507,10 +512,66 @@ async fn on_input_can_end_the_attachment_and_its_error_is_a_provider_failure() {
     }
 }
 
+/// Detaching, or the Connection ending, while keypresses wait behind a turn
+/// discards them and tears the attachment down promptly.
+#[tokio::test]
+async fn teardown_discards_queued_digits() {
+    for connection_ends in [false, true] {
+        let log = Arc::new(Log::default());
+        let dialog = KeypadDialog::new(&log, DialogAction::Listen, vec![]);
+        dialog.hold_turn.store(true, Ordering::SeqCst);
+        let mut fixture = Fixture::attach(&log, dialog, false).await;
+        fixture.speech.send(transcript()).unwrap();
+        log.wait_for(Step::TurnStarted, 1).await;
+        fixture.press("1234").await;
+
+        if connection_ends {
+            fixture
+                .call
+                .events
+                .send(AdapterEvent::Ended {
+                    connection_id: fixture.call.connection_id.clone(),
+                    reason: EndReason::Normal,
+                })
+                .await
+                .unwrap();
+        } else {
+            let attachment = AttachmentRef::Ai(fixture.attachment.clone());
+            fixture.call.orch.detach(attachment).await.unwrap();
+        }
+        assert_eq!(fixture.outcome().await, AiTerminalOutcome::Ended);
+        assert_eq!(fixture.call.orch.ai_attachment_count(), 0);
+        assert_eq!(log.steps(), [Step::TurnStarted]);
+    }
+}
+
+/// A keypress does not cut off a reply when the manager did not opt in.
+#[tokio::test]
+async fn a_digit_leaves_playback_alone_without_opt_in() {
+    let log = Arc::new(Log::default());
+    let dialog = Arc::new(SpeechOnlyDialog {
+        log: log.clone(),
+        action: say(),
+    });
+    let mut fixture = Fixture::attach(&log, dialog, true).await;
+    let mut spoken = fixture.call.stream.take_outbound().expect("outbound audio");
+    fixture.speech.send(transcript()).unwrap();
+    tokio::time::timeout(DEADLINE, spoken.recv())
+        .await
+        .expect("the reply starts")
+        .expect("outbound open");
+    fixture.press("7").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(log.steps(), [Step::TurnFinished, Step::Synthesize]);
+}
+
 #[tokio::test]
 async fn a_dialog_manager_without_on_input_behaves_as_before() {
     let log = Arc::new(Log::default());
-    let dialog = Arc::new(SpeechOnlyDialog { log: log.clone() });
+    let dialog = Arc::new(SpeechOnlyDialog {
+        log: log.clone(),
+        action: DialogAction::Listen,
+    });
     assert!(!dialog.supports_input(DialogInputKind::Dtmf));
     let mut fixture = Fixture::attach(&log, dialog, false).await;
 

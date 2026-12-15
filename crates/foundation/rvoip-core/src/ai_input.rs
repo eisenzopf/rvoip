@@ -5,6 +5,7 @@
 //! keypress, never per media frame. Digits may be a PIN or a card number:
 //! nothing in this module logs or formats them.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use dashmap::mapref::entry::Entry;
@@ -21,6 +22,8 @@ pub(crate) const AI_INPUT_QUEUE_CAPACITY: usize = 64;
 /// The attachments that accept input, by the Connection they are attached to.
 #[derive(Default)]
 pub(crate) struct AiInputRoutes {
+    /// Live registrations. While it is zero a keypress costs one load.
+    registered: AtomicUsize,
     by_connection: DashMap<ConnectionId, Vec<(AiAttachmentId, mpsc::Sender<DialogInputEvent>)>>,
 }
 
@@ -37,6 +40,7 @@ impl AiInputRoutes {
             .entry(connection_id.clone())
             .or_default()
             .push((attachment_id.clone(), sender));
+        self.registered.fetch_add(1, Ordering::Release);
         (
             AiInputRegistration {
                 routes: Arc::clone(self),
@@ -59,6 +63,9 @@ impl AiInputRoutes {
         digits: &str,
         duration_ms: u32,
     ) {
+        if self.registered.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let Some(targets) = self.by_connection.get(connection_id) else {
             return;
         };
@@ -78,7 +85,7 @@ impl AiInputRoutes {
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.by_connection.is_empty()
+        self.by_connection.is_empty() && self.registered.load(Ordering::Acquire) == 0
     }
 }
 
@@ -91,6 +98,7 @@ pub(crate) struct AiInputRegistration {
 
 impl Drop for AiInputRegistration {
     fn drop(&mut self) {
+        self.routes.registered.fetch_sub(1, Ordering::Release);
         if let Entry::Occupied(mut entry) =
             self.routes.by_connection.entry(self.connection_id.clone())
         {
