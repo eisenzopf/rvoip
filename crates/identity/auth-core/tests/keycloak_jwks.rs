@@ -2,7 +2,7 @@
 //!
 //! Start the local fixture first:
 //!
-//!   cd /Users/jonathan/Developer/keycloak
+//!   cd ~/Developer/keycloak
 //!   docker compose up -d
 //!
 //! Then run:

@@ -39,7 +39,7 @@ All examples in this tutorial can be run locally. To do this:
 
 ```bash
 # Clone the repository
-git clone https://github.com/rudeless/rvoip.git
+git clone https://github.com/eisenzopf/rvoip.git
 cd rvoip/crates/sip-core
 
 # Run a specific tutorial example
@@ -55,6 +55,6 @@ If you have questions or encounter issues:
 
 - Check the [Glossary](appendix/glossary.md) for terminology
 - Refer to the [SIP RFCs](appendix/rfc_references.md) for protocol details
-- Open an issue on the [GitHub repository](https://github.com/rudeless/rvoip)
+- Open an issue on the [GitHub repository](https://github.com/eisenzopf/rvoip)
 
 Let's get started with [Introduction to SIP](part1/tutorial_01.md)! 

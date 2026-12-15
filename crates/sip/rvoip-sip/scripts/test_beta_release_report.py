@@ -31,10 +31,8 @@ def available_current_report() -> Path | None:
     configured = os.environ.get("RVOIP_BETA_REPORT_ROOT")
     candidates = [
         Path(configured) if configured else None,
-        Path(
-            "/Users/jonathan/Developer/rvoip-beta-evidence/"
-            "20260724T231330Z/reports/20260724T231400Z"
-        ),
+        Path.home()
+        / "Developer/rvoip-beta-evidence/20260724T231330Z/reports/20260724T231400Z",
     ]
     return next(
         (path for path in candidates if path and (path / "attestation.json").is_file()),

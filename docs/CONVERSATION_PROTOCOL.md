@@ -1652,7 +1652,7 @@ These need closure before v1.
 
 ## 15. Gaps in voip-3 surfaced by writing this protocol
 
-Per project direction, voip-3 (`/Users/jonathan/Developer/Rudeless/voip-3-conversation-model.md`) is **not modified**; gaps are surfaced here. Writing UCTP made these explicit:
+Per project direction, voip-3 ([`docs/voip-3-conversation-model.md`](voip-3-conversation-model.md)) is **not modified**; gaps are surfaced here. Writing UCTP made these explicit:
 
 1. **No identity/auth flow.** voip-3 §11 lists this as open. UCTP §5 commits to a flow.
 2. **No formal envelope/command vocabulary.** voip-3 has lifecycle verbs only. UCTP §6 catalogs envelopes.

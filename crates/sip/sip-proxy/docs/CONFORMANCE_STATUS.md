@@ -8,12 +8,12 @@ release certificate.
 
 | Field | Value |
 |---|---|
-| Source repository | `/Users/jonathan/Developer/rvoip` |
+| Source repository | the rvoip repository checkout |
 | Source ref at worktree creation | `main` |
 | Reviewed source commit | `f2f29d0e110bc9b3d6f83aa5e8f131398a2dce0a` |
 | Commit tree | `fe8f80fa042e3106b5dc19bcc9bf1adb650317e5` |
 | Tracked-tree manifest SHA-256 | `c5fad12a09616c507eccb812a977cbed778c2de30586ac6677635cba17baf3bb` |
-| Isolated worktree | `/Users/jonathan/Developer/rvoip-sip-proxy-conformance` |
+| Isolated worktree | a separate git worktree |
 | Isolated branch | `codex/sip-proxy-conformance` |
 | Initial isolated worktree state | Clean |
 | Workspace version at baseline | `0.3.1` |

@@ -4,7 +4,7 @@
 
 Before code changes, create this Markdown plan in:
 
-`/Users/jonathan/Developer/rvoip/crates/sip/rvoip-sip/docs/COMPLETE_AUTH_USER_SERVICE_PLAN.md`
+`crates/sip/rvoip-sip/docs/COMPLETE_AUTH_USER_SERVICE_PLAN.md`
 
 The file should contain this complete plan and serve as the reviewable source of truth for the implementation.
 
@@ -364,7 +364,7 @@ Required workstreams:
   credentials, and the auth-core bridge.
 - [x] Add focused rvoip-sip tests for provider-backed Basic and Digest.
 - [x] Add a local Keycloak external-provider fixture under
-  `/Users/jonathan/Developer/keycloak`.
+  `~/Developer/keycloak`.
 - [x] Add an opt-in Keycloak JWKS integration test for real external OIDC token
   validation through `auth-core`.
 - [x] Add `crates/extensions/rvoip-keycloak` as a reusable library fixture for

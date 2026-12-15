@@ -5,7 +5,7 @@
 - `INTERFACE_DESIGN.md` — the rvoip Rust library design (crate layout, traits, types).
 - `CONCURRENCY_PLAN.md` — prior, broader-scope concurrency plan; kept as historical reference.
 
-Source-of-truth for terminology: `/Users/jonathan/Developer/Rudeless/voip-3-conversation-model.md`.
+Source-of-truth for terminology: [`docs/voip-3-conversation-model.md`](voip-3-conversation-model.md).
 
 ---
 

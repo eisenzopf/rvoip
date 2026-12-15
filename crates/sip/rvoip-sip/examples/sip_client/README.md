@@ -50,7 +50,7 @@ cargo run -p rvoip-sip --example sip_client -- \
 ```
 
 The Asterisk presets match the local Docker PBX in
-`/Users/jonathan/Developer/asterisk`: extensions `2001` and `2002`, password
+`~/Developer/asterisk`: extensions `2001` and `2002`, password
 `password123`, SIP UDP, and plain RTP. The FreeSWITCH presets use extensions
 `1001` and `1002`, password `1234`, and the local internal profile.
 

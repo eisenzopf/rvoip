@@ -29,13 +29,13 @@ tokens to SIP UAC or UAS auth surfaces.
 
 The local Keycloak fixture lives outside this repo at:
 
-`/Users/jonathan/Developer/keycloak`
+`~/Developer/keycloak`
 
 Start it with:
 
 ```sh
-/Users/jonathan/Developer/keycloak/scripts/up.sh
-. /Users/jonathan/Developer/keycloak/keycloak-local.env
+~/Developer/keycloak/scripts/up.sh
+. ~/Developer/keycloak/keycloak-local.env
 cargo test -p rvoip-keycloak --test keycloak_live
 ```
 
