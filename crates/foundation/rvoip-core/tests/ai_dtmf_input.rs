@@ -502,6 +502,18 @@ async fn on_input_can_end_the_attachment_and_its_error_is_a_provider_failure() {
         let log = Arc::new(Log::default());
         let dialog = KeypadDialog::new(&log, DialogAction::Listen, vec![action]);
         let mut fixture = Fixture::attach(&log, dialog, false).await;
+        // Caller audio, as on a live call: the media graph notices that the
+        // attachment's tap closed when it next has a frame for it.
+        let stream = fixture.call.stream.clone();
+        let audio = tokio::spawn(async move {
+            while stream
+                .push_inbound(stream.frame(vec![0xff; 160], 0))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
         fixture.press("12").await;
         assert_eq!(fixture.outcome().await, expected);
         assert_eq!(log.steps(), [Step::Digit('1')], "later digits are dropped");
@@ -509,6 +521,7 @@ async fn on_input_can_end_the_attachment_and_its_error_is_a_provider_failure() {
         // With the attachment gone, digits still reach the application.
         fixture.press("3").await;
         assert_eq!(log.steps(), [Step::Digit('1')]);
+        audio.abort();
     }
 }
 
