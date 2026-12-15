@@ -4278,26 +4278,26 @@ impl MediaSessionController {
                                 if let Some(sender) = sender {
                                     match sender.try_send(notification) {
                                         Ok(_) => info!(
-                                            "☎️  Delivered DTMF '{}' (duration={}ms) for dialog {}",
-                                            digit, duration_ms, dialog_id
+                                            "☎️  Delivered DTMF (duration={}ms) for dialog {}",
+                                            duration_ms, dialog_id
                                         ),
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             warn!(
-                                                "DTMF callback buffer full for dialog {}; dropping '{}'",
-                                                dialog_id, digit
+                                                "DTMF callback buffer full for dialog {}; dropping a digit",
+                                                dialog_id
                                             );
                                         }
                                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                                             debug!(
-                                                "DTMF callback channel closed for dialog {}; '{}' dropped",
-                                                dialog_id, digit
+                                                "DTMF callback channel closed for dialog {}; digit dropped",
+                                                dialog_id
                                             );
                                         }
                                     }
                                 } else {
                                     debug!(
-                                        "No DTMF callback registered for dialog {}; '{}' dropped",
-                                        dialog_id, digit
+                                        "No DTMF callback registered for dialog {}; digit dropped",
+                                        dialog_id
                                     );
                                 }
                             }

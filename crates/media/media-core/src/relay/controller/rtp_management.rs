@@ -551,8 +551,8 @@ impl MediaSessionController {
         // completion in the background and logs any wire-level send
         // failures via the transmitter's tracing instrumentation.
         info!(
-            "☎️  RFC 4733 DTMF '{}' scheduled (duration={}ms) for dialog {}",
-            digit, duration_ms, dialog_id
+            "☎️  RFC 4733 DTMF scheduled (duration={}ms) for dialog {}",
+            duration_ms, dialog_id
         );
         Ok(())
     }

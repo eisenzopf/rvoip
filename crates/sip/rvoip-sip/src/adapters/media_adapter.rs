@@ -5624,11 +5624,7 @@ impl MediaAdapter {
                         );
                     }
                 }
-                tracing::info!(
-                    "📢 Published DtmfReceived digit='{}' for session {}",
-                    notification.digit,
-                    sid.0
-                );
+                tracing::info!("📢 Published DtmfReceived for session {}", sid.0);
             }
             tracing::debug!(
                 "DTMF bridge task exited for session {} (dialog {})",
@@ -5916,7 +5912,7 @@ impl MediaAdapter {
             .send_dtmf_packet(&dialog_id, digit, 100)
             .await
             .map_err(|e| SessionError::MediaError(format!("DTMF send failed: {}", e)))?;
-        tracing::debug!("☎️  Queued DTMF '{}' for media_id {:?}", digit, dialog_id);
+        tracing::debug!("☎️  Queued DTMF for media_id {:?}", dialog_id);
         Ok(())
     }
 
@@ -5960,8 +5956,7 @@ impl MediaAdapter {
         }
 
         tracing::info!(
-            "☎️  Queued DTMF '{}' for session {} (dialog {}, duration={}ms)",
-            digit,
+            "☎️  Queued DTMF for session {} (dialog {}, duration={}ms)",
             handle.session_id().0,
             exact.dialog_id,
             duration_ms

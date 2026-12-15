@@ -312,7 +312,6 @@ async fn write_telephone_event(
         clock_rate_hz = codec.clock_rate_hz,
         ssrc = writer.ssrc(),
         ?mid,
-        event,
         end_of_event,
         duration,
         "writing negotiated WebRTC telephone-event RTP"
