@@ -8,7 +8,7 @@
 - Per-protocol developers (SIP, WebRTC) can still use rvoip's per-protocol surfaces directly without learning UCTP.
 - Thelve, the canonical consumer, can build its server on top with minimal glue.
 
-**Source of truth for terminology:** `/Users/jonathan/Developer/Rudeless/voip-3-conversation-model.md`. This document adopts voip-3 nouns end-to-end.
+**Source of truth for terminology:** [`docs/voip-3-conversation-model.md`](voip-3-conversation-model.md). This document adopts voip-3 nouns end-to-end.
 
 ---
 
@@ -1579,7 +1579,7 @@ These two rules turn the architectural commitment into something a contributor c
 
 ## 19. Gaps in voip-3 terminology surfaced by this design
 
-Per project direction, voip-3 (`/Users/jonathan/Developer/Rudeless/voip-3-conversation-model.md`) is **not modified**; gaps voip-3 leaves underspecified that this design had to invent or stub are listed here so a future voip-3 revision can fold them in or explicitly defer them.
+Per project direction, voip-3 ([`docs/voip-3-conversation-model.md`](voip-3-conversation-model.md)) is **not modified**; gaps voip-3 leaves underspecified that this design had to invent or stub are listed here so a future voip-3 revision can fold them in or explicitly defer them.
 
 1. **No formal command/event vocabulary.** voip-3 has lifecycle verbs only. This doc adds 25+ commands and 25+ events.
 2. **No Session boundary rules.** When does a Session end vs. continue across Connection drops? §3.2 commits to a 30s reconnect grace window default.
