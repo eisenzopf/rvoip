@@ -5142,12 +5142,41 @@ mod tests {
         // An a=rtcp: naming the RTP port itself would be multiplexing the
         // peer never agreed to; nothing is sent.
         session.set_remote_rtcp_addr(Some(peer_rtp.local_addr().unwrap()));
-        let mut bytes = [0u8; 2048];
-        while tokio::time::timeout(Duration::from_millis(300), peer_rtcp.recv_from(&mut bytes))
-            .await
-            .is_ok()
-        {}
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut bytes = [0u8; 2048];
+            while tokio::time::timeout(Duration::from_millis(300), peer_rtcp.recv_from(&mut bytes))
+                .await
+                .is_ok()
+            {}
+        })
+        .await
+        .expect("RTCP kept going to the replaced a=rtcp: address");
         assert_silent(&peer_rtp, "RTCP was sent to an a=rtcp: naming the RTP port").await;
+        session.close().await.unwrap();
+    }
+
+    /// A report that resolved its destination just before `a=rtcp:` changed
+    /// and left just after it must not bring the old address back.
+    #[tokio::test]
+    async fn a_report_overlapping_an_a_rtcp_change_does_not_undo_it() {
+        let peer_rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old_rtcp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new_rtcp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_rtcp.local_addr().unwrap();
+        let mut session = non_mux_session(SymmetricRtpPolicy::default(), 0x2b2b_2b2b).await;
+        session
+            .set_remote_addr(peer_rtp.local_addr().unwrap())
+            .await;
+        session.set_remote_rtcp_addr(Some(old_addr));
+        recv_rtcp(&old_rtcp).await;
+        session.set_remote_rtcp_addr(Some(new_rtcp.local_addr().unwrap()));
+        // The overlapping report, made deterministic.
+        session
+            .transport()
+            .send_rtcp_bytes(&[0x80, 201, 0, 1, 0x2b, 0x2b, 0x2b, 0x2b], old_addr)
+            .await
+            .unwrap();
+        recv_rtcp(&new_rtcp).await;
         session.close().await.unwrap();
     }
 
@@ -5357,6 +5386,7 @@ mod tests {
             rtcp_with_a_known_remote_ssrc_is_accepted_from_another_port,
             non_mux_rtcp_uses_the_separate_socket_and_the_peers_rtp_port_plus_one,
             non_mux_rtcp_follows_the_peers_a_rtcp_address,
+            a_report_overlapping_an_a_rtcp_change_does_not_undo_it,
             negotiated_mux_moves_rtcp_to_the_rtp_socket_and_frees_the_rtcp_port,
             neighbouring_rtcp_on_the_separate_rtcp_socket_is_rejected,
             symmetric_rtcp_latches_the_peers_mapped_rtcp_source_only,

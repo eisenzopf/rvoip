@@ -3620,14 +3620,65 @@ mod tests {
             ),
             "an unlatched RTCP send to the same destination must not re-store it"
         );
-        // A send to another destination still seeds it, as before.
-        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let other_addr = other.local_addr().unwrap();
-        transport
-            .send_rtp_bytes(b"\x80\x00\x00\x02payload", other_addr)
+    }
+
+    /// A send that resolved its destination just before the address changed
+    /// reaches the transport just after. It must not put the old address
+    /// back: sessions read their destination from here, so RTP or RTCP would
+    /// keep going to the old address for the rest of the call.
+    #[tokio::test]
+    async fn a_send_resolved_before_an_address_change_does_not_undo_it() {
+        let transport = UdpRtpTransport::new(hot_config("stale-send"))
             .await
             .unwrap();
-        assert_eq!(transport.remote_rtp_addr().await, Some(other_addr));
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let new = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old.local_addr().unwrap();
+        let new_addr = new.local_addr().unwrap();
+        let rtcp = [0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44];
+        transport.set_remote_rtp_addr(old_addr).await;
+        transport.set_remote_rtcp_addr(old_addr).await;
+        transport.set_remote_rtp_addr(new_addr).await;
+        transport.set_remote_rtcp_addr(new_addr).await;
+        transport
+            .send_rtp_bytes(b"\x80\x00\x00\x01payload", old_addr)
+            .await
+            .unwrap();
+        assert_eq!(transport.remote_rtp_addr().await, Some(new_addr));
+        transport.send_rtcp_bytes(&rtcp, old_addr).await.unwrap();
+        assert_eq!(transport.remote_rtcp_addr().await, Some(new_addr));
+        transport
+            .send_rtcp_bytes_now(&rtcp, old_addr)
+            .await
+            .unwrap();
+        assert_eq!(transport.remote_rtcp_addr().await, Some(new_addr));
+        assert_eq!(transport.signalled_remote_rtp_addr(), Some(new_addr));
+    }
+
+    /// With nothing signalled, the caller's sends are the only word on where
+    /// the peer is, and a changed destination is still followed.
+    #[tokio::test]
+    async fn unsignalled_sends_still_seed_each_changed_destination() {
+        let transport = UdpRtpTransport::new(hot_config("unsignalled"))
+            .await
+            .unwrap();
+        let rtcp = [0x80, 201, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44];
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for sink in [&first, &second] {
+            let dest = sink.local_addr().unwrap();
+            transport
+                .send_rtp_bytes(b"\x80\x00\x00\x01payload", dest)
+                .await
+                .unwrap();
+            transport.send_rtcp_bytes(&rtcp, dest).await.unwrap();
+            assert_eq!(transport.remote_rtp_addr().await, Some(dest));
+            assert_eq!(transport.remote_rtcp_addr().await, Some(dest));
+        }
+        assert_eq!(
+            transport.signalled_remote_rtp_addr(),
+            Some(first.local_addr().unwrap())
+        );
     }
 
     fn hot_config(session: &str) -> RtpTransportConfig {
