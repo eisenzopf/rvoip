@@ -2599,20 +2599,6 @@ pub(crate) struct AiProviderStatus {
 pub(crate) struct AiAttachmentHandle {
     pub media: MediaTapHandle,
     pub connection_id: ConnectionId,
-    /// P5 — flips to `true` when a TTS playback is in flight and to
-    /// `false` when it isn't. Barge-in inspects this to decide
-    /// whether an incoming ASR partial should cancel a playback.
-    /// Stored here only to keep the Arc alive at the orchestrator
-    /// level; the dialog task holds its own clone and does all the
-    /// reads. Retained so a future external "is speaking?" / "stop
-    /// speaking" API can hook into it without re-plumbing the task.
-    #[allow(dead_code)]
-    pub speaking: Arc<std::sync::atomic::AtomicBool>,
-    /// P5 — current playback cancel signal. When barge-in fires, the
-    /// orchestrator sends `()` to abort the in-flight TTS pipe.
-    /// Same lifetime/retention rationale as `speaking` above.
-    #[allow(dead_code)]
-    pub speak_cancel: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// V2.B — admission permit; released once provider teardown finishes.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// What the attachment task observed about its provider, read at
@@ -14081,8 +14067,12 @@ impl Orchestrator {
     ///
     /// P5 barge-in: when ASR yields a partial / final result while a
     /// TTS playback is in flight, the orchestrator cancels the
-    /// playback and emits `Event::BargeInDetected` before continuing
-    /// the dialog loop.
+    /// playback and emits `Event::BargeInDetected` once before continuing
+    /// the dialog loop, where a final result gets its `turn`. A result that
+    /// arrives earlier, while the reply is being decided or synthesized,
+    /// drops the reply without that event, because nothing was playing.
+    /// Every result counts as speech, including an echo of the agent's own
+    /// audio that the ASR provider transcribes.
     ///
     /// DTMF: when the DialogManager's `supports_input` accepts it, each key
     /// the caller presses is delivered once to `on_input`, in order and never
@@ -14184,9 +14174,6 @@ impl Orchestrator {
             })?;
 
         let aid = crate::ids::AiAttachmentId::new();
-        let speaking = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let speak_cancel: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
 
         let stream: Arc<dyn crate::harness::AsrStream> = Arc::from(
             asr.open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
@@ -14215,8 +14202,6 @@ impl Orchestrator {
         let me = Arc::clone(self);
         let connection_id_for_task = connection_id.clone();
         let aid_for_task = aid.clone();
-        let speaking_for_task = Arc::clone(&speaking);
-        let speak_cancel_for_task = Arc::clone(&speak_cancel);
         let mut media = MediaTapHandle::default();
         // `stop` fires on detach/Connection teardown (parent token) or when
         // either loop below ends on its own (local cancel).
@@ -14254,15 +14239,13 @@ impl Orchestrator {
                 }
             };
             let dialog_loop = async {
-                // The ASR wait outlives a keypress: `AsrStream::next` is not
-                // documented as cancel safe, so dropping it could lose speech.
-                let mut asr_next = None;
+                let mut speech = crate::ai_speech::AiSpeech::new(&*stream);
                 loop {
                     let next = tokio::select! {
                         biased;
                         _ = stop.cancelled() => break,
                         event = input.next(), if input.is_enabled() => Err(event),
-                        next = asr_next.get_or_insert_with(|| stream.next()) => Ok(next),
+                        next = speech.next() => Ok(next),
                     };
                     let turn = match next {
                         Err(event) => tokio::select! {
@@ -14279,22 +14262,7 @@ impl Orchestrator {
                             } => turn,
                         },
                         Ok(next) => {
-                            asr_next = None;
                             let Some(asr_result) = next else { break };
-                            // P5 barge-in: if user speech detected while we're
-                            // speaking, cancel current playback + fire event.
-                            if speaking_for_task.load(std::sync::atomic::Ordering::Relaxed) {
-                                if let Some(tx) = speak_cancel_for_task.lock().await.take() {
-                                    let _ = tx.send(());
-                                }
-                                speaking_for_task
-                                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                                me.emit(Event::BargeInDetected {
-                                    connection_id: connection_id.clone(),
-                                    ai_attachment_id: aid_for_task.clone(),
-                                    at: Utc::now(),
-                                });
-                            }
                             if !asr_result.is_final {
                                 continue;
                             }
@@ -14325,9 +14293,14 @@ impl Orchestrator {
                             // Resolve the destination first so synthesis
                             // targets its negotiated codec.
                             let destination = me.ai_audio_stream(&connection_id).await;
+                            // Speech drops a reply that is not playing yet,
+                            // as a keypress does. Biased, so a reply the
+                            // caller already spoke over is not requested.
                             let synthesized = tokio::select! {
+                                biased;
                                 _ = stop.cancelled() => break,
                                 _ = input.arrived(), if input.is_enabled() => continue,
+                                _ = speech.arrived() => continue,
                                 synthesized = tts.synthesize(crate::harness::TtsRequest {
                                     voice,
                                     text,
@@ -14340,11 +14313,8 @@ impl Orchestrator {
                                 Err(_) => continue,
                             };
                             let mut playback = TtsPlaybackCancelGuard::new(playback);
-                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                            *speak_cancel_for_task.lock().await = Some(cancel_tx);
-                            speaking_for_task.store(true, std::sync::atomic::Ordering::Relaxed);
-
                             let mut playback_completed = false;
+                            let mut barge_in = false;
                             'playback: {
                                 let Some(audio) = destination else {
                                     break 'playback;
@@ -14362,9 +14332,12 @@ impl Orchestrator {
                                 let mut pacer = crate::playback::FramePacer::default();
                                 loop {
                                     let frame = tokio::select! {
-                                        _ = &mut cancel_rx => break 'playback,
                                         _ = stop.cancelled() => break 'playback,
                                         _ = input.arrived(), if input.is_enabled() => break 'playback,
+                                        _ = speech.arrived() => {
+                                            barge_in = true;
+                                            break 'playback;
+                                        }
                                         frame = frames.next_frame(playback.playback()) => frame,
                                     };
                                     let frame = match frame {
@@ -14377,9 +14350,12 @@ impl Orchestrator {
                                     };
                                     let release = pacer.next_release();
                                     let sent = tokio::select! {
-                                        _ = &mut cancel_rx => break 'playback,
                                         _ = stop.cancelled() => break 'playback,
                                         _ = input.arrived(), if input.is_enabled() => break 'playback,
+                                        _ = speech.arrived() => {
+                                            barge_in = true;
+                                            break 'playback;
+                                        }
                                         sent = async {
                                             tokio::time::sleep_until(release).await;
                                             tx.send(frame).await
@@ -14400,9 +14376,13 @@ impl Orchestrator {
                             } else {
                                 playback.complete();
                             }
-                            speaking_for_task.store(false, std::sync::atomic::Ordering::Relaxed);
-                            // Drain any stale cancel sender (defensive).
-                            let _ = speak_cancel_for_task.lock().await.take();
+                            if barge_in {
+                                me.emit(Event::BargeInDetected {
+                                    connection_id: connection_id.clone(),
+                                    ai_attachment_id: aid_for_task.clone(),
+                                    at: Utc::now(),
+                                });
+                            }
                         }
                     }
                 }
@@ -14493,8 +14473,6 @@ impl Orchestrator {
             AiAttachmentHandle {
                 media,
                 connection_id: connection_id.clone(),
-                speaking,
-                speak_cancel,
                 _permit: ai_permit,
                 status: Arc::clone(&status),
                 participant,
