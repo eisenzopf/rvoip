@@ -1,15 +1,21 @@
 # rvoip 0.5.11 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.5.11 is a small patch release. It fixes RTP and RTCP going to an old address after the peer's address changes, makes caller speech interrupt AI agents as documented, keeps DTMF digits out of the logs, and fixes a BYE timeout and a hang when replacing a bridge destination. AI agents can now receive the keys a caller presses, `rvoip-client` can send text messages over UCTP, and the new `rvoip-testkit` crate helps you test your own adapters and stores. One default changes: AI agents stop talking when the caller speaks. Read Compatibility before upgrading.
 
-The workspace publishes all 50 public crates together; the Rust requirement is 1.95.
+The workspace publishes all 50 public crates together, including `rvoip-testkit` for the first time; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
 
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- Media follows the peer: RTP and RTCP no longer keep going to an old address when a re-INVITE, a changed `a=rtcp:` or the first packet from a peer behind NAT overlaps a send.
+- AI interruption: caller speech now cancels an AI agent's reply, and `Event::BargeInDetected` is emitted when playback is cut off.
+- AI keypad input: a `DialogManager` that opts in with `supports_input` gets each DTMF keypress once, in order, through `on_input`.
+- Log privacy: log messages no longer include the DTMF digits sent or received on a call. Events and callbacks still carry them.
+- Call reliability: an authenticated BYE no longer times out when the challenge arrives very quickly, and `replace_bridge_destination` returns an error instead of hanging when a connection ends at the same moment.
+- `rvoip-testkit` is published: a fake adapter and media stream for driving a real `Orchestrator` without a network, plus conformance suites for store backends.
+- `rvoip-client`: `Client::send_message` sends a plain-text message over UCTP.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -50,7 +56,15 @@ them. The transfer `Referred-By` header remains optional.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.5.11 is source-compatible with 0.5.10: every API change is additive. AI keypad input is off unless a `DialogManager` opts in.
+
+These behaviours change:
+
+- Caller speech now interrupts AI agents attached with `Orchestrator::attach_ai`, by default. Any transcribed text during playback, partial or final, cancels the reply and emits `Event::BargeInDetected`, which was never emitted before. Agents will stop talking where they previously finished. If the ASR provider transcribes an echo of the agent's own audio, that also interrupts the agent, so use echo cancellation where the agent's audio can return on the caller's line. (#661)
+- `UdpRtpTransport`: once `set_remote_rtp_addr` or `set_remote_rtcp_addr` has been called, a raw send to another destination still goes there but no longer changes the stored remote address. A transport with no address set still takes it from its sends. (#663)
+- `rvoip-client`: `Client::send_message` sends the message instead of returning `NotImplemented`. (#658)
+- `rvoip-harness`: `send_dtmf` on `InProcessAiAdapter` delivers keypresses to a session that opts in, instead of returning `NotImplemented`. (#660)
+- Log messages no longer contain DTMF digits. Tools that read digits from the logs should use the events or callbacks instead. (#659)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
