@@ -587,6 +587,28 @@ release-note label. It refuses to tag or release a partial crates.io
 publication. An interrupted publication is resumable; an existing version is
 skipped only when its registry checksum matches the locally verified archive.
 
+### Publishing a crate for the first time
+
+The publish workflow creates a new crate the same way it uploads a new version,
+so there is no separate manual step. Before approving a release that adds one,
+the maintainer checks:
+
+- The crates.io token behind the `release-publish` environment's
+  `CARGO_REGISTRY_TOKEN` secret has the `publish-new` scope as well as
+  `publish-update` (a token created without scopes has both). With only
+  `publish-update`, the new crate's upload is refused after earlier levels are
+  already public.
+- If the token is limited to crate name patterns, one of them matches the new
+  name, and the token does not expire before the release.
+- The name is still free: `scripts/release.sh audit` shows `UNPUBLISHED`.
+
+The token's account becomes the only owner of the new crate. Add any other
+owners with `cargo owner --add` afterwards.
+
+A dev-dependency on a workspace crate that publishes later must be path-only,
+without a version, so that packaging drops it. A versioned one is a publish
+cycle, and `release.py` rejects it.
+
 ## Deprecated Entrypoints
 
 - `scripts/bump_version.sh X.Y.Z` forwards to unified preparation.
