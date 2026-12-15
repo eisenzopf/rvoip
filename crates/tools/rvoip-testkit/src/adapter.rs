@@ -16,11 +16,14 @@ use tokio::sync::mpsc;
 
 /// One command the orchestrator sent a [`FakeConnectionAdapter`], in the
 /// order it arrived.
+///
+/// Each variant carries the command's arguments in the order the trait method
+/// takes them. More variants may be added, so match with a wildcard arm.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum AdapterCall {
     /// [`ConnectionAdapter::originate`].
-    Originate,
+    Originate(OriginateRequest),
     /// [`ConnectionAdapter::accept`].
     Accept(ConnectionId),
     /// [`ConnectionAdapter::reject`].
@@ -34,15 +37,15 @@ pub enum AdapterCall {
     /// [`ConnectionAdapter::transfer`].
     Transfer(ConnectionId, TransferTarget),
     /// [`ConnectionAdapter::send_message`].
-    SendMessage(ConnectionId),
+    SendMessage(ConnectionId, Message),
     /// [`ConnectionAdapter::send_dtmf`], with the digits and the duration in
     /// milliseconds.
     SendDtmf(ConnectionId, String, u32),
     /// [`ConnectionAdapter::renegotiate_media`].
-    RenegotiateMedia(ConnectionId),
+    RenegotiateMedia(ConnectionId, CapabilityDescriptor),
 }
 
-/// A [`ConnectionAdapter`] that accepts every command, records it, and never
+/// A [`ConnectionAdapter`] that records the commands it is sent and never
 /// touches the network.
 ///
 /// Build one with [`FakeConnectionAdapter::builder`]. `build` returns the
@@ -53,7 +56,9 @@ pub enum AdapterCall {
 ///
 /// Every Connection reports the same media streams, the ones given to the
 /// builder. [`ConnectionAdapter::originate`] fails with
-/// [`RvoipError::NotImplemented`]; every other command succeeds.
+/// [`RvoipError::NotImplemented`]; every other command in [`AdapterCall`]
+/// succeeds. Methods with a default in [`ConnectionAdapter`] (muting, playback,
+/// early media and so on) keep that default and are not recorded.
 pub struct FakeConnectionAdapter {
     transport: Transport,
     kind: AdapterKind,
@@ -103,6 +108,18 @@ pub struct FakeConnectionAdapterBuilder {
     capabilities: CapabilityDescriptor,
     streams: Vec<Arc<dyn MediaStream>>,
     event_capacity: usize,
+}
+
+impl fmt::Debug for FakeConnectionAdapterBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FakeConnectionAdapterBuilder")
+            .field("transport", &self.transport)
+            .field("kind", &self.kind)
+            .field("stream_count", &self.streams.len())
+            .field("event_capacity", &self.event_capacity)
+            .finish()
+    }
 }
 
 impl FakeConnectionAdapterBuilder {
@@ -161,8 +178,8 @@ impl ConnectionAdapter for FakeConnectionAdapter {
         self.kind
     }
 
-    async fn originate(&self, _: OriginateRequest) -> Result<ConnectionHandle> {
-        self.record(AdapterCall::Originate);
+    async fn originate(&self, request: OriginateRequest) -> Result<ConnectionHandle> {
+        self.record(AdapterCall::Originate(request));
         Err(RvoipError::NotImplemented(
             "FakeConnectionAdapter::originate",
         ))
@@ -202,8 +219,8 @@ impl ConnectionAdapter for FakeConnectionAdapter {
         Ok(self.streams.clone())
     }
 
-    async fn send_message(&self, connection: ConnectionId, _: Message) -> Result<()> {
-        self.record(AdapterCall::SendMessage(connection));
+    async fn send_message(&self, connection: ConnectionId, message: Message) -> Result<()> {
+        self.record(AdapterCall::SendMessage(connection, message));
         Ok(())
     }
 
@@ -224,9 +241,9 @@ impl ConnectionAdapter for FakeConnectionAdapter {
     async fn renegotiate_media(
         &self,
         connection: ConnectionId,
-        _: CapabilityDescriptor,
+        capabilities: CapabilityDescriptor,
     ) -> Result<NegotiatedCodecs> {
-        self.record(AdapterCall::RenegotiateMedia(connection));
+        self.record(AdapterCall::RenegotiateMedia(connection, capabilities));
         Ok(NegotiatedCodecs::default())
     }
 

@@ -68,8 +68,9 @@ parking_lot = { workspace = true }
 # path-only so packaging rvoip-core does not require an unpublished harness.
 rvoip-harness = { path = "../../extensions/rvoip-harness" }
 # Shared fakes and store conformance suites for the integration tests. The
-# testkit is unpublished and depends on this crate, so it stays path-only: a
-# published manifest drops it, and unit tests in src/ cannot use it.
+# testkit depends on this crate and is published after it, so this must stay
+# path-only: packaging drops it from the published manifest. A version here
+# would be a publish cycle. Unit tests in src/ cannot use it.
 rvoip-testkit = { path = "../../tools/rvoip-testkit" }
 tracing-subscriber.workspace = true
 # Paused-clock tests prove real-time playback pacing deterministically.

@@ -22,8 +22,9 @@
 //! and rvoip-core has no signaling trait to fake. Drive the orchestrator
 //! through [`FakeConnectionAdapter`]'s event sender instead.
 //!
-//! This crate is a dev-dependency. Its fakes accept every command and never
-//! touch the network.
+//! This crate is a dev-dependency. Its fakes never touch the network.
+
+#![warn(missing_docs)]
 
 mod adapter;
 mod call;
@@ -33,3 +34,8 @@ mod stream;
 pub use adapter::{AdapterCall, FakeConnectionAdapter, FakeConnectionAdapterBuilder};
 pub use call::{accepted_inbound_call, AcceptedCall};
 pub use stream::{FakeMediaStream, DEFAULT_CHANNEL_CAPACITY};
+
+/// Compiles and runs the README's Rust examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 
 
-EXPECTED_PACKAGE_COUNT = 49
+EXPECTED_PACKAGE_COUNT = 50
 EXPECTED_PACKAGE_COUNT_LINE = re.compile(r"^EXPECTED_PACKAGE_COUNT = ([0-9]+)$", re.M)
 RELEASE_LOCK_MANIFESTS = (Path("Cargo.toml"), Path("examples/Cargo.toml"))
 SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -92,6 +92,7 @@ ACTIVE_RELEASE_METADATA_FILES = (
     Path("crates/sip/rvoip-sip/scripts/full_beta_release.sh"),
     Path("crates/sip/sip-dialog/README.md"),
     Path("crates/sip/sip-registrar/README.md"),
+    Path("crates/tools/rvoip-testkit/README.md"),
 )
 # These locations are immutable release history and are deliberately excluded
 # from version preparation. A current policy/status document must be listed in
