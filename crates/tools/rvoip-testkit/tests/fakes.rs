@@ -2,8 +2,11 @@
 //! runs through a real orchestrator.
 
 use rvoip_core::adapter::{ConnectionAdapter, EndReason};
+use rvoip_core::capability::CapabilityDescriptor;
+use rvoip_core::connection::Direction;
 use rvoip_core::error::RvoipError;
-use rvoip_core::ids::ConnectionId;
+use rvoip_core::ids::{ConnectionId, ConversationId, MessageId, ParticipantId};
+use rvoip_core::message::{ContentType, Message, MessageOrigin, MessageRecipients};
 use rvoip_core::stream::MediaStream;
 use rvoip_testkit::{
     accepted_inbound_call, AdapterCall, FakeConnectionAdapter, FakeMediaStream,
@@ -153,4 +156,37 @@ async fn stream_channels_are_bounded_and_the_bound_is_configurable() {
     assert_eq!(&outbound.recv().await.expect("frame").payload[..], b"a");
     out.try_send(stream.frame(&b"c"[..], 0))
         .expect("draining one frame makes room for one more");
+}
+
+#[tokio::test]
+async fn adapter_calls_keep_the_command_arguments() {
+    let (adapter, _events) = FakeConnectionAdapter::builder().build();
+    let connection = ConnectionId::new();
+    let capabilities = CapabilityDescriptor::default();
+    adapter
+        .renegotiate_media(connection.clone(), capabilities)
+        .await
+        .expect("renegotiate");
+    let message = Message {
+        id: MessageId::new(),
+        conversation_id: ConversationId::new(),
+        origin: MessageOrigin::System,
+        from_participant: ParticipantId::new(),
+        to: MessageRecipients::All,
+        direction: Direction::Outbound,
+        content_type: ContentType::Text,
+        body: "hello".into(),
+        attachments: Vec::new(),
+        in_reply_to: None,
+        timestamp: chrono::Utc::now(),
+    };
+    adapter
+        .send_message(connection.clone(), message)
+        .await
+        .expect("send message");
+    let calls = adapter.calls();
+    assert!(matches!(&calls[0], AdapterCall::RenegotiateMedia(id, _) if *id == connection));
+    assert!(
+        matches!(&calls[1], AdapterCall::SendMessage(id, message) if *id == connection && &message.body[..] == b"hello")
+    );
 }

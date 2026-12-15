@@ -18,7 +18,7 @@ the directly affected workspace crates, their reverse dependencies, and any
 specialty gates declared for the changed paths. It balances that work into no
 more than four shards and runs tests and Clippy on the same warm build graph.
 Public API changes compile a representative example contract set on the PR;
-the Main Gate still tests all 44 crates, doctests, and every standalone
+the Main Gate still tests every workspace crate, doctests, and every standalone
 example. Main also runs the deferred long SIP target in its own lane instead
 of returning it to a monolithic workspace shard. The large SIP integration inventory is duration-balanced across
 bounded PR lanes. Process-based fixtures share one cache-backed lane so their

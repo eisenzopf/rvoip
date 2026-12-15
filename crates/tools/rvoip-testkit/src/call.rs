@@ -10,6 +10,7 @@ use rvoip_core::ids::{ConnectionId, ConversationId, ParticipantId, SessionId, Te
 use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::session::SessionMedium;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -22,16 +23,36 @@ const ROUTE_DEADLINE: Duration = Duration::from_secs(2);
 /// served by a [`FakeConnectionAdapter`] with one [`FakeMediaStream`].
 #[non_exhaustive]
 pub struct AcceptedCall {
+    /// The orchestrator the call runs through.
     pub orch: Arc<Orchestrator>,
+    /// The adapter serving the Connection.
     pub adapter: Arc<FakeConnectionAdapter>,
+    /// The Connection's only media stream.
     pub stream: Arc<FakeMediaStream>,
     /// The adapter's event sender. Dropping the call ends the event stream.
     pub events: mpsc::Sender<AdapterEvent>,
+    /// The tenant created for this call.
     pub tenant: TenantId,
+    /// The Conversation holding the Session.
     pub conversation_id: ConversationId,
+    /// The voice Session the Connection was accepted into.
     pub session_id: SessionId,
+    /// The accepted inbound Connection.
     pub connection_id: ConnectionId,
+    /// The Participant the Connection belongs to.
     pub caller: ParticipantId,
+}
+
+impl fmt::Debug for AcceptedCall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AcceptedCall")
+            .field("adapter", &self.adapter)
+            .field("stream", &self.stream)
+            .field("session_id", &self.session_id)
+            .field("connection_id", &self.connection_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Build an orchestrator with a default [`Config`], register a fake SIP
