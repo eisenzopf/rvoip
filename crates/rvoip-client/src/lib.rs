@@ -251,6 +251,11 @@ pub enum SessionState {
 /// Per-Session state shared between a [`SessionHandle`] and the client's
 /// wire event pump.
 struct SessionShared {
+    conversation_id: ConversationId,
+    /// UCTP wire Connection identifier: the one an outbound
+    /// `connection.offer` established, or the one an inbound
+    /// `session.invite` named. `None` when the invite named none.
+    connection_id: Option<ConnectionId>,
     state: watch::Sender<SessionState>,
     answered: AtomicBool,
     held_local: AtomicBool,
@@ -259,9 +264,15 @@ struct SessionShared {
 }
 
 impl SessionShared {
-    fn new(initial: SessionState) -> Arc<Self> {
+    fn new(
+        initial: SessionState,
+        conversation_id: ConversationId,
+        connection_id: Option<ConnectionId>,
+    ) -> Arc<Self> {
         let (state, _) = watch::channel(initial);
         Arc::new(Self {
+            conversation_id,
+            connection_id,
             state,
             answered: AtomicBool::new(false),
             held_local: AtomicBool::new(false),
@@ -364,11 +375,6 @@ impl std::fmt::Debug for InboundEvent {
 /// DTMF / streams / events.
 pub struct SessionHandle {
     session_id: SessionId,
-    conversation_id: ConversationId,
-    /// UCTP wire Connection identifier established by an outbound
-    /// `connection.offer`. Inbound handles remain `None` until their accept
-    /// path establishes a concrete substrate Connection.
-    connection_id: Option<ConnectionId>,
     shared: Arc<SessionShared>,
     registry: SessionRegistry,
     // `inner` holds per-substrate state. The dispatch lives behind a
@@ -407,9 +413,9 @@ impl std::fmt::Debug for SessionHandle {
             .field("session_present", &!self.session_id.as_str().is_empty())
             .field(
                 "conversation_present",
-                &!self.conversation_id.as_str().is_empty(),
+                &!self.conversation_id().as_str().is_empty(),
             )
-            .field("connection_present", &self.connection_id.is_some())
+            .field("connection_present", &self.connection_id().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -436,10 +442,10 @@ impl SessionHandle {
         &self.session_id
     }
     pub fn conversation_id(&self) -> &ConversationId {
-        &self.conversation_id
+        &self.shared.conversation_id
     }
     pub fn connection_id(&self) -> Option<&ConnectionId> {
-        self.connection_id.as_ref()
+        self.shared.connection_id.as_ref()
     }
     /// Watch this Session's state. The receiver sees every change made by
     /// this handle and by the server (accept, hold, end).
@@ -576,7 +582,7 @@ impl SessionHandle {
         payload: UctpPayload,
         needs_connection: bool,
     ) -> Result<()> {
-        if needs_connection && self.connection_id.is_none() {
+        if needs_connection && self.connection_id().is_none() {
             return Err(ClientError::NotImplemented(
                 "this Session operation requires an established Connection",
             ));
@@ -588,7 +594,7 @@ impl SessionHandle {
                 let mut env = rvoip_uctp::envelope::UctpEnvelope::new(message.wire(), payload)
                     .with_sid(self.session_id.to_string());
                 if needs_connection {
-                    if let Some(connection_id) = self.connection_id.as_ref() {
+                    if let Some(connection_id) = self.connection_id() {
                         env = env.with_connid(connection_id.to_string());
                     }
                 }
@@ -612,12 +618,9 @@ impl SessionHandle {
     /// [`Client::call`], so callers do not have to manually coordinate
     /// Conversation, Session, and Connection identifiers.
     pub async fn send_data_message(&self, message: DataMessage) -> Result<MessageId> {
-        let connection_id = self
-            .connection_id
-            .as_ref()
-            .ok_or(ClientError::NotImplemented(
-                "SessionHandle::send_data_message requires an established Connection",
-            ))?;
+        let connection_id = self.connection_id().ok_or(ClientError::NotImplemented(
+            "SessionHandle::send_data_message requires an established Connection",
+        ))?;
         let inner = self.inner.read().await;
         match &inner.transport {
             #[cfg(feature = "uctp")]
@@ -626,7 +629,7 @@ impl SessionHandle {
                     client,
                     &inner.participant_id,
                     connection_id,
-                    &self.conversation_id,
+                    self.conversation_id(),
                     Some(&self.session_id),
                     message,
                 )
@@ -1006,12 +1009,11 @@ impl Client {
                     .send(offer)
                     .await
                     .map_err(|error| ClientError::ConnectFailed(error.to_string()))?;
-                let shared = SessionShared::new(SessionState::Calling);
+                let shared =
+                    SessionShared::new(SessionState::Calling, conversation_id, Some(connection_id));
                 register_session(&self.sessions, &session_id, &shared);
                 Ok(SessionHandle {
                     session_id,
-                    conversation_id,
-                    connection_id: Some(connection_id),
                     shared,
                     registry: Arc::clone(&self.sessions),
                     inner: Arc::new(RwLock::new(SessionInner {
@@ -1025,15 +1027,60 @@ impl Client {
         }
     }
 
-    /// Send a Message in a Conversation. Returns `NotImplemented`: UCTP
-    /// carries `message.send` on a Connection, and a Conversation-only
-    /// message has no Connection ID to address. Use
-    /// [`SessionHandle::send_data_message`] or [`Client::send_data_message`]
-    /// with a known Connection instead.
-    pub async fn send_message(&self, _cid: ConversationId, _body: &str) -> Result<MessageId> {
-        Err(ClientError::NotImplemented("Client::send_message"))
+    /// Send a plain-text Message in a Conversation and return its
+    /// [`MessageId`].
+    ///
+    /// UCTP routes `message.send` by Connection, so the Message travels on
+    /// this client's live Connection in `cid`: the one belonging to a
+    /// [`SessionHandle`] that is still held and has not ended. The call does
+    /// not have to be answered yet. Like [`SessionHandle::send_data_message`],
+    /// this returns once the Message is handed to the transport; it does not
+    /// wait for a delivery receipt. The Message has content type `text/plain`
+    /// and the default `rvoip-messages` label.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is sent when this returns any of the first three errors:
+    ///
+    /// - [`ClientError::SessionNotFound`]: this client has no live Connection
+    ///   in `cid`. Its Session ended, its handle was dropped, the transport
+    ///   closed, or the Session never had a Connection.
+    /// - [`ClientError::Protocol`]: this client has more than one live
+    ///   Connection in `cid`. The receiver treats each as a separate leg, so
+    ///   the client does not choose; name one with
+    ///   [`SessionHandle::send_data_message`] or [`Client::send_data_message`].
+    /// - [`ClientError::Protocol`]: `body` is larger than 64 KiB.
+    /// - [`ClientError::ConnectFailed`]: the transport refused the Message.
+    pub async fn send_message(&self, cid: ConversationId, body: &str) -> Result<MessageId> {
+        match &self.inner {
+            #[cfg(feature = "uctp")]
+            ClientInner::UctpQuic {
+                client,
+                participant_id,
+                ..
+            } => {
+                let (session_id, connection_id) = sole_live_connection(&self.sessions, &cid)?;
+                send_uctp_data_message(
+                    client,
+                    participant_id,
+                    &connection_id,
+                    &cid,
+                    Some(&session_id),
+                    DataMessage::reliable("rvoip-messages", "text/plain", body.to_owned()),
+                )
+                .await
+            }
+            #[cfg(not(feature = "uctp"))]
+            _ => {
+                let _ = (cid, body);
+                Err(ClientError::NotImplemented(
+                    "Client::send_message requires a data-capable substrate feature",
+                ))
+            }
+        }
     }
 
+    /// Send application data on a known Connection.
     pub async fn send_data_message(
         &self,
         connection_id: ConnectionId,
@@ -1339,12 +1386,14 @@ fn spawn_uctp_event_pump(
                         .clone()
                         .map(ConversationId::from_string)
                         .unwrap_or_else(ConversationId::new);
-                    let shared = SessionShared::new(SessionState::Ringing);
+                    let shared = SessionShared::new(
+                        SessionState::Ringing,
+                        conversation_id,
+                        env.connid.clone().map(ConnectionId::from_string),
+                    );
                     register_session(&sessions, &session_id, &shared);
                     let handle = SessionHandle {
                         session_id,
-                        conversation_id,
-                        connection_id: env.connid.clone().map(ConnectionId::from_string),
                         shared,
                         registry: Arc::clone(&sessions),
                         inner: Arc::new(RwLock::new(SessionInner {
@@ -1426,6 +1475,31 @@ fn unregister_session(sessions: &SessionRegistry, sid: &str, shared: &Arc<Sessio
             map.remove(sid);
         }
     }
+}
+
+/// The one live Connection this client has in `conversation_id`, with the
+/// Session it belongs to. Sessions without a Connection do not count.
+#[cfg(feature = "uctp")]
+fn sole_live_connection(
+    sessions: &SessionRegistry,
+    conversation_id: &ConversationId,
+) -> Result<(SessionId, ConnectionId)> {
+    let sessions = sessions
+        .lock()
+        .map_err(|_| ClientError::Protocol("session registry is unavailable".into()))?;
+    let mut live = sessions.iter().filter_map(|(sid, shared)| {
+        if shared.conversation_id != *conversation_id || shared.is_ended() {
+            return None;
+        }
+        Some((sid, shared.connection_id.as_ref()?))
+    });
+    let (sid, connection_id) = live.next().ok_or(ClientError::SessionNotFound)?;
+    if live.next().is_some() {
+        return Err(ClientError::Protocol(
+            "the Conversation has several live Connections; send on one of them".into(),
+        ));
+    }
+    Ok((SessionId::from_string(sid.clone()), connection_id.clone()))
 }
 
 fn end_all_sessions(sessions: &SessionRegistry) {

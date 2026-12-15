@@ -526,10 +526,13 @@ mobile apps.
 
 **Shipped in 0.5.10:** `accept`, `reject`, `hold`, `resume`, `mute` and
 `send_dtmf` over QUIC, and observable client and Session state.
-`Client::send_message` still returns `NotImplemented`. (#612)
+(#612)
+
+**Since 0.5.10:** `Client::send_message` sends on the Conversation's one live
+Connection.
 
 **Gap:**
-- [ ] Implement each of the methods above.
+- [x] Implement each of the methods above.
 - [x] A client state model that apps can observe.
 - [ ] End-to-end tests against the UCTP server adapters.
 
