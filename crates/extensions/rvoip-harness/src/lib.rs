@@ -21,8 +21,8 @@ mod reference;
 pub use in_process::{
     AiMediaBinding, AiOriginateContext, AiProviderReferences, AiResumePolicy, AiTraceContext,
     EchoAiSessionFactory, InProcessAiAdapter, InProcessAiConfig, InProcessAiEvent,
-    InProcessAiEventKind, InProcessAiLifecycleRequest, InProcessAiLifecycleState, InProcessAiMedia,
-    InProcessAiResourceSnapshot, InProcessAiSession, InProcessAiSessionFactory,
+    InProcessAiEventKind, InProcessAiInput, InProcessAiLifecycleRequest, InProcessAiLifecycleState,
+    InProcessAiMedia, InProcessAiResourceSnapshot, InProcessAiSession, InProcessAiSessionFactory,
     InProcessAiSessionLifecycle, InProcessAiSessionRequest,
 };
 

@@ -21,6 +21,7 @@ use rvoip_core::adapter::{
 use rvoip_core::commands::MuteDirection;
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
 use rvoip_core::error::{Result as RvoipResult, RvoipError};
+use rvoip_core::harness::InputSupport;
 use rvoip_core::identity::IdentityAssurance;
 use rvoip_core::ids::ConnectionId;
 use rvoip_core::message::Message;
@@ -890,6 +891,13 @@ impl ConnectionAdapter for VapiAdapter {
         Err(RvoipError::NotImplemented(
             "Vapi WebSocket transport has no DTMF input message",
         ))
+    }
+
+    /// Always `Unsupported`: the Vapi WebSocket transport has no message that
+    /// carries a caller's keypress, and this adapter does not imitate one by
+    /// adding text to the conversation.
+    fn dtmf_input_support(&self, _connection_id: &ConnectionId) -> InputSupport {
+        InputSupport::Unsupported
     }
 
     async fn renegotiate_media(

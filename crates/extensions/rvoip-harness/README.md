@@ -43,6 +43,17 @@ before the call may already be queued in the media graph. Mute is idempotent
 and independent of hold. A muted direction stays muted across hold and resume.
 `InProcessAiMedia::is_output_muted` and `is_input_muted` let a provider skip
 work nobody will hear.
+
+Caller DTMF is opt-in. A `DialogManager` attached with `Orchestrator::attach_ai`
+overrides `supports_input` and receives each keypress once through `on_input`,
+in order and never during a `turn`. A keypress cuts off a reply that is being
+prepared or played. One manager serves many calls, so key collected digits by
+`DialogInput::connection_id`. An `InProcessAiSession` overrides its own
+`supports_input` and reads keypresses from `InProcessAiMedia::take_input`; core
+sends it the digits a bridged caller presses through `send_dtmf`. Digits pressed
+while the connection is held or its input is muted are discarded. Digits may be
+a PIN or card number: `Debug` redacts them, and so should your logs.
+
 `resource_snapshot` exposes only aggregate live route, active/held session,
 session-task, and media-task counts for leak checks.
 Each media queue uses bounded backpressure: a full queue suspends its producer

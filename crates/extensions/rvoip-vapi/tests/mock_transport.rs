@@ -1195,6 +1195,15 @@ async fn staged_adapter_bridges_binary_events_controls_and_shutdown() {
         })
         .await
         .expect("queue outgoing frames");
+    // Vapi has no DTMF input: say so, and send nothing in its place.
+    assert_eq!(
+        adapter.dtmf_input_support(&connection_id),
+        rvoip_core::harness::InputSupport::Unsupported
+    );
+    assert!(matches!(
+        adapter.send_dtmf(connection_id.clone(), "1", 100).await,
+        Err(rvoip_core::RvoipError::NotImplemented(_))
+    ));
     adapter
         .say(&connection_id, "hello from test", false, true)
         .await

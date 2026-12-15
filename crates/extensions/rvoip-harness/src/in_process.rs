@@ -14,6 +14,7 @@ use rvoip_core::capability::{CapabilityDescriptor, CodecInfo, NegotiatedCodecs};
 use rvoip_core::commands::MuteDirection;
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
 use rvoip_core::error::{Result, RvoipError};
+use rvoip_core::harness::{DialogInputEvent, DialogInputKind, InputSupport};
 use rvoip_core::identity::IdentityAssurance;
 use rvoip_core::ids::{AiSessionId, ConnectionId, ParticipantId, SessionId, StreamId};
 use rvoip_core::message::Message;
@@ -26,6 +27,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as TokioMutex, Notify, 
 use tokio_util::sync::CancellationToken;
 
 const PCM_S16LE_PAYLOAD_TYPE: u8 = 120;
+
+/// Keypresses one session may leave unread.
+const INPUT_QUEUE_CAPACITY: usize = 64;
 
 /// Bounded runtime settings for [`InProcessAiAdapter`].
 ///
@@ -637,6 +641,62 @@ pub struct InProcessAiMedia {
     caller_audio: Arc<TokioMutex<mpsc::Receiver<MediaFrame>>>,
     agent_audio: mpsc::Sender<MediaFrame>,
     gate: Arc<InProcessAiMediaGate>,
+    input: Option<InProcessAiInput>,
+}
+
+/// Caller input other than speech for one AI session, from
+/// [`InProcessAiMedia::take_input`].
+pub struct InProcessAiInput {
+    events: mpsc::Receiver<DialogInputEvent>,
+    /// Received but not handed out, because the session is held or muted.
+    pending: Option<DialogInputEvent>,
+    gate: Arc<InProcessAiMediaGate>,
+}
+
+impl fmt::Debug for InProcessAiInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InProcessAiInput")
+            .finish_non_exhaustive()
+    }
+}
+
+impl InProcessAiInput {
+    /// The next caller input, or `None` once the session is stopped.
+    ///
+    /// Nothing is delivered while the Connection is held or its input is
+    /// muted. Keys pressed during that time are discarded; one pressed before
+    /// it and not yet read is delivered afterwards. Cancel safe, so it can be
+    /// one branch of a `select!`.
+    pub async fn recv(&mut self) -> Option<DialogInputEvent> {
+        let mut updates = self.gate.subscribe();
+        loop {
+            if self.gate.state() == InProcessAiLifecycleState::Stopped {
+                return None;
+            }
+            if self.pending.is_none() {
+                tokio::select! {
+                    biased;
+                    changed = updates.changed() => {
+                        if changed.is_err() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    event = self.events.recv() => self.pending = Some(event?),
+                }
+            }
+            {
+                let _transition = self.gate.transition.read().await;
+                if self.gate.admits_input() {
+                    return self.pending.take();
+                }
+            }
+            if updates.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
 }
 
 impl fmt::Debug for InProcessAiMedia {
@@ -671,6 +731,18 @@ impl InProcessAiMedia {
     #[must_use]
     pub fn is_input_muted(&self) -> bool {
         self.gate.input_muted()
+    }
+
+    /// Take the receiver for caller input other than speech. `Some` once, and
+    /// only for a session whose [`InProcessAiSession::supports_input`]
+    /// accepts DTMF. Take it at the start of `run` and select it next to
+    /// [`Self::recv`].
+    ///
+    /// Each keypress arrives here exactly once. A caller transport may also
+    /// pass RFC 4733 telephone-event packets through as frames from
+    /// [`Self::recv`], several per keypress; do not decode digits from those.
+    pub fn take_input(&mut self) -> Option<InProcessAiInput> {
+        self.input.take()
     }
 
     pub async fn recv(&mut self) -> Option<MediaFrame> {
@@ -793,6 +865,14 @@ pub trait InProcessAiSession: Send + 'static {
         lifecycle: InProcessAiSessionLifecycle,
         cancellation: CancellationToken,
     ) -> Result<()>;
+
+    /// Whether this session reads `kind` of input from
+    /// [`InProcessAiMedia::take_input`]. Asked once, when the session is
+    /// created. The default is `false`, and `send_dtmf` then returns
+    /// `NotImplemented`.
+    fn supports_input(&self, _kind: DialogInputKind) -> bool {
+        false
+    }
 }
 
 /// Creates dormant, per-call AI sessions. Implementations may validate and
@@ -1076,6 +1156,7 @@ impl InProcessAiMediaStream {
                 caller_audio: Arc::clone(&provider_audio_rx),
                 agent_audio,
                 gate,
+                input: None,
             },
             PendingInputGate {
                 caller_audio: caller_audio_rx,
@@ -1236,6 +1317,8 @@ struct Route {
     cleanup_complete: AtomicBool,
     cleanup_notify: Notify,
     gate: Arc<InProcessAiMediaGate>,
+    /// Queue for keypresses, when the session accepts them.
+    input: Option<mpsc::Sender<DialogInputEvent>>,
     ai_events: broadcast::Sender<InProcessAiEvent>,
 }
 
@@ -1251,12 +1334,22 @@ impl Route {
     ) -> Arc<Self> {
         let gate = InProcessAiMediaGate::new();
         let cancellation = CancellationToken::new();
-        let (stream, media, pending_input_gate, input_gate_control) = InProcessAiMediaStream::new(
-            codec,
-            capacity,
-            Arc::clone(&gate),
-            gated_input.then(|| cancellation.clone()),
-        );
+        let (stream, mut media, pending_input_gate, input_gate_control) =
+            InProcessAiMediaStream::new(
+                codec,
+                capacity,
+                Arc::clone(&gate),
+                gated_input.then(|| cancellation.clone()),
+            );
+        let input = session.supports_input(DialogInputKind::Dtmf).then(|| {
+            let (sender, events) = mpsc::channel(INPUT_QUEUE_CAPACITY);
+            media.input = Some(InProcessAiInput {
+                events,
+                pending: None,
+                gate: Arc::clone(&gate),
+            });
+            sender
+        });
         let (lifecycle_requests, session_lifecycle) = mpsc::channel(2);
         let provider_input = Arc::clone(&media.caller_audio);
         Arc::new(Self {
@@ -1290,6 +1383,7 @@ impl Route {
             cleanup_complete: AtomicBool::new(false),
             cleanup_notify: Notify::new(),
             gate,
+            input,
             ai_events,
         })
     }
@@ -2283,13 +2377,70 @@ impl ConnectionAdapter for InProcessAiAdapter {
         Err(RvoipError::NotImplemented("in-process AI data messaging"))
     }
 
+    /// Deliver caller keypresses to the AI session, all or none, in order.
+    ///
+    /// Returns `NotImplemented` when the session does not accept DTMF. While
+    /// the Connection is held or its input is muted the keypresses are
+    /// discarded and this returns `Ok`, as caller audio is.
     async fn send_dtmf(
         &self,
-        _connection_id: ConnectionId,
-        _digits: &str,
-        _duration_ms: u32,
+        connection_id: ConnectionId,
+        digits: &str,
+        duration_ms: u32,
     ) -> Result<()> {
-        Err(RvoipError::NotImplemented("in-process AI DTMF"))
+        let route = self
+            .routes
+            .get(&connection_id)
+            .map(|entry| Arc::clone(entry.value()))
+            .ok_or_else(|| RvoipError::ConnectionNotFound(connection_id))?;
+        let Some(input) = &route.input else {
+            return Err(RvoipError::NotImplemented("in-process AI DTMF"));
+        };
+        let events = digits
+            .chars()
+            .map(|digit| DialogInputEvent::dtmf(digit, duration_ms))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(RvoipError::AdmissionRejected(
+                "in-process AI DTMF accepts only 0-9, *, # and A-D",
+            ))?;
+        if events.is_empty() {
+            return Ok(());
+        }
+        // Held through the send, so nothing crosses a hold or mute fence.
+        let _transition = route.gate.transition.read().await;
+        if !route.live.load(Ordering::Acquire)
+            || !route.active.load(Ordering::Acquire)
+            || route.gate.state() == InProcessAiLifecycleState::Stopped
+        {
+            return Err(RvoipError::InvalidState(
+                "in-process AI session is not active",
+            ));
+        }
+        if !route.gate.admits_input() {
+            return Ok(());
+        }
+        let permits = input
+            .try_reserve_many(events.len())
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(()) => {
+                    RvoipError::AdmissionRejected("in-process AI input queue is full")
+                }
+                mpsc::error::TrySendError::Closed(()) => {
+                    RvoipError::InvalidState("in-process AI session is not reading input")
+                }
+            })?;
+        for (permit, event) in permits.zip(events) {
+            permit.send(event);
+        }
+        Ok(())
+    }
+
+    fn dtmf_input_support(&self, connection_id: &ConnectionId) -> InputSupport {
+        match self.routes.get(connection_id) {
+            Some(route) if route.input.is_some() => InputSupport::Supported,
+            Some(_) => InputSupport::Unsupported,
+            None => InputSupport::Unknown,
+        }
     }
 
     async fn renegotiate_media(

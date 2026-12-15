@@ -118,6 +118,7 @@ pub use rvoip_core_traits::peer_media;
 
 pub mod adapter;
 pub mod ai_activity;
+mod ai_input;
 pub mod bridge;
 pub mod broadcast;
 pub mod capability;
