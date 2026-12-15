@@ -100,6 +100,8 @@ Call events are available through `VapiAgentCall::subscribe_events` and
 than closing the audio session. The first per-call subscriber also receives
 events buffered during activation. DTMF and transfer remain owned by the rvoip
 caller leg; Vapi's WebSocket transport does not define an RTP/DTMF input.
+`VapiAdapter::dtmf_input_support` therefore returns `InputSupport::Unsupported`
+and `send_dtmf` returns `NotImplemented`; digits are never turned into text.
 
 Production configuration requires HTTPS and WSS. API keys, returned socket
 URLs, assistant definitions, transcripts, audio, and tool payloads are omitted

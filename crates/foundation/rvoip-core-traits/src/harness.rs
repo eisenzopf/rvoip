@@ -166,9 +166,143 @@ impl fmt::Debug for DialogAction {
     }
 }
 
+/// A kind of caller input other than speech.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum DialogInputKind {
+    /// DTMF keypresses.
+    Dtmf,
+}
+
+/// One caller input other than speech.
+///
+/// `Debug` never prints the input itself: digits may be a PIN or a card
+/// number. Take the same care when logging or storing them.
+#[derive(Clone, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum DialogInputEvent {
+    /// One completed keypress. A key held for a long time, or signalled by
+    /// several RFC 4733 packets, is still one event; pressing the same key
+    /// twice is two. Build one with [`DialogInputEvent::dtmf`].
+    #[non_exhaustive]
+    Dtmf {
+        /// `0`-`9`, `*`, `#` or `A`-`D`.
+        digit: char,
+        /// How long the key was held, as the transport reported it. Some
+        /// transports report a nominal value.
+        duration_ms: u32,
+    },
+}
+
+impl DialogInputEvent {
+    /// A keypress, or `None` when `digit` is not a DTMF digit. `a`-`d` are
+    /// normalized to upper case.
+    #[must_use]
+    pub fn dtmf(digit: char, duration_ms: u32) -> Option<Self> {
+        let digit = digit.to_ascii_uppercase();
+        matches!(digit, '0'..='9' | '*' | '#' | 'A'..='D')
+            .then_some(Self::Dtmf { digit, duration_ms })
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> DialogInputKind {
+        match self {
+            Self::Dtmf { .. } => DialogInputKind::Dtmf,
+        }
+    }
+}
+
+impl fmt::Debug for DialogInputEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dtmf { duration_ms, .. } => formatter
+                .debug_struct("Dtmf")
+                .field("digit", &"[redacted]")
+                .field("duration_ms", duration_ms)
+                .finish(),
+        }
+    }
+}
+
+/// Caller input handed to [`DialogManager::on_input`].
+///
+/// One manager usually serves many calls. Use `connection_id`, or `stream_id`
+/// to match [`AsrResult::stream_id`], to tell them apart, for example when
+/// collecting several digits.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DialogInput {
+    /// The Connection the caller is on.
+    pub connection_id: ConnectionId,
+    /// The caller's audio stream, when the Connection has one. It is the id on
+    /// the frames the ASR stream was given, so an ASR provider that copies it
+    /// to its results makes the two comparable.
+    pub stream_id: Option<StreamId>,
+    pub event: DialogInputEvent,
+}
+
+impl DialogInput {
+    #[must_use]
+    pub fn new(connection_id: ConnectionId, event: DialogInputEvent) -> Self {
+        Self {
+            connection_id,
+            stream_id: None,
+            event,
+        }
+    }
+
+    #[must_use]
+    pub fn with_stream_id(mut self, stream_id: Option<StreamId>) -> Self {
+        self.stream_id = stream_id;
+        self
+    }
+}
+
+/// Whether the far side of a Connection accepts a kind of input.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum InputSupport {
+    /// The adapter does not say.
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
 #[async_trait]
 pub trait DialogManager: Send + Sync {
     async fn turn(&self, transcript: &AsrResult) -> Result<DialogAction>;
+
+    /// Whether this manager handles `kind` of input through
+    /// [`Self::on_input`]. Asked once, when the AI attaches. The default is
+    /// `false`: no input is delivered and the attachment does no extra work.
+    fn supports_input(&self, _kind: DialogInputKind) -> bool {
+        false
+    }
+
+    /// Handle one caller input other than speech and return what to do next,
+    /// as [`Self::turn`] does. Called only for the kinds
+    /// [`Self::supports_input`] accepts.
+    ///
+    /// For one attachment, calls to this and to [`Self::turn`] never overlap,
+    /// and inputs arrive in the order the caller made them:
+    ///
+    /// - An input made while a call is in progress waits for it to return.
+    ///   If that call returned [`DialogAction::Say`], the reply is not spoken.
+    /// - An input made while a reply is being synthesized or played cuts the
+    ///   reply off.
+    /// - [`DialogAction::End`] ends the attachment; waiting inputs are
+    ///   discarded.
+    /// - A bounded number of inputs can wait (64 keypresses in rvoip-core's
+    ///   `attach_ai`). When that many wait, a further one is dropped, logged
+    ///   as a warning without its content, and counted in
+    ///   `rvoip_ai_input_dropped_total`.
+    /// - An error ends the attachment, as an error from [`Self::turn`] does.
+    ///
+    /// The default returns [`DialogAction::Listen`].
+    async fn on_input(&self, _input: &DialogInput) -> Result<DialogAction> {
+        Ok(DialogAction::Listen)
+    }
 }
 
 // --- RecordingSink -----------------------------------------------------
@@ -268,6 +402,35 @@ pub trait RecordingSinkFactory: Send + Sync {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn dtmf_input_is_validated_and_never_rendered() {
+        for digit in "0123456789*#ABCD".chars() {
+            let event = DialogInputEvent::dtmf(digit, 70).expect("DTMF digit");
+            assert_eq!(event.kind(), DialogInputKind::Dtmf);
+            assert_eq!(
+                event,
+                DialogInputEvent::Dtmf {
+                    digit,
+                    duration_ms: 70
+                }
+            );
+        }
+        assert_eq!(
+            DialogInputEvent::dtmf('d', 70),
+            DialogInputEvent::dtmf('D', 70)
+        );
+        for other in ['E', '?', 'w', ' ', '\u{0661}'] {
+            assert_eq!(DialogInputEvent::dtmf(other, 70), None);
+        }
+
+        let connection_id = ConnectionId::from_string("connection");
+        let render = |digit| {
+            let event = DialogInputEvent::dtmf(digit, 70).expect("DTMF digit");
+            format!("{:?}", DialogInput::new(connection_id.clone(), event))
+        };
+        assert_eq!(render('3'), render('8'));
+    }
 
     #[test]
     fn harness_diagnostics_never_render_provider_or_media_text() {

@@ -659,6 +659,15 @@ pub trait ConnectionAdapter: Send + Sync {
         ))
     }
     async fn send_dtmf(&self, conn: ConnectionId, digits: &str, duration_ms: u32) -> Result<()>;
+    /// Whether the far side of `conn` accepts DTMF through
+    /// [`Self::send_dtmf`]. The default is
+    /// [`InputSupport::Unknown`](crate::harness::InputSupport::Unknown).
+    ///
+    /// AI adapters report what their provider supports, so an application can
+    /// ask before it bridges a caller who is expected to press keys.
+    fn dtmf_input_support(&self, _conn: &ConnectionId) -> crate::harness::InputSupport {
+        crate::harness::InputSupport::Unknown
+    }
     /// Install an application-selected codec policy before answering an inbound
     /// connection. Implementations must bind it to that exact connection lifetime,
     /// never to a listener or another call. Unsupported transports fail closed.

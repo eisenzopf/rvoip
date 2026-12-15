@@ -216,19 +216,24 @@ two-Party vCon (0.5.8).
 **Goal:** AI agents receive caller input other than speech (DTMF digits first)
 through one interface, and each provider states plainly what it supports.
 
-**Exists:** `DialogManager` has only `turn()`. Harness `send_dtmf` returns
-`NotImplemented`. The Vapi path drops RFC 4733 telephone-events (PT 101).
+**Exists (after 0.5.10):** `DialogManager::on_input` receives each keypress as a
+`DialogInputEvent::Dtmf` when `supports_input` accepts it (`attach_ai`).
+In-process AI sessions read the same events from `InProcessAiMedia::take_input`,
+fed by `send_dtmf`. `ConnectionAdapter::dtmf_input_support` reports the
+capability; Vapi reports `Unsupported`.
 
 **Gap:**
-- [ ] An input-event type (DTMF to start) delivered to the dialog session.
-- [ ] Harness: deliver received digits; implement `send_dtmf`.
-- [ ] Vapi: forward digits where the provider supports it; otherwise report the
-      capability as unsupported, not silently drop.
-- [ ] Capability reporting per provider.
+- [x] An input-event type (DTMF to start) delivered to the dialog manager.
+- [x] Harness: deliver received digits; implement `send_dtmf`.
+- [x] Vapi: report DTMF input as unsupported. Forward digits if its WebSocket
+      transport gains an input message.
+- [x] Capability reporting for the AI adapters (in-process and Vapi).
+- [ ] Per-call dialog state, so a manager does not key digits by Connection
+      itself.
 
-**Depends on:** stateful Harness dialog sessions.
+**Depends on:** stateful Harness dialog sessions, for the open item only.
 
-**Target:** 0.6 (breaking).
+**Target:** 0.6 (breaking), for the open item.
 
 ### Attributed speech, transcript and tool-intent events (was #270)
 
