@@ -554,18 +554,13 @@ impl MediaTransportServer for DefaultMediaTransportServer {
                     }
                     crate::traits::RtpEvent::DtmfEvent {
                         source,
-                        event,
                         end_of_event,
-                        timestamp: _,
                         ..
                     } => {
                         // RFC 4733 DTMF is surfaced on the transport
                         // broadcast channel directly; the server-side
                         // transport doesn't synthesize a MediaFrame.
-                        debug!(
-                            "RtpEvent::DtmfEvent from {} event={} end={}",
-                            source, event, end_of_event
-                        );
+                        debug!("RtpEvent::DtmfEvent from {} end={}", source, end_of_event);
                     }
                     crate::traits::RtpEvent::Error(e) => {
                         error!("Transport error: {}", e);

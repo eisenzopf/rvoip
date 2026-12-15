@@ -11411,7 +11411,6 @@ impl Orchestrator {
                                         debug!(
                                             ?src,
                                             ?peer_for_task,
-                                            digits = %digits_for_task,
                                             "orchestrator: auto-forwarded DTMF across cross-transport bridge"
                                         );
                                     }

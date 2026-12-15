@@ -304,8 +304,8 @@ async fn run_schedule(
     }
 
     debug!(
-        "RFC 4733 DTMF '{}' transmitted: {} continuations + 3 end retransmits, ts={}, dur={}",
-        digit, continuation_count, start_timestamp, duration_samples
+        "RFC 4733 DTMF transmitted: {} continuations + 3 end retransmits, ts={}, dur={}",
+        continuation_count, start_timestamp, duration_samples
     );
     Ok(())
 }
