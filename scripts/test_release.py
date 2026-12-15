@@ -2014,7 +2014,7 @@ rvoip-rtc = { path = "../rvoip-rtc" }
             release.EXPECTED_PACKAGE_COUNT,
         )
 
-    def test_current_workspace_has_all_49_unique_publishable_packages(self) -> None:
+    def test_current_workspace_has_all_50_unique_publishable_packages(self) -> None:
         root = SCRIPT.parent.parent
         workspace_version = tomllib.loads(
             (root / "Cargo.toml").read_text()
@@ -2023,11 +2023,22 @@ rvoip-rtc = { path = "../rvoip-rtc" }
             root, workspace_version, locked=True
         )
         self.assertEqual(len(packages), release.EXPECTED_PACKAGE_COUNT)
-        self.assertEqual(len(ordered), 49)
+        self.assertEqual(len(ordered), 50)
         self.assertLess(ordered.index("rvoip-sip-core"), ordered.index("rvoip-sip-policy"))
         self.assertLess(ordered.index("rvoip-sip-policy"), ordered.index("rvoip-sip-transport"))
         self.assertLess(ordered.index("rvoip-sip-policy"), ordered.index("rvoip-sip"))
         self.assertLess(ordered.index("rvoip-sip"), ordered.index("rvoip"))
+        # rvoip-core's tests use the testkit, which depends on rvoip-core. The
+        # dev-dependency is path-only, so core still publishes first.
+        self.assertLess(ordered.index("rvoip-core"), ordered.index("rvoip-testkit"))
+        self.assertEqual(
+            [
+                (dependency["kind"], dependency["req"])
+                for dependency in packages["rvoip-core"]["dependencies"]
+                if dependency["name"] == "rvoip-testkit"
+            ],
+            [("dev", "*")],
+        )
         self.assertIn("rvoip-audio-send-queue", packages)
         self.assertIn("rvoip-sip-dialog", packages)
         self.assertIn("rvoip-sip-transport", packages)

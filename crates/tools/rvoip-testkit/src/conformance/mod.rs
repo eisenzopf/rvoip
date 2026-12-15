@@ -14,6 +14,10 @@
 //! Every suite writes under identifiers unique to the run, so it can run
 //! against a shared durable store that already holds data, and it never
 //! deletes anything it did not write.
+//!
+//! A later release may check more of the trait's documented contract, so a
+//! store that breaks a rule no suite checked before can start failing after an
+//! upgrade.
 
 mod conversation_store;
 mod message_store;

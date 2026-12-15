@@ -131,7 +131,7 @@ IVR, a B2BUA, then browser and voice-AI gateways.
 
 ## You need one crate
 
-The workspace contains 47 crates. You import **one** of them; it pulls in
+The workspace publishes 50 crates. You import **one** of them; it pulls in
 everything it needs. The rest are internal layers you never name in your own
 `Cargo.toml`.
 
@@ -145,6 +145,7 @@ everything it needs. The rest are internal layers you never name in your own
 | Amazon Connect A2A callers bridged to an external agent | [`rvoip-amazon-a2a`](crates/extensions/rvoip-amazon-a2a) | — |
 | SIP calls delivered to Amazon Connect agents | [`rvoip-amazon-connect`](crates/webrtc/rvoip-amazon-connect) | — |
 | Media fan-out over Media over QUIC | [`rvoip-moq`](crates/moq/rvoip-moq) | — |
+| Tests for your own adapter, media code or store backend (dev-dependency) | [`rvoip-testkit`](crates/tools/rvoip-testkit) | — |
 
 Two shortcuts:
 

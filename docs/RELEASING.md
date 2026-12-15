@@ -1,6 +1,6 @@
 # Unified Workspace Release
 
-All 49 publishable workspace crates use `[workspace.package].version` and ship
+All 50 publishable workspace crates use `[workspace.package].version` and ship
 together. `scripts/release.sh` is the only release authority; it discovers the
 package graph from Cargo metadata and publishes normal/build dependencies
 before their dependents.
@@ -197,7 +197,7 @@ setting changes.
 The underlying `scripts/release.sh prepare` command rejects unstable SemVer
 strings, version downgrades, versions already present on crates.io, dirty
 trees, missing internal dependency versions, and a workspace inventory other
-than the expected 49 publishable packages. It updates package inheritance and
+than the expected 50 publishable packages. It updates package inheritance and
 the lockfile transactionally.
 
 ### Version references
@@ -350,7 +350,7 @@ scripts/release.sh verify --version X.Y.Z \
   --remote-qualification /path/to/aggregate.json
 ```
 
-Verification still validates the unified workspace metadata, exact 46-crate
+Verification still validates the unified workspace metadata, exact 50-crate
 package inventory, package file manifests, and registry-resolvable archive
 hashes. Before first publication, Cargo cannot build a dependent `.crate`
 archive until that crate's new internal dependency version is visible on
@@ -581,7 +581,7 @@ An interrupted run is resumable. A version already on crates.io is skipped
 only when its registry checksum matches the locally verified `.crate` artifact;
 any mismatch fails closed.
 
-After all 46 versions are visible, the workflow creates the protected
+After all 50 versions are visible, the workflow creates the protected
 annotated tag and GitHub release with generated notes listing merged PRs by
 release-note label. It refuses to tag or release a partial crates.io
 publication. An interrupted publication is resumable; an existing version is

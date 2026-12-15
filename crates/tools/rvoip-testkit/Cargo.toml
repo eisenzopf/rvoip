@@ -1,13 +1,16 @@
 [package]
 name = "rvoip-testkit"
-description = "Reusable fakes and conformance suites for testing rvoip adapters, media streams and stores"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+documentation.workspace = true
+authors.workspace = true
 rust-version.workspace = true
-# Dev-only for now: it ships no runtime code, and keeping it unpublished keeps
-# the release's publishable crate count and publish order unchanged.
-publish = false
+categories.workspace = true
+keywords.workspace = true
+description = "Reusable fakes and conformance suites for testing rvoip adapters, media streams and stores"
 
 [dependencies]
 rvoip-core.workspace = true

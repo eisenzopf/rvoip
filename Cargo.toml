@@ -251,6 +251,7 @@ rvoip-harness       = { path = "crates/extensions/rvoip-harness", version = "0.5
 rvoip-amazon-a2a    = { path = "crates/extensions/rvoip-amazon-a2a", version = "0.5.10" }
 rvoip-webex-byova   = { path = "crates/extensions/rvoip-webex-byova", version = "0.5.10" }
 rvoip-vapi          = { path = "crates/extensions/rvoip-vapi", version = "0.5.10" }
+rvoip-testkit       = { path = "crates/tools/rvoip-testkit", version = "0.5.10" }
 rvoip               = { path = "crates/rvoip", version = "0.5.10" }
 rvoip-uctp          = { path = "crates/uctp/rvoip-uctp", version = "0.5.10" }
 rvoip-quic          = { path = "crates/uctp/rvoip-quic", version = "0.5.10" }
