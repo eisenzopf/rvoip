@@ -701,12 +701,14 @@ async fn sip_calls_are_fully_released_and_the_limit_answers_503() {
 /// the call's Session, and is ended with the caller's.
 #[tokio::test]
 async fn a_sip_employee_leg_belongs_to_its_call_and_ends_with_it() {
+    // Generated, so that no credential is written in the source.
+    let password = uuid::Uuid::new_v4().simple().to_string();
     let app = RvoipApp::builder()
         .customers(CustomerPolicy::sip_only())
         .sip(
             sip_customers()
                 .allow(Role::Employee, [Capability::Voice])
-                .registrar_users([("alice", "test-only")]),
+                .registrar_users([("alice", password.as_str())]),
         )
         .employees(EmployeePolicy::named(["alice"]))
         .assignment(AssignmentPolicy::fixed("alice"))
@@ -718,7 +720,7 @@ async fn a_sip_employee_leg_belongs_to_its_call_and_ends_with_it() {
 
     let (alice, _) = sip_endpoint("alice").await;
     let registration = alice
-        .register(format!("sip:{gateway}"), "alice", "test-only")
+        .register(format!("sip:{gateway}"), "alice", password.as_str())
         .with_from_uri("sip:alice@test.local")
         .with_expires(300)
         .send()
