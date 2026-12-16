@@ -42,8 +42,8 @@ The proof verifies:
 
 - Alice registers through SIP REGISTER.
 - The customer connects through WebRTC WS signaling.
-- A browser-style `rvoip-chat` DataChannel message becomes a persisted
-  `rvoip-core::Message`.
+- A chat message on the customer's `rvoip-messages` DataChannel becomes a
+  persisted `rvoip-core::Message`, and Alice's reply comes back on that channel.
 - Escalation fails unless Alice has a live registrar Contact.
 - The gateway sends a real SIP INVITE to Alice's registered Contact.
 - `bridge_connections(customer_webrtc, alice_sip)` creates the bridge.
@@ -73,7 +73,11 @@ Then:
 The customer page starts as WebRTC chat only. When **Call Alice** is clicked,
 the page requests microphone permission, adds the audio track, renegotiates the
 same WebRTC peer connection through the WS signaler, then sends the escalation
-command over the `rvoip-chat` DataChannel.
+command over the chat DataChannel.
+
+Chat uses the public `rvoip.data.v1` framing in both directions: the page opens
+one DataChannel labelled `rvoip-messages` with that subprotocol. `encodeChat`
+and `decodeChat` in `static/customer.html` are all a browser client needs.
 
 ## Architecture
 
@@ -97,8 +101,8 @@ flowchart LR
 - `rvoip` now exposes `rvoip::app`, a high-level app/gateway builder that owns
   service startup, assignment policy, message callbacks, registrar-backed SIP
   contact resolution, escalation, and bridge events.
-- `rvoip-webrtc` now observes inbound DataChannels labeled `rvoip-chat` and
-  emits normalized adapter messages.
+- `rvoip-webrtc` observes inbound DataChannels and emits normalized adapter
+  messages.
 - `rvoip-core::Orchestrator` persists those adapter messages as `Message`
   records and emits `Event::MessageReceived`.
 - `rvoip-webrtc` can accept DataChannel-only WebRTC connections and seed audio

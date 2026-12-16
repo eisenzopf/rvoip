@@ -10,7 +10,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
-rvoip = { version = "0.5.11", path = "../../crates/rvoip", features = ["app"] }
+rvoip = { version = "0.5.11", path = "../../crates/rvoip", features = ["app", "opus"] }
 rvoip-core = { version = "0.5.11", path = "../../crates/foundation/rvoip-core" }
 rvoip-media-core = { version = "0.5.11", path = "../../crates/media/media-core", features = ["opus"] }
 rvoip-sip = { version = "0.5.11", path = "../../crates/sip/rvoip-sip" }

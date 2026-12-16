@@ -48,7 +48,10 @@ Its DataChannel cache keys now combine exact label and reliability policy;
 callers must not parse those private cache keys and should use adapter
 DataMessage methods instead.
 
-Legacy WebRTC text messages remain accepted. Only the reserved
+Legacy WebRTC text messages remain accepted. Messages rvoip sends are always
+framed, on an `rvoip.data.v1` channel: the one the peer opened with that
+subprotocol and the same label and reliability, or else a new one. They are
+never sent back on a legacy channel. Only the reserved
 `rvoip-chat` and `rvoip-messages` labels project into the legacy rvoip message
 store; arbitrary DataMessages are delivered exactly once on the typed event
 surface. The global cross-crate form omits body bytes, message ID, label, and

@@ -507,6 +507,32 @@ mod tests {
         assert_eq!(output, input);
     }
 
+    /// Browser clients write this envelope by hand, so its bytes are public.
+    /// The frame came from `encodeChat` in example 12's `customer.html`.
+    #[test]
+    fn the_text_frame_matches_what_browser_clients_send() {
+        const FRAME: &str = "rvoip-data-v1:UlZETQEAAQAAAAAAAA4ACwAZAAAABnJ2b2lwLW1lc3NhZ2VzbXNnX2Jyb3dzZXJ0ZXh0L3BsYWluOyBjaGFyc2V0PXV0Zi04aMOpbGxv";
+        let message = DataMessage {
+            message_id: MessageId::from_string("msg_browser"),
+            ..DataMessage::reliable("rvoip-messages", "text/plain; charset=utf-8", "h\u{e9}llo")
+        };
+        assert_eq!(
+            encode_data_message(&message).expect("encode"),
+            EncodedDataMessage::Text(FRAME.into())
+        );
+        assert_eq!(
+            decode_data_message(
+                "rvoip-messages",
+                DATA_MESSAGE_SUBPROTOCOL,
+                DataReliability::ReliableOrdered,
+                FRAME.as_bytes(),
+                true,
+            )
+            .expect("decode"),
+            message
+        );
+    }
+
     #[test]
     fn binary_envelope_round_trips_all_fields() {
         let input = message(
