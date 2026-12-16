@@ -168,8 +168,8 @@ These drive the requirements in §4 subsections "UCTP server", "WebRTC interop",
 ### AI voice harness (in-process AI mode only)
 The harness is the runtime rvoip provides for **in-process** AI workers — i.e., when Thelve says "attach AI to this Connection" rather than "bridge this Connection to that SIP URI." For AI workers presented as SIP endpoints, no harness involvement: standard SIP bridging applies and ASR/TTS live in the remote AI service.
 
-- The AI dialog loop **runs inside rvoip** in this mode: it consumes ASR transcript turns, calls a `DialogManager` trait Thelve implements, and plays the returned text via TTS.
-- Provider traits (`AsrProvider`, `TtsProvider`, `DialogManager`, `RecordingSink`) are **remote-capable**: implementations may run in-process or proxy to a separate gRPC/streaming service. The trait surface is the same. Audio streams sub-200ms reflexes (barge-in, fillers) stay in-process; the dialog brain may be remote.
+- The AI dialog loop **runs inside rvoip** in this mode: it consumes ASR transcript turns, calls the `DialogSession` that a `DialogProvider` Thelve implements opened for this call, and plays the returned text via TTS.
+- Provider traits (`AsrProvider`, `TtsProvider`, `DialogProvider`, `RecordingSink`) are **remote-capable**: implementations may run in-process or proxy to a separate gRPC/streaming service. The trait surface is the same. Audio streams sub-200ms reflexes (barge-in, fillers) stay in-process; the dialog brain may be remote.
 - Barge-in: when caller speech is detected during AI TTS playback, cut the TTS and start listening.
 - Filler/backchannel: short pre-recorded "uh-huh"/breathing fillers played locally during long LLM thinks. Optional, default on.
 - Replaceable per-call: Thelve can detach an AI runtime mid-call (escalation, handoff, bridge-back) and the harness winds the runtime down cleanly.
@@ -181,7 +181,7 @@ The harness is the runtime rvoip provides for **in-process** AI workers — i.e.
 - **vCon signing and encryption.** The automatic core path persists unsigned canonical JSON. `rvoip-vcon` offers explicit JWS General JSON signing and signature appending for consumers that need one or more signers. JWE is not implemented; deployments provide encryption at rest or an external envelope. STIR/SHAKEN PASSporTs ride in `parties[].stir`. See §7 for the security model.
 - **`VconReady` carries the finalized vCon handle.** Consumers retrieve the exact bytes via the configured `VconStore` (see `INTERFACE_DESIGN.md` §11). `RecordingComplete.vcon_ref` remains unwired in 0.3.3; recording completion and Session-level vCon finalization are separate events.
 - **vCon-without-audio is a feature, not an error.** Transcript-only and metadata-only Sessions still produce a complete vCon. This is the durable audit primitive across all rvoip Sessions.
-- **Dual ASR when in-process AI is on the call.** When the in-process AI harness is active *and* transcription is enabled, two ASR sessions run on the same audio: the **dialog ASR** (drives the `DialogManager`, tuned for low-latency partials and turn-taking) and the **transcription ASR** (feeds `TranscriptTurn` events and the vCon's `analysis[]` entries, tuned for fidelity, diarization, and final accuracy). They may use different providers and configurations. They never share session state. The same applies to the AI-listener bridge — the listener's ASR is a separate session from any worker-leg transcription ASR.
+- **Dual ASR when in-process AI is on the call.** When the in-process AI harness is active *and* transcription is enabled, two ASR sessions run on the same audio: the **dialog ASR** (drives the `DialogSession`, tuned for low-latency partials and turn-taking) and the **transcription ASR** (feeds `TranscriptTurn` events and the vCon's `analysis[]` entries, tuned for fidelity, diarization, and final accuracy). They may use different providers and configurations. They never share session state. The same applies to the AI-listener bridge — the listener's ASR is a separate session from any worker-leg transcription ASR.
 
 ### Registration event emission
 - registrar-core remains the SIP registrar; rvoip does not store registrations.
@@ -463,7 +463,7 @@ This makes the vCon the canonical AI training/audit record for every AI-handled 
 
 - **`AsrProvider` / `AsrSession`** — start session, push audio frames, receive transcript events (partials and finals), finish/cancel.
 - **`TtsProvider` / `TtsStream`** — synthesize a request to an audio frame stream; cancellable.
-- **`DialogManager`** — `start_call`, `on_transcript(turn) -> DialogTurn`, `on_dtmf(digit) -> DialogTurn`, `end_call`. Thelve implements this; the implementation may itself be a streaming proxy to a remote LLM service.
+- **`DialogProvider` / `DialogSession`** — `open(context)` one session per attachment, then `start`, `turn(transcript) -> DialogAction`, `on_input(digit) -> DialogAction`, `close(outcome)`. Thelve implements this; the implementation may itself be a streaming proxy to a remote LLM service.
 - **`RecordingSink`** — `start_recording(session, connection)`, `write_audio(frame)`, `stop_recording()`. Sink is provided per-tenant.
 
 ### 11.2 Provider registry — Thelve owns, rvoip consumes

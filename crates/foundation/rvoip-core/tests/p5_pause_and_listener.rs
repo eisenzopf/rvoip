@@ -8,7 +8,7 @@ use rvoip_core::adapter::{
 };
 use rvoip_core::capability::{CapabilityDescriptor, CodecInfo, NegotiatedCodecs};
 use rvoip_core::commands::{
-    AttachmentRef, InboundAction, ListenerSink, ListenerTarget, RecordingTarget,
+    AiAttachOptions, AttachmentRef, InboundAction, ListenerSink, ListenerTarget, RecordingTarget,
 };
 use rvoip_core::config::Config;
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
@@ -457,10 +457,10 @@ async fn terminal_ai_route_removes_attachment_owner() {
     let (orch, _events, stream, connid) = setup().await;
     orch.register_asr_provider("terminal-ai", Arc::new(NoOpAsrProvider));
     orch.register_tts_provider("terminal-ai", Arc::new(NoOpTtsProvider));
-    orch.register_dialog_manager("terminal-ai", Arc::new(ListenOnlyDialog));
+    orch.register_dialog_provider("terminal-ai", Arc::new(ListenOnlyDialog));
     let mut normalized = orch.subscribe_events();
     let attachment_id = orch
-        .attach_ai(connid, "terminal-ai", HashMap::new())
+        .attach_ai(connid, AiAttachOptions::new("terminal-ai"))
         .await
         .expect("AI attachment");
 
@@ -497,7 +497,7 @@ async fn abrupt_connection_end_removes_every_observer_registry_entry() {
     );
     orch.register_asr_provider("cleanup", Arc::new(NoOpAsrProvider));
     orch.register_tts_provider("cleanup", Arc::new(NoOpTtsProvider));
-    orch.register_dialog_manager("cleanup", Arc::new(ListenOnlyDialog));
+    orch.register_dialog_provider("cleanup", Arc::new(ListenOnlyDialog));
 
     let recording_id = orch
         .start_recording(RecordingTarget::Connection(connid.clone()), "cleanup")
@@ -508,7 +508,7 @@ async fn abrupt_connection_end_removes_every_observer_registry_entry() {
         .await
         .expect("transcription");
     let ai_id = orch
-        .attach_ai(connid.clone(), "cleanup", HashMap::new())
+        .attach_ai(connid.clone(), AiAttachOptions::new("cleanup"))
         .await
         .expect("AI");
     let listener_id = orch
@@ -625,13 +625,16 @@ async fn disconnect_during_ai_setup_cannot_install_or_emit_stale_attachment() {
         setup_with_adapter(adapter, adapter_events, stream).await;
     orch.register_asr_provider("race-ai", Arc::new(NoOpAsrProvider));
     orch.register_tts_provider("race-ai", Arc::new(NoOpTtsProvider));
-    orch.register_dialog_manager("race-ai", Arc::new(ListenOnlyDialog));
+    orch.register_dialog_provider("race-ai", Arc::new(ListenOnlyDialog));
     let mut normalized_events = orch.subscribe_events();
 
     let attachment = {
         let orch = Arc::clone(&orch);
         let connid = connid.clone();
-        tokio::spawn(async move { orch.attach_ai(connid, "race-ai", HashMap::new()).await })
+        tokio::spawn(async move {
+            orch.attach_ai(connid, AiAttachOptions::new("race-ai"))
+                .await
+        })
     };
     gate.entered.notified().await;
     adapter_events

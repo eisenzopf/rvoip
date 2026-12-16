@@ -6,11 +6,10 @@ mod ai_providers;
 use ai_providers::RegisterAiProviders as _;
 use rvoip_testkit::accepted_inbound_call;
 
-use rvoip_core::commands::{AttachmentRef, RecordingTarget};
+use rvoip_core::commands::{AiAttachOptions, AttachmentRef, RecordingTarget};
 use rvoip_core::config::{QuotaUsage, TenantQuotas};
 use rvoip_core::ids::TenantId;
 use rvoip_harness::VecRecordingSink;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 fn usage(configured: Option<usize>, in_use: usize, available: Option<usize>) -> QuotaUsage {
@@ -136,7 +135,7 @@ async fn ai_usage_moves_on_attach_detach_and_resize() {
     );
 
     let first = orch
-        .attach_ai(call.connection_id.clone(), "test", HashMap::new())
+        .attach_ai(call.connection_id.clone(), AiAttachOptions::new("test"))
         .await
         .unwrap();
     assert_eq!(
@@ -144,7 +143,7 @@ async fn ai_usage_moves_on_attach_detach_and_resize() {
         usage(Some(1), 1, Some(0))
     );
     assert!(orch
-        .attach_ai(call.connection_id.clone(), "test", HashMap::new())
+        .attach_ai(call.connection_id.clone(), AiAttachOptions::new("test"))
         .await
         .is_err());
     assert_eq!(
@@ -159,7 +158,7 @@ async fn ai_usage_moves_on_attach_detach_and_resize() {
         usage(Some(2), 1, Some(1))
     );
     let second = orch
-        .attach_ai(call.connection_id.clone(), "test", HashMap::new())
+        .attach_ai(call.connection_id.clone(), AiAttachOptions::new("test"))
         .await
         .unwrap();
     assert_eq!(
@@ -191,7 +190,7 @@ async fn unlimited_ai_usage_counts_live_attachments() {
     call.register_ai_providers();
     let orch = &call.orch;
     let aid = orch
-        .attach_ai(call.connection_id.clone(), "test", HashMap::new())
+        .attach_ai(call.connection_id.clone(), AiAttachOptions::new("test"))
         .await
         .unwrap();
     assert_eq!(orch.tenant_ai_usage(&call.tenant), usage(None, 1, None));

@@ -1919,7 +1919,7 @@ pub struct Orchestrator {
     /// `start_recording` / `start_transcription` resolve the name.
     asr_providers: Arc<DashMap<String, Arc<dyn crate::harness::AsrProvider>>>,
     tts_providers: Arc<DashMap<String, Arc<dyn crate::harness::TtsProvider>>>,
-    dialog_managers: Arc<DashMap<String, Arc<dyn crate::harness::DialogManager>>>,
+    dialog_providers: Arc<DashMap<String, Arc<dyn crate::harness::DialogProvider>>>,
     recording_sinks: Arc<DashMap<String, Arc<dyn crate::harness::RecordingSink>>>,
     recording_sink_factories: Arc<DashMap<String, Arc<dyn crate::harness::RecordingSinkFactory>>>,
     conferences: Arc<DashMap<crate::conference::ConferenceId, Arc<crate::conference::Conference>>>,
@@ -2585,15 +2585,23 @@ impl QualityAggregator {
 /// allocation shared between the task and the attachment handle.
 #[derive(Default)]
 pub(crate) struct AiProviderStatus {
-    /// Set when `AsrStream::close` returns an error.
-    close_failed: AtomicBool,
-    /// Set when a provider fails on its own (not during teardown); read for
-    /// [`Event::AiTerminated`].
-    failure: OnceLock<AiTerminalFailure>,
+    /// Set when a provider's `close` returns an error or runs out of time.
+    close_failure: OnceLock<ProviderTeardownFailure>,
+    /// Why the attachment ended, given to `DialogSession::close` and reported
+    /// by [`Event::AiTerminated`]. The first cause recorded stands: whatever
+    /// the attachment task saw, or what its teardown was triggered by.
+    outcome: OnceLock<AiTerminalOutcome>,
     /// [`AI_PENDING`], then [`AI_ANNOUNCED`] once `AiAttached` is emitted or
     /// [`AI_ENDED_UNANNOUNCED`] if teardown claimed it first (it raced a
     /// drain): such an attachment ends without `AiTeardownFailed`/`AiDetached`.
     announce: AtomicU8,
+}
+
+/// What an AI attachment's dialog session is called for next.
+enum AiDialogStep {
+    Start,
+    Input(crate::harness::DialogInputEvent),
+    Turn(crate::harness::AsrResult),
 }
 
 pub(crate) struct AiAttachmentHandle {
@@ -2607,7 +2615,7 @@ pub(crate) struct AiAttachmentHandle {
     /// The Session and the AI Participant this attachment joined to it. The
     /// Participant leaves the Session when the attachment is removed.
     pub participant: Option<(SessionId, ParticipantId)>,
-    /// Keeps DTMF routed to the attachment, when its dialog manager takes it.
+    /// Keeps DTMF routed to the attachment, when its dialog provider takes it.
     pub _input: Option<crate::ai_input::AiInputRegistration>,
 }
 
@@ -2616,6 +2624,12 @@ const AI_ANNOUNCED: u8 = 1;
 const AI_ENDED_UNANNOUNCED: u8 = 2;
 
 impl AiProviderStatus {
+    /// Record why the attachment ended unless a cause is already recorded,
+    /// and return the one that stands.
+    fn end_with(&self, outcome: AiTerminalOutcome) -> AiTerminalOutcome {
+        *self.outcome.get_or_init(|| outcome)
+    }
+
     /// Claim the right to emit `AiAttached`; false once teardown claimed it.
     fn try_announce(&self) -> bool {
         self.announce
@@ -2639,6 +2653,61 @@ impl AiProviderStatus {
                 Ordering::Acquire,
             )
             .is_err()
+    }
+}
+
+/// A dialog session that opened and must be closed exactly once.
+///
+/// [`Self::close`] is the normal way. Dropping it instead (the attach failed
+/// or was given up, or the attachment task panicked or was aborted) closes the
+/// session on a tracked task that a drain waits for.
+struct OpenDialogSession {
+    /// `None` once `DialogSession::close` is under way.
+    session: Option<Box<dyn crate::harness::DialogSession>>,
+    orchestrator: Arc<Orchestrator>,
+    status: Arc<AiProviderStatus>,
+}
+
+impl OpenDialogSession {
+    fn session(&mut self) -> &mut dyn crate::harness::DialogSession {
+        self.session
+            .as_deref_mut()
+            .expect("the session is taken only by close, which consumes self")
+    }
+
+    async fn close(mut self, outcome: AiTerminalOutcome, limit: Duration) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        if tokio::time::timeout(limit, session.close(outcome))
+            .await
+            .is_err()
+        {
+            let _ = self
+                .status
+                .close_failure
+                .set(ProviderTeardownFailure::TimedOut);
+        }
+    }
+}
+
+impl Drop for OpenDialogSession {
+    fn drop(&mut self) {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let outcome = self.status.end_with(if std::thread::panicking() {
+            AiTerminalOutcome::Failed(AiTerminalFailure::Provider)
+        } else {
+            AiTerminalOutcome::Ended
+        });
+        let limit = self.orchestrator.provider_teardown_timeout();
+        self.orchestrator.ai_teardown_tasks.spawn(async move {
+            let _ = tokio::time::timeout(limit, session.close(outcome)).await;
+        });
     }
 }
 
@@ -2800,7 +2869,7 @@ impl Orchestrator {
             session_vcons: Arc::new(DashMap::new()),
             asr_providers: Arc::new(DashMap::new()),
             tts_providers: Arc::new(DashMap::new()),
-            dialog_managers: Arc::new(DashMap::new()),
+            dialog_providers: Arc::new(DashMap::new()),
             recording_sinks: Arc::new(DashMap::new()),
             recording_sink_factories: Arc::new(DashMap::new()),
             conferences: Arc::new(DashMap::new()),
@@ -2920,7 +2989,7 @@ impl Orchestrator {
             session_vcons: Arc::new(DashMap::new()),
             asr_providers: Arc::new(DashMap::new()),
             tts_providers: Arc::new(DashMap::new()),
-            dialog_managers: Arc::new(DashMap::new()),
+            dialog_providers: Arc::new(DashMap::new()),
             recording_sinks: Arc::new(DashMap::new()),
             recording_sink_factories: Arc::new(DashMap::new()),
             conferences: Arc::new(DashMap::new()),
@@ -6231,9 +6300,9 @@ impl Orchestrator {
     }
 
     /// Set how long AI-attachment and transcription teardown waits for the
-    /// provider to finish (cancel in-flight TTS, close the ASR stream) before
-    /// the task is aborted. The default is five seconds. A teardown that
-    /// times out or whose ASR close fails emits [`Event::AiTeardownFailed`]
+    /// provider to finish (cancel in-flight TTS, close the ASR stream and the
+    /// dialog session) before the task is aborted. The default is five
+    /// seconds. A teardown that times out or whose ASR close fails emits [`Event::AiTeardownFailed`]
     /// for AI attachments; local routes and admission permits are released
     /// either way.
     pub fn set_provider_teardown_timeout(&self, timeout: Duration) {
@@ -6243,8 +6312,8 @@ impl Orchestrator {
     }
 
     /// Finish an AI attachment teardown: wait (bounded) for the provider task
-    /// to close its ASR stream, release the admission permit, and report the
-    /// attachment terminal.
+    /// to close its ASR stream and dialog session, release the admission
+    /// permit, and report the attachment terminal.
     #[allow(clippy::too_many_arguments)]
     async fn complete_ai_teardown(
         events: &broadcast::Sender<Event>,
@@ -6252,17 +6321,15 @@ impl Orchestrator {
         attachment_id: crate::ids::AiAttachmentId,
         stop: CooperativeStop,
         status: Arc<AiProviderStatus>,
-        trigger: AiTerminalOutcome,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
         timeout: Duration,
         announced: bool,
     ) {
         let outcome = stop.finish(timeout).await.and_then(|()| {
-            if status.close_failed.load(Ordering::Acquire) {
-                Err(ProviderTeardownFailure::CloseFailed)
-            } else {
-                Ok(())
-            }
+            status
+                .close_failure
+                .get()
+                .map_or(Ok(()), |failure| Err(*failure))
         });
         drop(permit);
         // Never report the end of an attachment that was never announced.
@@ -6280,22 +6347,14 @@ impl Orchestrator {
                 },
             );
         }
-        // Built only when someone can receive it. A provider that failed on
-        // its own decides the outcome; otherwise whatever ended the
-        // attachment does.
+        // Built only when someone can receive it.
         if cross_crate_publisher.is_some() || events.receiver_count() > 0 {
-            let outcome = status
-                .failure
-                .get()
-                .copied()
-                .map(AiTerminalOutcome::Failed)
-                .unwrap_or(trigger);
             let _ = Self::emit_to_channels(
                 events,
                 cross_crate_publisher,
                 Event::AiTerminated {
                     attachment_id: attachment_id.clone(),
-                    outcome,
+                    outcome: status.end_with(AiTerminalOutcome::Ended),
                     at: Utc::now(),
                 },
             );
@@ -6335,7 +6394,7 @@ impl Orchestrator {
     }
 
     /// [`Self::remove_ai_owner`], reporting `trigger` as the outcome unless
-    /// the provider already failed on its own.
+    /// the attachment had already ended on its own.
     fn remove_ai_owner_with(
         &self,
         id: &crate::ids::AiAttachmentId,
@@ -6345,8 +6404,10 @@ impl Orchestrator {
             return false;
         };
         self.leave_ai_participant(handle.participant.take());
+        // Recorded before the signal: the task passes it to the dialog session.
+        handle.status.end_with(trigger);
         // Signal rather than abort, so the task still cancels TTS and closes
-        // its ASR stream; the teardown finishes on a spawned task because this
+        // its ASR stream and dialog session; the teardown finishes on a spawned task because this
         // path runs from synchronous Connection cleanup.
         let stop = handle.media.begin_cooperative_stop();
         let permit = handle._permit.take();
@@ -6364,7 +6425,6 @@ impl Orchestrator {
                 attachment_id,
                 stop,
                 status,
-                trigger,
                 permit,
                 timeout,
                 announced,
@@ -6570,16 +6630,21 @@ impl Orchestrator {
             tokio::spawn(async move {
                 let reason = status.wait_terminal().await;
                 if let Some(orchestrator) = weak.upgrade() {
-                    let trigger = match reason {
-                        MediaGraphRouteTerminalReason::SlowConsumerEvicted
-                        | MediaGraphRouteTerminalReason::GraphAborted => {
-                            AiTerminalOutcome::Failed(AiTerminalFailure::Media)
-                        }
-                        _ => AiTerminalOutcome::Ended,
-                    };
-                    orchestrator.remove_ai_owner_with(&attachment_id, trigger);
+                    orchestrator
+                        .remove_ai_owner_with(&attachment_id, Self::ai_route_outcome(reason));
                 }
             });
+        }
+    }
+
+    /// The outcome of an AI attachment whose media route ended first.
+    fn ai_route_outcome(reason: MediaGraphRouteTerminalReason) -> AiTerminalOutcome {
+        match reason {
+            MediaGraphRouteTerminalReason::SlowConsumerEvicted
+            | MediaGraphRouteTerminalReason::GraphAborted => {
+                AiTerminalOutcome::Failed(AiTerminalFailure::Media)
+            }
+            _ => AiTerminalOutcome::Ended,
         }
     }
 
@@ -12810,12 +12875,12 @@ impl Orchestrator {
     ) {
         self.tts_providers.insert(name.into(), provider);
     }
-    pub fn register_dialog_manager(
+    pub fn register_dialog_provider(
         &self,
         name: impl Into<String>,
-        manager: Arc<dyn crate::harness::DialogManager>,
+        provider: Arc<dyn crate::harness::DialogProvider>,
     ) {
-        self.dialog_managers.insert(name.into(), manager);
+        self.dialog_providers.insert(name.into(), provider);
     }
     pub fn register_recording_sink(
         &self,
@@ -14058,12 +14123,21 @@ impl Orchestrator {
 
     // --- P5 AI harness --------------------------------------------------
 
-    /// P5 — attach an AI runtime to a Connection. Uses registered
-    /// AsrProvider + DialogManager + TtsProvider names looked up from
-    /// `config`. Returns the AiAttachmentId for detach.
+    /// P5 — attach an AI agent to a Connection, using the ASR, TTS and dialog
+    /// providers registered under the names in `options`. Returns the
+    /// AiAttachmentId for detach.
     ///
-    /// `config["asr"]` / `config["tts"]` / `config["dialog"]` keys
-    /// must point to registered providers.
+    /// The [`DialogProvider`](crate::harness::DialogProvider) opens one
+    /// [`DialogSession`](crate::harness::DialogSession) for this attachment
+    /// before the attachment is announced. If that fails, this returns the
+    /// error and leaves nothing behind. Once the attachment is announced the
+    /// session's `start` runs, and can greet the caller. The session's `close`
+    /// runs once, however the attachment ends, within the provider teardown
+    /// timeout (see [`Self::set_provider_teardown_timeout`]).
+    ///
+    /// A call to the dialog session that takes longer than
+    /// [`AiAttachOptions::with_dialog_timeout`](crate::commands::AiAttachOptions::with_dialog_timeout)
+    /// allows ends the attachment as [`AiTerminalOutcome::TimedOut`].
     ///
     /// P5 barge-in: when ASR yields a partial / final result while a
     /// TTS playback is in flight, the orchestrator cancels the
@@ -14080,17 +14154,16 @@ impl Orchestrator {
     /// dropped and counted in `rvoip_ai_input_dropped_total`
     /// (`kind="empty_transcript"`).
     ///
-    /// DTMF: when the DialogManager's `supports_input` accepts it, each key
+    /// DTMF: when the dialog provider's `supports_input` accepts it, each key
     /// the caller presses is delivered once to `on_input`, in order and never
     /// during a `turn`. A keypress cuts off the reply being prepared or
     /// played; `Event::BargeInDetected` reports speech only. See
-    /// [`DialogManager::on_input`](crate::harness::DialogManager::on_input).
-    #[instrument(skip(self, provider_ref, config), fields(connection_id = %connection_id))]
+    /// [`DialogSession::on_input`](crate::harness::DialogSession::on_input).
+    #[instrument(skip(self, options), fields(connection_id = %connection_id))]
     pub async fn attach_ai(
         self: &Arc<Self>,
         connection_id: ConnectionId,
-        provider_ref: impl Into<String>,
-        config: std::collections::HashMap<String, String>,
+        options: crate::commands::AiAttachOptions,
     ) -> Result<crate::ids::AiAttachmentId> {
         let _admission = self.ai_teardown_tasks.admit();
         if self.ai_draining.load(Ordering::SeqCst) {
@@ -14099,28 +14172,31 @@ impl Orchestrator {
         let _ = self.adapter_for(&connection_id)?;
         let lifecycle_tickets =
             self.capture_connection_lifecycles(std::slice::from_ref(&connection_id))?;
-        // P6 — tenant attribution + AI quota enforcement.
-        let tenant_id = self
-            .session_of(&connection_id)
-            .and_then(|sid| {
-                self.sessions.get(&sid).map(|e| {
-                    self.conversations
-                        .get(
-                            &e.value()
-                                .read()
-                                .expect("sess lock poisoned")
-                                .conversation_id,
-                        )
-                        .map(|c| {
-                            c.value()
-                                .read()
-                                .expect("conv lock poisoned")
-                                .tenant_id
-                                .clone()
-                        })
-                })
+        let session_id = self.session_of(&connection_id);
+        let (conversation_id, caller) = session_id
+            .as_ref()
+            .and_then(|id| self.sessions.get(id))
+            .map(|entry| {
+                let session = entry.value().read().expect("sess lock poisoned");
+                let caller = session
+                    .connections
+                    .get(&connection_id)
+                    .map(|connection| connection.participant_id.clone());
+                (Some(session.conversation_id.clone()), caller)
             })
-            .flatten();
+            .unwrap_or_default();
+        // P6 — tenant attribution + AI quota enforcement.
+        let tenant_id = conversation_id
+            .as_ref()
+            .and_then(|id| self.conversations.get(id))
+            .map(|conversation| {
+                conversation
+                    .value()
+                    .read()
+                    .expect("conv lock poisoned")
+                    .tenant_id
+                    .clone()
+            });
         // V2.B — per-tenant Semaphore admission. Permit stored in the
         // AiAttachmentHandle and released by Drop on detach.
         let ai_permit = if let Some(ref tid) = tenant_id {
@@ -14143,60 +14219,75 @@ impl Orchestrator {
             None
         };
 
-        let provider_ref = provider_ref.into();
-        let asr_name = config
-            .get("asr")
-            .cloned()
-            .unwrap_or_else(|| provider_ref.clone());
-        let tts_name = config
-            .get("tts")
-            .cloned()
-            .unwrap_or_else(|| provider_ref.clone());
-        let dialog_name = config
-            .get("dialog")
-            .cloned()
-            .unwrap_or_else(|| provider_ref.clone());
-
         let asr = self
             .asr_providers
-            .get(&asr_name)
+            .get(options.asr_name())
             .map(|e| Arc::clone(e.value()))
             .ok_or_else(|| {
                 RvoipError::AdmissionRejected("attach_ai: ASR provider not registered")
             })?;
         let tts = self
             .tts_providers
-            .get(&tts_name)
+            .get(options.tts_name())
             .map(|e| Arc::clone(e.value()))
             .ok_or_else(|| {
                 RvoipError::AdmissionRejected("attach_ai: TTS provider not registered")
             })?;
-        let dialog = self
-            .dialog_managers
-            .get(&dialog_name)
+        let dialog_provider = self
+            .dialog_providers
+            .get(options.dialog_name())
             .map(|e| Arc::clone(e.value()))
             .ok_or_else(|| {
-                RvoipError::AdmissionRejected("attach_ai: DialogManager not registered")
+                RvoipError::AdmissionRejected("attach_ai: dialog provider not registered")
             })?;
 
         let aid = crate::ids::AiAttachmentId::new();
+        let dialog_timeout = options.dialog_timeout;
+        let provider_ref = options.agent;
 
-        let stream: Arc<dyn crate::harness::AsrStream> = Arc::from(
-            asr.open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
-                .await?,
-        );
+        // Opened before the ASR stream, so a slow open leaves no stream idle.
+        let mut context = crate::harness::DialogContext::new(aid.clone(), connection_id.clone());
+        context.session_id = session_id;
+        context.conversation_id = conversation_id;
+        context.caller = caller;
+        context.metadata = options.metadata;
+        let session = tokio::time::timeout(dialog_timeout, dialog_provider.open(context))
+            .await
+            .map_err(|_| {
+                RvoipError::AdmissionRejected("attach_ai: dialog session did not open in time")
+            })??;
+        let status = Arc::new(AiProviderStatus::default());
+        // From here on every way out of this attach closes the session.
+        let mut dialog = OpenDialogSession {
+            session: Some(session),
+            orchestrator: Arc::clone(self),
+            status: Arc::clone(&status),
+        };
+
+        let stream: Arc<dyn crate::harness::AsrStream> = match asr
+            .open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
+            .await
+        {
+            Ok(stream) => Arc::from(stream),
+            Err(error) => {
+                status.end_with(AiTerminalOutcome::Failed(AiTerminalFailure::Provider));
+                return Err(error);
+            }
+        };
         let (route, mut receiver) = match self
             .media_tap_for_connection(connection_id.clone(), 64)
             .await
         {
             Ok(tap) => tap,
             Err(error) => {
+                status.end_with(AiTerminalOutcome::Failed(AiTerminalFailure::Media));
                 let _ = stream.close().await;
                 return Err(error);
             }
         };
+        let route_status = route.status();
 
-        let (input_registration, mut input) = if dialog
+        let (input_registration, mut input) = if dialog_provider
             .supports_input(crate::harness::DialogInputKind::Dtmf)
         {
             let (registration, queue) = self.ai_inputs.register(connection_id.clone(), aid.clone());
@@ -14212,24 +14303,40 @@ impl Orchestrator {
         // `stop` fires on detach/Connection teardown (parent token) or when
         // either loop below ends on its own (local cancel).
         let stop = media.shutdown_token().child_token();
-        let status = Arc::new(AiProviderStatus::default());
-        let close_failed_for_task = Arc::clone(&status);
-        let push_failure = Arc::clone(&status);
-        let dialog_failure = Arc::clone(&status);
+        let status_for_task = Arc::clone(&status);
         // Half of the teardown budget lets an in-flight TTS playback cancel;
-        // the ASR close is always attempted afterwards.
-        let loop_grace = self.provider_teardown_timeout() / 2;
+        // the ASR stream and dialog session are always closed afterwards.
+        let teardown_timeout = self.provider_teardown_timeout();
+        let loop_grace = teardown_timeout / 2;
+        // The agent says nothing before the attachment is announced.
+        let (announced, wait_announced) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let connection_id = connection_id_for_task;
+            let status = status_for_task;
             let stream_for_push = Arc::clone(&stream);
             let stop_for_push = stop.clone();
+            let status_for_push = Arc::clone(&status);
             let push_loop = async move {
                 loop {
                     let frame = tokio::select! {
                         _ = stop_for_push.cancelled() => break,
                         frame = receiver.recv() => frame,
                     };
-                    let Some(frame) = frame else { break };
+                    let Some(frame) = frame else {
+                        // The route ended first. Find out why before the
+                        // dialog session is closed with that reason.
+                        if let Some(route) = &route_status {
+                            tokio::select! {
+                                _ = stop_for_push.cancelled() => {}
+                                reason = tokio::time::timeout(loop_grace, route.wait_terminal()) => {
+                                    if let Ok(reason) = reason {
+                                        status_for_push.end_with(Self::ai_route_outcome(reason));
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    };
                     let pushed = tokio::select! {
                         _ = stop_for_push.cancelled() => break,
                         pushed = stream_for_push.push(frame) => pushed,
@@ -14238,25 +14345,48 @@ impl Orchestrator {
                         // A failure while tearing down is not the reason the
                         // attachment ended.
                         if !stop_for_push.is_cancelled() {
-                            let _ = push_failure.failure.set(AiTerminalFailure::Provider);
+                            status_for_push
+                                .end_with(AiTerminalOutcome::Failed(AiTerminalFailure::Provider));
                         }
                         break;
                     }
                 }
             };
             let dialog_loop = async {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    announced = wait_announced => if announced.is_err() { return },
+                }
                 let mut speech = crate::ai_speech::AiSpeech::new(&*stream);
+                let mut starting = true;
                 loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => break,
-                        event = input.next(), if input.is_enabled() => Err(event),
-                        next = speech.next() => Ok(next),
-                    };
-                    let turn = match next {
-                        Err(event) => tokio::select! {
+                    let next = if std::mem::take(&mut starting) {
+                        AiDialogStep::Start
+                    } else {
+                        tokio::select! {
+                            biased;
                             _ = stop.cancelled() => break,
-                            turn = async {
+                            event = input.next(), if input.is_enabled() => AiDialogStep::Input(event),
+                            next = speech.next() => match next {
+                                Some(result) if result.is_final => AiDialogStep::Turn(result),
+                                Some(_) => continue,
+                                None => break,
+                            },
+                        }
+                    };
+                    // The limit covers the session's own time only.
+                    let replied = match next {
+                        AiDialogStep::Start => tokio::select! {
+                            _ = stop.cancelled() => break,
+                            replied = tokio::time::timeout(
+                                dialog_timeout,
+                                dialog.session().start(),
+                            ) => replied,
+                        },
+                        AiDialogStep::Input(event) => tokio::select! {
+                            _ = stop.cancelled() => break,
+                            replied = async {
                                 let stream_id = me
                                     .ai_audio_stream(&connection_id)
                                     .await
@@ -14264,25 +14394,29 @@ impl Orchestrator {
                                 let caller_input =
                                     crate::harness::DialogInput::new(connection_id.clone(), event)
                                         .with_stream_id(stream_id);
-                                dialog.on_input(&caller_input).await
-                            } => turn,
+                                tokio::time::timeout(
+                                    dialog_timeout,
+                                    dialog.session().on_input(&caller_input),
+                                )
+                                .await
+                            } => replied,
                         },
-                        Ok(next) => {
-                            let Some(asr_result) = next else { break };
-                            if !asr_result.is_final {
-                                continue;
-                            }
-                            tokio::select! {
-                                _ = stop.cancelled() => break,
-                                turn = dialog.turn(&asr_result) => turn,
-                            }
-                        }
+                        AiDialogStep::Turn(transcript) => tokio::select! {
+                            _ = stop.cancelled() => break,
+                            replied = tokio::time::timeout(
+                                dialog_timeout,
+                                dialog.session().turn(&transcript),
+                            ) => replied,
+                        },
                     };
-                    let action = match turn {
-                        Ok(a) => a,
-                        Err(_) => {
+                    let action = match replied {
+                        Ok(Ok(action)) => action,
+                        failed => {
                             if !stop.is_cancelled() {
-                                let _ = dialog_failure.failure.set(AiTerminalFailure::Provider);
+                                status.end_with(match failed {
+                                    Err(_) => AiTerminalOutcome::TimedOut,
+                                    Ok(_) => AiTerminalOutcome::Failed(AiTerminalFailure::Provider),
+                                });
                             }
                             break;
                         }
@@ -14390,16 +14524,23 @@ impl Orchestrator {
                                 });
                             }
                         }
+                        // `DialogAction` is `#[non_exhaustive]`. Every action
+                        // this version defines is handled above.
+                        _ => continue,
                     }
                 }
             };
-            tokio::pin!(push_loop, dialog_loop);
+            // Boxed so that both loops can be dropped before the session is
+            // closed: a call still in progress borrows it.
+            let mut push_loop = Box::pin(push_loop);
+            let mut dialog_loop = Box::pin(dialog_loop);
             let mut push_done = false;
             let mut dialog_done = false;
             tokio::select! {
                 _ = &mut push_loop => push_done = true,
                 _ = &mut dialog_loop => dialog_done = true,
             }
+            let outcome = status.end_with(AiTerminalOutcome::Ended);
             // Whichever way the first loop ended, stop the other one
             // cooperatively so an in-flight TTS playback is cancelled through
             // the provider rather than only by the drop guard.
@@ -14413,12 +14554,18 @@ impl Orchestrator {
                 }
             })
             .await;
-            // Exactly one close attempt per opened stream. Teardown awaits
-            // this under its deadline; abort is only the timeout fallback.
-            if stream.close().await.is_err() {
-                close_failed_for_task
-                    .close_failed
-                    .store(true, Ordering::Release);
+            drop(push_loop);
+            drop(dialog_loop);
+            // Exactly one close attempt per opened stream and session, begun
+            // together so that neither can use up the other's time. Teardown
+            // awaits this under its deadline; abort is only the timeout
+            // fallback.
+            let (stream_closed, ()) =
+                tokio::join!(stream.close(), dialog.close(outcome, teardown_timeout));
+            if stream_closed.is_err() {
+                let _ = status
+                    .close_failure
+                    .set(ProviderTeardownFailure::CloseFailed);
             }
         });
         media.push(route, task);
@@ -14512,6 +14659,7 @@ impl Orchestrator {
             provider_ref,
             at: Utc::now(),
         });
+        let _ = announced.send(());
         drop(lifecycle_guards);
         self.supervise_ai_routes(aid.clone(), statuses);
         Ok(aid)
@@ -14739,6 +14887,7 @@ impl Orchestrator {
             AttachmentRef::Ai(id) => {
                 if let Some((_, mut handle)) = self.ai_attachments.remove(&id) {
                     self.leave_ai_participant(handle.participant.take());
+                    handle.status.end_with(AiTerminalOutcome::Ended);
                     let stop = handle.media.begin_cooperative_stop();
                     let permit = handle._permit.take();
                     let status = Arc::clone(&handle.status);
@@ -14750,7 +14899,6 @@ impl Orchestrator {
                         id,
                         stop,
                         status,
-                        AiTerminalOutcome::Ended,
                         permit,
                         self.provider_teardown_timeout(),
                         announced,

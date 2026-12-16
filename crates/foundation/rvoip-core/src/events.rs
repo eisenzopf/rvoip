@@ -39,67 +39,7 @@ impl ProviderTeardownFailure {
     }
 }
 
-/// How an AI attachment ended, reported by [`Event::AiTerminated`].
-///
-/// A fixed category that is the same for every provider. It never carries
-/// provider text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum AiTerminalOutcome {
-    /// The attachment ended normally: it was detached, its Connection or
-    /// Session ended, its media source closed, or the agent ended the
-    /// dialog itself.
-    Ended,
-    /// The attachment ended because something failed.
-    Failed(AiTerminalFailure),
-    /// The attachment ended because a provider-enforced time limit ran out.
-    /// The built-in harness has no such limit, so it never reports this.
-    TimedOut,
-}
-
-/// What failed when an AI attachment ended with
-/// [`AiTerminalOutcome::Failed`]. A fixed, redacted category.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum AiTerminalFailure {
-    /// A provider failed: ASR refused audio, or the dialog manager returned
-    /// an error.
-    Provider,
-    /// The attachment's media route failed (the graph evicted it as a slow
-    /// consumer or aborted).
-    Media,
-}
-
-impl AiTerminalOutcome {
-    /// Stable lowercase name, used by the cross-crate projection:
-    /// `ended`, `failed` or `timed_out`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ended => "ended",
-            Self::Failed(_) => "failed",
-            Self::TimedOut => "timed_out",
-        }
-    }
-
-    /// The failure category when the attachment failed, otherwise `None`.
-    pub fn failure(self) -> Option<AiTerminalFailure> {
-        match self {
-            Self::Failed(failure) => Some(failure),
-            _ => None,
-        }
-    }
-}
-
-impl AiTerminalFailure {
-    /// Stable lowercase name, used by the cross-crate projection:
-    /// `provider` or `media`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Provider => "provider",
-            Self::Media => "media",
-        }
-    }
-}
+pub use rvoip_core_traits::harness::{AiTerminalFailure, AiTerminalOutcome};
 
 /// Why a recording lost or could not finish its output. Carries no media,
 /// sink error text or other content.

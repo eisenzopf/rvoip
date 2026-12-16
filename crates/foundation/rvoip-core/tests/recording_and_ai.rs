@@ -9,7 +9,7 @@ use rvoip_core::adapter::{
     RejectReason, SignatureHeaders, TransferTarget,
 };
 use rvoip_core::capability::{CapabilityDescriptor, CodecInfo, NegotiatedCodecs};
-use rvoip_core::commands::{InboundAction, RecordingTarget};
+use rvoip_core::commands::{AiAttachOptions, InboundAction, RecordingTarget};
 use rvoip_core::config::Config;
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
 use rvoip_core::conversation::ConversationPolicy;
@@ -426,11 +426,11 @@ async fn attach_ai_emits_ai_attached_and_detach_cleanly() {
     let (orch, _tx, _stream, connid) = setup().await;
     orch.register_asr_provider("noop", Arc::new(NoOpAsrProvider));
     orch.register_tts_provider("noop", Arc::new(NoOpTtsProvider));
-    orch.register_dialog_manager("noop", Arc::new(ListenOnlyDialog));
+    orch.register_dialog_provider("noop", Arc::new(ListenOnlyDialog));
 
     let mut events = orch.subscribe_events();
     let aid = orch
-        .attach_ai(connid, "noop", HashMap::new())
+        .attach_ai(connid, AiAttachOptions::new("noop"))
         .await
         .unwrap();
     let mut saw = false;
@@ -881,9 +881,9 @@ enum BlockAt {
     Next,
     Dialog,
     Tts,
-    /// The dialog manager returns an error on the first turn.
+    /// The dialog session returns an error on the first turn.
     DialogFails,
-    /// The dialog manager ends the dialog on the first turn.
+    /// The dialog session ends the dialog on the first turn.
     DialogEnds,
 }
 
@@ -898,6 +898,7 @@ enum CloseMode {
 struct TeardownProbe {
     opened: std::sync::atomic::AtomicUsize,
     closed: std::sync::atomic::AtomicUsize,
+    sessions_closed: std::sync::atomic::AtomicUsize,
     blocked: std::sync::atomic::AtomicUsize,
     tts_cancelled: std::sync::atomic::AtomicUsize,
 }
@@ -988,8 +989,32 @@ struct BlockingDialog {
 }
 
 #[async_trait::async_trait]
-impl rvoip_harness::DialogManager for BlockingDialog {
-    async fn turn(&self, _: &rvoip_harness::AsrResult) -> RvResult<rvoip_harness::DialogAction> {
+impl rvoip_harness::DialogProvider for BlockingDialog {
+    async fn open(
+        &self,
+        _: rvoip_harness::DialogContext,
+    ) -> RvResult<Box<dyn rvoip_harness::DialogSession>> {
+        Ok(Box::new(BlockingSession {
+            probe: self.probe.clone(),
+            block: self.block,
+        }))
+    }
+}
+
+struct BlockingSession {
+    probe: Arc<TeardownProbe>,
+    block: BlockAt,
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::DialogSession for BlockingSession {
+    async fn close(&mut self, _: rvoip_core::AiTerminalOutcome) {
+        TeardownProbe::bump(&self.probe.sessions_closed);
+    }
+    async fn turn(
+        &mut self,
+        _: &rvoip_harness::AsrResult,
+    ) -> RvResult<rvoip_harness::DialogAction> {
         match self.block {
             BlockAt::Dialog => self.probe.block().await,
             BlockAt::Tts => Ok(rvoip_harness::DialogAction::Say {
@@ -1068,7 +1093,7 @@ async fn ai_fixture(
             close,
         }),
     );
-    orch.register_dialog_manager(
+    orch.register_dialog_provider(
         "blocking",
         Arc::new(BlockingDialog {
             probe: probe.clone(),
@@ -1152,16 +1177,8 @@ async fn ai_teardown_closes_each_opened_stream_once_wherever_providers_block() {
     for block in [BlockAt::Push, BlockAt::Next, BlockAt::Dialog, BlockAt::Tts] {
         for path in [TeardownPath::Detach, TeardownPath::ConnectionEnd] {
             let fx = ai_fixture(block, CloseMode::Ok, None).await;
-            let config = HashMap::from([
-                ("asr".to_string(), "blocking".to_string()),
-                ("dialog".to_string(), "blocking".to_string()),
-                ("tts".to_string(), "blocking".to_string()),
-            ]);
-            let aid = fx
-                .orch
-                .attach_ai(fx.connid.clone(), "blocking", config)
-                .await
-                .unwrap();
+            let options = AiAttachOptions::new("blocking");
+            let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
             let probe = fx.probe.clone();
             wait_until(&format!("{block:?} to block"), || {
                 TeardownProbe::get(&probe.blocked) > 0
@@ -1195,6 +1212,11 @@ async fn ai_teardown_closes_each_opened_stream_once_wherever_providers_block() {
                 TeardownProbe::get(&fx.probe.closed),
                 1,
                 "{block:?}/{path:?}: every opened ASR stream is closed exactly once"
+            );
+            assert_eq!(
+                TeardownProbe::get(&fx.probe.sessions_closed),
+                1,
+                "{block:?}/{path:?}: every opened dialog session is closed exactly once"
             );
             if block == BlockAt::Tts {
                 assert_eq!(
@@ -1255,16 +1277,8 @@ async fn route_failure_and_conversation_close_tear_down_ai_providers() {
             OwnerLossPath::ConversationClose,
         ] {
             let fx = ai_fixture(block, CloseMode::Ok, None).await;
-            let config = HashMap::from([
-                ("asr".to_string(), "blocking".to_string()),
-                ("dialog".to_string(), "blocking".to_string()),
-                ("tts".to_string(), "blocking".to_string()),
-            ]);
-            let aid = fx
-                .orch
-                .attach_ai(fx.connid.clone(), "blocking", config)
-                .await
-                .unwrap();
+            let options = AiAttachOptions::new("blocking");
+            let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
             let probe = fx.probe.clone();
             wait_until(&format!("{block:?} to block"), || {
                 TeardownProbe::get(&probe.blocked) > 0
@@ -1284,6 +1298,11 @@ async fn route_failure_and_conversation_close_tear_down_ai_providers() {
                 TeardownProbe::get(&fx.probe.closed),
                 1,
                 "{block:?}/{path:?}: every opened ASR stream is closed exactly once"
+            );
+            assert_eq!(
+                TeardownProbe::get(&fx.probe.sessions_closed),
+                1,
+                "{block:?}/{path:?}: every opened dialog session is closed exactly once"
             );
             if block == BlockAt::Tts {
                 assert_eq!(
@@ -1324,16 +1343,8 @@ async fn route_failure_and_conversation_close_report_slow_or_failed_provider_clo
             let fx = ai_fixture(BlockAt::Next, close, None).await;
             fx.orch
                 .set_provider_teardown_timeout(Duration::from_millis(200));
-            let config = HashMap::from([
-                ("asr".to_string(), "blocking".to_string()),
-                ("dialog".to_string(), "blocking".to_string()),
-                ("tts".to_string(), "blocking".to_string()),
-            ]);
-            let aid = fx
-                .orch
-                .attach_ai(fx.connid.clone(), "blocking", config)
-                .await
-                .unwrap();
+            let options = AiAttachOptions::new("blocking");
+            let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
             let probe = fx.probe.clone();
             wait_until("ASR next to block", || {
                 TeardownProbe::get(&probe.blocked) > 0
@@ -1362,6 +1373,11 @@ async fn route_failure_and_conversation_close_report_slow_or_failed_provider_clo
                 1,
                 "{close:?}/{path:?}: close is attempted exactly once"
             );
+            assert_eq!(
+                TeardownProbe::get(&fx.probe.sessions_closed),
+                1,
+                "{close:?}/{path:?}: a bad ASR close does not skip the session's"
+            );
         }
     }
 }
@@ -1369,16 +1385,8 @@ async fn route_failure_and_conversation_close_report_slow_or_failed_provider_clo
 #[tokio::test]
 async fn concurrent_duplicate_ai_teardown_closes_once() {
     let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
-    let config = HashMap::from([
-        ("asr".to_string(), "blocking".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
-    let aid = fx
-        .orch
-        .attach_ai(fx.connid.clone(), "blocking", config)
-        .await
-        .unwrap();
+    let options = AiAttachOptions::new("blocking");
+    let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
     let probe = fx.probe.clone();
     wait_until("ASR next to block", || {
         TeardownProbe::get(&probe.blocked) > 0
@@ -1433,6 +1441,7 @@ async fn concurrent_duplicate_ai_teardown_closes_once() {
     }
     assert_eq!(TeardownProbe::get(&fx.probe.opened), 1);
     assert_eq!(TeardownProbe::get(&fx.probe.closed), 1);
+    assert_eq!(TeardownProbe::get(&fx.probe.sessions_closed), 1);
 }
 
 #[tokio::test]
@@ -1451,14 +1460,10 @@ async fn ai_teardown_reports_timeout_and_close_failure_and_releases_the_permit()
         let fx = ai_fixture(BlockAt::Next, close, Some(quotas)).await;
         fx.orch
             .set_provider_teardown_timeout(Duration::from_millis(200));
-        let config = HashMap::from([
-            ("asr".to_string(), "blocking".to_string()),
-            ("dialog".to_string(), "blocking".to_string()),
-            ("tts".to_string(), "blocking".to_string()),
-        ]);
+        let options = AiAttachOptions::new("blocking");
         let aid = fx
             .orch
-            .attach_ai(fx.connid.clone(), "blocking", config.clone())
+            .attach_ai(fx.connid.clone(), options.clone())
             .await
             .unwrap();
         let probe = fx.probe.clone();
@@ -1492,7 +1497,7 @@ async fn ai_teardown_reports_timeout_and_close_failure_and_releases_the_permit()
         // The quota of one was released despite the failed provider cleanup.
         let again = fx
             .orch
-            .attach_ai(fx.connid.clone(), "blocking", config)
+            .attach_ai(fx.connid.clone(), options)
             .await
             .expect("admission permit released after failed teardown");
         fx.orch
@@ -1608,17 +1613,9 @@ async fn terminal_events(
 async fn ai_terminated_reports_ended_for_detach_and_connection_end() {
     for path in [TeardownPath::Detach, TeardownPath::ConnectionEnd] {
         let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
-        let config = HashMap::from([
-            ("asr".to_string(), "blocking".to_string()),
-            ("dialog".to_string(), "blocking".to_string()),
-            ("tts".to_string(), "blocking".to_string()),
-        ]);
+        let options = AiAttachOptions::new("blocking");
         let mut events = fx.orch.subscribe_events();
-        let aid = fx
-            .orch
-            .attach_ai(fx.connid.clone(), "blocking", config)
-            .await
-            .unwrap();
+        let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
         match path {
             TeardownPath::Detach => fx
                 .orch
@@ -1647,17 +1644,9 @@ async fn ai_terminated_reports_ended_for_detach_and_connection_end() {
 #[tokio::test]
 async fn ai_terminated_reports_a_provider_failure() {
     let fx = ai_fixture(BlockAt::DialogFails, CloseMode::Ok, None).await;
-    let config = HashMap::from([
-        ("asr".to_string(), "blocking".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
+    let options = AiAttachOptions::new("blocking");
     let mut events = fx.orch.subscribe_events();
-    let aid = fx
-        .orch
-        .attach_ai(fx.connid.clone(), "blocking", config)
-        .await
-        .unwrap();
+    let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
     // Nothing else ends the attachment: the dialog failure does.
     let (order, outcome) = terminal_events(&mut events, &aid).await;
     assert_eq!(order, ["terminated", "detached"]);
@@ -1677,17 +1666,9 @@ async fn ai_terminated_reports_a_provider_failure() {
 #[tokio::test]
 async fn ai_terminated_reports_ended_when_the_agent_ends_the_dialog() {
     let fx = ai_fixture(BlockAt::DialogEnds, CloseMode::Ok, None).await;
-    let config = HashMap::from([
-        ("asr".to_string(), "blocking".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
+    let options = AiAttachOptions::new("blocking");
     let mut events = fx.orch.subscribe_events();
-    let aid = fx
-        .orch
-        .attach_ai(fx.connid.clone(), "blocking", config)
-        .await
-        .unwrap();
+    let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
     let (order, outcome) = terminal_events(&mut events, &aid).await;
     assert_eq!(order, ["terminated", "detached"]);
     assert_eq!(outcome, Some(rvoip_core::AiTerminalOutcome::Ended));
@@ -1696,17 +1677,9 @@ async fn ai_terminated_reports_ended_when_the_agent_ends_the_dialog() {
 #[tokio::test]
 async fn ai_terminated_follows_a_teardown_failure_and_keeps_the_outcome() {
     let fx = ai_fixture(BlockAt::Next, CloseMode::Fail, None).await;
-    let config = HashMap::from([
-        ("asr".to_string(), "blocking".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
+    let options = AiAttachOptions::new("blocking");
     let mut events = fx.orch.subscribe_events();
-    let aid = fx
-        .orch
-        .attach_ai(fx.connid.clone(), "blocking", config)
-        .await
-        .unwrap();
+    let aid = fx.orch.attach_ai(fx.connid.clone(), options).await.unwrap();
     fx.orch
         .detach(rvoip_core::commands::AttachmentRef::Ai(aid.clone()))
         .await
@@ -1983,14 +1956,10 @@ async fn ai_drain_tears_down_a_slow_provider_and_returns_the_quota() {
     fx.orch
         .set_provider_teardown_timeout(Duration::from_millis(200));
     let tenant = fixture_tenant(&fx);
-    let config = HashMap::from([
-        ("asr".to_string(), "blocking".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
+    let options = AiAttachOptions::new("blocking");
     let aid = fx
         .orch
-        .attach_ai(fx.connid.clone(), "blocking", config.clone())
+        .attach_ai(fx.connid.clone(), options.clone())
         .await
         .unwrap();
     let probe = fx.probe.clone();
@@ -2029,9 +1998,7 @@ async fn ai_drain_tears_down_a_slow_provider_and_returns_the_quota() {
 
     // Draining is terminal for new attachments; a second drain is a no-op.
     assert!(matches!(
-        fx.orch
-            .attach_ai(fx.connid.clone(), "blocking", config)
-            .await,
+        fx.orch.attach_ai(fx.connid.clone(), options).await,
         Err(RvoipError::InvalidState(_))
     ));
     assert_eq!(fx.orch.drain_ai_attachments().await, 0);
@@ -2071,14 +2038,10 @@ async fn a_hung_ai_teardown_cannot_leave_transcriptions_open() {
     // Long enough that the caller's budget runs out first.
     fx.orch
         .set_provider_teardown_timeout(Duration::from_secs(2));
-    let config = HashMap::from([
-        ("asr".to_string(), "blocking".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
+    let options = AiAttachOptions::new("blocking");
     let aid = fx
         .orch
-        .attach_ai(fx.connid.clone(), "blocking", config.clone())
+        .attach_ai(fx.connid.clone(), options.clone())
         .await
         .unwrap();
     fx.orch
@@ -2110,9 +2073,7 @@ async fn a_hung_ai_teardown_cannot_leave_transcriptions_open() {
         Err(RvoipError::InvalidState(_))
     ));
     assert!(matches!(
-        fx.orch
-            .attach_ai(fx.connid.clone(), "blocking", config)
-            .await,
+        fx.orch.attach_ai(fx.connid.clone(), options).await,
         Err(RvoipError::InvalidState(_))
     ));
     // The abandoned AI teardown still finishes and reports.
@@ -2164,15 +2125,11 @@ async fn gated_fixture() -> (AiFixture, Arc<tokio::sync::Semaphore>) {
 async fn ai_drain_waits_for_an_attach_blocked_in_open_stream() {
     let (fx, release) = gated_fixture().await;
     let mut events = fx.orch.subscribe_events();
-    let config = HashMap::from([
-        ("asr".to_string(), "gated".to_string()),
-        ("dialog".to_string(), "blocking".to_string()),
-        ("tts".to_string(), "blocking".to_string()),
-    ]);
+    let options = AiAttachOptions::new("blocking").with_asr("gated");
     let attach = tokio::spawn({
         let orch = fx.orch.clone();
         let connid = fx.connid.clone();
-        async move { orch.attach_ai(connid, "gated", config).await }
+        async move { orch.attach_ai(connid, options).await }
     });
     let probe = fx.probe.clone();
     wait_until("open_stream to start", || {

@@ -3083,7 +3083,7 @@ mod tests {
         assert!(!matches!(
             app.state
                 .orchestrator
-                .attach_ai(ConnectionId::new(), "any", HashMap::new())
+                .attach_ai(ConnectionId::new(), rvoip_core::AiAttachOptions::new("any"),)
                 .await,
             Err(rvoip_core::RvoipError::InvalidState(_))
         ));
@@ -3105,7 +3105,7 @@ mod tests {
         assert!(matches!(
             app.state
                 .orchestrator
-                .attach_ai(ConnectionId::new(), "any", HashMap::new())
+                .attach_ai(ConnectionId::new(), rvoip_core::AiAttachOptions::new("any"),)
                 .await,
             Err(rvoip_core::RvoipError::InvalidState(_))
         ));

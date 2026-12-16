@@ -4,11 +4,12 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
-use rvoip_core_traits::ids::{ConnectionId, ParticipantId, StreamId};
+use rvoip_core_traits::ids::{AiAttachmentId, ConnectionId, ParticipantId, StreamId};
 use rvoip_core_traits::stream::{MediaFrame, StreamKind};
 use rvoip_harness::{
-    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogManager, RecordingSink,
-    TtsAudioFormat, TtsPlayback, TtsProvider, TtsRequest, VecRecordingSink,
+    AiTerminalOutcome, AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogContext,
+    DialogProvider, DialogSession, RecordingSink, TtsAudioFormat, TtsPlayback, TtsProvider,
+    TtsRequest, VecRecordingSink,
 };
 use rvoip_vcon::{DialogKind, Party, VconBuilder};
 
@@ -64,15 +65,46 @@ impl AsrStream for FakeAsrStream {
     }
 }
 
+/// Opens one session per call, so each call keeps its own state.
 struct FakeDialog;
 
+#[derive(Default)]
+struct FakeDialogSession {
+    turns: usize,
+}
+
 #[async_trait]
-impl DialogManager for FakeDialog {
-    async fn turn(&self, transcript: &AsrResult) -> rvoip_core_traits::error::Result<DialogAction> {
+impl DialogProvider for FakeDialog {
+    async fn open(
+        &self,
+        _context: DialogContext,
+    ) -> rvoip_core_traits::error::Result<Box<dyn DialogSession>> {
+        Ok(Box::new(FakeDialogSession::default()))
+    }
+}
+
+#[async_trait]
+impl DialogSession for FakeDialogSession {
+    async fn start(&mut self) -> rvoip_core_traits::error::Result<DialogAction> {
         Ok(DialogAction::Say {
-            text: format!("ack: {}", transcript.text),
+            text: "hello, how can I help?".into(),
             voice: Some("test-voice".into()),
         })
+    }
+
+    async fn turn(
+        &mut self,
+        transcript: &AsrResult,
+    ) -> rvoip_core_traits::error::Result<DialogAction> {
+        self.turns += 1;
+        Ok(DialogAction::Say {
+            text: format!("ack {}: {}", self.turns, transcript.text),
+            voice: Some("test-voice".into()),
+        })
+    }
+
+    async fn close(&mut self, outcome: AiTerminalOutcome) {
+        println!("dialog {} after {} turn(s)", outcome.as_str(), self.turns);
     }
 }
 
@@ -133,11 +165,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let asr = FakeAsrProvider;
-    let asr_stream = asr.open_stream(conn, AsrConfig::default()).await?;
+    let asr_stream = asr.open_stream(conn.clone(), AsrConfig::default()).await?;
     asr_stream.push(input).await?;
     let transcript = asr_stream.next().await.expect("fake transcript");
 
-    let dialog = FakeDialog;
+    // `Orchestrator::attach_ai` makes these calls on a live Connection.
+    let mut dialog = FakeDialog
+        .open(DialogContext::new(AiAttachmentId::new(), conn))
+        .await?;
+    if let DialogAction::Say { text, .. } = dialog.start().await? {
+        println!("greeting: {text}");
+    }
     let response = match dialog.turn(&transcript).await? {
         DialogAction::Say { text, voice } => {
             let tts = FakeTtsProvider;
@@ -164,7 +202,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "end".into(),
             VecRecordingSink::new("memory://empty").close().await?,
         ),
+        // `DialogAction` can gain variants.
+        _ => return Err("unsupported dialog action".into()),
     };
+    dialog.close(AiTerminalOutcome::Ended).await;
 
     let mut builder = VconBuilder::new().subject("AI harness demo");
     let caller = builder.party(Party {

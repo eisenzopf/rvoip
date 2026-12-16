@@ -40,7 +40,7 @@ here so implementation does not have to rediscover product decisions.
 
 3. **API compatibility**
    - The experimental `AsrProvider`, `AsrStream`, `TtsProvider`, `TtsPlayback`,
-     `DialogManager`, `DialogAction`, `AttachAi` command, and `attach_ai` method
+     `DialogProvider`, `DialogSession`, `DialogAction`, `AttachAi` command, and `attach_ai` method
      are removed.
    - No compatibility adapter or deprecated alias is retained.
    - Existing examples, tests, events, and documentation move to the new API in
@@ -154,7 +154,7 @@ The release is complete only when all of the following are true:
 6. **Noise suppression is absent.** Existing modules explicitly defer it.
 7. **AEC has no wired far-end render reference.** It cannot be considered a
    production voice-agent feature.
-8. **DialogManager is one-shot.** It cannot stream tokens, call tools, consume
+8. **`DialogSession::turn` is one-shot.** It cannot stream tokens, call tools, consume
    DTMF/call events, accept heard-prefix corrections, or cancel speculative
    work.
 9. **There is no playback ledger.** The system cannot distinguish generated,
@@ -3460,8 +3460,10 @@ Remove without deprecated aliases or compatibility adapters:
 - `TtsPlayback`
 - old `TtsProvider::synthesize`
 - `DialogAction`
-- `DialogManager`
-- `register_dialog_manager`
+- `DialogProvider`
+- `DialogSession`
+- `register_dialog_provider`
+- `AiAttachOptions`
 - string-based ASR/TTS/dialog provider registration
 - `attach_ai`
 - `AiAttachmentId`

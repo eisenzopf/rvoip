@@ -4,17 +4,16 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use rvoip_core::adapter::{AdapterEvent, EndReason};
-use rvoip_core::commands::AttachmentRef;
+use rvoip_core::commands::{AiAttachOptions, AttachmentRef};
 use rvoip_core::error::{Result as RvResult, RvoipError};
 use rvoip_core::events::{AiTerminalFailure, AiTerminalOutcome, Event};
 use rvoip_core::harness::{
-    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogManager, TtsAudioFormat,
-    TtsPlayback, TtsProvider, TtsRequest,
+    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogContext, DialogProvider,
+    DialogSession, TtsAudioFormat, TtsPlayback, TtsProvider, TtsRequest,
 };
 use rvoip_core::ids::{AiAttachmentId, ConnectionId, StreamId};
 use rvoip_core::stream::{MediaFrame, StreamKind};
 use rvoip_testkit::{accepted_inbound_call, AcceptedCall};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -122,8 +121,15 @@ impl AsrStream for Providers {
 }
 
 #[async_trait]
-impl DialogManager for Providers {
-    async fn turn(&self, transcript: &AsrResult) -> RvResult<DialogAction> {
+impl DialogProvider for Providers {
+    async fn open(&self, _: DialogContext) -> RvResult<Box<dyn DialogSession>> {
+        Ok(Box::new(Providers(self.0.clone())))
+    }
+}
+
+#[async_trait]
+impl DialogSession for Providers {
+    async fn turn(&mut self, transcript: &AsrResult) -> RvResult<DialogAction> {
         self.0.step(Step::TurnStarted(transcript.text.clone()));
         pass(&self.0.turn_gate).await;
         self.0.step(Step::TurnFinished);
@@ -208,13 +214,13 @@ impl Fixture {
         });
         let providers = Arc::new(Providers(script.clone()));
         call.orch.register_asr_provider("ai", providers.clone());
-        call.orch.register_dialog_manager("ai", providers.clone());
+        call.orch.register_dialog_provider("ai", providers.clone());
         call.orch.register_tts_provider("ai", providers);
         let spoken = call.stream.take_outbound().expect("outbound audio");
         let events = call.orch.subscribe_events();
         let attachment = call
             .orch
-            .attach_ai(call.connection_id.clone(), "ai", HashMap::new())
+            .attach_ai(call.connection_id.clone(), AiAttachOptions::new("ai"))
             .await
             .expect("attach AI");
         Self {
