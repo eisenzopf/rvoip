@@ -28,3 +28,6 @@ A dialog call that takes longer than 30 seconds now ends the attachment as
 `AiAttachOptions::with_dialog_timeout`. `AiTerminalOutcome` and
 `AiTerminalFailure` moved to `rvoip-core-traits`; the `rvoip-core` paths still
 work.
+
+An agent that panics now ends its attachment as `Failed(Provider)`; before, it was
+reported as `Ended`.

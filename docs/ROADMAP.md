@@ -81,17 +81,19 @@ provenance, AI input events.
 **Goal:** each AI attachment keeps its own conversation state and context, and
 can ask for a tool call, wait for the typed result, and continue the same turn.
 
-**Exists:** `DialogManager` and `DialogAction` in
-`rvoip-core-traits/src/harness.rs`, with a single stateless `turn()` call.
+**Exists:** each attachment opens its own `DialogSession` through a
+`DialogProvider` (`rvoip-core-traits/src/harness.rs`). The session keeps its own
+state, can greet the caller, and is closed exactly once.
 
 **Design:** [accepted](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
 
 **Gap:**
-- [ ] A per-attachment dialog session object that owns context and history.
+- [x] A per-attachment dialog session object that owns context and history.
 - [ ] Typed tool request and tool result messages, with correlation ids.
 - [ ] Turn continuation after a tool result, with timeouts and cancellation.
-- [ ] Session start and end hooks, so providers can set up and release state.
-- [ ] Migration notes for existing `DialogManager` implementations.
+- [x] Session start and end hooks, so providers can set up and release state.
+- [ ] A migration guide for existing `DialogManager` implementations. The change
+  entry and the design cover this step.
 
 **Depends on:** nothing; the AI input events item builds on it.
 
@@ -239,8 +241,8 @@ two-Party vCon (0.5.8).
 **Goal:** AI agents receive caller input other than speech (DTMF digits first)
 through one interface, and each provider states plainly what it supports.
 
-**Exists (after 0.5.10):** `DialogManager::on_input` receives each keypress as a
-`DialogInputEvent::Dtmf` when `supports_input` accepts it (`attach_ai`).
+**Exists (after 0.5.10):** `DialogSession::on_input` receives each keypress as a
+`DialogInputEvent::Dtmf` when the provider's `supports_input` accepts it (`attach_ai`).
 In-process AI sessions read the same events from `InProcessAiMedia::take_input`,
 fed by `send_dtmf`. `ConnectionAdapter::dtmf_input_support` reports the
 capability; Vapi reports `Unsupported`.

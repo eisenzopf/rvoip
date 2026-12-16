@@ -101,7 +101,8 @@ dropped first; sessions must tolerate this.
 `open` and each later call to the session may take 30 seconds, configurable with
 `AiAttachOptions::with_dialog_timeout`. A slow `open` fails the attach. A slow
 `start`, `turn` or `on_input` ends the attachment as `TimedOut`. The time the
-caller takes to answer, and the playing of a reply, do not count.
+caller takes to answer, and the playing of a reply, do not count. A session that
+panics ends the attachment as `Failed(Provider)`.
 
 `start` runs once the attachment has been announced, so an attach that fails
 never speaks. If something fails between `open` and the announcement, or the
