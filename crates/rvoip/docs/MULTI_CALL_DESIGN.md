@@ -1,6 +1,6 @@
 # `RvoipApp` multi-call design (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Not implemented yet.
+Status: accepted on 2026-12-16 for 0.6. Delivery step 1 is implemented.
 Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
 
 ## Summary
@@ -29,8 +29,9 @@ media path does not change.
 
 `build()` opens one Conversation and one Session, and `AppState` holds one
 customer connection and one bridge for the life of the process
-(`crates/rvoip/src/app.rs`). The points below come from reading the 0.5.11 code;
-they have not been reproduced with a test yet.
+(`crates/rvoip/src/app.rs`). The points below come from reading the 0.5.11 code.
+Tests on that code reproduced points 1 and 10. They are kept as regression
+tests in `crates/rvoip/src/app/multi_call_tests.rs`.
 
 | # | Today | Effect |
 |---|---|---|
@@ -178,12 +179,29 @@ When a call ends, its task does the following once, in this order:
 4. Remove the call from the registry, return its slot and emit `CallEnded`.
 
 Step 3 needs two things from core. Bounded lifecycle mode must be set before any
-adapter is registered; the app will size it from the call limit. And
-`MessageStore` has no way to delete a Conversation's messages, so it gains one.
-An application that supplies its own message store keeps its history.
+adapter is registered; the app sizes it from the call limit (four connections
+per call, plus 256 so that excess callers can be refused). And `MessageStore`
+has no way to delete a Conversation's messages, so it gains one. An application
+that supplies its own message store keeps its history.
+
+Bounded mode also obliges whoever opens a Conversation to release it. The app
+therefore turns it on only when it owns the calls. In authoritative mode the
+owner opens Conversations itself, and forcing the mode on would make an owner
+that never releases them run out of room. `adopt` (step 5) has to settle this.
+
+For the same reason the app turns off core's per-Session vCon capture for the
+calls it owns: the records went to an in-memory store that nothing could read or
+empty, so it grew with every call.
+
+Core refuses to release a Conversation until its connections are gone, so this
+step retries. After 5 seconds the call gives its slot back and keeps retrying
+for up to 5 minutes; a SIP peer that never answers a BYE takes 32 seconds.
 
 An RAII guard owns the call's slot, so a cancelled or panicking task still
-returns it.
+returns it. If the task stops before cleanup, the guard hands the call to a new
+task that does the same cleanup, so the legs are hung up and the Conversation is
+released too. A panic inside cleanup itself is not retried: the slot and the
+registry entry come back, and core may keep that call's Conversation.
 
 ### 7. Employees
 
@@ -285,10 +303,14 @@ Each step is one reviewable pull request.
 
 ## To check before coding
 
-- **Bounded lifecycle mode with real adapters.** Core's tests cover it, but no
-  in-tree app or example turns it on. SIP, WebRTC and Vapi need a test first.
-- **Closing while a message is being stored.** Deleting a Conversation's messages
-  must not race with a late message that puts them back.
+- **Bounded lifecycle mode with real adapters.** Done. Tests run
+  inbound SIP, outbound SIP, inbound WebRTC and an attached Vapi agent in this
+  mode, and core holds nothing once the calls end.
+- **Closing while a message is being stored.** Done. Messages are deleted only
+  after core has released the Conversation, and each writer looks for the
+  Conversation again after its write and deletes the one message it wrote if it
+  is gone. Releasing a Conversation alone never deletes earlier messages.
+  Neither check adds work to a path that does not store messages.
 - **Event volume.** The operational stream also carries media activity and
   quality. Measure the dispatcher with 1,000 calls before relying on it.
 

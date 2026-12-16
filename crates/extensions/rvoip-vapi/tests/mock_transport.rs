@@ -2316,6 +2316,74 @@ async fn an_agent_call_holds_one_event_receiver() {
     }
 }
 
+/// With bounded lifecycles, which `rvoip::app` turns on, a finished agent call
+/// leaves no connection, Session or Conversation behind in core.
+#[tokio::test]
+async fn a_bounded_core_releases_finished_agent_calls() {
+    let (api_base, _state, _observed, server) =
+        start_mock_with_behavior(Duration::ZERO, SocketBehavior::Interactive, Vec::new()).await;
+    let mut config = VapiConfig::new(random_test_api_key())
+        .with_api_base(api_base)
+        .with_loopback_test_transport();
+    config.heartbeat_interval = Duration::from_secs(60);
+    config.graceful_shutdown_timeout = Duration::from_millis(100);
+    let adapter = VapiAdapter::new(config).expect("adapter");
+
+    let mut core_config = CoreConfig::default();
+    core_config.capture_session_vcon = false;
+    let orchestrator = Orchestrator::new(core_config);
+    // Two legs per call: the third call only fits if the first two let go.
+    orchestrator
+        .configure_bounded_connection_lifecycles(4)
+        .expect("bounded lifecycles");
+    let (caller_adapter, events) = CallerAdapter::new();
+    orchestrator
+        .register(caller_adapter)
+        .expect("register caller adapter");
+
+    for _ in 0..5 {
+        let caller = admit_caller_on(&orchestrator, &events).await;
+        let call = adapter
+            .attach_agent(
+                &orchestrator,
+                caller.clone(),
+                VapiCallOptions::new(VapiAssistant::saved("assistant-mock")),
+            )
+            .await
+            .expect("attach Vapi agent");
+        events
+            .send(AdapterEvent::Ended {
+                connection_id: caller,
+                reason: EndReason::Normal,
+            })
+            .await
+            .expect("caller hangs up");
+        assert_eq!(agent_outcome(&call).await, VapiAgentOutcome::CallerEnded);
+        drop(call);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for conversation in orchestrator.live_conversation_ids() {
+                orchestrator
+                    .close_conversation(conversation.clone(), true)
+                    .await
+                    .expect("close conversation");
+                while orchestrator
+                    .release_closed_conversation(&conversation)
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            while orchestrator.connection_id_budget_usage().0 != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("core releases both legs");
+    }
+    server.abort();
+}
+
 /// A provider that closes the call cleanly ends the pair as `AgentEnded`.
 #[tokio::test]
 async fn provider_normal_close_is_agent_ended() {

@@ -64,8 +64,10 @@ tokio              = { workspace = true, optional = true }
 axum               = { workspace = true, optional = true }
 bytes              = { workspace = true, optional = true }
 chrono             = { workspace = true, optional = true }
+dashmap            = { workspace = true, optional = true }
 thiserror          = { workspace = true, optional = true }
 tracing            = { workspace = true, optional = true }
+uuid               = { workspace = true, optional = true }
 
 # ---------------------------------------------------------------------------
 # Feature flags. Maturity: `sip` is beta; every other surface is alpha (0.1.x).
@@ -120,8 +122,10 @@ app = [
     "dep:axum",
     "dep:bytes",
     "dep:chrono",
+    "dep:dashmap",
     "dep:thiserror",
     "dep:tracing",
+    "dep:uuid",
 ]
 
 # ── Everything that builds with no system libraries ──
@@ -198,6 +202,7 @@ description = "Every facade surface and every mainline audio codec, including na
 [dev-dependencies]
 tokio              = { workspace = true }
 anyhow             = { workspace = true }
+async-trait        = { workspace = true }
 serial_test        = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }

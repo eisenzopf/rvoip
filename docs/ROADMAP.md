@@ -760,16 +760,20 @@ any voice Session.
 **Goal:** `rvoip::app` runs many calls at once, each with its own state, so it
 can be embedded as a service.
 
-**Exists:** drain, health and worker support. `AppState` still holds a single
-call: every caller joins one Session, and that Session ends when its last
-Connection leaves.
+**Exists:** drain, health and worker support. Each caller gets its own `Call`,
+Conversation and Session, under a call limit, and all of it is released when the
+call ends.
 
 **Design:** [accepted](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
 
 **Gap:**
-- [ ] Per-call state and ownership.
-- [ ] Per-call cleanup and limits.
-- [ ] Tests with concurrent calls.
+- [x] Per-call state and ownership.
+- [x] Per-call cleanup and the call limit.
+- [ ] `on_call`, and message handlers that cannot delay other calls.
+- [ ] Lossless lifecycle events.
+- [ ] Employee legs: `connect_employee`, timeouts and directory fixes.
+- [ ] Call routing, `adopt`, new events and shutdown.
+- [ ] Tests with many concurrent calls.
 
 **Depends on:** nothing.
 

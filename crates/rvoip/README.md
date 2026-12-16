@@ -226,9 +226,8 @@ let app = RvoipApp::builder()
     .employees(EmployeePolicy::named(["alice"]))
     .customers(CustomerPolicy::webrtc_only())
     .assignment(AssignmentPolicy::fixed("alice"))
-    .on_message(|ctx, msg| async move {
-        ctx.reply("Alice", format!("Alice received: {}", msg.text))
-            .await
+    .on_message(|call, msg| async move {
+        call.send_text(format!("Alice received: {}", msg.text)).await
     })
     .build()
     .await?;
@@ -236,6 +235,10 @@ let app = RvoipApp::builder()
 app.run().await
 # }
 ```
+
+Every caller gets a `Call` with its own Conversation and Session, which the app
+releases when the call ends. `.max_calls(n)` limits how many run at once (1,000
+by default); further SIP callers get `503 Service Unavailable`.
 
 See the repository's
 [`12-customer-escalation-sip-webrtc`](../../examples/12-customer-escalation-sip-webrtc)
