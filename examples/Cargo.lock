@@ -4216,6 +4216,7 @@ dependencies = [
  "rvoip-core-traits",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

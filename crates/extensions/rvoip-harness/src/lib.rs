@@ -11,6 +11,7 @@
 //! provider crates can depend on them without cycling), and concrete
 //! provider crates depend on this re-export crate.
 
+pub use rvoip_core::{RunningTools, ToolRunner, ToolTurn};
 pub use rvoip_core_traits::harness::*;
 
 mod in_process;

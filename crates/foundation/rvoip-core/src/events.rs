@@ -643,12 +643,13 @@ pub enum Event {
     /// unless the application opted in with
     /// [`crate::Orchestrator::set_ai_activity_content`].
     ///
-    /// Also sent for each call in an `attach_ai` agent's
+    /// Also sent for each tool call of an in-process agent, and of an
+    /// `attach_ai` agent's
     /// [`DialogAction::CallTools`](crate::harness::DialogAction::CallTools),
-    /// when its Connection is in a Session. `connection_id` is then the
-    /// Connection the agent is attached to, `call_id` is set when the call's
-    /// ID is a plain identifier, and `tool_name` needs the same opt-in as
-    /// `arguments`.
+    /// when its Connection is in a Session. `connection_id` is an in-process
+    /// agent's own Connection, or the one an `attach_ai` agent is attached to.
+    /// `call_id` is set when the call's ID is a plain identifier, and
+    /// `tool_name` needs the same opt-in as `arguments`.
     #[non_exhaustive]
     AiToolIntent {
         session_id: SessionId,
@@ -660,7 +661,7 @@ pub enum Event {
         at: DateTime<Utc>,
     },
     /// A tool call announced by [`Self::AiToolIntent`] ended. Sent once for
-    /// each call of an `attach_ai` agent, also when the attachment ended first
+    /// each call rvoip ran or refused, also when the agent's session ended first
     /// (as `Cancelled`). `duration_ms` counts from the start of the action.
     /// The result itself is never in an event.
     #[non_exhaustive]

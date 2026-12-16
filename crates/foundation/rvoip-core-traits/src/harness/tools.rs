@@ -81,7 +81,8 @@ impl ToolCall {
         }
     }
 
-    /// Cancel this call when the caller speaks before it has finished. For a
+    /// Cancel this call when the caller speaks before it has finished. An
+    /// in-process agent says when that is. For a
     /// lookup whose answer is then no longer wanted. Off by default, so that
     /// "okay" does not abandon a booking. A keypress does not cancel it.
     #[must_use]
@@ -113,7 +114,8 @@ pub enum ToolFailure {
     Panicked,
     /// The application attached the agent without a [`ToolExecutor`].
     NoExecutor,
-    /// The action had more than [`MAX_TOOL_CALLS`] calls.
+    /// The action had more than [`MAX_TOOL_CALLS`] calls, or that many calls of
+    /// an in-process agent were already running.
     TooManyCalls,
     /// The agent asked for tools more than [`MAX_TOOL_ROUNDS`] times in a row.
     TooManyRounds,
@@ -277,7 +279,7 @@ impl fmt::Debug for ToolResult {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ToolContext {
-    /// The Connection the agent is attached to.
+    /// The Connection the agent is attached to, or an in-process agent's own.
     pub connection_id: ConnectionId,
     /// The `attach_ai` attachment, when the agent has one.
     pub attachment_id: Option<AiAttachmentId>,

@@ -167,6 +167,7 @@ pub use adapter::{
     MAX_INBOUND_ROUTING_HINT_BYTES,
 };
 pub use ai_activity::AiActivityReport;
+pub use ai_tools::{RunningTools, ToolRunner, ToolTurn};
 pub use bridge::{
     BridgeDestinationReplacement, BridgeError, BridgeHandle, BridgeManager,
     DirectionalMediaBridgePlan,

@@ -27,6 +27,11 @@ rvoip-core.workspace = true
 rvoip-core-traits.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -1,7 +1,7 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,10 +11,10 @@ use rvoip_core::adapter::{
     RejectReason, SignatureHeaders, TransferTarget,
 };
 use rvoip_core::capability::{CapabilityDescriptor, CodecInfo, NegotiatedCodecs};
-use rvoip_core::commands::MuteDirection;
+use rvoip_core::commands::{AiAttachOptions, MuteDirection};
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
 use rvoip_core::error::{Result, RvoipError};
-use rvoip_core::harness::{DialogInputEvent, DialogInputKind, InputSupport};
+use rvoip_core::harness::{DialogInputEvent, DialogInputKind, InputSupport, ToolExecutor};
 use rvoip_core::identity::IdentityAssurance;
 use rvoip_core::ids::{AiSessionId, ConnectionId, ParticipantId, SessionId, StreamId};
 use rvoip_core::message::Message;
@@ -22,7 +22,7 @@ use rvoip_core::stream::{
     GatedFrameAdmission, GatedFrameInput, MediaFrame, MediaReceiverReservation, MediaStream,
     MediaStreamHandle, QualitySnapshot, StreamKind,
 };
-use rvoip_core::DataMessage;
+use rvoip_core::{DataMessage, Orchestrator, ToolRunner};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as TokioMutex, Notify, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -175,6 +175,8 @@ pub struct AiProviderReferences {
     pub asr: Option<String>,
     pub dialogue: Option<String>,
     pub tts: Option<String>,
+    /// The tools the agent may call, by the name given to
+    /// [`InProcessAiAdapter::register_tools`].
     pub tools: Option<String>,
 }
 
@@ -196,19 +198,24 @@ impl AiProviderReferences {
             .into_iter()
             .flatten()
         {
-            if value.is_empty()
-                || value.len() > 128
-                || !value.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
-                })
-            {
-                return Err(RvoipError::AdmissionRejected(
-                    "in-process AI provider references must be bounded identifiers",
-                ));
-            }
+            validate_provider_reference(value)?;
         }
         Ok(())
     }
+}
+
+fn validate_provider_reference(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/')
+        })
+    {
+        return Err(RvoipError::AdmissionRejected(
+            "in-process AI provider references must be bounded identifiers",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether an externally named AI session may resume retained provider state.
@@ -642,6 +649,7 @@ pub struct InProcessAiMedia {
     agent_audio: mpsc::Sender<MediaFrame>,
     gate: Arc<InProcessAiMediaGate>,
     input: Option<InProcessAiInput>,
+    tools: ToolRunner,
 }
 
 /// Caller input other than speech for one AI session, from
@@ -743,6 +751,53 @@ impl InProcessAiMedia {
     /// [`Self::recv`], several per keypress; do not decode digits from those.
     pub fn take_input(&mut self) -> Option<InProcessAiInput> {
         self.input.take()
+    }
+
+    /// The tools this agent may call: those
+    /// [`AiProviderReferences::tools`] named when the call was originated. If it
+    /// named none, or a name that is not registered, every call fails as
+    /// [`ToolFailure::NoExecutor`](rvoip_core::harness::ToolFailure::NoExecutor).
+    ///
+    /// Open a [`ToolTurn`](rvoip_core::ToolTurn) for each caller input, start
+    /// calls on it, and select
+    /// [`RunningTools::results`](rvoip_core::RunningTools::results) next to the
+    /// lifecycle receiver and [`Self::recv`]:
+    ///
+    /// ```
+    /// # use rvoip_harness::*;
+    /// # use tokio_util::sync::CancellationToken;
+    /// # async fn run(
+    /// #     mut media: InProcessAiMedia,
+    /// #     mut lifecycle: InProcessAiSessionLifecycle,
+    /// #     cancellation: CancellationToken,
+    /// #     call: ToolCall,
+    /// # ) {
+    /// let mut turn = media.tools().turn();
+    /// let mut running = turn.start(vec![call]);
+    /// let mut held = false;
+    /// let results = loop {
+    ///     tokio::select! {
+    ///         biased;
+    ///         _ = cancellation.cancelled() => return,
+    ///         request = lifecycle.recv() => {
+    ///             let Some(request) = request else { return };
+    ///             held = request.state() == InProcessAiLifecycleState::Paused;
+    ///             // At once: the tools go on, but nothing uses their results.
+    ///             request.acknowledge();
+    ///         }
+    ///         results = running.results(), if !held => break results,
+    ///         // Call `running.cancel_on_speech()` when this is speech.
+    ///         Some(_frame) = media.recv() => {}
+    ///     }
+    /// };
+    /// # drop(results);
+    /// # }
+    /// ```
+    ///
+    /// A hold does not stop running tools. The end of the session does.
+    #[must_use]
+    pub fn tools(&self) -> ToolRunner {
+        self.tools.clone()
     }
 
     pub async fn recv(&mut self) -> Option<MediaFrame> {
@@ -1157,6 +1212,7 @@ impl InProcessAiMediaStream {
                 agent_audio,
                 gate,
                 input: None,
+                tools: ToolRunner::default(),
             },
             PendingInputGate {
                 caller_audio: caller_audio_rx,
@@ -1483,6 +1539,14 @@ pub struct InProcessAiAdapter {
     lifecycle: AdapterLifecycleSinkSlot,
     ai_events: broadcast::Sender<InProcessAiEvent>,
     terminal_history: Arc<Mutex<TerminalHistory>>,
+    tools: Mutex<HashMap<String, RegisteredTools>>,
+}
+
+struct RegisteredTools {
+    /// Weak: the Orchestrator owns this adapter.
+    orchestrator: Weak<Orchestrator>,
+    executor: Arc<dyn ToolExecutor>,
+    limit: Duration,
 }
 
 impl Drop for InProcessAiAdapter {
@@ -1537,11 +1601,86 @@ impl InProcessAiAdapter {
             event_receiver: Mutex::new(Some(event_receiver)),
             lifecycle: AdapterLifecycleSinkSlot::default(),
             ai_events,
+            tools: Mutex::default(),
         }))
     }
 
     pub fn echo(config: InProcessAiConfig) -> Result<Arc<Self>> {
         Self::new(config, Arc::new(EchoAiSessionFactory))
+    }
+
+    /// Let agents call the tools of `executor`. A call uses them when its
+    /// [`AiProviderReferences::tools`] is `name`; its session then gets them
+    /// from [`InProcessAiMedia::tools`]. Each tool call may take `limit`, or
+    /// [`AiAttachOptions::DEFAULT_TOOL_TIMEOUT`] when that is `None`.
+    ///
+    /// `orchestrator` is the one this adapter is registered with. It publishes
+    /// `Event::AiToolIntent` and `Event::AiToolCompleted`, and the adapter does
+    /// not keep it alive.
+    ///
+    /// Registering a `name` again replaces its executor and limit for calls
+    /// originated from then on. A call already originated keeps the ones it
+    /// has. A call that names tools nobody registered is still originated, with
+    /// a warning if this adapter has other tools, and each tool call fails.
+    ///
+    /// Fails when `name` is not a valid provider reference: up to 128 ASCII
+    /// letters, digits and `-_.:/`.
+    pub fn register_tools(
+        &self,
+        orchestrator: &Arc<Orchestrator>,
+        name: impl Into<String>,
+        executor: Arc<dyn ToolExecutor>,
+        limit: Option<Duration>,
+    ) -> Result<()> {
+        let name = name.into();
+        validate_provider_reference(&name)?;
+        let registered = RegisteredTools {
+            orchestrator: Arc::downgrade(orchestrator),
+            executor,
+            limit: limit.unwrap_or(AiAttachOptions::DEFAULT_TOOL_TIMEOUT),
+        };
+        let replaced = self
+            .tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(name, registered);
+        // Outside the lock: dropping an executor runs application code.
+        drop(replaced);
+        Ok(())
+    }
+
+    /// The tools `name` stands for, for a new call.
+    fn tools_for(
+        &self,
+        name: &str,
+        connection_id: &ConnectionId,
+        ended: &CancellationToken,
+    ) -> ToolRunner {
+        let tools = self
+            .tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Any entry knows the Orchestrator, which reports the failed calls.
+        let Some(any) = tools.values().next() else {
+            return ToolRunner::default();
+        };
+        let registered = tools.get(name);
+        let runner = ToolRunner::new(
+            Weak::clone(&registered.unwrap_or(any).orchestrator),
+            connection_id.clone(),
+            registered.map(|tools| Arc::clone(&tools.executor)),
+            registered.unwrap_or(any).limit,
+            ended.clone(),
+        );
+        let unknown = registered.is_none();
+        drop(tools);
+        if unknown {
+            tracing::warn!(
+                tools = name,
+                "in-process AI call names tools that are not registered; its tool calls will fail"
+            );
+        }
+        runner
     }
 
     /// Close admission synchronously before enumerating retained sessions.
@@ -1938,6 +2077,7 @@ impl ConnectionAdapter for InProcessAiAdapter {
         let ai_session_id = context.ai_session_id.clone().unwrap_or_else(|| {
             AiSessionId::from_string(format!("aisess_{}", request.session_id.as_str()))
         });
+        let tools = context.providers.tools.clone();
         let session_request = InProcessAiSessionRequest {
             ai_session_id: ai_session_id.clone(),
             session_id: request.session_id.clone(),
@@ -1968,6 +2108,17 @@ impl ConnectionAdapter for InProcessAiAdapter {
             self.ai_events.clone(),
             self.config.gated_input,
         );
+        if let Some(name) = tools {
+            let tools = self.tools_for(&name, &connection_id, &route.cancellation);
+            if let Some(media) = route
+                .media
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
+                media.tools = tools;
+            }
+        }
         let connection = Connection {
             id: connection_id.clone(),
             session_id: request.session_id,

@@ -1,6 +1,6 @@
 # AI dialog sessions and tool calls (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 3 are
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 4 are
 implemented.
 Roadmap items: stateful dialog sessions (was #81), with parts of AI terminal
 lifecycle (#82), AI participant provenance (#98) and AI input events (#101).
@@ -253,7 +253,33 @@ Arguments and results are never logged and never appear in `Debug`.
 
 `InProcessAiSession` keeps its shape. `InProcessAiMedia` gains a tool handle
 that runs the same `ToolExecutor` with the same limits, results and events, so
-both kinds of agent behave alike.
+both kinds of agent behave alike. One runner in rvoip-core serves both.
+
+- **Choosing tools.** The application registers executors by name with
+  `InProcessAiAdapter::register_tools`, and a call picks one with
+  `AiProviderReferences::tools`. Registering a name again replaces it for calls
+  originated later. An unknown name does not fail the call: if the adapter has
+  other tools it logs one warning with the name, and each tool call fails as
+  `NoExecutor`. A missing name is silent, its tool calls fail the same way, and
+  no tool events are sent for them. The adapter keeps only a weak reference to
+  the Orchestrator, which owns it.
+- **Turns.** rvoip cannot see where an in-process agent's turn begins, so the
+  agent says: `media.tools().turn()`. Each turn has its own 8 rounds. Past them
+  calls fail as `TooManyRounds` and the session goes on, where an `attach_ai`
+  attachment would end. An agent can open any number of turns, so at most 16
+  calls of one session run at a time; further ones fail as `TooManyCalls`.
+- **Hold.** Tools keep running through a hold, and so does their time limit.
+  Waiting for `RunningTools::results` is cancel safe, so a session acknowledges
+  a hold at once and reads the results after it resumes.
+- **Speech.** Only the agent hears the caller, so it calls
+  `RunningTools::cancel_on_speech`. That cancels only calls that opted in.
+- **End.** When the session ends, by a hangup, a drain, its own return or the
+  adapter's shutdown, running calls are cancelled, each is reported once, and a
+  `RunningTools` the agent kept returns those results. `Orchestrator::end_session`
+  leaves Connections to the caller, so it does not end an in-process agent or its
+  tools; `end_session_bounded` does.
+- **Events** name the agent's own Connection and Participant, and
+  `ToolContext::attachment_id` is `None`.
 
 ### 9. Room for listen-only and pause
 

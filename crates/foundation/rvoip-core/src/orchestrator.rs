@@ -14704,13 +14704,17 @@ impl Orchestrator {
                                 break;
                             }
                             let mut batch = crate::ai_tools::ToolBatch::start(
-                                Arc::clone(&me),
+                                Arc::downgrade(&me),
                                 me.ai_tool_context(&connection_id, &aid_for_task),
-                                tools.as_ref(),
                                 calls,
-                                tool_timeout,
-                                too_many,
-                                speech.is_waiting(),
+                                &crate::ai_tools::ToolRules {
+                                    executor: tools.as_ref(),
+                                    limit: tool_timeout,
+                                    too_many_rounds: too_many,
+                                    spoken: speech.is_waiting(),
+                                    ended: false,
+                                    slots: None,
+                                },
                             );
                             if let Some(say) = say {
                                 let playing = player.play(
@@ -14908,6 +14912,27 @@ impl Orchestrator {
             context.session_id = Some(session_id);
             context.agent = Some(agent);
         }
+        context
+    }
+
+    /// Which call the tools of an agent with its own Connection run for.
+    pub(crate) fn agent_tool_context(
+        &self,
+        connection_id: &ConnectionId,
+    ) -> crate::harness::ToolContext {
+        let mut context = crate::harness::ToolContext::new(connection_id.clone());
+        let Some(session_id) = self.session_of(connection_id) else {
+            return context;
+        };
+        if let Some(session) = self.sessions.get(&session_id) {
+            let session = session.value().read().expect("sess lock poisoned");
+            context.conversation_id = Some(session.conversation_id.clone());
+            context.agent = session
+                .connections
+                .get(connection_id)
+                .map(|connection| connection.participant_id.clone());
+        }
+        context.session_id = Some(session_id);
         context
     }
 

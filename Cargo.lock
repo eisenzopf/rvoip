@@ -7612,8 +7612,11 @@ dependencies = [
  "dashmap",
  "rvoip-core",
  "rvoip-core-traits",
+ "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -187,6 +187,58 @@ sends it the digits a bridged caller presses through `send_dtmf`. Digits pressed
 while the connection is held or its input is muted are discarded. Digits may be
 a PIN or card number: `Debug` redacts them, and so should your logs.
 
+An in-process agent calls tools through `InProcessAiMedia::tools`. Register an
+executor by name, and name it in the call's `AiProviderReferences::tools`:
+
+```rust,no_run
+use std::sync::Arc;
+
+use rvoip_core::Orchestrator;
+use rvoip_harness::{
+    AiOriginateContext, AiProviderReferences, InProcessAiAdapter, ToolExecutor,
+};
+
+fn add_tools(
+    orchestrator: &Arc<Orchestrator>,
+    adapter: &InProcessAiAdapter,
+    orders: Arc<dyn ToolExecutor>,
+) -> AiOriginateContext {
+    adapter
+        .register_tools(orchestrator, "orders", orders, None)
+        .expect("valid name");
+    // For `OriginateRequest::with_context`.
+    AiOriginateContext {
+        providers: AiProviderReferences {
+            tools: Some("orders".into()),
+            ..AiProviderReferences::default()
+        },
+        ..AiOriginateContext::default()
+    }
+}
+```
+
+The calls have the time limit, sizes, results and events described above for
+attached agents. What differs:
+
+- **Names.** Registering a name again replaces it for calls originated later; a
+  call in progress keeps what it has. If a call names tools that are not
+  registered, it is still originated, with a warning when the adapter has other
+  tools, and every tool call fails as `ToolFailure::NoExecutor`.
+- **Turns.** Open one with `media.tools().turn()` for each caller input, and
+  start calls on it. A turn has 8 rounds; after that its calls fail as
+  `TooManyRounds` and the session goes on. At most 16 calls of one session run
+  at a time, over all its turns; further ones fail as `TooManyCalls`.
+- **Hold.** Tools keep running through a hold, and their time limit goes on.
+  Select `RunningTools::results` next to the lifecycle receiver: dropping that
+  wait loses nothing, so acknowledge `Paused` at once, keep the `RunningTools`,
+  and read the results after `Running`. `InProcessAiMedia::tools` has an example.
+- **Speech.** rvoip does not hear the caller for you. When your agent does, call
+  `RunningTools::cancel_on_speech`, which cancels only the calls that opted in.
+- **End.** Dropping the `RunningTools` cancels its calls, and so does the end of
+  the agent's session, however it ends. A `RunningTools` kept past the end returns
+  the cancelled results. `Orchestrator::end_session` leaves Connections, and so
+  the agent and its tools, running; `end_session_bounded` ends them too.
+
 `resource_snapshot` exposes only aggregate live route, active/held session,
 session-task, and media-task counts for leak checks.
 Each media queue uses bounded backpressure: a full queue suspends its producer
