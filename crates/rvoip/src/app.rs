@@ -169,6 +169,17 @@ impl HttpConfig {
 }
 
 /// WebRTC server configuration for the app layer.
+///
+/// # Chat
+///
+/// A client chats over one DataChannel labelled `rvoip-messages` that it opens
+/// with the `rvoip.data.v1` subprotocol. Both directions then use that channel
+/// and the envelope of [`rvoip_webrtc::data_message`].
+///
+/// Plain text on an `rvoip-chat` or `rvoip-messages` channel without that
+/// subprotocol is also accepted, but replies are always enveloped. They arrive
+/// on an `rvoip-messages` channel that the server opens, never on the plain
+/// one, so such a client has to listen for new channels.
 #[derive(Clone)]
 pub struct WebRtcConfig {
     ws_bind: String,
@@ -1938,54 +1949,51 @@ impl AppState {
         }
     }
 
-    /// Reach the assigned employee and bridge them to `call`.
+    /// Reach the assigned employee and bridge them to `call`. Every request
+    /// ends in exactly one `CallEstablished` or `CallFailed`.
     async fn escalate(&self, call: &Call) -> AppResult<BridgeEvidence> {
-        let customer_connection = call.connection_id().clone();
-        let conversation_id = call.conversation_id();
-
         self.emit(AppEvent::EscalationRequested {
-            conversation_id: conversation_id.clone(),
+            conversation_id: call.conversation_id().clone(),
             assigned_employee: self.assigned_employee.clone(),
         });
+        match self.reach_employee(call).await {
+            Ok(evidence) => {
+                let _ = call
+                    .send_text("Voice bridge established with the assigned employee.")
+                    .await;
+                self.emit(AppEvent::CallEstablished {
+                    conversation_id: call.conversation_id().clone(),
+                    evidence: evidence.clone(),
+                });
+                Ok(evidence)
+            }
+            Err(error) => {
+                self.emit(AppEvent::CallFailed {
+                    conversation_id: call.conversation_id().clone(),
+                    assigned_employee: self.assigned_employee.clone(),
+                    reason: error.to_string(),
+                });
+                Err(error)
+            }
+        }
+    }
 
-        let resolved = match self
+    async fn reach_employee(&self, call: &Call) -> AppResult<BridgeEvidence> {
+        let customer_connection = call.connection_id().clone();
+        match self
             .directory
             .resolve(&self.assigned_employee, &self.voice_routing)
+            .ok_or_else(|| AppError::NoVoiceContact(self.assigned_employee.clone()))?
         {
-            Some(contact) => contact,
-            None => {
-                let reason = format!(
-                    "{} has no configured voice contacts",
-                    self.assigned_employee
-                );
-                self.emit(AppEvent::CallFailed {
-                    conversation_id: conversation_id.clone(),
-                    assigned_employee: self.assigned_employee.clone(),
-                    reason: reason.clone(),
-                });
-                return Err(AppError::NoVoiceContact(self.assigned_employee.clone()));
-            }
-        };
-
-        let evidence = match resolved {
             DirectoryContact::SipAor(aor) => {
-                let resolver = self
+                let contact = self
                     .contact_resolver
                     .as_ref()
-                    .ok_or_else(|| AppError::NoVoiceContact(self.assigned_employee.clone()))?;
-                let contact = resolver
-                    .resolve_contact(&ContactRequest::Registered { aor: aor.clone() })
+                    .ok_or_else(|| AppError::NoVoiceContact(self.assigned_employee.clone()))?
+                    .resolve_contact(&ContactRequest::Registered { aor })
                     .await
-                    .map_err(|error| {
-                        let reason = error.to_string();
-                        self.emit(AppEvent::CallFailed {
-                            conversation_id: conversation_id.clone(),
-                            assigned_employee: self.assigned_employee.clone(),
-                            reason: reason.clone(),
-                        });
-                        AppError::ContactResolution(reason)
-                    })?;
-                self.originate_sip_and_bridge(call, contact).await?
+                    .map_err(|error| AppError::ContactResolution(error.to_string()))?;
+                self.originate_sip_and_bridge(call, contact).await
             }
             DirectoryContact::ActiveConnection {
                 transport,
@@ -1995,23 +2003,14 @@ impl AppState {
                     .orchestrator
                     .bridge_connections(customer_connection.clone(), connection_id.clone())
                     .await?;
-                BridgeEvidence {
+                Ok(BridgeEvidence {
                     bridge_id,
                     customer_connection,
-                    employee_connection: connection_id.clone(),
                     employee_route: format!("{transport:?}:{connection_id}"),
-                }
+                    employee_connection: connection_id,
+                })
             }
-        };
-
-        let _ = call
-            .send_text("Voice bridge established with the assigned employee.")
-            .await;
-        self.emit(AppEvent::CallEstablished {
-            conversation_id: conversation_id.clone(),
-            evidence: evidence.clone(),
-        });
-        Ok(evidence)
+        }
     }
 
     async fn originate_sip_and_bridge(

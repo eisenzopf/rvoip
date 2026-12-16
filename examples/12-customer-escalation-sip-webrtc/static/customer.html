@@ -157,7 +157,7 @@
     </header>
     <section id="messages" aria-live="polite"></section>
     <form id="chat-form">
-      <input id="message" autocomplete="off" placeholder="Message Alice" disabled>
+      <input id="message" autocomplete="off" maxlength="2000" placeholder="Message Alice" disabled>
       <button id="send" type="submit" disabled>Send</button>
       <button id="call" class="call" type="button" disabled>Call Alice</button>
     </form>
@@ -193,6 +193,59 @@
       el.textContent = text;
       messages.appendChild(el);
       messages.scrollTop = messages.scrollHeight;
+    }
+
+    // rvoip's chat contract: one DataChannel labelled `rvoip-messages` with the
+    // `rvoip.data.v1` subprotocol carries chat both ways. Each text message is
+    // `rvoip-data-v1:` followed by a base64url envelope: a 22-byte header, then
+    // label, message id, content type and body. See rvoip-webrtc's
+    // `data_message` module.
+    const chatLabel = "rvoip-messages";
+    const chatProtocol = "rvoip.data.v1";
+    const chatPrefix = "rvoip-data-v1:";
+    const chatHeaderBytes = 22;
+
+    function encodeChat(text) {
+      const utf8 = new TextEncoder();
+      const id = `msg_${Array.from(crypto.getRandomValues(new Uint8Array(16)),
+        byte => byte.toString(16).padStart(2, "0")).join("")}`;
+      const [label, messageId, contentType, body] =
+        [chatLabel, id, "text/plain; charset=utf-8", text].map(part => utf8.encode(part));
+      const header = new Uint8Array(chatHeaderBytes);
+      const view = new DataView(header.buffer);
+      header.set(utf8.encode("RVDM"));
+      view.setUint8(4, 1); // version
+      view.setUint8(5, 0); // reliable
+      view.setUint8(6, 1); // ordered
+      view.setUint16(12, label.length);
+      view.setUint16(14, messageId.length);
+      view.setUint16(16, contentType.length);
+      view.setUint32(18, body.length);
+      let binary = "";
+      for (const part of [header, label, messageId, contentType, body]) {
+        for (const byte of part) binary += String.fromCharCode(byte);
+      }
+      return chatPrefix +
+        btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function decodeChat(frame) {
+      if (typeof frame !== "string" || !frame.startsWith(chatPrefix)) {
+        throw new Error("not a chat message");
+      }
+      const base64 = frame.slice(chatPrefix.length).replace(/-/g, "+").replace(/_/g, "/");
+      const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
+      if (bytes.length < chatHeaderBytes ||
+          new TextDecoder().decode(bytes.subarray(0, 4)) !== "RVDM" || bytes[4] !== 1) {
+        throw new Error("unknown chat envelope");
+      }
+      const view = new DataView(bytes.buffer);
+      const bodyStart = chatHeaderBytes +
+        view.getUint16(12) + view.getUint16(14) + view.getUint16(16);
+      if (bodyStart + view.getUint32(18) !== bytes.length) {
+        throw new Error("truncated chat envelope");
+      }
+      return new TextDecoder().decode(bytes.subarray(bodyStart));
     }
 
     function waitIceGatheringComplete(peer) {
@@ -254,7 +307,7 @@
       pc.ontrack = event => {
         remoteAudio.srcObject = event.streams[0];
       };
-      dc = pc.createDataChannel("rvoip-chat", { ordered: true });
+      dc = pc.createDataChannel(chatLabel, { ordered: true, protocol: chatProtocol });
       dc.onopen = () => {
         input.disabled = false;
         sendButton.disabled = false;
@@ -262,7 +315,13 @@
         setStatus("chat ready");
         addMessage("system", "Alice is assigned.");
       };
-      dc.onmessage = event => addMessage("agent", event.data);
+      dc.onmessage = event => {
+        try {
+          addMessage("agent", decodeChat(event.data));
+        } catch (error) {
+          setStatus(error.message, true);
+        }
+      };
       dc.onclose = () => setStatus("chat closed", true);
 
       await makeOffer();
@@ -279,7 +338,7 @@
       }
       setStatus("renegotiating voice");
       await makeOffer();
-      dc.send(callCommand);
+      dc.send(encodeChat(callCommand));
       addMessage("system", "Calling Alice...");
       setStatus("calling Alice");
     }
@@ -288,7 +347,7 @@
       event.preventDefault();
       const text = input.value.trim();
       if (!text || !dc || dc.readyState !== "open") return;
-      dc.send(text);
+      dc.send(encodeChat(text));
       addMessage("customer", text);
       input.value = "";
     });

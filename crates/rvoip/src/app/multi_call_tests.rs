@@ -240,6 +240,49 @@ async fn answered(caller: &Arc<UnifiedCoordinator>, call: &rvoip_sip::SessionId)
         .expect("call answered");
 }
 
+/// Generated, so that no credential is written in the source.
+fn registrar_password() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Alice, registered with the gateway. She answers every call, or declines.
+async fn employee(
+    gateway: SocketAddr,
+    password: &str,
+    answers: bool,
+) -> (Arc<UnifiedCoordinator>, tokio::task::JoinHandle<()>) {
+    let (alice, _) = sip_endpoint("alice").await;
+    let registration = alice
+        .register(format!("sip:{gateway}"), "alice", password)
+        .with_from_uri("sip:alice@test.local")
+        .with_expires(300)
+        .send()
+        .await
+        .expect("send REGISTER");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !alice.is_registered(&registration).await.unwrap_or(false) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("alice registers");
+    let answering = Arc::clone(&alice);
+    let answer = tokio::spawn(async move {
+        while let Some(call) = answering.get_incoming_call().await {
+            let _ = if answers {
+                answering.accept_call(&call.session_id).await
+            } else {
+                answering
+                    .reject(&call.session_id)
+                    .with_status(603)
+                    .send()
+                    .await
+            };
+        }
+    });
+    (alice, answer)
+}
+
 fn sip_customers() -> SipConfig {
     SipConfig::bind("127.0.0.1:0")
         .domain("test.local")
@@ -701,8 +744,7 @@ async fn sip_calls_are_fully_released_and_the_limit_answers_503() {
 /// the call's Session, and is ended with the caller's.
 #[tokio::test]
 async fn a_sip_employee_leg_belongs_to_its_call_and_ends_with_it() {
-    // Generated, so that no credential is written in the source.
-    let password = uuid::Uuid::new_v4().simple().to_string();
+    let password = registrar_password();
     let app = RvoipApp::builder()
         .customers(CustomerPolicy::sip_only())
         .sip(
@@ -718,27 +760,7 @@ async fn a_sip_employee_leg_belongs_to_its_call_and_ends_with_it() {
     let mut events = app.subscribe_events();
     let gateway = app.addresses().sip.expect("SIP listener");
 
-    let (alice, _) = sip_endpoint("alice").await;
-    let registration = alice
-        .register(format!("sip:{gateway}"), "alice", password.as_str())
-        .with_from_uri("sip:alice@test.local")
-        .with_expires(300)
-        .send()
-        .await
-        .expect("send REGISTER");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !alice.is_registered(&registration).await.unwrap_or(false) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("alice registers");
-    let answering = Arc::clone(&alice);
-    let answer = tokio::spawn(async move {
-        while let Some(call) = answering.get_incoming_call().await {
-            let _ = answering.accept_call(&call.session_id).await;
-        }
-    });
+    let (alice, answer) = employee(gateway, &password, true).await;
 
     let (caller, caller_addr) = sip_endpoint("caller").await;
     for _ in 0..2 {
@@ -810,4 +832,217 @@ async fn webrtc_calls_are_fully_released() {
         assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
         let _ = peer.close().await;
     }
+}
+
+/// A caller with a real peer connection, and the one DataChannel it chats on.
+struct ChatCaller {
+    peer: Arc<rvoip_webrtc::peer::RvoipPeerConnection>,
+    chat: rvoip_webrtc::peer::RvoipDataChannel,
+    connection: ConnectionId,
+}
+
+impl ChatCaller {
+    const LABEL: &'static str = "rvoip-messages";
+
+    async fn connect(app: &RvoipApp) -> Self {
+        use rvoip_webrtc::data_message::options_for_reliability;
+        use rvoip_webrtc::peer::{PeerRole, RvoipPeerConnection};
+
+        let mut config = LowWebRtcConfig::loopback();
+        config.trickle_ice = false;
+        let peer = RvoipPeerConnection::new(&config, PeerRole::Offerer)
+            .await
+            .expect("create WebRTC caller");
+        let chat = peer
+            .create_data_channel_typed(
+                Self::LABEL,
+                options_for_reliability(&rvoip_core::DataReliability::ReliableOrdered)
+                    .expect("chat channel options"),
+            )
+            .await
+            .expect("create chat channel");
+        let offer = peer.create_offer_and_gather().await.expect("create offer");
+        let adapter = app.webrtc_adapter().expect("WebRTC adapter");
+        let connection = adapter
+            .apply_remote_offer(&offer)
+            .await
+            .expect("apply offer");
+        let answer = adapter.local_sdp(&connection).expect("answer");
+        peer.set_remote_answer(&answer).await.expect("apply answer");
+        peer.wait_connected(Duration::from_secs(10))
+            .await
+            .expect("WebRTC connects");
+        RvoipPeerConnection::wait_data_channel_open(chat.inner(), Duration::from_secs(10))
+            .await
+            .expect("chat channel opens");
+        Self {
+            peer,
+            chat,
+            connection,
+        }
+    }
+
+    async fn say(&self, text: &str) {
+        use rvoip_webrtc::data_message::{encode_data_message, EncodedDataMessage};
+        let message = rvoip_core::DataMessage::reliable(
+            Self::LABEL,
+            "text/plain; charset=utf-8",
+            text.as_bytes().to_vec(),
+        );
+        match encode_data_message(&message).expect("encode chat") {
+            EncodedDataMessage::Text(frame) => self.chat.send_text(&frame).await,
+            EncodedDataMessage::Binary(_) => panic!("text is sent as a string frame"),
+        }
+        .expect("send chat");
+    }
+
+    async fn hear(&self) -> String {
+        let frame = rvoip_webrtc::peer::RvoipPeerConnection::recv_data_channel_text(
+            self.chat.inner(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("a reply arrives on the caller's own channel");
+        let message = rvoip_webrtc::data_message::decode_data_message(
+            Self::LABEL,
+            rvoip_webrtc::data_message::DATA_MESSAGE_SUBPROTOCOL,
+            rvoip_core::DataReliability::ReliableOrdered,
+            frame.as_bytes(),
+            true,
+        )
+        .expect("decode chat");
+        String::from_utf8(message.bytes.to_vec()).expect("UTF-8 chat")
+    }
+}
+
+/// An app that echoes chat, and calls alice over SIP on `CALL_ALICE`.
+async fn chat_app(password: &str) -> RvoipApp {
+    RvoipApp::builder()
+        .customers(CustomerPolicy::webrtc_only())
+        .webrtc(
+            WebRtcConfig::ws("127.0.0.1:0")
+                .allow(Role::Customer, [Capability::Text, Capability::Voice])
+                .escalation_command("CALL_ALICE"),
+        )
+        .sip(
+            SipConfig::bind("127.0.0.1:0")
+                .domain("test.local")
+                .allow(Role::Employee, [Capability::Voice])
+                .registrar_users([("alice", password)]),
+        )
+        .employees(EmployeePolicy::named(["alice"]))
+        .assignment(AssignmentPolicy::fixed("alice"))
+        .on_message(|call, message| async move {
+            call.send_text(format!("echo {}", message.text)).await
+        })
+        .build()
+        .await
+        .expect("build chat app")
+}
+
+/// The outcome of the escalation that the app was asked for.
+async fn escalation_outcome(events: &mut broadcast::Receiver<AppEvent>) -> AppEvent {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut requested = false;
+        loop {
+            match events.recv().await {
+                Ok(AppEvent::EscalationRequested { .. }) => requested = true,
+                Ok(event @ (AppEvent::CallEstablished { .. } | AppEvent::CallFailed { .. })) => {
+                    assert!(requested, "an outcome follows its request");
+                    break event;
+                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("app event stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("the escalation has an outcome")
+}
+
+#[tokio::test]
+async fn chat_and_the_escalation_command_work_over_a_real_data_channel() {
+    let app = chat_app(&registrar_password()).await;
+    let mut events = app.subscribe_events();
+    let caller = ChatCaller::connect(&app).await;
+
+    for text in ["hello", "h\u{e9}llo again"] {
+        caller.say(text).await;
+        assert_eq!(caller.hear().await, format!("echo {text}"));
+    }
+
+    // Nobody has registered as alice, so the command is handled and fails.
+    caller.say("CALL_ALICE").await;
+    assert!(matches!(
+        escalation_outcome(&mut events).await,
+        AppEvent::CallFailed { .. }
+    ));
+    let reply = caller.hear().await;
+    assert!(
+        reply.starts_with("Voice escalation failed for alice"),
+        "{reply}"
+    );
+
+    the_call(&app, &caller.connection)
+        .end(EndReason::Normal)
+        .await
+        .expect("end the call");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let _ = caller.peer.close().await;
+}
+
+/// WebRTC callers speak Opus and SIP employees G.711, so this bridge needs
+/// the `opus` feature.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn a_chat_caller_is_bridged_to_a_sip_employee_on_command() {
+    let password = registrar_password();
+    let app = chat_app(&password).await;
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer) = employee(gateway, &password, true).await;
+    let caller = ChatCaller::connect(&app).await;
+
+    caller.say("CALL_ALICE").await;
+    match escalation_outcome(&mut events).await {
+        AppEvent::CallEstablished { evidence, .. } => {
+            assert_eq!(evidence.customer_connection, caller.connection);
+        }
+        other => panic!("escalation failed: {other:?}"),
+    }
+    assert!(caller.hear().await.starts_with("Voice bridge established"));
+
+    the_call(&app, &caller.connection)
+        .end(EndReason::Normal)
+        .await
+        .expect("end the call");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    answer.abort();
+    let _ = caller.peer.close().await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+/// This used to leave the app without any event.
+#[tokio::test]
+async fn an_employee_who_declines_is_reported_as_a_failed_escalation() {
+    let password = registrar_password();
+    let app = chat_app(&password).await;
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer) = employee(gateway, &password, false).await;
+    let caller = ChatCaller::connect(&app).await;
+
+    caller.say("CALL_ALICE").await;
+    assert!(matches!(
+        escalation_outcome(&mut events).await,
+        AppEvent::CallFailed { .. }
+    ));
+    assert!(caller
+        .hear()
+        .await
+        .starts_with("Voice escalation failed for alice"));
+
+    answer.abort();
+    let _ = caller.peer.close().await;
+    let _ = alice.shutdown_gracefully(None).await;
 }

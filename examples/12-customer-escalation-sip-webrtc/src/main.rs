@@ -15,9 +15,14 @@ use rvoip::app::{
 use rvoip_core::capability::CodecInfo;
 use rvoip_core::ids::{ConnectionId, StreamId};
 use rvoip_core::stream::{MediaFrame, MediaStream, StreamKind};
+use rvoip_core::{DataMessage, DataReliability};
 use rvoip_sip::{RegistrationHandle, UnifiedCoordinator};
+use rvoip_webrtc::data_message::{
+    decode_data_message, encode_data_message, options_for_reliability, EncodedDataMessage,
+    DATA_MESSAGE_SUBPROTOCOL,
+};
 use rvoip_webrtc::media::from_tracks;
-use rvoip_webrtc::peer::{DataChannelOptions, PeerRole, RvoipDataChannel, RvoipPeerConnection};
+use rvoip_webrtc::peer::{PeerRole, RvoipDataChannel, RvoipPeerConnection};
 use rvoip_webrtc::WebRtcConfig as LowWebRtcConfig;
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -25,7 +30,7 @@ use tracing::warn;
 
 type AnyError = Box<dyn Error + Send + Sync>;
 
-const CUSTOMER_CHAT_LABEL: &str = "rvoip-chat";
+const CHAT_LABEL: &str = "rvoip-messages";
 const CALL_COMMAND: &str = "CALL_ALICE";
 const ALICE_USER: &str = "alice";
 
@@ -192,17 +197,12 @@ async fn run_auto_proof(gateway: &Gateway) -> Result<(), AnyError> {
         customer.connection_id
     );
 
-    customer
-        .chat
-        .send_text("I need help with my account")
-        .await?;
-    let reply =
-        RvoipPeerConnection::recv_data_channel_text(customer.chat.inner(), Duration::from_secs(5))
-            .await?;
+    send_chat(&customer.chat, "I need help with my account").await?;
+    let reply = receive_chat(&customer.chat).await?;
     println!("[auto] chat reply over DataChannel: {reply}");
 
     let mut app_events = gateway.app.subscribe_events();
-    customer.chat.send_text(CALL_COMMAND).await?;
+    send_chat(&customer.chat, CALL_COMMAND).await?;
     let evidence = wait_for_call_established(&mut app_events).await?;
     let alice_session = tokio::time::timeout(Duration::from_secs(5), alice_calls.recv())
         .await
@@ -296,12 +296,43 @@ fn spawn_sip_auto_acceptor(
     rx
 }
 
+/// Chat uses one `rvoip.data.v1` DataChannel in both directions. The browser
+/// page in `static/customer.html` speaks the same contract.
+async fn send_chat(chat: &RvoipDataChannel, text: &str) -> Result<(), AnyError> {
+    let message = DataMessage::reliable(
+        CHAT_LABEL,
+        "text/plain; charset=utf-8",
+        text.as_bytes().to_vec(),
+    );
+    match encode_data_message(&message)? {
+        EncodedDataMessage::Text(frame) => chat.send_text(&frame).await?,
+        EncodedDataMessage::Binary(frame) => chat.send_binary(&frame).await?,
+    }
+    Ok(())
+}
+
+async fn receive_chat(chat: &RvoipDataChannel) -> Result<String, AnyError> {
+    let frame =
+        RvoipPeerConnection::recv_data_channel_text(chat.inner(), Duration::from_secs(5)).await?;
+    let message = decode_data_message(
+        CHAT_LABEL,
+        DATA_MESSAGE_SUBPROTOCOL,
+        DataReliability::ReliableOrdered,
+        frame.as_bytes(),
+        true,
+    )?;
+    Ok(String::from_utf8(message.bytes.to_vec())?)
+}
+
 async fn connect_customer_via_ws(ws_addr: SocketAddr) -> Result<CustomerHarness, AnyError> {
     let mut config = LowWebRtcConfig::loopback();
     config.trickle_ice = false;
     let peer = RvoipPeerConnection::new(&config, PeerRole::Offerer).await?;
     let chat = peer
-        .create_data_channel_typed(CUSTOMER_CHAT_LABEL, DataChannelOptions::reliable())
+        .create_data_channel_typed(
+            CHAT_LABEL,
+            options_for_reliability(&DataReliability::ReliableOrdered)?,
+        )
         .await?;
     let offer = peer.create_offer_and_gather().await?;
 
@@ -473,31 +504,42 @@ async fn verify_sip_to_webrtc(
     let mut input = customer_stream.try_frames_in()?;
     while input.try_recv().is_ok() {}
 
-    let tone = pcm_sine(TONE_HZ, 8000, 160 * 100, 12000);
-    for (i, chunk) in tone.chunks(160).enumerate() {
-        if chunk.len() < 160 {
-            break;
+    // Listen while Alice speaks, as a real client does. The inbound queue holds
+    // only a few frames, so audio is dropped when nobody reads it.
+    const MIN_FRAMES: usize = 60;
+    let listen = async {
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while received.len() < MIN_FRAMES {
+            match tokio::time::timeout_at(deadline, input.recv()).await {
+                Ok(Some(frame)) if !frame.payload.is_empty() => {
+                    received.push(frame.payload.to_vec())
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
         }
-        let audio = rvoip_media_core::types::AudioFrame::new(
-            chunk.to_vec(),
-            8000,
-            1,
-            ((20 + i) as u32) * 160,
-        );
-        alice.send_audio(alice_session, audio).await?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let mut received = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while received.len() < 60 && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(200), input.recv()).await {
-            Ok(Some(frame)) if !frame.payload.is_empty() => received.push(frame.payload.to_vec()),
-            _ => break,
+        received
+    };
+    let speak = async {
+        let tone = pcm_sine(TONE_HZ, 8000, 160 * 100, 12000);
+        for (i, chunk) in tone.chunks_exact(160).enumerate() {
+            let audio = rvoip_media_core::types::AudioFrame::new(
+                chunk.to_vec(),
+                8000,
+                1,
+                ((20 + i) as u32) * 160,
+            );
+            alice.send_audio(alice_session, audio).await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
+        Ok::<_, AnyError>(())
+    };
+    let (received, spoken) = tokio::join!(listen, speak);
+    spoken?;
     let pcm = decode_opus_to_mono_pcm(&received);
     let (ok, freq, rms_value) = assert_tone(&pcm, 48000, TONE_HZ, 80.0, 500.0);
+    let ok = ok && received.len() >= MIN_FRAMES;
     println!(
         "[media] SIP -> WebRTC: {} Opus frames, observed {:.1} Hz, rms {:.0}, ok={}",
         received.len(),
