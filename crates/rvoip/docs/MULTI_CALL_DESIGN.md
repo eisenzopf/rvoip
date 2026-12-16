@@ -198,7 +198,10 @@ step retries. After 5 seconds the call gives its slot back and keeps retrying
 for up to 5 minutes; a SIP peer that never answers a BYE takes 32 seconds.
 
 An RAII guard owns the call's slot, so a cancelled or panicking task still
-returns it.
+returns it. If the task stops before cleanup, the guard hands the call to a new
+task that does the same cleanup, so the legs are hung up and the Conversation is
+released too. A panic inside cleanup itself is not retried: the slot and the
+registry entry come back, and core may keep that call's Conversation.
 
 ### 7. Employees
 
@@ -305,7 +308,8 @@ Each step is one reviewable pull request.
   mode, and core holds nothing once the calls end.
 - **Closing while a message is being stored.** Done. Messages are deleted only
   after core has released the Conversation, and each writer looks for the
-  Conversation again after its write and deletes what it wrote if it is gone.
+  Conversation again after its write and deletes the one message it wrote if it
+  is gone. Releasing a Conversation alone never deletes earlier messages.
   Neither check adds work to a path that does not store messages.
 - **Event volume.** The operational stream also carries media activity and
   quality. Measure the dispatcher with 1,000 calls before relying on it.

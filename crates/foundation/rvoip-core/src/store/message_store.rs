@@ -27,8 +27,8 @@ pub struct MessageFilter {
 /// Cursor into the sequence produced after applying [`MessageFilter`].
 ///
 /// A cursor must be reused with the same Conversation and materially identical
-/// filter. The memory store preserves insertion order and removes messages only
-/// by deleting a whole Conversation. Matching messages appended after a page was read may therefore
+/// filter. The memory store preserves insertion order and never removes
+/// messages from a Conversation that the Orchestrator still holds. Matching messages appended after a page was read may therefore
 /// appear on a later page. The public `offset` field is retained for wire and
 /// source compatibility; callers should treat it as opaque.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -63,11 +63,23 @@ pub trait MessageStore: Send + Sync {
     /// Delete every message of one Conversation, with its read receipts.
     /// Deleting an unknown Conversation succeeds.
     ///
-    /// Called through `Orchestrator::delete_conversation_messages` once the
-    /// Conversation has been released. The default keeps the messages, so a
-    /// durable store retains its history unless it implements this.
+    /// The Orchestrator calls this only from
+    /// `Orchestrator::delete_conversation_messages`, so an application that
+    /// wants to keep its history simply does not ask for it. The default keeps
+    /// the messages.
     async fn delete_conversation(&self, conversation_id: &ConversationId) -> Result<()> {
         let _ = conversation_id;
+        Ok(())
+    }
+
+    /// Delete one message, with its read receipts. Deleting an unknown
+    /// message succeeds.
+    ///
+    /// The Orchestrator uses this to take back a message whose `put` finished
+    /// after its Conversation was released. That message is not delivered, and
+    /// no other message is touched. The default keeps it.
+    async fn delete_message(&self, conversation_id: &ConversationId, id: &MessageId) -> Result<()> {
+        let _ = (conversation_id, id);
         Ok(())
     }
 }
@@ -202,6 +214,19 @@ impl MessageStore for MemoryMessageStore {
                 self.read_by.remove(&message.id);
             }
         }
+        Ok(())
+    }
+
+    async fn delete_message(&self, conversation_id: &ConversationId, id: &MessageId) -> Result<()> {
+        if let Some(mut log) = self.log.get_mut(conversation_id) {
+            // The message to take back is nearly always the newest.
+            if let Some(index) = log.iter().rposition(|message| &message.id == id) {
+                log.remove(index);
+            }
+        }
+        self.log
+            .remove_if(conversation_id, |_, messages| messages.is_empty());
+        self.read_by.remove(id);
         Ok(())
     }
 }

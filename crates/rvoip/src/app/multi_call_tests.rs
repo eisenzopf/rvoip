@@ -541,6 +541,21 @@ async fn ending_the_session_directly_ends_the_call() {
 }
 
 #[tokio::test]
+async fn a_panicking_call_task_still_hangs_up_and_releases() {
+    let (app, adapter) = start(builder().max_calls(1)).await;
+    let mut events = app.subscribe_events();
+    app.state.panic_after_accept.store(true, Ordering::SeqCst);
+    let caller = adapter.call().await;
+    assert_eq!(next_accepted(&mut events).await, caller);
+    eventually("the caller is hung up", || !adapter.is_live(&caller)).await;
+    assert_nothing_held(&app, 1).await;
+
+    app.state.panic_after_accept.store(false, Ordering::SeqCst);
+    let next = adapter.call().await;
+    assert_eq!(next_accepted(&mut events).await, next);
+}
+
+#[tokio::test]
 async fn draining_refuses_new_callers_and_keeps_current_ones() {
     let (app, adapter) = start(builder()).await;
     let mut events = app.subscribe_events();

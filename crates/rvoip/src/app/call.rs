@@ -564,16 +564,50 @@ impl CallRegistry {
 }
 
 /// Owns a call's slot and registry entry, so both are returned even if the
-/// call's task is cancelled or panics.
+/// call's task is cancelled or panics. If that happens before cleanup, the
+/// guard starts the cleanup itself.
 struct CallGuard {
     call: Call,
     slot: Option<OwnedSemaphorePermit>,
+    cleanup_started: bool,
+}
+
+impl CallGuard {
+    /// Hang up, release the call from core and give its slot back.
+    async fn clean_up(mut self) {
+        self.cleanup_started = true;
+        let call = self.call.clone();
+        let app = &call.inner.app;
+        let conversation_id = &call.inner.conversation_id;
+        call.close().await;
+        let released = release(app, conversation_id, RELEASE_WITH_SLOT).await;
+        drop(self);
+        if !released && !release(app, conversation_id, RELEASE_LIMIT).await {
+            tracing::error!(
+                call_id = %call.inner.id,
+                %conversation_id,
+                "gave up releasing an ended call; core still holds its connection"
+            );
+        }
+    }
 }
 
 impl Drop for CallGuard {
     fn drop(&mut self) {
-        let inner = &self.call.inner;
         self.call.signal_end(CallEndReason::SessionEnded);
+        if !self.cleanup_started {
+            // No runtime means the process is going away, and core with it.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let guard = Self {
+                    call: self.call.clone(),
+                    slot: self.slot.take(),
+                    cleanup_started: true,
+                };
+                runtime.spawn(guard.clean_up());
+                return;
+            }
+        }
+        let inner = &self.call.inner;
         // The slot goes back first: whoever sees the call gone can rely on it.
         drop(self.slot.take());
         inner.app.calls.remove(&self.call);
@@ -621,6 +655,7 @@ async fn run(app: Arc<AppState>, connection_id: ConnectionId, slot: OwnedSemapho
     let guard = CallGuard {
         call: call.clone(),
         slot: Some(slot),
+        cleanup_started: false,
     };
 
     let accepted = app
@@ -637,6 +672,12 @@ async fn run(app: Arc<AppState>, connection_id: ConnectionId, slot: OwnedSemapho
         Ok(()) => {
             call.inner.state.send_replace(CallState::Active);
             announce(&call);
+            #[cfg(test)]
+            assert!(
+                !app.panic_after_accept
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                "requested by the test"
+            );
             call.ended().await;
         }
         Err(error) => {
@@ -647,17 +688,7 @@ async fn run(app: Arc<AppState>, connection_id: ConnectionId, slot: OwnedSemapho
         }
     }
 
-    call.close().await;
-    let conversation_id = call.inner.conversation_id.clone();
-    let released = release(&app, &conversation_id, RELEASE_WITH_SLOT).await;
-    drop(guard);
-    if !released && !release(&app, &conversation_id, RELEASE_LIMIT).await {
-        tracing::error!(
-            call_id = %call.inner.id,
-            %conversation_id,
-            "gave up releasing an ended call; core still holds its connection"
-        );
-    }
+    guard.clean_up().await;
 }
 
 /// Decide whether a caller may use the transport it arrived on.

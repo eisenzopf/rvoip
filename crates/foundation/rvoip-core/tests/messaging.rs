@@ -614,6 +614,13 @@ impl MessageStore for GatedStore {
     ) -> RvResult<()> {
         self.inner.delete_conversation(conversation_id).await
     }
+    async fn delete_message(
+        &self,
+        conversation_id: &rvoip_core::ids::ConversationId,
+        id: &MessageId,
+    ) -> RvResult<()> {
+        self.inner.delete_message(conversation_id, id).await
+    }
 }
 
 struct GatedCall {
@@ -694,6 +701,14 @@ impl GatedCall {
     }
 
     async fn release(&self) {
+        self.release_keeping_history().await;
+        self.orch
+            .delete_conversation_messages(&self.conversation)
+            .await
+            .unwrap();
+    }
+
+    async fn release_keeping_history(&self) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self
                 .orch
@@ -705,10 +720,6 @@ impl GatedCall {
         })
         .await
         .expect("release");
-        self.orch
-            .delete_conversation_messages(&self.conversation)
-            .await
-            .unwrap();
     }
 
     async fn stored(&self) -> usize {
@@ -743,6 +754,59 @@ async fn an_outbound_message_cannot_outlive_its_released_conversation() {
     ));
     assert_eq!(call.stored().await, 0);
     assert_eq!(call.adapter.sent.load(Ordering::SeqCst), 0);
+}
+
+/// Releasing a Conversation frees core's own state only. A message that loses
+/// the race is taken back by itself; history the application did not ask to
+/// delete stays.
+#[tokio::test]
+async fn a_late_message_never_deletes_the_history_before_it() {
+    let call = gated_call().await;
+    let mut earlier = Vec::new();
+    call.store.proceed.add_permits(3);
+    for n in 0..3 {
+        let message = msg(call.conversation.clone(), &format!("earlier {n}"));
+        earlier.push(message.id.clone());
+        call.orch
+            .send_message_to_connection(call.connection.clone(), message)
+            .await
+            .unwrap();
+    }
+    let reader = ParticipantId::new();
+    call.orch
+        .mark_message_read(earlier[0].clone(), reader.clone())
+        .await
+        .unwrap();
+    call.store.entered.acquire_many(3).await.unwrap().forget();
+
+    let late = msg(call.conversation.clone(), "late");
+    let late_id = late.id.clone();
+    let sending = tokio::spawn({
+        let (orch, connection) = (Arc::clone(&call.orch), call.connection.clone());
+        async move { orch.send_message_to_connection(connection, late).await }
+    });
+    call.store.entered.acquire().await.unwrap().forget();
+    call.hang_up_and_close().await;
+    call.release_keeping_history().await;
+    call.store.proceed.add_permits(1);
+
+    assert!(matches!(
+        sending.await.unwrap(),
+        Err(RvoipError::ConversationNotFound(_))
+    ));
+    assert_eq!(call.adapter.sent.load(Ordering::SeqCst), 3);
+    let kept: Vec<MessageId> = call
+        .orch
+        .list_messages(call.conversation.clone(), MessageFilter::default(), None)
+        .await
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+    assert_eq!(kept, earlier);
+    assert!(call.store.get(&late_id).await.unwrap().is_none());
+    assert_eq!(call.store.inner.read_receipts(&earlier[0]), [reader]);
 }
 
 /// An inbound message holds its caller's connection, so the Conversation

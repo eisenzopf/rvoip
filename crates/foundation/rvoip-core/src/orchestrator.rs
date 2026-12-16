@@ -11632,7 +11632,8 @@ impl Orchestrator {
                     return;
                 }
                 let Some(conv_arc) = self.conversation(&conversation_id) else {
-                    self.discard_late_messages(&conversation_id).await;
+                    self.discard_late_message(&conversation_id, &message_id)
+                        .await;
                     return;
                 };
                 if let Ok(mut conv) = conv_arc.write() {
@@ -11746,7 +11747,8 @@ impl Orchestrator {
                     return;
                 }
                 let Some(conv_arc) = self.conversation(&conversation_id) else {
-                    self.discard_late_messages(&conversation_id).await;
+                    self.discard_late_message(&conversation_id, &message_id)
+                        .await;
                     return;
                 };
                 if let Ok(mut conv) = conv_arc.write() {
@@ -12588,7 +12590,7 @@ impl Orchestrator {
         // Only releasing the Conversation retires its id. See
         // `delete_conversation_messages` for why this follows the write.
         if cid.lifecycle_retired() {
-            self.discard_late_messages(&cid).await;
+            self.discard_late_message(&cid, &msg_id).await;
             return Err(RvoipError::ConversationNotFound(cid));
         }
         adapter.send_message(connection_id, message).await?;
@@ -12714,11 +12716,13 @@ impl Orchestrator {
     /// Conversation. A message that is still being stored when the
     /// Conversation is released cannot come back after this: each writer
     /// looks for the Conversation again once its write is done, and deletes
-    /// what it wrote when the Conversation is gone.
+    /// the one message it wrote when the Conversation is gone.
     ///
-    /// A store that does not implement
+    /// Releasing a Conversation never deletes its messages, so leave this out
+    /// to keep the history. A store that does not implement
     /// [`MessageStore::delete_conversation`](crate::store::MessageStore::delete_conversation)
-    /// keeps its history.
+    /// and [`MessageStore::delete_message`](crate::store::MessageStore::delete_message)
+    /// keeps it in any case.
     pub async fn delete_conversation_messages(&self, id: &ConversationId) -> Result<()> {
         if self.conversations.contains_key(id) {
             return Err(RvoipError::InvalidState(
@@ -12728,12 +12732,18 @@ impl Orchestrator {
         self.config.message_store.delete_conversation(id).await
     }
 
-    /// Undo a message write that finished after its Conversation was
-    /// released.
-    async fn discard_late_messages(&self, id: &ConversationId) {
+    /// Undo one message write that finished after its Conversation was
+    /// released. Earlier messages stay: deleting them is the application's
+    /// decision.
+    async fn discard_late_message(&self, id: &ConversationId, message_id: &MessageId) {
         debug!(conversation_id = %id, "message stored after its conversation was released; discarding");
-        if let Err(error) = self.config.message_store.delete_conversation(id).await {
-            warn!(conversation_id = %id, %error, "failed to discard late conversation messages");
+        if let Err(error) = self
+            .config
+            .message_store
+            .delete_message(id, message_id)
+            .await
+        {
+            warn!(conversation_id = %id, %error, "failed to discard a late conversation message");
         }
     }
 

@@ -1234,8 +1234,11 @@ impl RvoipAppBuilder {
 
     /// Configure the async message callback.
     ///
-    /// It receives the [`Call`] the message belongs to. Callbacks of all calls
-    /// share one task, so a slow callback delays other calls' messages.
+    /// It receives the [`Call`] the message belongs to. Callbacks run on the
+    /// app's one event loop, and so does the voice escalation that the
+    /// escalation command starts. Until they return, no call's messages are
+    /// handled, no new caller is admitted and no hangup is noticed, so keep
+    /// them short and spawn anything slow.
     pub fn on_message<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(Call, AppMessage) -> Fut + Send + Sync + 'static,
@@ -1550,6 +1553,8 @@ impl RvoipAppBuilder {
             calls: CallRegistry::default(),
             call_slots: Arc::new(Semaphore::new(max_calls)),
             draining: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_after_accept: AtomicBool::new(false),
             app_events: app_events.clone(),
             message_handler: self.on_message,
             voice_routing: self.voice_routing,
@@ -1879,6 +1884,9 @@ struct AppState {
     /// One permit per call the app may still accept.
     call_slots: Arc<Semaphore>,
     draining: AtomicBool,
+    /// Makes a call's task panic once its caller is accepted.
+    #[cfg(test)]
+    panic_after_accept: AtomicBool,
     app_events: broadcast::Sender<AppEvent>,
     message_handler: MessageHandler,
     voice_routing: VoiceRoutingPolicy,
