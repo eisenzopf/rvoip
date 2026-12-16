@@ -18,7 +18,9 @@ use rvoip_core::adapter::{
     OriginateRequest, RejectReason, SignatureHeaders, TransferTarget,
 };
 use rvoip_core::capability::{CapabilityDescriptor, CodecInfo, NegotiatedCodecs};
-use rvoip_core::commands::{AttachmentRef, ListenerSink, ListenerTarget, RecordingTarget};
+use rvoip_core::commands::{
+    AiAttachOptions, AttachmentRef, ListenerSink, ListenerTarget, RecordingTarget,
+};
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
 use rvoip_core::events::Event;
 use rvoip_core::identity::IdentityAssurance;
@@ -36,9 +38,9 @@ use rvoip_core::{
     Config, DataMessage, DataReliability, DirectionalMediaBridgePlan, Orchestrator, RvoipError,
 };
 use rvoip_harness::{
-    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogManager, InProcessAiAdapter,
-    InProcessAiConfig, ListenOnlyDialog, NoOpTtsProvider, TtsAudioFormat, TtsPlayback, TtsProvider,
-    TtsRequest, VecRecordingSink,
+    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogContext, DialogProvider,
+    DialogSession, InProcessAiAdapter, InProcessAiConfig, ListenOnlyDialog, NoOpTtsProvider,
+    TtsAudioFormat, TtsPlayback, TtsProvider, TtsRequest, VecRecordingSink,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{mpsc, Barrier, Notify};
@@ -792,8 +794,18 @@ impl AsrStream for OneResultAsrStream {
 }
 
 #[async_trait]
-impl DialogManager for SayDialog {
-    async fn turn(&self, _transcript: &AsrResult) -> rvoip_core::error::Result<DialogAction> {
+impl DialogProvider for SayDialog {
+    async fn open(
+        &self,
+        _context: DialogContext,
+    ) -> rvoip_core::error::Result<Box<dyn DialogSession>> {
+        Ok(Box::new(SayDialog))
+    }
+}
+
+#[async_trait]
+impl DialogSession for SayDialog {
+    async fn turn(&mut self, _transcript: &AsrResult) -> rvoip_core::error::Result<DialogAction> {
         Ok(DialogAction::Say {
             text: "response".to_string(),
             voice: None,
@@ -3381,10 +3393,10 @@ async fn ai_cancels_synthesized_playback_when_media_output_is_not_writable() {
             cancellations: Arc::clone(&cancellations),
         }),
     );
-    orch.register_dialog_manager("cancel-output", Arc::new(SayDialog));
+    orch.register_dialog_provider("cancel-output", Arc::new(SayDialog));
 
     let attachment = orch
-        .attach_ai(conn, "cancel-output", std::collections::HashMap::new())
+        .attach_ai(conn, AiAttachOptions::new("cancel-output"))
         .await
         .expect("AI attachment");
     wait_for_cancellations(&cancellations, 1).await;
@@ -3408,10 +3420,10 @@ async fn ai_cancels_synthesized_playback_when_media_output_closes() {
             cancellations: Arc::clone(&cancellations),
         }),
     );
-    orch.register_dialog_manager("cancel-closed", Arc::new(SayDialog));
+    orch.register_dialog_provider("cancel-closed", Arc::new(SayDialog));
 
     let attachment = orch
-        .attach_ai(conn, "cancel-closed", std::collections::HashMap::new())
+        .attach_ai(conn, AiAttachOptions::new("cancel-closed"))
         .await
         .expect("AI attachment");
     wait_for_cancellations(&cancellations, 1).await;
@@ -3435,10 +3447,10 @@ async fn ai_detach_cancels_in_flight_synthesized_playback() {
             cancellations: Arc::clone(&cancellations),
         }),
     );
-    orch.register_dialog_manager("cancel-detach", Arc::new(SayDialog));
+    orch.register_dialog_provider("cancel-detach", Arc::new(SayDialog));
 
     let attachment = orch
-        .attach_ai(conn, "cancel-detach", std::collections::HashMap::new())
+        .attach_ai(conn, AiAttachOptions::new("cancel-detach"))
         .await
         .expect("AI attachment");
     tokio::time::timeout(Duration::from_secs(2), output.recv())
@@ -3938,9 +3950,9 @@ async fn bridge_recording_ai_and_listener_share_one_source_and_cleanup_routes() 
         }),
     );
     orch.register_tts_provider("fanout", Arc::new(NoOpTtsProvider));
-    orch.register_dialog_manager("fanout", Arc::new(ListenOnlyDialog));
+    orch.register_dialog_provider("fanout", Arc::new(ListenOnlyDialog));
     let ai_id = orch
-        .attach_ai(conn_a.clone(), "fanout", std::collections::HashMap::new())
+        .attach_ai(conn_a.clone(), AiAttachOptions::new("fanout"))
         .await
         .expect("AI attachment");
 

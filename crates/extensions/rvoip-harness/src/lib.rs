@@ -28,7 +28,7 @@ pub use in_process::{
 
 #[cfg(any(test, feature = "test-reference"))]
 pub use reference::{
-    ReferenceAsrProvider, ReferenceDialogManager, ReferenceProviderControl,
+    ReferenceAsrProvider, ReferenceDialogProvider, ReferenceProviderControl,
     ReferenceProviderSnapshot, ReferenceStage, ReferenceTtsProvider,
 };
 
@@ -90,11 +90,21 @@ impl TtsPlayback for NoOpTtsPlayback {
     }
 }
 
+/// A dialog provider whose sessions never say anything.
 pub struct ListenOnlyDialog;
 
+struct ListenOnlySession;
+
 #[async_trait]
-impl DialogManager for ListenOnlyDialog {
-    async fn turn(&self, _t: &AsrResult) -> Result<DialogAction> {
+impl DialogProvider for ListenOnlyDialog {
+    async fn open(&self, _context: DialogContext) -> Result<Box<dyn DialogSession>> {
+        Ok(Box::new(ListenOnlySession))
+    }
+}
+
+#[async_trait]
+impl DialogSession for ListenOnlySession {
+    async fn turn(&mut self, _transcript: &AsrResult) -> Result<DialogAction> {
         Ok(DialogAction::Listen)
     }
 }

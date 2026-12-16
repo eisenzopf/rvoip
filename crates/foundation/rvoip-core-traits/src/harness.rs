@@ -7,10 +7,14 @@
 
 use crate::capability::CodecInfo;
 use crate::error::Result;
-use crate::ids::{ConnectionId, ParticipantId, RecordingId, StreamId};
+use crate::ids::{
+    AiAttachmentId, ConnectionId, ConversationId, ParticipantId, RecordingId, SessionId, StreamId,
+};
 use crate::stream::MediaFrame;
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
 // --- ASR ---------------------------------------------------------------
@@ -142,12 +146,17 @@ pub trait TtsProvider: Send + Sync {
     async fn synthesize(&self, request: TtsRequest) -> Result<Box<dyn TtsPlayback>>;
 }
 
-// --- DialogManager -----------------------------------------------------
+// --- Dialog sessions ---------------------------------------------------
 
+/// What a [`DialogSession`] wants to happen next.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum DialogAction {
+    /// Speak `text` to the caller. The caller can interrupt it.
     Say { text: String, voice: Option<String> },
+    /// Say nothing and wait for the caller.
     Listen,
+    /// End the attachment. The call itself goes on.
     End,
 }
 
@@ -224,11 +233,7 @@ impl fmt::Debug for DialogInputEvent {
     }
 }
 
-/// Caller input handed to [`DialogManager::on_input`].
-///
-/// One manager usually serves many calls. Use `connection_id`, or `stream_id`
-/// to match [`AsrResult::stream_id`], to tell them apart, for example when
-/// collecting several digits.
+/// Caller input handed to [`DialogSession::on_input`].
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DialogInput {
@@ -269,23 +274,168 @@ pub enum InputSupport {
     Unsupported,
 }
 
-#[async_trait]
-pub trait DialogManager: Send + Sync {
-    async fn turn(&self, transcript: &AsrResult) -> Result<DialogAction>;
+/// How an AI attachment ended, given to [`DialogSession::close`] and reported
+/// by rvoip-core's `Event::AiTerminated`.
+///
+/// A fixed category that is the same for every provider. It never carries
+/// provider text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AiTerminalOutcome {
+    /// The attachment ended normally: it was detached, its Connection or
+    /// Session ended, its media source closed, or the agent ended the
+    /// dialog itself.
+    Ended,
+    /// The attachment ended because something failed.
+    Failed(AiTerminalFailure),
+    /// The attachment ended because a time limit ran out: a call to its
+    /// [`DialogSession`] took longer than the attachment's dialog timeout, or
+    /// a provider enforced a limit of its own.
+    TimedOut,
+}
 
-    /// Whether this manager handles `kind` of input through
-    /// [`Self::on_input`]. Asked once, when the AI attaches. The default is
-    /// `false`: no input is delivered and the attachment does no extra work.
+/// What failed when an AI attachment ended with
+/// [`AiTerminalOutcome::Failed`]. A fixed, redacted category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AiTerminalFailure {
+    /// A provider failed: ASR refused audio, or the dialog session returned
+    /// an error.
+    Provider,
+    /// The attachment's media route failed (the graph evicted it as a slow
+    /// consumer or aborted).
+    Media,
+}
+
+impl AiTerminalOutcome {
+    /// Stable lowercase name, used by the cross-crate projection:
+    /// `ended`, `failed` or `timed_out`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::Failed(_) => "failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    /// The failure category when the attachment failed, otherwise `None`.
+    pub fn failure(self) -> Option<AiTerminalFailure> {
+        match self {
+            Self::Failed(failure) => Some(failure),
+            _ => None,
+        }
+    }
+}
+
+impl AiTerminalFailure {
+    /// Stable lowercase name, used by the cross-crate projection:
+    /// `provider` or `media`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Media => "media",
+        }
+    }
+}
+
+/// Which call a [`DialogSession`] is opened for.
+///
+/// `Debug` reports how many `metadata` entries there are, never their content.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct DialogContext {
+    pub attachment_id: AiAttachmentId,
+    /// The Connection the caller is on.
+    pub connection_id: ConnectionId,
+    /// `None` when the Connection is not bound to a Session.
+    pub session_id: Option<SessionId>,
+    /// The Conversation of `session_id`.
+    pub conversation_id: Option<ConversationId>,
+    /// The Participant on `connection_id`.
+    pub caller: Option<ParticipantId>,
+    /// What the application passed when it attached the agent.
+    pub metadata: HashMap<String, String>,
+}
+
+impl DialogContext {
+    /// A context with only the required ids; set the other fields directly.
+    #[must_use]
+    pub fn new(attachment_id: AiAttachmentId, connection_id: ConnectionId) -> Self {
+        Self {
+            attachment_id,
+            connection_id,
+            session_id: None,
+            conversation_id: None,
+            caller: None,
+            metadata: HashMap::new(),
+        }
+    }
+}
+
+impl fmt::Debug for DialogContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DialogContext")
+            .field("attachment_id", &self.attachment_id)
+            .field("connection_id", &self.connection_id)
+            .field("session_id", &self.session_id)
+            .field("conversation_id", &self.conversation_id)
+            .field("caller_present", &self.caller.is_some())
+            .field("metadata_entries", &self.metadata.len())
+            .finish()
+    }
+}
+
+/// Opens one [`DialogSession`] for each AI attachment.
+///
+/// One provider serves many calls at once. Keep what belongs to one call on
+/// its session. For an agent that keeps no state, see [`dialog_fn`].
+#[async_trait]
+pub trait DialogProvider: Send + Sync {
+    /// Open the session for one attachment. An error fails the attach and
+    /// leaves nothing behind; [`DialogSession::close`] is then not called.
+    ///
+    /// The returned future is dropped if it exceeds the attachment's dialog
+    /// timeout, or if the application gives up on the attach.
+    async fn open(&self, context: DialogContext) -> Result<Box<dyn DialogSession>>;
+
+    /// Whether sessions handle `kind` of input through
+    /// [`DialogSession::on_input`]. Asked once for each attachment. The
+    /// default is `false`: no input is delivered and the attachment does no
+    /// extra work.
     fn supports_input(&self, _kind: DialogInputKind) -> bool {
         false
     }
+}
 
-    /// Handle one caller input other than speech and return what to do next,
-    /// as [`Self::turn`] does. Called only for the kinds
-    /// [`Self::supports_input`] accepts.
+/// The agent's side of one call.
+///
+/// Calls to one session never overlap, so a session needs no locks.
+///
+/// [`Self::start`], [`Self::turn`] and [`Self::on_input`] share these rules:
+///
+/// - An error ends the attachment as [`AiTerminalFailure::Provider`].
+/// - A call that exceeds the attachment's dialog timeout (30 seconds unless
+///   the application sets another) ends it as [`AiTerminalOutcome::TimedOut`].
+/// - When the attachment ends while a call is in progress, or the call times
+///   out, its future is dropped at an await point and [`Self::close`] follows.
+///   Leave `self` usable at every await.
+#[async_trait]
+pub trait DialogSession: Send {
+    /// Called once, before any caller input. Return [`DialogAction::Say`] to
+    /// greet the caller. If the caller speaks while this is in progress, the
+    /// greeting is not spoken.
+    async fn start(&mut self) -> Result<DialogAction> {
+        Ok(DialogAction::Listen)
+    }
+
+    /// Handle one final caller utterance.
+    async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction>;
+
+    /// Handle one caller input other than speech. Called only for the kinds
+    /// [`DialogProvider::supports_input`] accepts.
     ///
-    /// For one attachment, calls to this and to [`Self::turn`] never overlap,
-    /// and inputs arrive in the order the caller made them:
+    /// Inputs arrive in the order the caller made them:
     ///
     /// - An input made while a call is in progress waits for it to return.
     ///   If that call returned [`DialogAction::Say`], the reply is not spoken.
@@ -297,11 +447,69 @@ pub trait DialogManager: Send + Sync {
     ///   `attach_ai`). When that many wait, a further one is dropped, logged
     ///   as a warning without its content, and counted in
     ///   `rvoip_ai_input_dropped_total`.
-    /// - An error ends the attachment, as an error from [`Self::turn`] does.
     ///
     /// The default returns [`DialogAction::Listen`].
-    async fn on_input(&self, _input: &DialogInput) -> Result<DialogAction> {
+    async fn on_input(&mut self, _input: &DialogInput) -> Result<DialogAction> {
         Ok(DialogAction::Listen)
+    }
+
+    /// The attachment ended. Called exactly once for every session that
+    /// opened, after any call in progress was dropped. It must finish within
+    /// the provider teardown timeout, or its future is dropped too.
+    async fn close(&mut self, _outcome: AiTerminalOutcome) {}
+}
+
+/// A [`DialogProvider`] for an agent that keeps no state between turns: every
+/// session calls `turn` with the caller's transcript and does what it returns.
+///
+/// ```
+/// use rvoip_core_traits::harness::{dialog_fn, AsrResult, DialogAction};
+///
+/// let echo = dialog_fn(|transcript: AsrResult| async move {
+///     Ok(DialogAction::Say { text: transcript.text, voice: None })
+/// });
+/// # let _: &dyn rvoip_core_traits::harness::DialogProvider = &echo;
+/// ```
+pub fn dialog_fn<F, Fut>(turn: F) -> DialogFn<F>
+where
+    F: Fn(AsrResult) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<DialogAction>> + Send + 'static,
+{
+    DialogFn {
+        turn: Arc::new(turn),
+    }
+}
+
+/// The provider [`dialog_fn`] returns.
+pub struct DialogFn<F> {
+    turn: Arc<F>,
+}
+
+struct DialogFnSession<F> {
+    turn: Arc<F>,
+}
+
+#[async_trait]
+impl<F, Fut> DialogProvider for DialogFn<F>
+where
+    F: Fn(AsrResult) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<DialogAction>> + Send + 'static,
+{
+    async fn open(&self, _context: DialogContext) -> Result<Box<dyn DialogSession>> {
+        Ok(Box::new(DialogFnSession {
+            turn: Arc::clone(&self.turn),
+        }))
+    }
+}
+
+#[async_trait]
+impl<F, Fut> DialogSession for DialogFnSession<F>
+where
+    F: Fn(AsrResult) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<DialogAction>> + Send + 'static,
+{
+    async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction> {
+        (self.turn)(transcript.clone()).await
     }
 }
 
@@ -476,6 +684,17 @@ mod diagnostic_tests {
                     voice: Some(CANARY.into()),
                 }
             ),
+            format!("{:?}", {
+                let mut context = DialogContext::new(
+                    AiAttachmentId::from_string(CANARY),
+                    ConnectionId::from_string(CANARY),
+                );
+                context.session_id = Some(SessionId::from_string(CANARY));
+                context.conversation_id = Some(ConversationId::from_string(CANARY));
+                context.caller = Some(ParticipantId::from_string(CANARY));
+                context.metadata.insert(CANARY.into(), CANARY.into());
+                context
+            }),
             format!(
                 "{:?}",
                 RecordingArtifact {
@@ -489,5 +708,36 @@ mod diagnostic_tests {
         for debug in values {
             assert!(!debug.contains(CANARY), "harness value leaked: {debug}");
         }
+    }
+
+    #[tokio::test]
+    async fn dialog_fn_turns_each_transcript_into_an_action() {
+        let provider = dialog_fn(|transcript: AsrResult| async move {
+            Ok(DialogAction::Say {
+                text: format!("heard {}", transcript.text),
+                voice: None,
+            })
+        });
+        assert!(!provider.supports_input(DialogInputKind::Dtmf));
+        let mut session = provider
+            .open(DialogContext::new(
+                AiAttachmentId::new(),
+                ConnectionId::new(),
+            ))
+            .await
+            .expect("open");
+        assert!(matches!(session.start().await, Ok(DialogAction::Listen)));
+        let transcript = AsrResult {
+            stream_id: StreamId::new(),
+            speaker: None,
+            text: "hello".into(),
+            confidence: 1.0,
+            is_final: true,
+        };
+        let Ok(DialogAction::Say { text, .. }) = session.turn(&transcript).await else {
+            panic!("expected a reply");
+        };
+        assert_eq!(text, "heard hello");
+        session.close(AiTerminalOutcome::Ended).await;
     }
 }

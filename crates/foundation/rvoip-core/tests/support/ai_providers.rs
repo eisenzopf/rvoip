@@ -39,7 +39,7 @@ impl rvoip_harness::AsrProvider for PendingAsrProvider {
 }
 
 pub trait RegisterAiProviders {
-    /// Register the providers `attach_ai(.., "test", ..)` resolves.
+    /// Register the providers an attach of the agent "test" resolves.
     fn register_ai_providers(&self);
 }
 
@@ -50,6 +50,6 @@ impl RegisterAiProviders for AcceptedCall {
         self.orch
             .register_tts_provider("test", Arc::new(rvoip_harness::NoOpTtsProvider));
         self.orch
-            .register_dialog_manager("test", Arc::new(rvoip_harness::ListenOnlyDialog));
+            .register_dialog_provider("test", Arc::new(rvoip_harness::ListenOnlyDialog));
     }
 }

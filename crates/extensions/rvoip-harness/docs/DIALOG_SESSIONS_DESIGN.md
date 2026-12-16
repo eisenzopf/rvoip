@@ -1,6 +1,6 @@
 # AI dialog sessions and tool calls (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Not implemented yet.
+Status: accepted on 2026-12-16 for 0.6. Delivery step 1 is implemented.
 Roadmap items: stateful dialog sessions (was #81), with parts of AI terminal
 lifecycle (#82), AI participant provenance (#98) and AI input events (#101).
 
@@ -98,8 +98,20 @@ methods can be added later with defaults, without a breaking release.
 teardown limit. If teardown interrupts a call in progress, that future is
 dropped first; sessions must tolerate this.
 
-A simple agent does not need a type. `dialog_fn` wraps a closure that takes a
-transcript and returns an action.
+`open` and each later call to the session may take 30 seconds, configurable with
+`AiAttachOptions::with_dialog_timeout`. A slow `open` fails the attach. A slow
+`start`, `turn` or `on_input` ends the attachment as `TimedOut`. The time the
+caller takes to answer, and the playing of a reply, do not count. A session that
+panics ends the attachment as `Failed(Provider)`.
+
+`start` runs once the attachment has been announced, so an attach that fails
+never speaks. If something fails between `open` and the announcement, or the
+application drops the attach, the session is closed in the background, with the
+same limit; a drain waits for it.
+
+A simple agent does not need a type. `dialog_fn` wraps an async closure that
+takes a transcript and returns an action:
+`dialog_fn(|transcript| async move { Ok(DialogAction::Listen) })`.
 
 ### 2. Asking for tools
 
@@ -167,7 +179,11 @@ orchestrator.attach_ai(connection_id, AiAttachOptions::new("support-agent")
 ```
 
 `AiAttachOptions` is `#[non_exhaustive]` and replaces the provider-name argument
-and string map, also in the `AttachAi` command. `register_dialog_manager`
+and string map, also in the `AttachAi` command. `new` names the agent and its
+three providers at once; `with_asr`, `with_tts` and `with_dialog` name one
+separately. `with_metadata` fills `DialogContext::metadata`. Options arrive with
+the step that gives them an effect: the agent version and partial results with
+step 2, tools with step 3. `register_dialog_manager`
 becomes `register_dialog_provider`.
 
 The session is opened before the attachment is announced. If `open` fails,
@@ -209,6 +225,8 @@ release. The session outlives any one turn, the new types are
 | A map of state by stream ID | Fields on the `DialogSession` |
 | `register_dialog_manager` | `register_dialog_provider` |
 | `attach_ai(id, name, HashMap)` | `attach_ai(id, AiAttachOptions)` |
+| `"asr"`, `"tts"`, `"dialog"` map entries | `with_asr`, `with_tts`, `with_dialog` |
+| Harness `ReferenceDialogManager` | `ReferenceDialogProvider` |
 | A tool called inside `turn` | Still works; `CallTools` adds filler, limits and events |
 | `match action { .. }` | Add a wildcard arm |
 

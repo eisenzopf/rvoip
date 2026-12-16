@@ -1,6 +1,6 @@
 //! Caller input other than speech for AI attachments.
 //!
-//! Only an attachment whose `DialogManager` supports an input kind registers
+//! Only an attachment whose `DialogProvider` supports an input kind registers
 //! here, so one that does not costs nothing. Lookups happen once per received
 //! keypress, never per media frame. Digits may be a PIN or a card number:
 //! nothing in this module logs or formats them.
@@ -16,7 +16,7 @@ use tracing::warn;
 use crate::harness::DialogInputEvent;
 use crate::ids::{AiAttachmentId, ConnectionId};
 
-/// Keypresses one attachment holds while its dialog manager is busy.
+/// Keypresses one attachment holds while its dialog session is busy.
 pub(crate) const AI_INPUT_QUEUE_CAPACITY: usize = 64;
 
 /// The attachments that accept input, by the Connection they are attached to.

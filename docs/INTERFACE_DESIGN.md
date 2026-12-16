@@ -1487,7 +1487,7 @@ Cargo features: `[full]`. ~300 lines.
 Workers connect via UCTP (mobile, desktop, web). Customers call in via SIP/PSTN or via WebRTC widgets embedded in a partner site. AI agents are attached in-process via the harness. vCons emit per Session. Identity is OAuth+DPoP for human workers, SIP Digest for legacy SIP devices, AAuth (experimental) for AI agents.
 
 ```rust
-use rvoip::{Orchestrator, Config, AttachAi, OriginateRequest, TransferTarget};
+use rvoip::{Orchestrator, Config, AiAttachOptions, OriginateRequest, TransferTarget};
 use rvoip::identity::{IdentityProviderChain, OauthDpopProvider, AAuthProvider, SipDigestProvider};
 
 #[tokio::main]
@@ -1514,13 +1514,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     while let Some(cmd) = cmds.recv().await {
         match cmd {
-            ThelveCommand::AttachAi { connection_id, dialog_manager, asr, tts } => {
-                orchestrator.attach_ai(AttachAi {
+            ThelveCommand::AttachAi { connection_id, agent, dialog, asr, tts } => {
+                // Names registered with `register_dialog_provider` and friends.
+                orchestrator.attach_ai(
                     connection_id,
-                    dialog: dialog_manager,
-                    asr_provider: asr,
-                    tts_provider: tts,
-                }).await?;
+                    AiAttachOptions::new(agent).with_dialog(dialog).with_asr(asr).with_tts(tts),
+                ).await?;
             }
             ThelveCommand::BridgeWorker { customer_conn, worker_identity } => {
                 let worker_conn = orchestrator.originate_connection(

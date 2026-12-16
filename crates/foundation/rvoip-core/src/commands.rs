@@ -10,6 +10,7 @@ use crate::participant::{ParticipantKind, ParticipantRole};
 use crate::session::SessionMedium;
 use std::collections::HashMap;
 use std::fmt;
+use std::time::Duration;
 
 /// Consumer-facing commands dispatched into the [`crate::Orchestrator`]. Each
 /// carries `tenant_id` and `correlation_id` for tracing/quotas.
@@ -131,8 +132,7 @@ pub enum Command {
     //     consumer / rvoip-harness; rvoip-core just carries the command) ---
     AttachAi {
         connection_id: ConnectionId,
-        provider_ref: String,
-        config: HashMap<String, String>,
+        options: AiAttachOptions,
         correlation_id: String,
     },
     AttachListener {
@@ -210,6 +210,121 @@ impl fmt::Debug for Command {
         formatter
             .debug_struct("Command")
             .field("variant", &variant)
+            .finish()
+    }
+}
+
+/// How to attach an AI agent with
+/// [`Orchestrator::attach_ai`](crate::Orchestrator::attach_ai).
+///
+/// ```
+/// use rvoip_core::AiAttachOptions;
+///
+/// let options = AiAttachOptions::new("support-agent")
+///     .with_tts("premium-voice")
+///     .with_metadata("customer_tier", "gold");
+/// # drop(options);
+/// ```
+///
+/// `Debug` reports how many metadata entries there are, never their content.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct AiAttachOptions {
+    /// The agent's name, reported by
+    /// [`Event::AiAttached`](crate::Event::AiAttached). Also the name of the
+    /// ASR, TTS and dialog providers, except where one is set separately.
+    pub agent: String,
+    pub asr: Option<String>,
+    pub tts: Option<String>,
+    pub dialog: Option<String>,
+    /// How long opening the agent's dialog session, and each later call to
+    /// it, may take.
+    pub dialog_timeout: Duration,
+    /// Handed to the agent in
+    /// [`DialogContext::metadata`](crate::harness::DialogContext::metadata).
+    pub metadata: HashMap<String, String>,
+}
+
+impl AiAttachOptions {
+    /// The dialog timeout unless the application sets one.
+    pub const DEFAULT_DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Attach `agent`, using the ASR, TTS and dialog providers registered
+    /// under that name.
+    #[must_use]
+    pub fn new(agent: impl Into<String>) -> Self {
+        Self {
+            agent: agent.into(),
+            asr: None,
+            tts: None,
+            dialog: None,
+            dialog_timeout: Self::DEFAULT_DIALOG_TIMEOUT,
+            metadata: HashMap::new(),
+        }
+    }
+
+    /// Use the ASR provider registered as `name`.
+    #[must_use]
+    pub fn with_asr(mut self, name: impl Into<String>) -> Self {
+        self.asr = Some(name.into());
+        self
+    }
+
+    /// Use the TTS provider registered as `name`.
+    #[must_use]
+    pub fn with_tts(mut self, name: impl Into<String>) -> Self {
+        self.tts = Some(name.into());
+        self
+    }
+
+    /// Use the dialog provider registered as `name`.
+    #[must_use]
+    pub fn with_dialog(mut self, name: impl Into<String>) -> Self {
+        self.dialog = Some(name.into());
+        self
+    }
+
+    /// End the attachment as
+    /// [`AiTerminalOutcome::TimedOut`](crate::AiTerminalOutcome::TimedOut)
+    /// when a call to its dialog session takes longer than `timeout`. Opening
+    /// the session has the same limit, and fails the attach. The default is
+    /// [`Self::DEFAULT_DIALOG_TIMEOUT`].
+    #[must_use]
+    pub fn with_dialog_timeout(mut self, timeout: Duration) -> Self {
+        self.dialog_timeout = timeout;
+        self
+    }
+
+    /// Add one metadata entry for the agent, replacing one with the same key.
+    #[must_use]
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    pub(crate) fn asr_name(&self) -> &str {
+        self.asr.as_deref().unwrap_or(&self.agent)
+    }
+
+    pub(crate) fn tts_name(&self) -> &str {
+        self.tts.as_deref().unwrap_or(&self.agent)
+    }
+
+    pub(crate) fn dialog_name(&self) -> &str {
+        self.dialog.as_deref().unwrap_or(&self.agent)
+    }
+}
+
+impl fmt::Debug for AiAttachOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AiAttachOptions")
+            .field("agent_bytes", &self.agent.len())
+            .field("asr_present", &self.asr.is_some())
+            .field("tts_present", &self.tts.is_some())
+            .field("dialog_present", &self.dialog.is_some())
+            .field("dialog_timeout", &self.dialog_timeout)
+            .field("metadata_entries", &self.metadata.len())
             .finish()
     }
 }
@@ -373,12 +488,17 @@ mod diagnostic_tests {
                 correlation_id: secret.into(),
             },
             Command::PlayAudio {
-                connection_id,
+                connection_id: connection_id.clone(),
                 source: AudioSource::TtsRequest {
                     provider_ref: secret.into(),
                     text: secret.into(),
                     voice: Some(secret.into()),
                 },
+                correlation_id: secret.into(),
+            },
+            Command::AttachAi {
+                connection_id,
+                options: AiAttachOptions::new(secret).with_metadata(secret, secret),
                 correlation_id: secret.into(),
             },
         ];
@@ -390,6 +510,14 @@ mod diagnostic_tests {
         }
 
         for debug in [
+            format!(
+                "{:?}",
+                AiAttachOptions::new(secret)
+                    .with_asr(secret)
+                    .with_tts(secret)
+                    .with_dialog(secret)
+                    .with_metadata(secret, secret)
+            ),
             format!("{:?}", AudioSource::Url(secret.into())),
             format!(
                 "{:?}",

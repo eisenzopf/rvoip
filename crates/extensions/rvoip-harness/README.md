@@ -2,8 +2,74 @@
 
 > ⚠️ **Experimental surface** (unified `0.4.x` release) — API-unstable; expect breaking changes before `1.0`.
 
-Pluggable provider trait surfaces for ASR, TTS, `DialogManager`, and
-`RecordingSink`, plus a first-party in-process AI connection adapter.
+Pluggable provider trait surfaces for ASR, TTS, dialog (`DialogProvider` and
+`DialogSession`), and `RecordingSink`, plus a first-party in-process AI
+connection adapter.
+
+## Agents attached to a call
+
+`Orchestrator::attach_ai` runs an agent on a live Connection. Register an ASR, a
+TTS and a dialog provider, then attach by name:
+
+```rust,ignore
+orchestrator.register_dialog_provider("support", Arc::new(SupportAgent));
+orchestrator
+    .attach_ai(
+        connection_id,
+        AiAttachOptions::new("support").with_metadata("customer", customer_id),
+    )
+    .await?;
+```
+
+The provider opens one `DialogSession` for each call, so history and collected
+digits are plain fields:
+
+```rust
+use async_trait::async_trait;
+use rvoip_core_traits::error::Result;
+use rvoip_harness::{
+    AiTerminalOutcome, AsrResult, DialogAction, DialogContext, DialogProvider, DialogSession,
+};
+
+struct SupportAgent;
+
+struct SupportSession {
+    history: Vec<String>,
+}
+
+#[async_trait]
+impl DialogProvider for SupportAgent {
+    async fn open(&self, _context: DialogContext) -> Result<Box<dyn DialogSession>> {
+        Ok(Box::new(SupportSession { history: Vec::new() }))
+    }
+}
+
+#[async_trait]
+impl DialogSession for SupportSession {
+    // Optional: speak first.
+    async fn start(&mut self) -> Result<DialogAction> {
+        Ok(DialogAction::Say { text: "How can I help?".into(), voice: None })
+    }
+
+    async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction> {
+        self.history.push(transcript.text.clone());
+        Ok(DialogAction::Say {
+            text: format!("That was request number {}.", self.history.len()),
+            voice: None,
+        })
+    }
+
+    // Optional: runs once, however the attachment ends.
+    async fn close(&mut self, _outcome: AiTerminalOutcome) {}
+}
+```
+
+Calls to one session never overlap. Each may take 30 seconds, or what
+`AiAttachOptions::with_dialog_timeout` sets; a longer one ends the attachment as
+`AiTerminalOutcome::TimedOut`. An agent that keeps no state can be a closure:
+see `dialog_fn`.
+
+## In-process AI connections
 
 `InProcessAiAdapter` turns an AI runtime into an ordinary outbound
 `Transport::InProcessAi` connection. Its audio boundary is bounded PCM16,
@@ -44,11 +110,10 @@ and independent of hold. A muted direction stays muted across hold and resume.
 `InProcessAiMedia::is_output_muted` and `is_input_muted` let a provider skip
 work nobody will hear.
 
-Caller DTMF is opt-in. A `DialogManager` attached with `Orchestrator::attach_ai`
-overrides `supports_input` and receives each keypress once through `on_input`,
-in order and never during a `turn`. A keypress cuts off a reply that is being
-prepared or played. One manager serves many calls, so key collected digits by
-`DialogInput::connection_id`. An `InProcessAiSession` overrides its own
+Caller DTMF is opt-in. A `DialogProvider` used with `Orchestrator::attach_ai`
+overrides `supports_input`, and its sessions receive each keypress once through
+`on_input`, in order and never during a `turn`. A keypress cuts off a reply that
+is being prepared or played. An `InProcessAiSession` overrides its own
 `supports_input` and reads keypresses from `InProcessAiMedia::take_input`; core
 sends it the digits a bridged caller presses through `send_dtmf`. Digits pressed
 while the connection is held or its input is muted are discarded. Digits may be
@@ -96,7 +161,7 @@ retires its old destination, so use explicit unbridge/rebridge when the old AI
 session must survive detachment.
 
 The `test-reference` feature exposes deterministic `ReferenceAsrProvider`,
-`ReferenceTtsProvider`, and `ReferenceDialogManager` implementations (with
+`ReferenceTtsProvider`, and `ReferenceDialogProvider` implementations (with
 `ReferenceProviderControl`, `ReferenceProviderSnapshot`, and `ReferenceStage`)
 for examples and external tests; the module is excluded from normal builds.
 

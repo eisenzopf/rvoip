@@ -13,8 +13,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use rvoip_core_traits::error::{Result, RvoipError};
 use rvoip_core_traits::harness::{
-    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogManager, TtsAudioFormat,
-    TtsPlayback, TtsProvider, TtsRequest,
+    AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogContext, DialogProvider,
+    DialogSession, TtsAudioFormat, TtsPlayback, TtsProvider, TtsRequest,
 };
 use rvoip_core_traits::ids::{ConnectionId, StreamId};
 use rvoip_core_traits::stream::{MediaFrame, StreamKind};
@@ -266,13 +266,13 @@ impl AsrStream for ReferenceAsrStream {
 
 /// Dialogue fixture that emits one scripted `Say` action per final transcript.
 #[derive(Clone)]
-pub struct ReferenceDialogManager {
+pub struct ReferenceDialogProvider {
     control: ReferenceProviderControl,
     response: Arc<str>,
     voice: Option<Arc<str>>,
 }
 
-impl ReferenceDialogManager {
+impl ReferenceDialogProvider {
     #[must_use]
     pub fn new(control: ReferenceProviderControl, response: impl Into<String>) -> Self {
         Self {
@@ -290,8 +290,16 @@ impl ReferenceDialogManager {
 }
 
 #[async_trait]
-impl DialogManager for ReferenceDialogManager {
-    async fn turn(&self, transcript: &AsrResult) -> Result<DialogAction> {
+impl DialogProvider for ReferenceDialogProvider {
+    async fn open(&self, _context: DialogContext) -> Result<Box<dyn DialogSession>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+/// Sessions share the provider's control, so a test sees the work of all.
+#[async_trait]
+impl DialogSession for ReferenceDialogProvider {
+    async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction> {
         if !transcript.is_final || transcript.text.is_empty() {
             return Err(RvoipError::InvalidState(
                 "reference dialogue requires a final transcript",
@@ -395,7 +403,7 @@ mod tests {
     use rvoip_core::adapter::{ConnectionAdapter, EndReason, OriginateRequest};
     use rvoip_core::capability::CapabilityDescriptor;
     use rvoip_core::connection::{Direction, Transport};
-    use rvoip_core::ids::{ParticipantId, SessionId};
+    use rvoip_core::ids::{AiAttachmentId, ParticipantId, SessionId};
     use tokio_util::sync::CancellationToken;
 
     use crate::{
@@ -408,14 +416,14 @@ mod tests {
 
     struct ReferencePipelineFactory {
         asr: Arc<ReferenceAsrProvider>,
-        dialogue: Arc<ReferenceDialogManager>,
+        dialogue: Arc<ReferenceDialogProvider>,
         tts: Arc<ReferenceTtsProvider>,
     }
 
     struct ReferencePipelineSession {
         connection_id: ConnectionId,
         asr: Arc<ReferenceAsrProvider>,
-        dialogue: Arc<ReferenceDialogManager>,
+        dialogue: Arc<ReferenceDialogProvider>,
         tts: Arc<ReferenceTtsProvider>,
     }
 
@@ -444,7 +452,14 @@ mod tests {
         ) -> Result<()> {
             let asr = self
                 .asr
-                .open_stream(self.connection_id, AsrConfig::default())
+                .open_stream(self.connection_id.clone(), AsrConfig::default())
+                .await?;
+            let mut dialogue = self
+                .dialogue
+                .open(DialogContext::new(
+                    AiAttachmentId::new(),
+                    self.connection_id.clone(),
+                ))
                 .await?;
             loop {
                 let frame = tokio::select! {
@@ -471,7 +486,7 @@ mod tests {
                 let action = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Ok(()),
-                    result = self.dialogue.turn(&transcript) => result?,
+                    result = dialogue.turn(&transcript) => result?,
                 };
                 let DialogAction::Say { text, voice } = action else {
                     return Err(RvoipError::InvalidState(
@@ -515,7 +530,7 @@ mod tests {
                     control.clone(),
                     "reference transcript",
                 )),
-                dialogue: Arc::new(ReferenceDialogManager::new(
+                dialogue: Arc::new(ReferenceDialogProvider::new(
                     control.clone(),
                     "reference response",
                 )),

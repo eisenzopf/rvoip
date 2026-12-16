@@ -181,8 +181,8 @@ pub use broadcast::{
 };
 pub use capability::{CapabilityDescriptor, CapabilityIntersection, CodecInfo, NegotiatedCodecs};
 pub use commands::{
-    AttachmentRef, AudioSource, Command, InboundAction, ListenerSink, ListenerTarget,
-    MuteDirection, RecordingSink, RecordingTarget,
+    AiAttachOptions, AttachmentRef, AudioSource, Command, InboundAction, ListenerSink,
+    ListenerTarget, MuteDirection, RecordingSink, RecordingTarget,
 };
 pub use config::Config;
 pub use connection::{Connection, ConnectionState, Direction, Transport};

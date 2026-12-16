@@ -8,10 +8,9 @@ use ai_providers::RegisterAiProviders as _;
 use rvoip_testkit::accepted_inbound_call;
 
 use rvoip_core::adapter::EndReason;
-use rvoip_core::commands::AttachmentRef;
+use rvoip_core::commands::{AiAttachOptions, AttachmentRef};
 use rvoip_core::events::Event;
 use rvoip_core::participant::{ParticipantKind, ParticipantRole};
-use std::collections::HashMap;
 use std::time::Duration;
 
 async fn next_matching(
@@ -39,7 +38,7 @@ async fn attach_ai_joins_an_ai_participant_and_leaves_on_detach() {
     let mut events = orch.subscribe_events();
 
     let aid = orch
-        .attach_ai(call.connection_id.clone(), "test", HashMap::new())
+        .attach_ai(call.connection_id.clone(), AiAttachOptions::new("test"))
         .await
         .unwrap();
     let ai = orch
@@ -101,7 +100,7 @@ async fn human_plus_legacy_ai_call_yields_a_two_party_vcon() {
     .await
     .unwrap();
     let aid = orch
-        .attach_ai(call.connection_id.clone(), "test", HashMap::new())
+        .attach_ai(call.connection_id.clone(), AiAttachOptions::new("test"))
         .await
         .unwrap();
     let ai = orch.ai_attachment_participant(&aid).unwrap();
