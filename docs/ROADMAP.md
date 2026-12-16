@@ -25,11 +25,11 @@ Approved on 2026-12-16. 0.6 takes work that breaks existing code; work that can
 be added later without breaking anyone waits.
 
 1. **`RvoipApp` multi-call runtime** (#108).
-   [Design draft](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
+   [Design](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
 2. **`RvoipApp` routing, directory and assignment, and UCTP start-up** (#113),
    after item 1.
 3. **Stateful AI dialog sessions with tool continuation** (#81).
-   [Design draft](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
+   [Design](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
 4. **Ending a Session ends its transport Connections by default** (#269).
 5. **Small breaking changes, made together** so users migrate once: typed SIP
    failures (#368), `AiAttached` fields (#98), a `Cancelled` AI outcome (#82),
@@ -84,7 +84,7 @@ can ask for a tool call, wait for the typed result, and continue the same turn.
 **Exists:** `DialogManager` and `DialogAction` in
 `rvoip-core-traits/src/harness.rs`, with a single stateless `turn()` call.
 
-**Design:** [draft](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
+**Design:** [accepted](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
 
 **Gap:**
 - [ ] A per-attachment dialog session object that owns context and history.
@@ -762,7 +762,7 @@ can be embedded as a service.
 call: every caller joins one Session, and that Session ends when its last
 Connection leaves.
 
-**Design:** [draft](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
+**Design:** [accepted](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
 
 **Gap:**
 - [ ] Per-call state and ownership.

@@ -1,6 +1,6 @@
 # `RvoipApp` multi-call design (0.6)
 
-Status: draft for review. Nothing here is implemented.
+Status: accepted on 2026-12-16 for 0.6. Not implemented yet.
 Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
 
 ## Summary
@@ -292,9 +292,9 @@ Each step is one reviewable pull request.
 - **Event volume.** The operational stream also carries media activity and
   quality. Measure the dispatcher with 1,000 calls before relying on it.
 
-## Decisions needed
+## Decisions (accepted 2026-12-16)
 
-| Question | Recommendation |
+| Question | Decision |
 |---|---|
 | Default call limit? | 1,000, so an unconfigured app is bounded. |
 | Does the call end when `on_call` returns? | Yes. It makes ownership obvious and prevents leaks. |

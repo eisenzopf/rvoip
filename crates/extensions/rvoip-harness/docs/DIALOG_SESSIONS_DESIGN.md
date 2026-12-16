@@ -1,6 +1,6 @@
 # AI dialog sessions and tool calls (0.6)
 
-Status: draft for review. Nothing here is implemented.
+Status: accepted on 2026-12-16 for 0.6. Not implemented yet.
 Roadmap items: stateful dialog sessions (was #81), with parts of AI terminal
 lifecycle (#82), AI participant provenance (#98) and AI input events (#101).
 
@@ -244,9 +244,9 @@ release. The session outlives any one turn, the new types are
 4. Tools for in-process agents.
 5. An example agent with a tool, and the migration guide.
 
-## Decisions needed
+## Decisions (accepted 2026-12-16)
 
-| Question | Recommendation |
+| Question | Decision |
 |---|---|
 | Smaller step, or start the v2 rebuild in 0.6? | The smaller step. v2 is several times larger and would hold up the release. |
 | Should a future v2 accept these sessions as a model? | Yes, so agents migrate once. |
