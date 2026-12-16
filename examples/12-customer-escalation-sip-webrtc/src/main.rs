@@ -504,31 +504,42 @@ async fn verify_sip_to_webrtc(
     let mut input = customer_stream.try_frames_in()?;
     while input.try_recv().is_ok() {}
 
-    let tone = pcm_sine(TONE_HZ, 8000, 160 * 100, 12000);
-    for (i, chunk) in tone.chunks(160).enumerate() {
-        if chunk.len() < 160 {
-            break;
+    // Listen while Alice speaks, as a real client does. The inbound queue holds
+    // only a few frames, so audio is dropped when nobody reads it.
+    const MIN_FRAMES: usize = 60;
+    let listen = async {
+        let mut received = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while received.len() < MIN_FRAMES {
+            match tokio::time::timeout_at(deadline, input.recv()).await {
+                Ok(Some(frame)) if !frame.payload.is_empty() => {
+                    received.push(frame.payload.to_vec())
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
         }
-        let audio = rvoip_media_core::types::AudioFrame::new(
-            chunk.to_vec(),
-            8000,
-            1,
-            ((20 + i) as u32) * 160,
-        );
-        alice.send_audio(alice_session, audio).await?;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let mut received = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while received.len() < 60 && tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(200), input.recv()).await {
-            Ok(Some(frame)) if !frame.payload.is_empty() => received.push(frame.payload.to_vec()),
-            _ => break,
+        received
+    };
+    let speak = async {
+        let tone = pcm_sine(TONE_HZ, 8000, 160 * 100, 12000);
+        for (i, chunk) in tone.chunks_exact(160).enumerate() {
+            let audio = rvoip_media_core::types::AudioFrame::new(
+                chunk.to_vec(),
+                8000,
+                1,
+                ((20 + i) as u32) * 160,
+            );
+            alice.send_audio(alice_session, audio).await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
+        Ok::<_, AnyError>(())
+    };
+    let (received, spoken) = tokio::join!(listen, speak);
+    spoken?;
     let pcm = decode_opus_to_mono_pcm(&received);
     let (ok, freq, rms_value) = assert_tone(&pcm, 48000, TONE_HZ, 80.0, 500.0);
+    let ok = ok && received.len() >= MIN_FRAMES;
     println!(
         "[media] SIP -> WebRTC: {} Opus frames, observed {:.1} Hz, rms {:.0}, ok={}",
         received.len(),
