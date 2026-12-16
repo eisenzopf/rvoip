@@ -39,7 +39,9 @@ impl ProviderTeardownFailure {
     }
 }
 
-pub use rvoip_core_traits::harness::{AiTerminalFailure, AiTerminalOutcome};
+pub use rvoip_core_traits::harness::{
+    AiTerminalFailure, AiTerminalOutcome, ToolFailure, ToolOutcomeKind,
+};
 
 /// Why a recording lost or could not finish its output. Carries no media,
 /// sink error text or other content.
@@ -640,13 +642,38 @@ pub enum Event {
     /// when the provider named a plain identifier; `arguments` is `None`
     /// unless the application opted in with
     /// [`crate::Orchestrator::set_ai_activity_content`].
+    ///
+    /// Also sent for each call in an `attach_ai` agent's
+    /// [`DialogAction::CallTools`](crate::harness::DialogAction::CallTools),
+    /// when its Connection is in a Session. `connection_id` is then the
+    /// Connection the agent is attached to, `call_id` is set when the call's
+    /// ID is a plain identifier, and `tool_name` needs the same opt-in as
+    /// `arguments`.
     #[non_exhaustive]
     AiToolIntent {
         session_id: SessionId,
         participant_id: ParticipantId,
         connection_id: ConnectionId,
+        call_id: Option<String>,
         tool_name: Option<String>,
         arguments: Option<String>,
+        at: DateTime<Utc>,
+    },
+    /// A tool call announced by [`Self::AiToolIntent`] ended. Sent once for
+    /// each call of an `attach_ai` agent, also when the attachment ended first
+    /// (as `Cancelled`). `duration_ms` counts from the start of the action.
+    /// The result itself is never in an event.
+    #[non_exhaustive]
+    AiToolCompleted {
+        session_id: SessionId,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        call_id: Option<String>,
+        /// `None` unless the application opted in with
+        /// [`crate::Orchestrator::set_ai_activity_content`].
+        tool_name: Option<String>,
+        outcome: ToolOutcomeKind,
+        duration_ms: u64,
         at: DateTime<Utc>,
     },
 }
@@ -859,6 +886,17 @@ impl fmt::Debug for Event {
                     "arguments_bytes",
                     &arguments.as_ref().map_or(0, String::len),
                 )
+                .finish(),
+            Self::AiToolCompleted {
+                tool_name,
+                outcome,
+                duration_ms,
+                ..
+            } => formatter
+                .debug_struct("AiToolCompleted")
+                .field("tool_name_present", &tool_name.is_some())
+                .field("outcome", outcome)
+                .field("duration_ms", duration_ms)
                 .finish(),
         }
     }
@@ -1431,13 +1469,36 @@ impl Event {
                 session_id,
                 participant_id,
                 connection_id,
+                call_id,
                 tool_name,
                 ..
             } => RvoipCoreCrossCrateEvent::AiToolIntent {
                 session_id: session_id.to_string(),
                 participant_id: participant_id.to_string(),
                 connection_id: connection_id.to_string(),
+                call_id: call_id.clone(),
                 tool_name: tool_name.clone(),
+            },
+            AiToolCompleted {
+                session_id,
+                participant_id,
+                connection_id,
+                call_id,
+                tool_name,
+                outcome,
+                duration_ms,
+                ..
+            } => RvoipCoreCrossCrateEvent::AiToolCompleted {
+                session_id: session_id.to_string(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                outcome: outcome.as_str().to_string(),
+                failure: outcome
+                    .failure()
+                    .map(|failure| failure.as_str().to_string()),
+                duration_ms: *duration_ms,
             },
             IdentityStepUpRequested {
                 connection_id,
@@ -1699,10 +1760,35 @@ mod credential_diagnostic_tests {
             }
         ));
 
+        let completed = Event::AiToolCompleted {
+            session_id: session_id.clone(),
+            participant_id: participant_id.clone(),
+            connection_id: connection_id.clone(),
+            call_id: Some("call-canary".into()),
+            tool_name: Some("name-canary".into()),
+            outcome: ToolOutcomeKind::Failed(ToolFailure::TooManyCalls),
+            duration_ms: 7,
+            at: Utc::now(),
+        };
+        assert!(!format!("{completed:?}").contains("canary"));
+        let completed = projected_core(completed);
+        assert_eq!(completed.event_type(), "rvoip_core.ai_tool_completed");
+        assert!(matches!(
+            completed,
+            RvoipCoreCrossCrateEvent::AiToolCompleted {
+                call_id: Some(id),
+                outcome,
+                failure: Some(failure),
+                duration_ms: 7,
+                ..
+            } if id == "call-canary" && outcome == "failed" && failure == "too_many_calls"
+        ));
+
         let intent = projected_core(Event::AiToolIntent {
             session_id,
             participant_id,
             connection_id,
+            call_id: Some("call_1".into()),
             tool_name: Some("lookup_order".into()),
             arguments: Some("args-canary".into()),
             at: Utc::now(),
