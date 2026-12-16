@@ -996,9 +996,7 @@ pub enum ResolvedVoiceContact {
 type BoxedHandlerFuture = Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'static>>;
 type MessageHandler = Arc<dyn Fn(Call, AppMessage) -> BoxedHandlerFuture + Send + Sync + 'static>;
 
-fn default_message_handler() -> MessageHandler {
-    Arc::new(|_, _| Box::pin(async { Ok(()) }))
-}
+type CallHandler = Arc<dyn Fn(Call) -> BoxedHandlerFuture + Send + Sync + 'static>;
 
 /// How this app delivers inbound admission and lifecycle to its owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1118,6 +1116,10 @@ pub struct DrainOutcome {
 /// otherwise.
 const DEFAULT_MAX_CALLS: usize = 1_000;
 
+/// How long a call's handler may go on after the call ends, unless
+/// [`RvoipAppBuilder::hangup_grace`] says otherwise.
+const DEFAULT_HANGUP_GRACE: Duration = Duration::from_secs(5);
+
 /// Connections core may track for each call the app accepts: the caller, an
 /// employee, an AI agent, and one more that is joining or still leaving.
 const CONNECTIONS_PER_CALL: usize = 4;
@@ -1136,7 +1138,9 @@ pub struct RvoipAppBuilder {
     customers: CustomerPolicy,
     assignment: Option<AssignmentPolicy>,
     voice_routing: VoiceRoutingPolicy,
-    on_message: MessageHandler,
+    on_call: Option<CallHandler>,
+    on_message: Option<MessageHandler>,
+    hangup_grace: Duration,
     authoritative_ingress: Option<AuthoritativeIngressConfig>,
     /// Cadence for the periodic media-quality heartbeat, when requested.
     media_quality_interval: Option<Duration>,
@@ -1204,8 +1208,8 @@ impl RvoipAppBuilder {
     /// [`InboundAdmission`] ticket for the owner to accept or reject, and
     /// the normalized inbound event follows acceptance. The app opens no
     /// Conversation and tracks no [`Call`] for these connections, so
-    /// [`Self::on_message`], [`Self::max_calls`] and [`RvoipApp::calls`] do
-    /// not apply to them.
+    /// [`Self::on_call`], [`Self::on_message`], [`Self::max_calls`] and
+    /// [`RvoipApp::calls`] do not apply to them.
     pub fn authoritative_ingress(mut self, config: AuthoritativeIngressConfig) -> Self {
         self.authoritative_ingress = Some(config);
         self
@@ -1235,7 +1239,7 @@ impl RvoipAppBuilder {
     ///
     /// A caller beyond the limit is refused: with `503 Service Unavailable`
     /// on SIP, and with the equivalent elsewhere. A slot is free again once a
-    /// call's connections have ended. In authoritative mode the owner decides
+    /// call's connections have ended and its handler is done. In authoritative mode the owner decides
     /// what to admit and this limit does not apply.
     #[must_use]
     pub const fn max_calls(mut self, limit: usize) -> Self {
@@ -1243,19 +1247,77 @@ impl RvoipAppBuilder {
         self
     }
 
-    /// Configure the async message callback.
+    /// Handle each call.
     ///
-    /// It receives the [`Call`] the message belongs to. Callbacks run on the
-    /// app's one event loop, and so does the voice escalation that the
-    /// escalation command starts. Until they return, no call's messages are
-    /// handled, no new caller is admitted and no hangup is noticed, so keep
-    /// them short and spawn anything slow.
+    /// The handler runs once per accepted caller, in that call's own task, so
+    /// a slow or failing handler affects no other call. It owns the call:
+    ///
+    /// - When it returns, the caller is hung up.
+    /// - When it returns an error or panics, the caller is hung up too, and
+    ///   [`Call::ended`] reports [`CallEndReason::HandlerFailed`].
+    /// - When the caller hangs up first, [`Call::ended`] resolves and
+    ///   [`Call::next_message`] returns `None`. The handler then has
+    ///   [`Self::hangup_grace`] to finish before it is cancelled.
+    ///
+    /// Nothing else acts on the call: messages wait until the handler reads
+    /// them, and the escalation command is an ordinary message.
+    ///
+    /// ```
+    /// # use rvoip::app::RvoipApp;
+    /// let builder = RvoipApp::builder().on_call(|call| async move {
+    ///     call.send_text("Welcome. Say bye to leave.").await?;
+    ///     while let Some(message) = call.next_message().await {
+    ///         if message.text == "bye" {
+    ///             break;
+    ///         }
+    ///         call.send_text(format!("You said {}", message.text)).await?;
+    ///     }
+    ///     Ok(())
+    /// });
+    /// ```
+    ///
+    /// Code that blocks its thread holds up whatever else runs on it; use
+    /// `tokio::task::spawn_blocking` for that. An app has either this or
+    /// [`Self::on_message`]; [`Self::build`] refuses both.
+    pub fn on_call<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(Call) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AppResult<()>> + Send + 'static,
+    {
+        self.on_call = Some(Arc::new(move |call| Box::pin(handler(call))));
+        self
+    }
+
+    /// How long a call's handler may go on once the call is over (5 seconds
+    /// by default).
+    ///
+    /// The caller and any employee are hung up right away; this is time to
+    /// save a result or close other resources. The call keeps its slot until
+    /// the handler is done. A handler that is still running then is cancelled
+    /// at its next `.await`.
+    #[must_use]
+    pub const fn hangup_grace(mut self, grace: Duration) -> Self {
+        self.hangup_grace = grace;
+        self
+    }
+
+    /// Handle each text message, for apps that only answer messages.
+    ///
+    /// This is a shortcut for [`Self::on_call`]. The app's own handler reads
+    /// the caller's messages in order, connects the assigned employee on the
+    /// escalation command, and calls this for everything else. The call goes
+    /// on until the caller leaves or [`Call::end`] is called.
+    ///
+    /// It runs in the call's own task: the caller's next message waits for it,
+    /// other calls do not. An error is logged and the call goes on; a panic
+    /// ends the call. A message that arrived just before a hangup is still
+    /// handled, within [`Self::hangup_grace`], but can no longer be answered.
     pub fn on_message<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(Call, AppMessage) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = AppResult<()>> + Send + 'static,
     {
-        self.on_message = Arc::new(move |call, msg| Box::pin(handler(call, msg)));
+        self.on_message = Some(Arc::new(move |call, msg| Box::pin(handler(call, msg))));
         self
     }
 
@@ -1282,6 +1344,16 @@ impl RvoipAppBuilder {
         if self.max_calls == 0 {
             return Err(AppError::Policy("max_calls must be at least 1".into()));
         }
+        let call_handler = match (self.on_call, self.on_message) {
+            (Some(_), Some(_)) => {
+                return Err(AppError::Policy(
+                    "on_message is not used with on_call; read messages with Call::next_message"
+                        .into(),
+                ));
+            }
+            (Some(on_call), None) => on_call,
+            (None, on_message) => call::message_handler(on_message),
+        };
         let max_calls = self.max_calls.min(Semaphore::MAX_PERMITS);
 
         let mut core_config = CoreConfig::default();
@@ -1566,8 +1638,11 @@ impl RvoipAppBuilder {
             draining: AtomicBool::new(false),
             #[cfg(test)]
             panic_after_accept: AtomicBool::new(false),
+            #[cfg(test)]
+            hold_events: tokio::sync::Mutex::new(()),
             app_events: app_events.clone(),
-            message_handler: self.on_message,
+            call_handler,
+            hangup_grace: self.hangup_grace,
             voice_routing: self.voice_routing,
             escalation_command,
             ingress_mode,
@@ -1609,7 +1684,9 @@ impl Default for RvoipAppBuilder {
             customers: CustomerPolicy::default(),
             assignment: None,
             voice_routing: VoiceRoutingPolicy::default(),
-            on_message: default_message_handler(),
+            on_call: None,
+            on_message: None,
+            hangup_grace: DEFAULT_HANGUP_GRACE,
             authoritative_ingress: None,
             media_quality_interval: None,
             max_calls: DEFAULT_MAX_CALLS,
@@ -1898,8 +1975,12 @@ struct AppState {
     /// Makes a call's task panic once its caller is accepted.
     #[cfg(test)]
     panic_after_accept: AtomicBool,
+    /// Stops the event loop while a test holds it.
+    #[cfg(test)]
+    hold_events: tokio::sync::Mutex<()>,
     app_events: broadcast::Sender<AppEvent>,
-    message_handler: MessageHandler,
+    call_handler: CallHandler,
+    hangup_grace: Duration,
     voice_routing: VoiceRoutingPolicy,
     escalation_command: String,
     ingress_mode: IngressMode,
@@ -2043,12 +2124,15 @@ impl AppState {
             )
             .await?;
         let employee_connection = handle.connection.id.clone();
-        wait_for_core_connection_connected(
-            &mut connected_events,
-            &employee_connection,
-            Duration::from_secs(10),
-        )
-        .await?;
+        // Cleanup hangs up on the employee, who then never connects.
+        tokio::select! {
+            connected = wait_for_core_connection_connected(
+                &mut connected_events,
+                &employee_connection,
+                Duration::from_secs(10),
+            ) => connected?,
+            _ = call.ended() => return Err(AppError::CallEnded),
+        }
         let bridge_id = self
             .orchestrator
             .bridge_connections(customer_connection.clone(), employee_connection.clone())
@@ -2070,12 +2154,17 @@ fn spawn_app_event_loop(state: Arc<AppState>, core_events: broadcast::Receiver<E
     });
 }
 
+/// Read core's events and signal the calls they concern. Every call depends on
+/// this loop, so it must never wait for one of them or for application code.
 async fn run_app_event_loop(
     state: Arc<AppState>,
     mut events: broadcast::Receiver<Event>,
 ) -> AppResult<()> {
     loop {
-        match events.recv().await {
+        let event = events.recv().await;
+        #[cfg(test)]
+        drop(state.hold_events.lock().await);
+        match event {
             // In authoritative mode the owning application already decided
             // this connection through the admission gate — the normalized
             // event only follows its accept — so the app must not admit it
@@ -2116,7 +2205,7 @@ async fn run_app_event_loop(
                 conversation_id, ..
             }) => {
                 if let Some(call) = state.calls.by_conversation(&conversation_id) {
-                    call.deliver_new_messages().await;
+                    call.signal_message();
                 }
             }
             Ok(_) => {}
@@ -2133,9 +2222,8 @@ async fn run_app_event_loop(
                 );
                 // The lost events may have included a hangup or a message.
                 for call in state.calls.all() {
-                    if call.caller_is_connected() {
-                        call.deliver_new_messages().await;
-                    } else {
+                    call.signal_message();
+                    if !call.caller_is_connected() {
                         call.signal_end(CallEndReason::CallerLeft(EndReason::Normal));
                     }
                 }

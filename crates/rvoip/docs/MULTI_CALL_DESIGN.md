@@ -1,6 +1,7 @@
 # `RvoipApp` multi-call design (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery step 1 is implemented.
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 and 2 are
+implemented.
 Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
 
 ## Summary
@@ -141,17 +142,23 @@ waits on application code.
 
 - **End of call** is a cancellation signal plus the final state. It cannot be
   dropped.
-- **Messages** go to a bounded queue per call (64 by default), handled in order.
-  If it is full, the message is dropped for that call only and counted.
+- **Messages** are read in order from the call's stored history, which core keeps
+  anyway. The dispatcher only sets a flag; the call's own task does the reading
+  and holds at most one page. A slow handler therefore misses nothing, and a slow
+  message store delays only the call that reads from it. (The first version of
+  this design had a queue of 64 messages here, which would have made the
+  dispatcher read the store and drop messages when full.)
 
 `on_call` runs in the call's task. The call ends when the handler returns, fails
-or panics, or when the caller hangs up. On hangup, `call.ended()` resolves and
-the handler has a grace period (5 seconds by default) to finish before it is
-cancelled.
+or panics, or when the caller hangs up. On hangup, `call.ended()` resolves, the
+remaining legs are hung up at once, and the handler has a grace period
+(`hangup_grace`, 5 seconds by default) to finish before it is cancelled. The call
+keeps its slot until then. A handler that ends its own call with `call.end()`
+does not wait there, because the call is waiting for the handler.
 
 `on_message` stays as a shortcut. Without `on_call`, a built-in handler reads
 the messages, runs the escalation command and calls `on_message`. That keeps the
-customer escalation example almost unchanged.
+customer escalation example almost unchanged. Setting both is an error.
 
 ### 5. Reliable lifecycle events
 
@@ -163,9 +170,9 @@ Both are backpressured, so the dispatcher must stay fast. It only looks up a
 call and signals it.
 
 Text messages still arrive on the lossy broadcast. If the dispatcher falls
-behind, it re-reads the stored messages of live calls, page by page, from the
-last one it handled. Messages may then arrive late but are not lost, unless the
-call's own queue is full. This also fixes point 10.
+behind, it signals every live call, and each reads its stored messages, page by
+page, from the last one it handled. Messages may then arrive late but are not
+lost. This also fixes point 10.
 
 ### 6. Cleanup
 
@@ -270,8 +277,8 @@ opens an unused Conversation for them.
 ## Cost
 
 - **Per packet or frame:** nothing. The app is not on the media path.
-- **Per call:** one task, one registry entry, one message queue, one
-  Conversation and one Session.
+- **Per call:** one task, one registry entry, one page of unread messages at
+  most, one Conversation and one Session.
 - **Per core event:** one map lookup.
 - **Without `rvoip::app`:** nothing. No core or adapter hot path changes.
 

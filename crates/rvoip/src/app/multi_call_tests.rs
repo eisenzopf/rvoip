@@ -634,17 +634,11 @@ async fn shutdown_ends_every_call() {
 /// message in the gap must not leak a call or go unread.
 #[tokio::test]
 async fn lost_events_do_not_leak_a_call_or_lose_a_message() {
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let handled = Arc::new(AtomicUsize::new(0));
-    let (handler_gate, handler_count) = (Arc::clone(&gate), Arc::clone(&handled));
-    let (app, adapter) = start(builder().on_message(move |_, _| {
-        let gate = Arc::clone(&handler_gate);
-        let count = Arc::clone(&handler_count);
-        async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            gate.acquire().await.expect("gate").forget();
-            Ok(())
-        }
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let handler_seen = Arc::clone(&seen);
+    let (app, adapter) = start(builder().on_message(move |_, message| {
+        handler_seen.lock().unwrap().push(message.text);
+        async { Ok(()) }
     }))
     .await;
     let mut events = app.subscribe_events();
@@ -653,13 +647,14 @@ async fn lost_events_do_not_leak_a_call_or_lose_a_message() {
     let stayer = adapter.call().await;
     next_accepted(&mut events).await;
     let call = the_call(&app, &leaver);
-
-    // Hold the event loop in a handler, then overflow its queue.
     adapter.message(&stayer, "one").await;
-    eventually("the handler is busy", || {
-        handled.load(Ordering::SeqCst) == 1
+    eventually("the first message is handled", || {
+        seen.lock().unwrap().len() == 1
     })
     .await;
+
+    // Hold the event loop, then overflow its queue.
+    let held = app.state.hold_events.lock().await;
     adapter.hang_up(&leaver).await;
     adapter.message(&stayer, "two").await;
     let core = app.orchestrator();
@@ -678,15 +673,350 @@ async fn lost_events_do_not_leak_a_call_or_lose_a_message() {
             1,
         );
     }
-    gate.add_permits(10);
+    assert_eq!(*seen.lock().unwrap(), ["one"]);
+    drop(held);
 
     assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
     eventually("the missed message is handled", || {
-        handled.load(Ordering::SeqCst) == 2
+        *seen.lock().unwrap() == ["one", "two"]
     })
     .await;
     eventually("only the other call is left", || app.call_count() == 1).await;
     assert!(!app.ingress_health().admits_new_work);
+}
+
+// --- the application's handler ---
+
+/// Longer than any test runs: whoever waits this long fails.
+const NEVER: Duration = Duration::from_secs(600);
+
+#[tokio::test]
+async fn a_call_ends_when_its_handler_returns() {
+    let (app, adapter) = start(builder().hangup_grace(NEVER).on_call(|call| async move {
+        assert_eq!(call.state(), CallState::Active);
+        while let Some(message) = call.next_message().await {
+            if message.text == "bye" {
+                break;
+            }
+            call.send_text(format!("echo {}", message.text)).await?;
+        }
+        Ok(())
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let other = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+
+    adapter.message(&caller, "hello").await;
+    adapter.message(&caller, "bye").await;
+    assert!(matches!(
+        call.ended().await,
+        CallEndReason::EndedByApp(EndReason::Normal)
+    ));
+    eventually("the call leaves", || app.call_count() == 1).await;
+    assert!(!adapter.is_live(&caller));
+    assert!(adapter.is_live(&other));
+    assert_eq!(adapter.sent_to(&caller), ["echo hello"]);
+
+    adapter.message(&other, "bye").await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn a_handler_that_fails_or_panics_ends_only_its_own_call() {
+    let (app, adapter) = start(builder().on_call(|call| async move {
+        while let Some(message) = call.next_message().await {
+            match message.text.as_str() {
+                "fail" => return Err(AppError::Policy("requested by the test".into())),
+                "panic" => panic!("requested by the test"),
+                _ => call.send_text("fine").await?,
+            }
+        }
+        Ok(())
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let bystander = adapter.call().await;
+    next_accepted(&mut events).await;
+
+    for trouble in ["fail", "panic"] {
+        let caller = adapter.call().await;
+        next_accepted(&mut events).await;
+        let call = the_call(&app, &caller);
+        adapter.message(&caller, trouble).await;
+        assert!(matches!(call.ended().await, CallEndReason::HandlerFailed));
+        eventually("the call leaves", || app.call_count() == 1).await;
+        assert!(!adapter.is_live(&caller));
+    }
+
+    adapter.message(&bystander, "still there?").await;
+    eventually("the other call goes on", || {
+        adapter.sent_to(&bystander) == ["fine"]
+    })
+    .await;
+    adapter.hang_up(&bystander).await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+/// A failed message leaves the call up, as before. A panic used to stop the
+/// whole app.
+#[tokio::test]
+async fn a_message_callback_that_panics_ends_only_its_own_call() {
+    let (app, adapter) = start(builder().on_message(|call, message| async move {
+        match message.text.as_str() {
+            "fail" => Err(AppError::Policy("requested by the test".into())),
+            "panic" => panic!("requested by the test"),
+            _ => call.send_text("fine").await,
+        }
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let bystander = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+
+    adapter.message(&caller, "fail").await;
+    adapter.message(&caller, "hello").await;
+    eventually("the call survives the error", || {
+        adapter.sent_to(&caller) == ["fine"]
+    })
+    .await;
+    adapter.message(&caller, "panic").await;
+    assert!(matches!(call.ended().await, CallEndReason::HandlerFailed));
+
+    adapter.message(&bystander, "hello").await;
+    eventually("the other call goes on", || {
+        adapter.sent_to(&bystander) == ["fine"]
+    })
+    .await;
+    let next = adapter.call().await;
+    assert_eq!(next_accepted(&mut events).await, next);
+}
+
+#[tokio::test]
+async fn a_handler_that_never_finishes_delays_nobody_else() {
+    let (app, adapter) = start(
+        builder()
+            .hangup_grace(Duration::from_millis(100))
+            .on_message(|call, message| async move {
+                if message.text == "hang" {
+                    std::future::pending::<()>().await;
+                }
+                call.send_text("fine").await
+            }),
+    )
+    .await;
+    let mut events = app.subscribe_events();
+    let stuck = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &stuck);
+    adapter.message(&stuck, "hang").await;
+    adapter.message(&stuck, "never read").await;
+
+    for _ in 0..20 {
+        let caller = adapter.call().await;
+        assert_eq!(next_accepted(&mut events).await, caller);
+        adapter.message(&caller, "hello").await;
+        eventually("other callers are answered", || {
+            adapter.sent_to(&caller) == ["fine"]
+        })
+        .await;
+        adapter.hang_up(&caller).await;
+    }
+    eventually("other calls come and go", || app.call_count() == 1).await;
+
+    adapter.hang_up(&stuck).await;
+    assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert!(adapter.sent_to(&stuck).is_empty());
+}
+
+/// More messages than one history page and than any queue, sent before the
+/// handler reads the first, and a hangup before it reads the last.
+#[tokio::test]
+async fn a_slow_handler_gets_every_message_and_then_none() {
+    const MESSAGES: usize = 150;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let seen = Arc::new(StdMutex::new(None));
+    let (handler_gate, handler_seen) = (Arc::clone(&gate), Arc::clone(&seen));
+    let (app, adapter) = start(builder().hangup_grace(NEVER).on_call(move |call| {
+        let (gate, seen) = (Arc::clone(&handler_gate), Arc::clone(&handler_seen));
+        async move {
+            let _ready = gate.acquire().await.expect("gate");
+            let mut texts = Vec::new();
+            while let Some(message) = call.next_message().await {
+                texts.push(message.text);
+            }
+            assert!(call.next_message().await.is_none());
+            *seen.lock().unwrap() = Some(texts);
+            Ok(())
+        }
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    let expected: Vec<String> = (0..MESSAGES).map(|n| format!("message {n}")).collect();
+    for text in &expected {
+        adapter.message(&caller, text).await;
+    }
+    adapter.hang_up(&caller).await;
+    call.ended().await;
+    gate.add_permits(1);
+
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert_eq!(seen.lock().unwrap().as_ref(), Some(&expected));
+}
+
+#[tokio::test]
+async fn giving_up_on_next_message_loses_nothing() {
+    const MESSAGES: usize = 120;
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let handler_seen = Arc::clone(&seen);
+    let (app, adapter) = start(builder().on_call(move |call| {
+        let seen = Arc::clone(&handler_seen);
+        async move {
+            loop {
+                // Polled once or twice, then dropped.
+                tokio::select! {
+                    biased;
+                    message = call.next_message() => match message {
+                        Some(message) => seen.lock().unwrap().push(message.text),
+                        None => return Ok(()),
+                    },
+                    _ = tokio::task::yield_now() => {}
+                }
+            }
+        }
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let expected: Vec<String> = (0..MESSAGES).map(|n| format!("message {n}")).collect();
+    for text in &expected {
+        adapter.message(&caller, text).await;
+    }
+    adapter.hang_up(&caller).await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert_eq!(*seen.lock().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_handler_may_finish_after_the_hangup_but_not_forever() {
+    struct Dropped(Arc<AtomicUsize>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let saved = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (handler_saved, handler_dropped) = (Arc::clone(&saved), Arc::clone(&dropped));
+    let (app, adapter) = start(builder().hangup_grace(Duration::from_millis(500)).on_call(
+        move |call| {
+            let saved = Arc::clone(&handler_saved);
+            let dropped = Dropped(Arc::clone(&handler_dropped));
+            async move {
+                let _dropped = dropped;
+                call.ended().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                saved.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(NEVER).await;
+                saved.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    ))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    adapter.hang_up(&caller).await;
+    call.ended().await;
+    eventually("the handler saves its result", || {
+        saved.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(call.state(), CallState::Ending);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert_eq!(saved.load(Ordering::SeqCst), 1);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+/// `Call::end` waits for the call to leave, and the call waits for its
+/// handler, so the handler itself must not wait there.
+#[tokio::test]
+async fn a_handler_can_end_its_own_call() {
+    let after = Arc::new(AtomicUsize::new(0));
+    let handler_after = Arc::clone(&after);
+    let (app, adapter) = start(builder().hangup_grace(NEVER).on_message(move |call, _| {
+        let after = Arc::clone(&handler_after);
+        async move {
+            call.end(EndReason::Normal).await?;
+            after.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    adapter.message(&caller, "goodbye").await;
+    assert!(matches!(call.ended().await, CallEndReason::EndedByApp(_)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert!(!adapter.is_live(&caller));
+    assert_eq!(after.load(Ordering::SeqCst), 1);
+}
+
+/// The caller is not kept on the line while the handler winds down.
+#[tokio::test]
+async fn ending_a_call_hangs_up_before_its_handler_is_done() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let handler_gate = Arc::clone(&gate);
+    let (app, adapter) = start(builder().hangup_grace(NEVER).on_call(move |_| {
+        let gate = Arc::clone(&handler_gate);
+        async move {
+            let _done = gate.acquire().await.expect("gate");
+            Ok(())
+        }
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    let ending = tokio::spawn({
+        let call = call.clone();
+        async move { call.end(EndReason::Normal).await }
+    });
+    eventually("the caller is hung up", || !adapter.is_live(&caller)).await;
+    assert_eq!(call.state(), CallState::Ending);
+    assert_eq!(app.call_count(), 1);
+    assert!(!ending.is_finished());
+
+    gate.add_permits(1);
+    ending.await.expect("join").expect("end the call");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn an_app_has_one_kind_of_handler() {
+    let both = builder()
+        .on_call(|_| async { Ok(()) })
+        .on_message(|_, _| async { Ok(()) })
+        .build()
+        .await;
+    assert!(matches!(both, Err(AppError::Policy(_))));
 }
 
 // --- bounded lifecycles with the real adapters ---
@@ -1045,4 +1375,87 @@ async fn an_employee_who_declines_is_reported_as_a_failed_escalation() {
     answer.abort();
     let _ = caller.peer.close().await;
     let _ = alice.shutdown_gracefully(None).await;
+}
+
+/// The handler works on a real SIP call, and the phone of an employee who is
+/// still ringing stops when the caller leaves.
+#[tokio::test]
+async fn a_ringing_employee_is_released_when_the_caller_leaves() {
+    let password = registrar_password();
+    let outcome = Arc::new(StdMutex::new(None));
+    let handler_outcome = Arc::clone(&outcome);
+    let app = RvoipApp::builder()
+        .customers(CustomerPolicy::sip_only())
+        .sip(
+            sip_customers()
+                .allow(Role::Employee, [Capability::Voice])
+                .registrar_users([("alice", password.as_str())]),
+        )
+        .employees(EmployeePolicy::named(["alice"]))
+        .hangup_grace(NEVER)
+        .on_call(move |call| {
+            let outcome = Arc::clone(&handler_outcome);
+            async move {
+                let reached = call.escalate_to_voice().await;
+                *outcome.lock().unwrap() = Some(reached.map(|_| ()));
+                Ok(())
+            }
+        })
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer) = employee(gateway, &password, true).await;
+    // She is at her phone, and lets it ring.
+    answer.abort();
+    let _ = answer.await;
+    let (caller, caller_addr) = sip_endpoint("caller").await;
+    let leg = invite(&caller, caller_addr, gateway).await;
+    answered(&caller, &leg).await;
+    let ringing = tokio::time::timeout(Duration::from_secs(10), alice.get_incoming_call())
+        .await
+        .expect("alice's phone rings")
+        .expect("incoming call");
+
+    caller.bye(&leg).send().await.expect("caller BYE");
+    let failed = escalation_outcome(&mut events).await;
+    assert!(matches!(failed, AppEvent::CallFailed { .. }));
+    assert!(matches!(
+        *outcome.lock().unwrap(),
+        Some(Err(AppError::CallEnded))
+    ));
+    alice
+        .session(&ringing.session_id)
+        .wait_for_end(Some(Duration::from_secs(10)))
+        .await
+        .expect("alice's phone stops ringing");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+#[tokio::test]
+async fn a_sip_caller_gets_a_bye_when_the_handler_returns() {
+    let app = builder()
+        .sip(sip_customers())
+        .on_call(|_| async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(())
+        })
+        .build()
+        .await
+        .expect("build SIP app");
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (caller, caller_addr) = sip_endpoint("caller").await;
+    let leg = invite(&caller, caller_addr, gateway).await;
+    answered(&caller, &leg).await;
+    caller
+        .session(&leg)
+        .wait_for_end(Some(Duration::from_secs(10)))
+        .await
+        .expect("the app hangs up");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let _ = caller.shutdown_gracefully(None).await;
 }

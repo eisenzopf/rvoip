@@ -762,14 +762,14 @@ can be embedded as a service.
 
 **Exists:** drain, health and worker support. Each caller gets its own `Call`,
 Conversation and Session, under a call limit, and all of it is released when the
-call ends.
+call ends. The application handles a call in `on_call`, in that call's own task.
 
 **Design:** [accepted](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
 
 **Gap:**
 - [x] Per-call state and ownership.
 - [x] Per-call cleanup and the call limit.
-- [ ] `on_call`, and message handlers that cannot delay other calls.
+- [x] `on_call`, and message handlers that cannot delay other calls.
 - [ ] Lossless lifecycle events.
 - [ ] Employee legs: `connect_employee`, timeouts and directory fixes.
 - [ ] Call routing, `adopt`, new events and shutdown.

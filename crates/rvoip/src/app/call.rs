@@ -1,11 +1,17 @@
 //! One inbound call: its identity, registry entry, admission and cleanup.
 //!
 //! Every admitted caller gets its own Conversation, Session, participants and
-//! task. The task admits the caller, waits for the call to end and then
-//! releases everything the call held in core.
+//! task. The task admits the caller, runs the application's handler and then
+//! releases everything the call held in core. The app's event loop only
+//! signals a call; it never waits for one.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::future::Future;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::pin;
+use std::sync::{Arc, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,10 +26,13 @@ use rvoip_core::message::{ContentType, Message, MessageOrigin, MessageRecipients
 use rvoip_core::session::SessionMedium;
 use rvoip_core::store::{MessageFilter, PageCursor};
 use rvoip_core_traits::identity::AuthenticatedPrincipal;
-use tokio::sync::{watch, Mutex, OwnedSemaphorePermit};
+use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use uuid::Uuid;
 
-use super::{AppError, AppEvent, AppMessage, AppResult, AppState, BridgeEvidence, Transport};
+use super::{
+    AppError, AppEvent, AppMessage, AppResult, AppState, BridgeEvidence, CallHandler,
+    MessageHandler, Transport,
+};
 
 /// How long one leg may take to confirm its end before cleanup moves on.
 const LEG_END_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,6 +43,13 @@ const RELEASE_WITH_SLOT: Duration = Duration::from_secs(5);
 const RELEASE_LIMIT: Duration = Duration::from_secs(300);
 const RELEASE_RETRY_MIN: Duration = Duration::from_millis(5);
 const RELEASE_RETRY_MAX: Duration = Duration::from_secs(2);
+/// How long to wait before reading messages again after the store failed.
+const MESSAGE_RETRY: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    /// The call whose handler is running.
+    static HANDLING: CallId;
+}
 
 /// Identifies one call handled by the app.
 ///
@@ -82,8 +98,11 @@ pub enum CallState {
 pub enum CallEndReason {
     /// The caller's connection ended or failed.
     CallerLeft(EndReason),
-    /// The application ended the call with [`Call::end`].
+    /// The application ended the call with [`Call::end`], or its handler
+    /// returned.
     EndedByApp(EndReason),
+    /// The call's handler returned an error or panicked.
+    HandlerFailed,
     /// The call's core Session was ended directly, for example by a drain.
     SessionEnded,
     /// The caller could not be accepted.
@@ -95,8 +114,8 @@ impl CallEndReason {
     fn leg_reason(&self) -> EndReason {
         match self {
             Self::EndedByApp(reason) => reason.clone(),
-            // How the caller failed is not news for the other legs.
-            Self::CallerLeft(_) | Self::SessionEnded => EndReason::Normal,
+            // What went wrong is not news for the other legs.
+            Self::CallerLeft(_) | Self::HandlerFailed | Self::SessionEnded => EndReason::Normal,
             Self::NotAccepted => EndReason::Cancelled,
         }
     }
@@ -156,13 +175,18 @@ impl fmt::Debug for CallerInfo {
     }
 }
 
-/// How far the app has read a call's message history. The position is a page
-/// and a count within it, because cursors are opaque and the last page has no
-/// successor to keep.
-#[derive(Clone, Default)]
-struct ReadPosition {
+/// Where the app is in a call's message history, and the messages it has read
+/// but not handed over yet: never more than one page of them.
+///
+/// The position is a page and a count within it, because cursors are opaque
+/// and the last page has no successor to keep.
+#[derive(Default)]
+struct Inbox {
     page: Option<PageCursor>,
-    handled: usize,
+    read: usize,
+    ready: VecDeque<AppMessage>,
+    /// The history may hold messages that have not been read.
+    behind: bool,
 }
 
 /// One caller and everything the app holds for them.
@@ -187,7 +211,10 @@ struct CallInner {
     /// Set once. The signal and the final reason are one value, so neither
     /// can be lost or seen without the other.
     end: watch::Sender<Option<CallEndReason>>,
-    read_position: StdMutex<ReadPosition>,
+    /// Says that the history has grown. It holds one signal however many
+    /// messages arrive, so whoever sets it never waits.
+    new_message: Notify,
+    inbox: Mutex<Inbox>,
     bridge: Mutex<Option<BridgeEvidence>>,
 }
 
@@ -238,6 +265,89 @@ impl Call {
         &self.inner.app.assigned_employee
     }
 
+    /// The caller's next message, oldest first. Waits until there is one.
+    ///
+    /// Returns `None` once the call is over and the messages that arrived
+    /// before the hangup have been read. Each message is returned once, also
+    /// when several handles to the call are reading. Dropping the future
+    /// loses nothing, so it can be used in `tokio::select!`.
+    ///
+    /// Unread messages wait in the call's stored history, so a slow reader
+    /// misses none of them and delays no other call.
+    /// [`AppEvent::MessageReceived`] is emitted when a message is read here.
+    ///
+    /// Leave this to the app when [`RvoipAppBuilder::on_message`] handles the
+    /// messages: one that is read here does not reach the callback.
+    ///
+    /// [`RvoipAppBuilder::on_message`]: super::RvoipAppBuilder::on_message
+    pub async fn next_message(&self) -> Option<AppMessage> {
+        let mut inbox = self.inner.inbox.lock().await;
+        loop {
+            if let Some(message) = inbox.ready.pop_front() {
+                self.inner.app.emit(AppEvent::MessageReceived {
+                    conversation_id: message.conversation_id.clone(),
+                    message_id: message.message_id.clone(),
+                    text: message.text.clone(),
+                });
+                return Some(message);
+            }
+            if inbox.behind {
+                if let Err(error) = self.read_page(&mut inbox).await {
+                    tracing::warn!(call_id = %self.inner.id, %error, "failed to read call messages");
+                    tokio::select! {
+                        _ = self.ended() => return None,
+                        _ = tokio::time::sleep(MESSAGE_RETRY) => {}
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                // First, because a hangup is announced after the messages that
+                // came before it.
+                biased;
+                _ = self.inner.new_message.notified() => inbox.behind = true,
+                _ = self.ended() => return None,
+            }
+        }
+    }
+
+    async fn read_page(&self, inbox: &mut Inbox) -> AppResult<()> {
+        let page = self
+            .inner
+            .app
+            .orchestrator
+            .list_messages(
+                self.inner.conversation_id.clone(),
+                MessageFilter::default(),
+                inbox.page.clone(),
+            )
+            .await?;
+        // Nothing below waits, so a dropped reader leaves the inbox intact.
+        let stored = page.messages.len();
+        inbox.ready.extend(
+            page.messages
+                .into_iter()
+                .skip(inbox.read)
+                .filter(|message| message.direction == Direction::Inbound)
+                .map(|message| AppMessage {
+                    message_id: message.id,
+                    conversation_id: self.inner.conversation_id.clone(),
+                    text: String::from_utf8_lossy(&message.body).into_owned(),
+                }),
+        );
+        match page.next {
+            Some(next) => {
+                inbox.page = Some(next);
+                inbox.read = 0;
+            }
+            None => {
+                inbox.read = stored;
+                inbox.behind = false;
+            }
+        }
+        Ok(())
+    }
+
     /// Send a text message to the caller.
     pub async fn send_text(&self, text: impl Into<String>) -> AppResult<()> {
         self.ensure_live()?;
@@ -281,9 +391,6 @@ impl Call {
     ///
     /// This resolves as soon as the end is known. Releasing the call's
     /// resources may still be in progress; see [`Self::state`].
-    ///
-    /// Do not await this from an `on_message` callback. Callbacks run on the
-    /// task that learns about hangups, so it would never resolve.
     pub async fn ended(&self) -> CallEndReason {
         let mut end = self.inner.end.subscribe();
         loop {
@@ -302,9 +409,18 @@ impl Call {
     /// for this call, and release everything it holds. Returns once the call
     /// has left the app and its slot is free again.
     ///
+    /// The call's own handler is the exception: the call cannot leave while
+    /// its handler runs, so there this only starts the hangup and returns.
+    ///
     /// Ending a call that is already over succeeds. The first reason wins.
     pub async fn end(&self, reason: EndReason) -> AppResult<()> {
         self.signal_end(CallEndReason::EndedByApp(reason));
+        if HANDLING
+            .try_with(|id| *id == self.inner.id)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         let mut state = self.inner.state.subscribe();
         while *state.borrow_and_update() != CallState::Ended {
             if state.changed().await.is_err() {
@@ -348,91 +464,32 @@ impl Call {
             .is_ok()
     }
 
-    fn read_position(&self) -> MutexGuard<'_, ReadPosition> {
-        self.inner
-            .read_position
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Wake the call's reader. The event loop calls this, so it never waits.
+    pub(super) fn signal_message(&self) {
+        self.inner.new_message.notify_one();
     }
 
-    /// Hand every message the app has not seen yet to the application, oldest
-    /// first. Only the event loop calls this, so a call's messages are
-    /// handled one at a time and in order.
-    pub(super) async fn deliver_new_messages(&self) {
-        loop {
-            let position = self.read_position().clone();
-            let page = match self
-                .inner
-                .app
-                .orchestrator
-                .list_messages(
-                    self.inner.conversation_id.clone(),
-                    MessageFilter::default(),
-                    position.page,
-                )
-                .await
-            {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::warn!(call_id = %self.inner.id, %error, "failed to read call messages");
-                    return;
-                }
-            };
-            for message in page.messages.into_iter().skip(position.handled) {
-                // Counted first: a message whose handler fails is not retried.
-                self.read_position().handled += 1;
+    /// End the call because its handler finished, and log how it failed. After
+    /// a hangup the first reason stands, and an error is expected.
+    fn handler_finished(&self, outcome: HandlerOutcome) {
+        let call_id = &self.inner.id;
+        match outcome {
+            HandlerOutcome::Returned(Ok(())) => {
+                self.signal_end(CallEndReason::EndedByApp(EndReason::Normal));
+            }
+            HandlerOutcome::Returned(Err(error)) => {
                 if self.is_over() {
-                    return;
+                    tracing::debug!(%call_id, %error, "call handler failed after the call ended");
+                } else {
+                    tracing::warn!(%call_id, %error, "call handler failed; ending the call");
                 }
-                if message.direction != Direction::Inbound {
-                    continue;
-                }
-                let message_id = message.id.clone();
-                if let Err(error) = self.handle_message(message).await {
-                    tracing::warn!(
-                        call_id = %self.inner.id,
-                        %message_id,
-                        %error,
-                        "failed to handle inbound app message"
-                    );
-                }
+                self.signal_end(CallEndReason::HandlerFailed);
             }
-            let Some(next) = page.next else { return };
-            *self.read_position() = ReadPosition {
-                page: Some(next),
-                handled: 0,
-            };
-        }
-    }
-
-    async fn handle_message(&self, message: Message) -> AppResult<()> {
-        let app = &self.inner.app;
-        let text = String::from_utf8_lossy(&message.body).into_owned();
-        app.emit(AppEvent::MessageReceived {
-            conversation_id: self.inner.conversation_id.clone(),
-            message_id: message.id.clone(),
-            text: text.clone(),
-        });
-        if text.trim().eq_ignore_ascii_case(&app.escalation_command) {
-            if let Err(error) = self.escalate_to_voice().await {
-                let _ = self
-                    .send_text(format!(
-                        "Voice escalation failed for {}: {error}",
-                        app.assigned_employee
-                    ))
-                    .await;
+            HandlerOutcome::Panicked => {
+                tracing::error!(%call_id, "call handler panicked; ending the call");
+                self.signal_end(CallEndReason::HandlerFailed);
             }
-            return Ok(());
         }
-        (app.message_handler)(
-            self.clone(),
-            AppMessage {
-                message_id: message.id,
-                conversation_id: self.inner.conversation_id.clone(),
-                text,
-            },
-        )
-        .await
     }
 
     /// End every leg and close the call's Session and Conversation.
@@ -573,13 +630,14 @@ struct CallGuard {
 }
 
 impl CallGuard {
-    /// Hang up, release the call from core and give its slot back.
-    async fn clean_up(mut self) {
+    /// Hang up while `handler` finishes, then release the call from core and
+    /// give its slot back.
+    async fn clean_up(mut self, handler: impl Future<Output = ()>) {
         self.cleanup_started = true;
         let call = self.call.clone();
         let app = &call.inner.app;
         let conversation_id = &call.inner.conversation_id;
-        call.close().await;
+        tokio::join!(call.close(), handler);
         let released = release(app, conversation_id, RELEASE_WITH_SLOT).await;
         drop(self);
         if !released && !release(app, conversation_id, RELEASE_LIMIT).await {
@@ -603,7 +661,7 @@ impl Drop for CallGuard {
                     slot: self.slot.take(),
                     cleanup_started: true,
                 };
-                runtime.spawn(guard.clean_up());
+                runtime.spawn(guard.clean_up(std::future::ready(())));
                 return;
             }
         }
@@ -613,6 +671,65 @@ impl Drop for CallGuard {
         inner.app.calls.remove(&self.call);
         inner.state.send_replace(CallState::Ended);
     }
+}
+
+enum HandlerOutcome {
+    Returned(AppResult<()>),
+    Panicked,
+}
+
+/// Run the application's handler for one call, and keep a panic from taking
+/// the call's task, and with it the cleanup, down.
+async fn handle(app: Arc<AppState>, call: Call) -> HandlerOutcome {
+    let mut handler = pin!(async { (app.call_handler)(call).await });
+    std::future::poll_fn(|context| {
+        match catch_unwind(AssertUnwindSafe(|| handler.as_mut().poll(context))) {
+            Ok(poll) => poll.map(HandlerOutcome::Returned),
+            Err(_) => Poll::Ready(HandlerOutcome::Panicked),
+        }
+    })
+    .await
+}
+
+/// The handler of an app without `on_call`. It reads the caller's messages,
+/// runs the escalation command and passes everything else to `on_message`,
+/// until the call is over.
+pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler {
+    Arc::new(move |call| {
+        let on_message = on_message.clone();
+        Box::pin(async move {
+            while let Some(message) = call.next_message().await {
+                let app = &call.inner.app;
+                if message
+                    .text
+                    .trim()
+                    .eq_ignore_ascii_case(&app.escalation_command)
+                {
+                    if let Err(error) = call.escalate_to_voice().await {
+                        let employee = &app.assigned_employee;
+                        let _ = call
+                            .send_text(format!("Voice escalation failed for {employee}: {error}"))
+                            .await;
+                    }
+                    continue;
+                }
+                let Some(on_message) = &on_message else {
+                    continue;
+                };
+                let message_id = message.message_id.clone();
+                // A failed message is not retried and does not end the call.
+                if let Err(error) = on_message(call.clone(), message).await {
+                    tracing::warn!(
+                        call_id = %call.inner.id,
+                        %message_id,
+                        %error,
+                        "failed to handle inbound app message"
+                    );
+                }
+            }
+            Ok(())
+        })
+    })
 }
 
 /// Start one inbound connection's own task. This never waits, so a slow caller
@@ -668,27 +785,51 @@ async fn run(app: Arc<AppState>, connection_id: ConnectionId, slot: OwnedSemapho
             },
         )
         .await;
-    match accepted {
-        Ok(()) => {
-            call.inner.state.send_replace(CallState::Active);
-            announce(&call);
-            #[cfg(test)]
-            assert!(
-                !app.panic_after_accept
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                "requested by the test"
-            );
-            call.ended().await;
-        }
-        Err(error) => {
-            // The caller may have cancelled or disconnected meanwhile.
-            tracing::warn!(%connection_id, %error, "failed to accept a call");
-            call.signal_end(CallEndReason::NotAccepted);
-            reject(&app, connection_id, RejectReason::ServerError).await;
-        }
+    if let Err(error) = accepted {
+        // The caller may have cancelled or disconnected meanwhile.
+        tracing::warn!(%connection_id, %error, "failed to accept a call");
+        call.signal_end(CallEndReason::NotAccepted);
+        reject(&app, connection_id, RejectReason::ServerError).await;
+        return guard.clean_up(std::future::ready(())).await;
     }
+    call.inner.state.send_replace(CallState::Active);
+    announce(&call);
+    #[cfg(test)]
+    assert!(
+        !app.panic_after_accept
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "requested by the test"
+    );
 
-    guard.clean_up().await;
+    let mut handler =
+        Box::pin(HANDLING.scope(call.inner.id, handle(Arc::clone(&app), call.clone())));
+    let finished = tokio::select! {
+        biased;
+        outcome = &mut handler => Some(outcome),
+        _ = call.ended() => None,
+    };
+    if let Some(outcome) = finished {
+        call.handler_finished(outcome);
+        return guard.clean_up(std::future::ready(())).await;
+    }
+    // The legs are hung up at once; only the handler gets more time.
+    let last_moments = async {
+        match tokio::time::timeout(app.hangup_grace, &mut handler).await {
+            Ok(outcome) => call.handler_finished(outcome),
+            Err(_) => {
+                tracing::warn!(
+                    call_id = %call.inner.id,
+                    "call handler was still running after the hangup grace period; cancelling it"
+                );
+            }
+        }
+        // Whatever the handler still holds goes before the call does. Its
+        // destructors are application code too.
+        if catch_unwind(AssertUnwindSafe(|| drop(handler))).is_err() {
+            tracing::error!(call_id = %call.inner.id, "call handler panicked while being dropped");
+        }
+    };
+    guard.clean_up(last_moments).await;
 }
 
 /// Decide whether a caller may use the transport it arrived on.
@@ -769,7 +910,8 @@ async fn open(
             app: Arc::clone(app),
             state: watch::Sender::new(CallState::Accepting),
             end: watch::Sender::new(None),
-            read_position: StdMutex::default(),
+            new_message: Notify::new(),
+            inbox: Mutex::default(),
             bridge: Mutex::new(None),
         }),
     })

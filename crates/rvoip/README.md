@@ -64,26 +64,26 @@ For the fastest path to a SIP endpoint, use
 
 This table mirrors `crates/rvoip/Cargo.toml`.
 
-| Feature | Default | Maturity | Enables |
+| Feature | On by default | Maturity | Enables |
 | --- | :---: | --- | --- |
-| `sip` | ✅ | **Beta-qualified** | SIP application and interop surface under `rvoip::sip` |
-| `g729` |  | Developer preview | End-to-end G.729A/G.729AB media, SDP, RTP, and transcoding support; implies `sip` |
-| `amr-nb` |  | Developer preview | End-to-end AMR narrowband media with RFC 4867 framing, DTX, and CMR; implies `sip` |
-| `amr-wb` |  | Developer preview | The same for AMR wideband (G.722.2) at 16 kHz; implies `sip` |
-| `amr` |  | Developer preview | Both AMR variants |
-| `dtls-srtp` |  | Developer preview | SIP DTLS-SRTP keying with authenticated SDP fingerprints; implies `sip` |
-| `opus` |  | Developer preview | End-to-end Opus media; requires libopus on the build host; implies `sip` |
-| `all-codecs` |  | Developer preview | `g729` + `amr` + `opus` |
-| `webrtc` |  | Developer preview | WebRTC interop adapter under `rvoip::webrtc` |
-| `uctp` |  | Developer preview | UCTP protocol plus QUIC, WebTransport, and WebSocket adapters under `rvoip::uctp` |
-| `vapi` |  | Developer preview | Vapi bidirectional WebSocket agent adapter under `rvoip::vapi` |
-| `webex-byova` |  | Experimental | Webex Contact Center BYOVA virtual-agent transport under `rvoip::webex_byova` (WebSocket). gRPC is the crate's own `grpc` feature, which compiles Cisco's protobuf contract supplied at build time |
-| `sip-policy` |  | Developer preview | Opt-in evaluator under `rvoip::sip::policy` in workspace builds. Implies `sip`. |
-| `sip-stir-shaken` |  | Developer preview | STIR/SHAKEN signing/verification under `rvoip::stir_shaken`; implies `sip` |
-| `voip-3` |  | Developer preview | `sip` + `webrtc` + `uctp` + vCon + identity + AI harness |
-| `client` |  | Developer preview | Cross-transport SDK under `rvoip::client` |
-| `app` |  | Developer preview | High-level SIP/WebRTC/UCTP gateway builder under `rvoip::app` |
-| `full` |  | Developer preview | `voip-3` + `vapi` + `amazon-a2a` + `webex-byova` + `sip-stir-shaken` + `client` + `app` + `dtls-srtp` + `g729` + `amr`. Excludes `opus`, which needs libopus on the build host — use `all-codecs` for that |
+| `sip` | yes | **Beta-qualified** | SIP application and interop surface under `rvoip::sip` |
+| `g729` | no | Developer preview | End-to-end G.729A/G.729AB media, SDP, RTP, and transcoding support; implies `sip` |
+| `amr-nb` | no | Developer preview | End-to-end AMR narrowband media with RFC 4867 framing, DTX, and CMR; implies `sip` |
+| `amr-wb` | no | Developer preview | The same for AMR wideband (G.722.2) at 16 kHz; implies `sip` |
+| `amr` | no | Developer preview | Both AMR variants |
+| `dtls-srtp` | no | Developer preview | SIP DTLS-SRTP keying with authenticated SDP fingerprints; implies `sip` |
+| `opus` | no | Developer preview | End-to-end Opus media; requires libopus on the build host; implies `sip` |
+| `all-codecs` | no | Developer preview | `g729` + `amr` + `opus` |
+| `webrtc` | no | Developer preview | WebRTC interop adapter under `rvoip::webrtc` |
+| `uctp` | no | Developer preview | UCTP protocol plus QUIC, WebTransport, and WebSocket adapters under `rvoip::uctp` |
+| `vapi` | no | Developer preview | Vapi bidirectional WebSocket agent adapter under `rvoip::vapi` |
+| `webex-byova` | no | Experimental | Webex Contact Center BYOVA virtual-agent transport under `rvoip::webex_byova` (WebSocket). gRPC is the crate's own `grpc` feature, which compiles Cisco's protobuf contract supplied at build time |
+| `sip-policy` | no | Developer preview | Opt-in evaluator under `rvoip::sip::policy` in workspace builds. Implies `sip`. |
+| `sip-stir-shaken` | no | Developer preview | STIR/SHAKEN signing/verification under `rvoip::stir_shaken`; implies `sip` |
+| `voip-3` | no | Developer preview | `sip` + `webrtc` + `uctp` + vCon + identity + AI harness |
+| `client` | no | Developer preview | Cross-transport SDK under `rvoip::client` |
+| `app` | no | Developer preview | High-level SIP and WebRTC gateway builder under `rvoip::app`. It does not start a UCTP listener yet |
+| `full` | no | Developer preview | `voip-3` + `vapi` + `amazon-a2a` + `webex-byova` + `sip-stir-shaken` + `client` + `app` + `dtls-srtp` + `g729` + `amr`. Excludes `opus`, which needs libopus on the build host — use `all-codecs` for that |
 
 ### Deployment bundles
 
@@ -239,6 +239,25 @@ app.run().await
 Every caller gets a `Call` with its own Conversation and Session, which the app
 releases when the call ends. `.max_calls(n)` limits how many run at once (1,000
 by default); further SIP callers get `503 Service Unavailable`.
+
+`on_message` is a shortcut for apps that only answer text. To control the whole
+call, use `on_call` instead. It runs in the call's own task, so a slow or failing
+handler affects no other call, and the caller is hung up when it returns:
+
+```rust,ignore
+.on_call(|call| async move {
+    call.send_text("Welcome. Say agent to talk to someone.").await?;
+    while let Some(message) = call.next_message().await {
+        if message.text == "agent" {
+            call.escalate_to_voice().await?;
+        }
+    }
+    Ok(()) // the caller has left
+})
+```
+
+When the caller hangs up first, the handler has five seconds to finish;
+`.hangup_grace(duration)` changes that.
 
 See the repository's
 [`12-customer-escalation-sip-webrtc`](../../examples/12-customer-escalation-sip-webrtc)
