@@ -7,6 +7,10 @@
 | Target | First production-capable voice-agent release |
 | Release gate | Both a cascaded ASR → model → TTS agent and a Moshi-class full-duplex speech-native agent must work end to end |
 
+> This plan is not scheduled for 0.6. The 0.6 step is
+> [AI dialog sessions and tool calls](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md),
+> which also says how the two relate.
+
 This plan replaces the current experimental voice-AI API. It is intentionally
 more detailed than a design sketch: public contracts, ownership, state
 transitions, failure semantics, work packages, and acceptance gates are fixed

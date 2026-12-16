@@ -19,6 +19,27 @@ depends on, and roughly when it is expected.
   - **later**: wanted, additive, no release picked yet.
   - **needs design**: the contract must be agreed before code is written.
 
+## Scope of 0.6
+
+Approved on 2026-12-16. 0.6 takes work that breaks existing code; work that can
+be added later without breaking anyone waits.
+
+1. **`RvoipApp` multi-call runtime** (#108).
+   [Design draft](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
+2. **`RvoipApp` routing, directory and assignment, and UCTP start-up** (#113),
+   after item 1.
+3. **Stateful AI dialog sessions with tool continuation** (#81).
+   [Design draft](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
+4. **Ending a Session ends its transport Connections by default** (#269).
+5. **Small breaking changes, made together** so users migrate once: typed SIP
+   failures (#368), `AiAttached` fields (#98), a `Cancelled` AI outcome (#82),
+   trusted-network authentication (#118), a vCon reference on
+   `RecordingComplete` (#87), and cheaper ID, SIP host and recording-sink types.
+
+AI attachment modes (#97) and UCTP journal subscriptions (#267) join only if
+they are ready in time. The types they need become extendable in 0.6, where
+possible, so that they can follow in a 0.6.x release.
+
 "Gap" checklists describe 0.5.10. A ticked item has shipped; "Shipped in
 0.5.10" says what that release added, with its pull requests. The "Exists"
 text above it describes the state before that release.
@@ -62,6 +83,8 @@ can ask for a tool call, wait for the typed result, and continue the same turn.
 
 **Exists:** `DialogManager` and `DialogAction` in
 `rvoip-core-traits/src/harness.rs`, with a single stateless `turn()` call.
+
+**Design:** [draft](../crates/extensions/rvoip-harness/docs/DIALOG_SESSIONS_DESIGN.md).
 
 **Gap:**
 - [ ] A per-attachment dialog session object that owns context and history.
@@ -127,8 +150,8 @@ resume, and providers can read `is_output_muted` and `is_input_muted`.
 **Depends on:** stateful Harness dialog sessions; AI terminal and failure
 lifecycle.
 
-**Target:** 0.6 (breaking). The typed events and lifecycle states need
-exhaustive enums to change.
+**Target:** 0.6 if ready, otherwise 0.6.x. The enums it needs become
+extendable in 0.6.
 
 ### Graceful AI provider teardown on shutdown (was #104)
 
@@ -368,7 +391,7 @@ finalizes its vCon. (#588, #625)
 
 **Decision (2026-12-12):** Participant-level provenance ships as a new additive event in 0.5.x rather than as fields on `RecordingVconLinked`. Redaction lineage waits until core has a redaction API.
 
-**Target:** later; 0.6 (breaking) for `RecordingComplete.vcon_ref`.
+**Target:** 0.6 (breaking) for `RecordingComplete.vcon_ref`; later for the rest.
 
 ### Quota reporting and process drain (was #111)
 
@@ -708,7 +731,8 @@ in-process and not durable. (#631)
 
 **Decision (2026-12-12):** A journal entry is a per-Conversation sequence number, kind and payload; the cursor is that sequence number. An in-process `ConversationJournal` trait with a memory implementation lands in 0.5.x; UCTP subscribe and resume messages need 0.6 wire types.
 
-**Target:** 0.6 (breaking) for the UCTP subscribe and resume messages.
+**Target:** 0.6 if ready, otherwise later, for the UCTP subscribe and resume
+messages.
 
 ### Durable messaging connectors (was #268)
 
@@ -735,7 +759,10 @@ any voice Session.
 can be embedded as a service.
 
 **Exists:** drain, health and worker support. `AppState` still holds a single
-call.
+call: every caller joins one Session, and that Session ends when its last
+Connection leaves.
+
+**Design:** [draft](../crates/rvoip/docs/MULTI_CALL_DESIGN.md).
 
 **Gap:**
 - [ ] Per-call state and ownership.
@@ -1074,7 +1101,7 @@ stable specification and independent test evidence exist.
 | Harness AI runtime | #205 | AI runtime | 0.6 (breaking) |
 | Stateful Harness dialog sessions | #81 | AI runtime | 0.6 (breaking) |
 | AI terminal and failure lifecycle | #82 | AI runtime | 0.6 (breaking) |
-| AI attachment modes and observer | #97 | AI runtime | 0.6 (breaking) |
+| AI attachment modes and observer | #97 | AI runtime | 0.6 if ready, or 0.6.x |
 | Graceful AI provider teardown on shutdown | #104 | AI runtime | later |
 | Exactly-once Vapi call creation | #103 | AI runtime | needs design |
 | AI Participant and provenance | #98 | AI runtime | 0.6 (breaking) |
@@ -1097,7 +1124,7 @@ stable specification and independent test evidence exist.
 | RTCP across transcoding bridges | #109 | Multi-party and media | needs design |
 | Managed broadcast and publication authority | #110 | Multi-party and media | done (0.5.10) |
 | Durable orchestration contracts | #112 | Orchestration | needs design |
-| Conversation journal subscriptions | #267 | Orchestration | 0.6 (breaking) |
+| Conversation journal subscriptions | #267 | Orchestration | 0.6 if ready, or later |
 | Durable messaging connectors | #268 | Orchestration | out of scope |
 | `RvoipApp` multi-call runtime | #108 | Orchestration | 0.6 (breaking) |
 | `RvoipApp` routing and UCTP start-up | #113 | Orchestration | 0.6 (breaking) |
