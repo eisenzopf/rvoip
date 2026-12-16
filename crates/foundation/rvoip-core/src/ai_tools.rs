@@ -4,6 +4,7 @@
 //! names, arguments and results may hold caller data: nothing in this module
 //! logs them.
 
+use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::task::Poll;
@@ -240,7 +241,9 @@ fn identifier(text: &str) -> Option<String> {
 
 /// Run one call, turning a panic or an oversized result into a failure.
 async fn run(executor: &dyn ToolExecutor, context: &ToolContext, call: &ToolCall) -> ToolOutcome {
-    let mut running = executor.call(context, call);
+    // Called inside the future, so that an executor that panics before it
+    // returns one is caught as well.
+    let mut running = std::pin::pin!(async { executor.call(context, call).await });
     let outcome = std::future::poll_fn(|cx| {
         catch_unwind(AssertUnwindSafe(|| running.as_mut().poll(cx)))
             .unwrap_or_else(|_| Poll::Ready(ToolFailure::Panicked.into()))
