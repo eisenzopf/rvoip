@@ -19,7 +19,7 @@ use rvoip_core::ids::{ConnectionId, MessageId, ParticipantId, SessionId, TenantI
 use rvoip_core::message::{ContentType, Message, MessageOrigin, MessageRecipients};
 use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::session::SessionMedium;
-use rvoip_core::store::MessageFilter;
+use rvoip_core::store::{MemoryMessageStore, MessageFilter, MessagePage, MessageStore, PageCursor};
 use rvoip_core::stream::MediaStream;
 use rvoip_core::{DataMessage, DataReliability};
 use std::collections::HashMap;
@@ -578,3 +578,226 @@ fn cross_crate_data_message_event_exports_only_aggregate_safe_metadata() {
 // suite we exercise transitively.
 #[allow(dead_code)]
 fn _unused_imports_keep_alive(_: MuteDirection) {}
+
+/// Holds each write until the test lets it finish, so a write can be caught
+/// half-way.
+struct GatedStore {
+    inner: MemoryMessageStore,
+    entered: tokio::sync::Semaphore,
+    proceed: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl MessageStore for GatedStore {
+    async fn put(&self, message: Message) -> RvResult<()> {
+        self.entered.add_permits(1);
+        self.proceed.acquire().await.unwrap().forget();
+        self.inner.put(message).await
+    }
+    async fn get(&self, id: &MessageId) -> RvResult<Option<Message>> {
+        self.inner.get(id).await
+    }
+    async fn list(
+        &self,
+        conversation_id: &rvoip_core::ids::ConversationId,
+        filter: MessageFilter,
+        cursor: Option<PageCursor>,
+    ) -> RvResult<MessagePage> {
+        self.inner.list(conversation_id, filter, cursor).await
+    }
+    async fn mark_read(&self, id: &MessageId, by: &ParticipantId) -> RvResult<()> {
+        self.inner.mark_read(id, by).await
+    }
+    async fn delete_conversation(
+        &self,
+        conversation_id: &rvoip_core::ids::ConversationId,
+    ) -> RvResult<()> {
+        self.inner.delete_conversation(conversation_id).await
+    }
+}
+
+struct GatedCall {
+    orch: Arc<Orchestrator>,
+    store: Arc<GatedStore>,
+    adapter: Arc<MsgAdapter>,
+    events: mpsc::Sender<AdapterEvent>,
+    conversation: rvoip_core::ids::ConversationId,
+    session: SessionId,
+    connection: ConnectionId,
+}
+
+/// One accepted caller on a bounded Orchestrator with a [`GatedStore`].
+async fn gated_call() -> GatedCall {
+    let store = Arc::new(GatedStore {
+        inner: MemoryMessageStore::new(),
+        entered: tokio::sync::Semaphore::new(0),
+        proceed: tokio::sync::Semaphore::new(0),
+    });
+    let mut config = Config::default();
+    config.message_store = store.clone();
+    config.capture_session_vcon = false;
+    let orch = Orchestrator::new(config);
+    orch.configure_bounded_connection_lifecycles(8).unwrap();
+    let (adapter, events) = MsgAdapter::new();
+    orch.register(adapter.clone()).unwrap();
+    let conversation = orch
+        .open_conversation(
+            TenantId::new(),
+            ConversationPolicy::default(),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    let session = orch
+        .start_session(conversation.clone(), SessionMedium::TextChat, vec![])
+        .await
+        .unwrap();
+    let connection = ConnectionId::new();
+    drive_inbound(&events, connection.clone()).await;
+    orch.route_inbound_connection(
+        connection.clone(),
+        InboundAction::Accept {
+            session_id: session.clone(),
+            participant_id: ParticipantId::new(),
+        },
+    )
+    .await
+    .unwrap();
+    GatedCall {
+        orch,
+        store,
+        adapter,
+        events,
+        conversation,
+        session,
+        connection,
+    }
+}
+
+impl GatedCall {
+    async fn hang_up_and_close(&self) {
+        self.events
+            .send(AdapterEvent::Ended {
+                connection_id: self.connection.clone(),
+                reason: EndReason::Normal,
+            })
+            .await
+            .unwrap();
+        self.orch
+            .end_session(self.session.clone(), EndReason::Normal)
+            .await
+            .unwrap();
+        self.orch
+            .close_conversation(self.conversation.clone(), false)
+            .await
+            .unwrap();
+    }
+
+    async fn release(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self
+                .orch
+                .release_closed_conversation(&self.conversation)
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("release");
+        self.orch
+            .delete_conversation_messages(&self.conversation)
+            .await
+            .unwrap();
+    }
+
+    async fn stored(&self) -> usize {
+        self.orch
+            .list_messages(self.conversation.clone(), MessageFilter::default(), None)
+            .await
+            .unwrap()
+            .messages
+            .len()
+    }
+}
+
+/// An outbound message caught between "stored" and "sent" when its
+/// Conversation is released neither comes back nor goes out.
+#[tokio::test]
+async fn an_outbound_message_cannot_outlive_its_released_conversation() {
+    let call = gated_call().await;
+    let sending = tokio::spawn({
+        let (orch, connection) = (Arc::clone(&call.orch), call.connection.clone());
+        let message = msg(call.conversation.clone(), "late");
+        async move { orch.send_message_to_connection(connection, message).await }
+    });
+    call.store.entered.acquire().await.unwrap().forget();
+
+    call.hang_up_and_close().await;
+    call.release().await;
+    call.store.proceed.add_permits(1);
+
+    assert!(matches!(
+        sending.await.unwrap(),
+        Err(RvoipError::ConversationNotFound(_))
+    ));
+    assert_eq!(call.stored().await, 0);
+    assert_eq!(call.adapter.sent.load(Ordering::SeqCst), 0);
+}
+
+/// An inbound message holds its caller's connection, so the Conversation
+/// cannot be released under it, and is gone once it has been.
+#[tokio::test]
+async fn an_inbound_message_being_stored_delays_release_and_is_then_deleted() {
+    let call = gated_call().await;
+    call.events
+        .send(AdapterEvent::Message {
+            connection_id: call.connection.clone(),
+            text: "late".into(),
+        })
+        .await
+        .unwrap();
+    call.store.entered.acquire().await.unwrap().forget();
+
+    call.hang_up_and_close().await;
+    assert!(call
+        .orch
+        .release_closed_conversation(&call.conversation)
+        .is_err());
+    call.store.proceed.add_permits(1);
+    call.release().await;
+    assert_eq!(call.stored().await, 0);
+}
+
+#[tokio::test]
+async fn messages_are_deleted_only_after_their_conversation_is_released() {
+    let call = gated_call().await;
+    call.store.proceed.add_permits(1);
+    let message = msg(call.conversation.clone(), "kept");
+    let id = message.id.clone();
+    call.orch
+        .send_message_to_connection(call.connection.clone(), message)
+        .await
+        .unwrap();
+    call.orch
+        .mark_message_read(id.clone(), ParticipantId::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        call.orch
+            .delete_conversation_messages(&call.conversation)
+            .await,
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert_eq!(call.stored().await, 1);
+
+    call.hang_up_and_close().await;
+    call.release().await;
+    assert_eq!(call.stored().await, 0);
+    assert!(call.store.inner.read_receipts(&id).is_empty());
+    // Unknown by now, and still fine.
+    call.orch
+        .delete_conversation_messages(&call.conversation)
+        .await
+        .unwrap();
+}

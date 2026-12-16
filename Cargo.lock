@@ -7331,9 +7331,11 @@ name = "rvoip"
 version = "0.5.11"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bytes",
  "chrono",
+ "dashmap",
  "rvoip-amazon-a2a",
  "rvoip-auth-core",
  "rvoip-client",
@@ -7357,6 +7359,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

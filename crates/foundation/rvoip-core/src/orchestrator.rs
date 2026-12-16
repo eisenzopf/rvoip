@@ -3615,7 +3615,8 @@ impl Orchestrator {
     /// The same `maximum` also caps retained conversations and sessions,
     /// including closed/ended history. Connection rows are reclaimed by core,
     /// but conversation/session history is retained until the application
-    /// calls [`Self::release_closed_conversation`] after teardown.
+    /// calls [`Self::release_closed_conversation`] after teardown. Stored
+    /// messages are separate: see [`Self::delete_conversation_messages`].
     pub fn configure_bounded_connection_lifecycles(&self, maximum: usize) -> Result<()> {
         let _registry = self
             .connection_registry_lock
@@ -11630,13 +11631,16 @@ impl Orchestrator {
                     );
                     return;
                 }
-                if let Some(conv_arc) = self.conversation(&conversation_id) {
-                    if let Ok(mut conv) = conv_arc.write() {
-                        conv.messages.push(message_id.clone());
-                        conv.last_activity_at = now;
-                        self.conversation_mirror.put(&conv);
-                    }
+                let Some(conv_arc) = self.conversation(&conversation_id) else {
+                    self.discard_late_messages(&conversation_id).await;
+                    return;
+                };
+                if let Ok(mut conv) = conv_arc.write() {
+                    conv.messages.push(message_id.clone());
+                    conv.last_activity_at = now;
+                    self.conversation_mirror.put(&conv);
                 }
+                drop(conv_arc);
                 self.emit(Event::MessageReceived {
                     message_id,
                     conversation_id,
@@ -11741,13 +11745,16 @@ impl Orchestrator {
                     );
                     return;
                 }
-                if let Some(conv_arc) = self.conversation(&conversation_id) {
-                    if let Ok(mut conv) = conv_arc.write() {
-                        conv.messages.push(message_id.clone());
-                        conv.last_activity_at = now;
-                        self.conversation_mirror.put(&conv);
-                    }
+                let Some(conv_arc) = self.conversation(&conversation_id) else {
+                    self.discard_late_messages(&conversation_id).await;
+                    return;
+                };
+                if let Ok(mut conv) = conv_arc.write() {
+                    conv.messages.push(message_id.clone());
+                    conv.last_activity_at = now;
+                    self.conversation_mirror.put(&conv);
                 }
+                drop(conv_arc);
                 self.emit(Event::MessageReceived {
                     message_id,
                     conversation_id,
@@ -12578,6 +12585,12 @@ impl Orchestrator {
         let msg_id = message.id.clone();
         let cid = message.conversation_id.clone();
         self.config.message_store.put(message.clone()).await?;
+        // Only releasing the Conversation retires its id. See
+        // `delete_conversation_messages` for why this follows the write.
+        if cid.lifecycle_retired() {
+            self.discard_late_messages(&cid).await;
+            return Err(RvoipError::ConversationNotFound(cid));
+        }
         adapter.send_message(connection_id, message).await?;
         self.emit(Event::MessageSent {
             message_id: msg_id.clone(),
@@ -12692,6 +12705,36 @@ impl Orchestrator {
             .message_store
             .list(&conversation_id, filter, page)
             .await
+    }
+
+    /// Delete a released Conversation's messages from the message store.
+    ///
+    /// Call this after [`Self::release_closed_conversation`]. It is refused
+    /// with `InvalidState` while the Orchestrator still holds the
+    /// Conversation. A message that is still being stored when the
+    /// Conversation is released cannot come back after this: each writer
+    /// looks for the Conversation again once its write is done, and deletes
+    /// what it wrote when the Conversation is gone.
+    ///
+    /// A store that does not implement
+    /// [`MessageStore::delete_conversation`](crate::store::MessageStore::delete_conversation)
+    /// keeps its history.
+    pub async fn delete_conversation_messages(&self, id: &ConversationId) -> Result<()> {
+        if self.conversations.contains_key(id) {
+            return Err(RvoipError::InvalidState(
+                "conversation messages can be deleted only after the conversation is released",
+            ));
+        }
+        self.config.message_store.delete_conversation(id).await
+    }
+
+    /// Undo a message write that finished after its Conversation was
+    /// released.
+    async fn discard_late_messages(&self, id: &ConversationId) {
+        debug!(conversation_id = %id, "message stored after its conversation was released; discarding");
+        if let Err(error) = self.config.message_store.delete_conversation(id).await {
+            warn!(conversation_id = %id, %error, "failed to discard late conversation messages");
+        }
     }
 
     /// P4 — record a read receipt + emit `MessageRead`.

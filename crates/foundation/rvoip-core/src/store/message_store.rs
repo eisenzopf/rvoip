@@ -27,8 +27,8 @@ pub struct MessageFilter {
 /// Cursor into the sequence produced after applying [`MessageFilter`].
 ///
 /// A cursor must be reused with the same Conversation and materially identical
-/// filter. The memory store preserves insertion order and does not support
-/// removals. Matching messages appended after a page was read may therefore
+/// filter. The memory store preserves insertion order and removes messages only
+/// by deleting a whole Conversation. Matching messages appended after a page was read may therefore
 /// appear on a later page. The public `offset` field is retained for wire and
 /// source compatibility; callers should treat it as opaque.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -59,6 +59,17 @@ pub trait MessageStore: Send + Sync {
     /// Message itself). For the in-memory impl we keep a side-band
     /// `read_by` map keyed by message_id → Vec<participant_id>.
     async fn mark_read(&self, id: &MessageId, by: &ParticipantId) -> Result<()>;
+
+    /// Delete every message of one Conversation, with its read receipts.
+    /// Deleting an unknown Conversation succeeds.
+    ///
+    /// Called through `Orchestrator::delete_conversation_messages` once the
+    /// Conversation has been released. The default keeps the messages, so a
+    /// durable store retains its history unless it implements this.
+    async fn delete_conversation(&self, conversation_id: &ConversationId) -> Result<()> {
+        let _ = conversation_id;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -126,11 +137,6 @@ impl MessageStore for MemoryMessageStore {
         filter: MessageFilter,
         cursor: Option<PageCursor>,
     ) -> Result<MessagePage> {
-        let log = self
-            .log
-            .get(conversation_id)
-            .map(|e| e.value().clone())
-            .unwrap_or_default();
         let start = cursor.map(|c| c.offset).unwrap_or(0);
         let limit = filter.page_size.unwrap_or(50);
         if limit == 0 {
@@ -142,8 +148,10 @@ impl MessageStore for MemoryMessageStore {
         // The cursor and its successor are both expressed in filtered-result
         // coordinates. Taking one look-ahead item makes `next` exact, including
         // when the match count is an exact multiple of the page size.
+        let log = self.log.get(conversation_id);
         let mut filtered: Vec<Message> = log
-            .into_iter()
+            .iter()
+            .flat_map(|entry| entry.value())
             .filter(|m| {
                 filter
                     .from_participant
@@ -158,7 +166,9 @@ impl MessageStore for MemoryMessageStore {
             })
             .skip(start)
             .take(limit.saturating_add(1))
+            .cloned()
             .collect();
+        drop(log);
 
         let has_more = filtered.len() > limit;
         if has_more {
@@ -182,6 +192,15 @@ impl MessageStore for MemoryMessageStore {
         let mut e = self.read_by.entry(id.clone()).or_default();
         if !e.contains(by) {
             e.push(by.clone());
+        }
+        Ok(())
+    }
+
+    async fn delete_conversation(&self, conversation_id: &ConversationId) -> Result<()> {
+        if let Some((_, messages)) = self.log.remove(conversation_id) {
+            for message in messages {
+                self.read_by.remove(&message.id);
+            }
         }
         Ok(())
     }

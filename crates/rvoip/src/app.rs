@@ -6,6 +6,12 @@
 //! module is allowed to own adapter startup, SIP registrar resolution, browser
 //! signaling, message callbacks, assignment policy, and voice escalation.
 
+mod call;
+#[cfg(test)]
+mod multi_call_tests;
+
+pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -21,24 +27,16 @@ use axum::{
     routing::get,
     Router,
 };
-use bytes::Bytes;
-use chrono::Utc;
-use rvoip_core::adapter::{ConnectionAdapter, OriginateRequest, RejectReason};
+use call::CallRegistry;
+use rvoip_core::adapter::{ConnectionAdapter, EndReason, OriginateRequest};
 use rvoip_core::capability::CapabilityDescriptor;
-use rvoip_core::commands::InboundAction;
 use rvoip_core::config::Config as CoreConfig;
 use rvoip_core::connection::{Direction, Transport as CoreTransport};
-use rvoip_core::conversation::ConversationPolicy;
 use rvoip_core::events::Event;
-use rvoip_core::ids::{
-    BridgeId, ConnectionId, ConversationId, MessageId, ParticipantId, SessionId, TenantId,
-};
+use rvoip_core::ids::{BridgeId, ConnectionId, ConversationId, MessageId, TenantId};
 use rvoip_core::inbound_admission::InboundAdmission;
-use rvoip_core::message::{ContentType, Message, MessageOrigin, MessageRecipients};
 use rvoip_core::operational_events::{OperationalEvent, OperationalEventStreamHealth};
 use rvoip_core::orchestrator::Orchestrator;
-use rvoip_core::session::SessionMedium;
-use rvoip_core::store::MessageFilter;
 use rvoip_core_traits::identity::{
     AuthenticatedPrincipal, AuthenticationMethod, IdentityAssurance,
 };
@@ -57,13 +55,14 @@ use rvoip_webrtc::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Semaphore};
 
 /// Result type returned by the high-level app API.
 pub type AppResult<T> = std::result::Result<T, AppError>;
 
 /// Error type returned by the high-level app API.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum AppError {
     /// A configured socket address could not be parsed.
     #[error("invalid bind address `{addr}`: {source}")]
@@ -85,6 +84,10 @@ pub enum AppError {
     /// The assigned employee cannot currently be reached for voice.
     #[error("no routeable voice contact for `{0}`")]
     NoVoiceContact(String),
+
+    /// The call is over.
+    #[error("the call has ended")]
+    CallEnded,
 
     /// The configured WebRTC server did not expose a WS signaling address.
     #[error("WebRTC WS signaling address is unavailable")]
@@ -892,7 +895,8 @@ pub struct BridgeEvidence {
 /// High-level app event stream.
 #[derive(Clone, Debug)]
 pub enum AppEvent {
-    /// An inbound customer call was admitted to the app conversation.
+    /// An inbound customer call was accepted into a Conversation of its own.
+    /// [`RvoipApp::calls`] has its [`Call`].
     InboundCallAccepted {
         /// Transport-independent connection identifier used by bridges and
         /// extensions such as `rvoip::vapi`.
@@ -900,14 +904,14 @@ pub enum AppEvent {
         /// Transport that accepted the caller.
         transport: Transport,
     },
-    /// A conversation was created or attached for a customer.
+    /// A conversation was created for a customer's call.
     ConversationStarted {
         /// Conversation identifier.
         conversation_id: ConversationId,
         /// Assigned employee user id.
         assigned_employee: String,
     },
-    /// A message arrived in the app conversation.
+    /// A message arrived in a call's conversation.
     MessageReceived {
         /// Conversation identifier.
         conversation_id: ConversationId,
@@ -978,37 +982,8 @@ pub enum ResolvedVoiceContact {
     },
 }
 
-/// Context passed to message callbacks.
-#[derive(Clone)]
-pub struct ConversationContext {
-    state: Arc<AppState>,
-}
-
-impl ConversationContext {
-    /// Core conversation id.
-    pub fn conversation_id(&self) -> ConversationId {
-        self.state.conversation_id.clone()
-    }
-
-    /// Assigned employee user id.
-    pub fn assigned_employee(&self) -> String {
-        self.state.assigned_employee.clone()
-    }
-
-    /// Send a text reply from the assigned employee/system to the customer.
-    pub async fn reply(&self, _from: impl Into<String>, text: impl Into<String>) -> AppResult<()> {
-        self.state.send_text_to_customer(text.into()).await
-    }
-
-    /// Escalate the current conversation to voice with the assigned employee.
-    pub async fn escalate_to_voice(&self) -> AppResult<BridgeEvidence> {
-        self.state.escalate_to_assigned_employee().await
-    }
-}
-
 type BoxedHandlerFuture = Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'static>>;
-type MessageHandler =
-    Arc<dyn Fn(ConversationContext, AppMessage) -> BoxedHandlerFuture + Send + Sync + 'static>;
+type MessageHandler = Arc<dyn Fn(Call, AppMessage) -> BoxedHandlerFuture + Send + Sync + 'static>;
 
 fn default_message_handler() -> MessageHandler {
     Arc::new(|_, _| Box::pin(async { Ok(()) }))
@@ -1128,6 +1103,18 @@ pub struct DrainOutcome {
     pub tenants_in_use: usize,
 }
 
+/// Concurrent calls an app accepts unless [`RvoipAppBuilder::max_calls`] says
+/// otherwise.
+const DEFAULT_MAX_CALLS: usize = 1_000;
+
+/// Connections core may track for each call the app accepts: the caller, an
+/// employee, an AI agent, and one more that is joining or still leaving.
+const CONNECTIONS_PER_CALL: usize = 4;
+
+/// Connections core may track on top of that, so callers beyond the limit can
+/// be told so.
+const SPARE_CONNECTIONS: usize = 256;
+
 /// Builder for [`RvoipApp`].
 pub struct RvoipAppBuilder {
     http: Option<HttpConfig>,
@@ -1142,6 +1129,7 @@ pub struct RvoipAppBuilder {
     authoritative_ingress: Option<AuthoritativeIngressConfig>,
     /// Cadence for the periodic media-quality heartbeat, when requested.
     media_quality_interval: Option<Duration>,
+    max_calls: usize,
 }
 
 impl RvoipAppBuilder {
@@ -1203,8 +1191,10 @@ impl RvoipAppBuilder {
     /// In this mode the app stops admitting inbound connections on the
     /// application's behalf: every inbound connection is presented as an
     /// [`InboundAdmission`] ticket for the owner to accept or reject, and
-    /// the normalized inbound event follows acceptance. Assignment and
-    /// voice-routing policy still apply to what the owner accepts.
+    /// the normalized inbound event follows acceptance. The app opens no
+    /// Conversation and tracks no [`Call`] for these connections, so
+    /// [`Self::on_message`], [`Self::max_calls`] and [`RvoipApp::calls`] do
+    /// not apply to them.
     pub fn authoritative_ingress(mut self, config: AuthoritativeIngressConfig) -> Self {
         self.authoritative_ingress = Some(config);
         self
@@ -1230,13 +1220,28 @@ impl RvoipAppBuilder {
         self
     }
 
+    /// Accept at most `limit` calls at a time (1,000 by default).
+    ///
+    /// A caller beyond the limit is refused: with `503 Service Unavailable`
+    /// on SIP, and with the equivalent elsewhere. A slot is free again once a
+    /// call's connections have ended. In authoritative mode the owner decides
+    /// what to admit and this limit does not apply.
+    #[must_use]
+    pub const fn max_calls(mut self, limit: usize) -> Self {
+        self.max_calls = limit;
+        self
+    }
+
     /// Configure the async message callback.
+    ///
+    /// It receives the [`Call`] the message belongs to. Callbacks of all calls
+    /// share one task, so a slow callback delays other calls' messages.
     pub fn on_message<F, Fut>(mut self, handler: F) -> Self
     where
-        F: Fn(ConversationContext, AppMessage) -> Fut + Send + Sync + 'static,
+        F: Fn(Call, AppMessage) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = AppResult<()>> + Send + 'static,
     {
-        self.on_message = Arc::new(move |ctx, msg| Box::pin(handler(ctx, msg)));
+        self.on_message = Arc::new(move |call, msg| Box::pin(handler(call, msg)));
         self
     }
 
@@ -1260,7 +1265,31 @@ impl RvoipAppBuilder {
             )));
         }
 
-        let orchestrator = Orchestrator::new(CoreConfig::default());
+        if self.max_calls == 0 {
+            return Err(AppError::Policy("max_calls must be at least 1".into()));
+        }
+        let max_calls = self.max_calls.min(Semaphore::MAX_PERMITS);
+
+        let mut core_config = CoreConfig::default();
+        let app_owns_calls = self.authoritative_ingress.is_none();
+        if app_owns_calls {
+            // The app releases each call when it ends. A vCon per Session
+            // would stay behind in core's in-memory store, which nothing can
+            // read or empty.
+            core_config.capture_session_vcon = false;
+        }
+        let orchestrator = Orchestrator::new(core_config);
+        if app_owns_calls {
+            // Without this core keeps every connection, Session and
+            // Conversation it has ever seen. It must precede any adapter. An
+            // authoritative owner opens its own Conversations, so whether to
+            // release them is its decision.
+            orchestrator.configure_bounded_connection_lifecycles(
+                max_calls
+                    .saturating_mul(CONNECTIONS_PER_CALL)
+                    .saturating_add(SPARE_CONNECTIONS),
+            )?;
+        }
         // Both correctness primitives reject installation once an adapter is
         // registered, so they are installed here — before any listener can
         // exist — which is the composition the convenience path could not
@@ -1505,21 +1534,6 @@ impl RvoipAppBuilder {
             "CALL_ASSIGNED_EMPLOYEE".into()
         };
 
-        let conversation_id = orchestrator
-            .open_conversation(
-                TenantId::new(),
-                ConversationPolicy::default(),
-                HashMap::from([
-                    ("assigned_employee".to_string(), assigned_employee.clone()),
-                    ("app_layer".to_string(), "rvoip::app".to_string()),
-                ]),
-            )
-            .await?;
-        let session_id = orchestrator
-            .start_session(conversation_id.clone(), SessionMedium::Mixed, vec![])
-            .await?;
-        let customer_participant = ParticipantId::new();
-        let employee_participant = ParticipantId::new();
         // Retain the initial receiver until the application subscribes. This
         // preserves events emitted between listener startup and the caller's
         // first `subscribe_events()` call.
@@ -1530,14 +1544,12 @@ impl RvoipAppBuilder {
             directory,
             contact_resolver,
             webrtc_adapter: webrtc_adapter.clone(),
-            conversation_id,
-            session_id,
-            customer_participant,
-            employee_participant,
+            tenant_id: TenantId::new(),
             assigned_employee,
             customers: self.customers,
-            customer_connection: Mutex::new(None),
-            bridge: Mutex::new(None),
+            calls: CallRegistry::default(),
+            call_slots: Arc::new(Semaphore::new(max_calls)),
+            draining: AtomicBool::new(false),
             app_events: app_events.clone(),
             message_handler: self.on_message,
             voice_routing: self.voice_routing,
@@ -1584,6 +1596,7 @@ impl Default for RvoipAppBuilder {
             on_message: default_message_handler(),
             authoritative_ingress: None,
             media_quality_interval: None,
+            max_calls: DEFAULT_MAX_CALLS,
         }
     }
 }
@@ -1632,17 +1645,35 @@ impl RvoipApp {
         }
     }
 
+    /// The live call with this id. A call leaves the app once its resources
+    /// are released.
+    pub fn call(&self, id: &CallId) -> Option<Call> {
+        self.state.calls.get(id)
+    }
+
+    /// Every live call, in no particular order.
+    pub fn calls(&self) -> Vec<Call> {
+        self.state.calls.all()
+    }
+
+    /// Number of live calls.
+    pub fn call_count(&self) -> usize {
+        self.state.calls.len()
+    }
+
     /// Stop taking new work and wait, within a budget, for retained
     /// connection lifecycle tasks to converge.
     ///
     /// Terminal: adapter registration and new connection-side work are
-    /// rejected once this begins. The outcome reports honestly whether the
-    /// budget was enough rather than blocking forever.
+    /// rejected once this begins, and new callers are refused. The outcome
+    /// reports honestly whether the budget was enough rather than blocking
+    /// forever.
     ///
     /// Calls already in progress, and their AI attachments and
     /// transcriptions, keep running, as a rolling deploy needs. Use
     /// [`Self::drain_for_shutdown`] to tear them down too.
     pub async fn drain(&self, budget: Duration) -> DrainOutcome {
+        self.state.draining.store(true, Ordering::Release);
         let orchestrator = &self.state.orchestrator;
         orchestrator.drain_prepared_outbound_connections().await;
         let completed =
@@ -1672,6 +1703,7 @@ impl RvoipApp {
     /// Terminal for everything [`Self::drain`] stops, plus Sessions, AI
     /// attachments and transcriptions.
     pub async fn drain_for_shutdown(&self, budget: Duration) -> DrainOutcome {
+        self.state.draining.store(true, Ordering::Release);
         let orchestrator = &self.state.orchestrator;
         let deadline = tokio::time::Instant::now() + budget;
         let sessions = orchestrator
@@ -1747,11 +1779,6 @@ impl RvoipApp {
         self.state
             .resolve_employee_voice_contact(employee.as_ref())
             .await
-    }
-
-    /// Escalate the assigned conversation to voice.
-    pub async fn escalate_assigned_voice(&self) -> AppResult<BridgeEvidence> {
-        self.state.escalate_to_assigned_employee().await
     }
 
     /// Run until Ctrl-C.
@@ -1838,19 +1865,20 @@ impl Directory {
     }
 }
 
+/// The parts every call shares. Anything that belongs to one caller lives in
+/// its [`Call`].
 struct AppState {
     orchestrator: Arc<Orchestrator>,
     directory: Arc<Directory>,
     contact_resolver: Option<RegistrarContactResolver>,
     webrtc_adapter: Option<Arc<WebRtcAdapter>>,
-    conversation_id: ConversationId,
-    session_id: SessionId,
-    customer_participant: ParticipantId,
-    employee_participant: ParticipantId,
+    tenant_id: TenantId,
     assigned_employee: String,
     customers: CustomerPolicy,
-    customer_connection: Mutex<Option<ConnectionId>>,
-    bridge: Mutex<Option<BridgeEvidence>>,
+    calls: CallRegistry,
+    /// One permit per call the app may still accept.
+    call_slots: Arc<Semaphore>,
+    draining: AtomicBool,
     app_events: broadcast::Sender<AppEvent>,
     message_handler: MessageHandler,
     voice_routing: VoiceRoutingPolicy,
@@ -1863,27 +1891,13 @@ struct AppState {
 }
 
 impl AppState {
-    async fn send_text_to_customer(&self, body: String) -> AppResult<()> {
-        let Some(conn) = self.customer_connection.lock().await.clone() else {
-            return Ok(());
-        };
-        let message = Message {
-            id: MessageId::new(),
-            conversation_id: self.conversation_id.clone(),
-            origin: MessageOrigin::Ai(self.employee_participant.clone()),
-            from_participant: self.employee_participant.clone(),
-            to: MessageRecipients::Participants(vec![self.customer_participant.clone()]),
-            direction: Direction::Outbound,
-            content_type: ContentType::Text,
-            body: Bytes::from(body),
-            attachments: vec![],
-            in_reply_to: None,
-            timestamp: Utc::now(),
-        };
-        self.orchestrator
-            .send_message_to_connection(conn, message)
-            .await?;
-        Ok(())
+    fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Publish to the observational stream. Having no subscriber is fine.
+    fn emit(&self, event: AppEvent) {
+        let _ = self.app_events.send(event);
     }
 
     async fn resolve_employee_voice_contact(
@@ -1916,23 +1930,13 @@ impl AppState {
         }
     }
 
-    async fn escalate_to_assigned_employee(&self) -> AppResult<BridgeEvidence> {
-        if let Some(existing) = self.bridge.lock().await.clone() {
-            return Ok(existing);
-        }
+    /// Reach the assigned employee and bridge them to `call`.
+    async fn escalate(&self, call: &Call) -> AppResult<BridgeEvidence> {
+        let customer_connection = call.connection_id().clone();
+        let conversation_id = call.conversation_id();
 
-        let Some(customer_connection) = self.customer_connection.lock().await.clone() else {
-            let reason = "no active customer WebRTC connection".to_string();
-            let _ = self.app_events.send(AppEvent::CallFailed {
-                conversation_id: self.conversation_id.clone(),
-                assigned_employee: self.assigned_employee.clone(),
-                reason: reason.clone(),
-            });
-            return Err(AppError::Policy(reason));
-        };
-
-        let _ = self.app_events.send(AppEvent::EscalationRequested {
-            conversation_id: self.conversation_id.clone(),
+        self.emit(AppEvent::EscalationRequested {
+            conversation_id: conversation_id.clone(),
             assigned_employee: self.assigned_employee.clone(),
         });
 
@@ -1946,8 +1950,8 @@ impl AppState {
                     "{} has no configured voice contacts",
                     self.assigned_employee
                 );
-                let _ = self.app_events.send(AppEvent::CallFailed {
-                    conversation_id: self.conversation_id.clone(),
+                self.emit(AppEvent::CallFailed {
+                    conversation_id: conversation_id.clone(),
                     assigned_employee: self.assigned_employee.clone(),
                     reason: reason.clone(),
                 });
@@ -1966,15 +1970,14 @@ impl AppState {
                     .await
                     .map_err(|error| {
                         let reason = error.to_string();
-                        let _ = self.app_events.send(AppEvent::CallFailed {
-                            conversation_id: self.conversation_id.clone(),
+                        self.emit(AppEvent::CallFailed {
+                            conversation_id: conversation_id.clone(),
                             assigned_employee: self.assigned_employee.clone(),
                             reason: reason.clone(),
                         });
                         AppError::ContactResolution(reason)
                     })?;
-                self.originate_sip_and_bridge(customer_connection, contact)
-                    .await?
+                self.originate_sip_and_bridge(call, contact).await?
             }
             DirectoryContact::ActiveConnection {
                 transport,
@@ -1993,14 +1996,11 @@ impl AppState {
             }
         };
 
-        *self.bridge.lock().await = Some(evidence.clone());
-        let _ = self
-            .send_text_to_customer(
-                "Voice bridge established with the assigned employee.".to_string(),
-            )
+        let _ = call
+            .send_text("Voice bridge established with the assigned employee.")
             .await;
-        let _ = self.app_events.send(AppEvent::CallEstablished {
-            conversation_id: self.conversation_id.clone(),
+        self.emit(AppEvent::CallEstablished {
+            conversation_id: conversation_id.clone(),
             evidence: evidence.clone(),
         });
         Ok(evidence)
@@ -2008,9 +2008,10 @@ impl AppState {
 
     async fn originate_sip_and_bridge(
         &self,
-        customer_connection: ConnectionId,
+        call: &Call,
         contact: ResolvedContact,
     ) -> AppResult<BridgeEvidence> {
+        let customer_connection = call.connection_id().clone();
         let mut connected_events = self.orchestrator.subscribe_events();
         let sip_context = if contact.registered_flow_routes.is_empty() {
             SipOriginateContext::new()
@@ -2023,8 +2024,8 @@ impl AppState {
             .orchestrator
             .originate_connection(
                 OriginateRequest {
-                    session_id: self.session_id.clone(),
-                    participant_id: self.employee_participant.clone(),
+                    session_id: call.session_id().clone(),
+                    participant_id: call.employee_participant().clone(),
                     target: contact.uri.clone(),
                     direction: Direction::Outbound,
                     capabilities: CapabilityDescriptor::default(),
@@ -2075,28 +2076,40 @@ async fn run_app_event_loop(
             Ok(Event::ConnectionInbound { connection_id, .. })
                 if state.ingress_mode == IngressMode::Convenience =>
             {
-                if let Err(error) = handle_inbound_connection(&state, connection_id.clone()).await {
-                    // A caller can CANCEL or disconnect while application
-                    // policy is accepting it. That call fails independently;
-                    // later callers must still reach the admission loop.
-                    tracing::warn!(
-                        %connection_id,
-                        error = %error,
-                        "failed to route inbound app connection"
-                    );
+                call::admit(&state, connection_id);
+            }
+            Ok(Event::ConnectionEnded {
+                connection_id,
+                reason,
+                ..
+            }) => {
+                if let Some(call) = state.calls.by_connection(&connection_id) {
+                    call.signal_end(CallEndReason::CallerLeft(reason));
+                }
+            }
+            Ok(Event::ConnectionFailed {
+                connection_id,
+                detail,
+                ..
+            }) => {
+                if let Some(call) = state.calls.by_connection(&connection_id) {
+                    call.signal_end(CallEndReason::CallerLeft(EndReason::Failed { detail }));
+                }
+            }
+            // Core also ends a Session when its last connection leaves. That
+            // connection's own event says why, so leave those to it.
+            Ok(Event::SessionEnded { session_id, .. }) => {
+                if let Some(call) = state.calls.by_session(&session_id) {
+                    if call.caller_is_connected() {
+                        call.signal_end(CallEndReason::SessionEnded);
+                    }
                 }
             }
             Ok(Event::MessageReceived {
-                message_id,
-                conversation_id,
-                ..
-            }) if conversation_id == state.conversation_id => {
-                if let Err(error) = handle_message_received(&state, message_id.clone()).await {
-                    tracing::warn!(
-                        %message_id,
-                        error = %error,
-                        "failed to handle inbound app message"
-                    );
+                conversation_id, ..
+            }) => {
+                if let Some(call) = state.calls.by_conversation(&conversation_id) {
+                    call.deliver_new_messages().await;
                 }
             }
             Ok(_) => {}
@@ -2111,128 +2124,19 @@ async fn run_app_event_loop(
                     mode = ?state.ingress_mode,
                     "rvoip app event receiver lagged; ingress reported degraded"
                 );
+                // The lost events may have included a hangup or a message.
+                for call in state.calls.all() {
+                    if call.caller_is_connected() {
+                        call.deliver_new_messages().await;
+                    } else {
+                        call.signal_end(CallEndReason::CallerLeft(EndReason::Normal));
+                    }
+                }
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
     Ok(())
-}
-
-async fn handle_inbound_connection(
-    state: &Arc<AppState>,
-    connection_id: ConnectionId,
-) -> AppResult<()> {
-    let transport = match state.orchestrator.connection_transport(&connection_id)? {
-        CoreTransport::Sip => Transport::Sip,
-        CoreTransport::WebRtc => Transport::WebRtc,
-        _ => {
-            state
-                .orchestrator
-                .route_inbound_connection(
-                    connection_id,
-                    InboundAction::Reject {
-                        reason: RejectReason::NotAcceptable,
-                    },
-                )
-                .await?;
-            return Ok(());
-        }
-    };
-    if !state.customers.allows(transport) {
-        state
-            .orchestrator
-            .route_inbound_connection(
-                connection_id,
-                InboundAction::Reject {
-                    reason: RejectReason::Forbidden,
-                },
-            )
-            .await?;
-        return Ok(());
-    }
-    if transport == Transport::WebRtc {
-        let Some(adapter) = &state.webrtc_adapter else {
-            return Ok(());
-        };
-        if !adapter.routes().contains_key(&connection_id) {
-            return Ok(());
-        }
-    }
-
-    state
-        .orchestrator
-        .route_inbound_connection(
-            connection_id.clone(),
-            InboundAction::Accept {
-                session_id: state.session_id.clone(),
-                participant_id: state.customer_participant.clone(),
-            },
-        )
-        .await?;
-    *state.customer_connection.lock().await = Some(connection_id.clone());
-    let _ = state.app_events.send(AppEvent::InboundCallAccepted {
-        connection_id,
-        transport,
-    });
-    let _ = state.app_events.send(AppEvent::ConversationStarted {
-        conversation_id: state.conversation_id.clone(),
-        assigned_employee: state.assigned_employee.clone(),
-    });
-    let _ = state.app_events.send(AppEvent::AssignmentChanged {
-        conversation_id: state.conversation_id.clone(),
-        assigned_employee: state.assigned_employee.clone(),
-    });
-    Ok(())
-}
-
-async fn handle_message_received(state: &Arc<AppState>, message_id: MessageId) -> AppResult<()> {
-    let Some(text) = message_text(state, &message_id).await else {
-        return Ok(());
-    };
-
-    let _ = state.app_events.send(AppEvent::MessageReceived {
-        conversation_id: state.conversation_id.clone(),
-        message_id: message_id.clone(),
-        text: text.clone(),
-    });
-
-    if text.trim().eq_ignore_ascii_case(&state.escalation_command) {
-        if let Err(error) = state.escalate_to_assigned_employee().await {
-            let _ = state
-                .send_text_to_customer(format!(
-                    "Voice escalation failed for {}: {error}",
-                    state.assigned_employee
-                ))
-                .await;
-        }
-        return Ok(());
-    }
-
-    let ctx = ConversationContext {
-        state: Arc::clone(state),
-    };
-    let msg = AppMessage {
-        message_id,
-        conversation_id: state.conversation_id.clone(),
-        text,
-    };
-    (state.message_handler)(ctx, msg).await
-}
-
-async fn message_text(state: &AppState, message_id: &MessageId) -> Option<String> {
-    let page = state
-        .orchestrator
-        .list_messages(
-            state.conversation_id.clone(),
-            MessageFilter::default(),
-            None,
-        )
-        .await
-        .ok()?;
-    page.messages
-        .into_iter()
-        .find(|message| &message.id == message_id)
-        .map(|message| String::from_utf8_lossy(&message.body).into_owned())
 }
 
 async fn wait_for_core_connection_connected(
@@ -3003,6 +2907,8 @@ mod tests {
 
     #[tokio::test]
     async fn losing_the_operational_receiver_degrades_readiness() {
+        use rvoip_core::conversation::ConversationPolicy;
+
         let app = authoritative_app(AuthoritativeIngressConfig::default()).await;
         let ingress = app
             .take_authoritative_ingress()

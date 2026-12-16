@@ -147,9 +147,9 @@ async fn build_call_center_app(args: &Args) -> Result<RvoipApp, AnyError> {
             Transport::WebRtc,
             Transport::Uctp,
         ]))
-        .on_message(|ctx, msg| async move {
+        .on_message(|call, msg| async move {
             let reply = format!("Alice: I see your message: \"{}\"", msg.text);
-            ctx.reply("Alice", reply).await
+            call.send_text(reply).await
         })
         .build()
         .await?;
