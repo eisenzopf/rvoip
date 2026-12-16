@@ -17,6 +17,9 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+mod tools;
+pub use tools::*;
+
 // --- ASR ---------------------------------------------------------------
 
 #[derive(Clone, Default)]
@@ -158,6 +161,13 @@ pub enum DialogAction {
     Say { text: String, voice: Option<String> },
     /// Say nothing and wait for the caller.
     Listen,
+    /// Run these tools, then call [`DialogSession::on_tool_results`] with the
+    /// result of each. `say` is spoken meanwhile, for example "One moment
+    /// while I check", and the caller can interrupt it.
+    CallTools {
+        calls: Vec<ToolCall>,
+        say: Option<Speech>,
+    },
     /// End the attachment. The call itself goes on.
     End,
 }
@@ -172,6 +182,11 @@ impl fmt::Debug for DialogAction {
                 .field("voice_present", &voice.is_some())
                 .finish(),
             Self::Listen => formatter.write_str("Listen"),
+            Self::CallTools { calls, say } => formatter
+                .debug_struct("CallTools")
+                .field("calls", &calls.len())
+                .field("say_present", &say.is_some())
+                .finish(),
             Self::End => formatter.write_str("End"),
         }
     }
@@ -456,8 +471,8 @@ pub trait DialogProvider: Send + Sync {
 ///
 /// Calls to one session never overlap, so a session needs no locks.
 ///
-/// [`Self::start`], [`Self::turn`], [`Self::on_input`] and [`Self::on_partial`]
-/// share these rules:
+/// [`Self::start`], [`Self::turn`], [`Self::on_partial`], [`Self::on_input`] and
+/// [`Self::on_tool_results`] share these rules:
 ///
 /// - An error ends the attachment as [`AiTerminalFailure::Provider`].
 /// - A call that exceeds the attachment's dialog timeout (30 seconds unless
@@ -513,9 +528,29 @@ pub trait DialogSession: Send {
         Ok(DialogAction::Listen)
     }
 
+    /// The results of the last [`DialogAction::CallTools`], one for each call
+    /// and in the same order.
+    ///
+    /// They arrive once every call has ended and what the action said has been
+    /// spoken or cut off. The caller may have spoken in the meantime: their
+    /// words follow in [`Self::turn`], and a reply returned here is then not
+    /// spoken. A call that timed out or was cancelled may still have taken
+    /// effect.
+    ///
+    /// This can ask for more tools, up to [`MAX_TOOL_ROUNDS`] times in a row.
+    /// The calls of the next round fail as [`ToolFailure::TooManyRounds`];
+    /// asking once more ends the attachment as
+    /// [`AiTerminalFailure::Provider`].
+    ///
+    /// The default returns [`DialogAction::Listen`].
+    async fn on_tool_results(&mut self, _results: Vec<ToolResult>) -> Result<DialogAction> {
+        Ok(DialogAction::Listen)
+    }
+
     /// The caller cut off a reply that had started playing, by speaking or by
-    /// pressing a key. Called once for that reply, before the input that cut
-    /// it off is delivered, so that the session can correct its history.
+    /// pressing a key. What was said while tools run counts as a reply. Called
+    /// once for that reply, before the input that cut it off is delivered, so
+    /// that the session can correct its history.
     ///
     /// Not called for a reply that played to its end, that was dropped before
     /// any of it was sent, that failed, or that stopped because the attachment
@@ -533,6 +568,8 @@ pub trait DialogSession: Send {
 
 /// A [`DialogProvider`] for an agent that keeps no state between turns: every
 /// session calls `turn` with the caller's transcript and does what it returns.
+/// It ignores tool results, so an agent that uses tools needs a
+/// [`DialogSession`].
 ///
 /// ```
 /// use rvoip_core_traits::harness::{dialog_fn, AsrResult, DialogAction};

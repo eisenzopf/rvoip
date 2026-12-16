@@ -120,6 +120,7 @@ pub mod adapter;
 pub mod ai_activity;
 mod ai_input;
 mod ai_speech;
+mod ai_tools;
 pub mod bridge;
 pub mod broadcast;
 pub mod capability;

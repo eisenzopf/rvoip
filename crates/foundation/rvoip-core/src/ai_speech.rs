@@ -52,7 +52,7 @@ impl<'a> AiSpeech<'a> {
     /// partial one needs no handling. Pends forever once the stream has ended:
     /// that does not interrupt a reply. Cancel safe.
     pub(crate) async fn arrived(&mut self) {
-        if self.held.back().is_some_and(has_speech) {
+        if self.is_waiting() {
             return;
         }
         let mut empties = 0usize;
@@ -76,6 +76,11 @@ impl<'a> AiSpeech<'a> {
             }
         }
         std::future::pending().await
+    }
+
+    /// Whether speech has already arrived and waits to be handed out.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.held.back().is_some_and(has_speech)
     }
 
     /// The next result, or `None` at the end of the stream. Cancel safe.

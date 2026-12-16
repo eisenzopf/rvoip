@@ -3093,7 +3093,21 @@ pub enum RvoipCoreCrossCrateEvent {
         session_id: String,
         participant_id: String,
         connection_id: String,
+        call_id: Option<String>,
         tool_name: Option<String>,
+    },
+    /// A tool call ended. `outcome` is `completed`, `failed`, `timed_out` or
+    /// `cancelled`; `failure` is a fixed category, set only for `failed`.
+    /// Later versions may add values. Results are never on this bus.
+    AiToolCompleted {
+        session_id: String,
+        participant_id: String,
+        connection_id: String,
+        call_id: Option<String>,
+        tool_name: Option<String>,
+        outcome: String,
+        failure: Option<String>,
+        duration_ms: u64,
     },
 }
 
@@ -3181,6 +3195,7 @@ impl RvoipCoreCrossCrateEvent {
             Self::AiSpeechStopped { .. } => "rvoip_core.ai_speech_stopped",
             Self::AiTranscript { .. } => "rvoip_core.ai_transcript",
             Self::AiToolIntent { .. } => "rvoip_core.ai_tool_intent",
+            Self::AiToolCompleted { .. } => "rvoip_core.ai_tool_completed",
         }
     }
 
@@ -3251,6 +3266,7 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.ai_speech_stopped",
         "rvoip_core.ai_transcript",
         "rvoip_core.ai_tool_intent",
+        "rvoip_core.ai_tool_completed",
     ];
 }
 
@@ -3353,7 +3369,18 @@ mod tests {
                 session_id: "session-1".into(),
                 participant_id: "part-1".into(),
                 connection_id: "conn-ai".into(),
+                call_id: Some("call-1".into()),
                 tool_name: Some("lookup_order".into()),
+            },
+            RvoipCoreCrossCrateEvent::AiToolCompleted {
+                session_id: "session-1".into(),
+                participant_id: "part-1".into(),
+                connection_id: "conn-ai".into(),
+                call_id: Some("call-1".into()),
+                tool_name: None,
+                outcome: "failed".into(),
+                failure: Some("tool".into()),
+                duration_ms: 12,
             },
             RvoipCoreCrossCrateEvent::RecordingFailed {
                 recording_id: "rec-1".into(),

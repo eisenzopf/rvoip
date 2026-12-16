@@ -2604,6 +2604,7 @@ enum AiDialogStep {
     Turn(crate::harness::AsrResult),
     /// Only when the application turned partial results on.
     Partial(crate::harness::AsrResult),
+    ToolResults(Vec<crate::harness::ToolResult>),
 }
 
 pub(crate) struct AiAttachmentHandle {
@@ -2655,6 +2656,150 @@ impl AiProviderStatus {
                 Ordering::Acquire,
             )
             .is_err()
+    }
+}
+
+/// Speaks for an AI attachment, until the caller interrupts.
+struct AiReplyPlayer<'a> {
+    orchestrator: &'a Orchestrator,
+    connection_id: &'a ConnectionId,
+    attachment_id: &'a crate::ids::AiAttachmentId,
+    tts: &'a dyn crate::harness::TtsProvider,
+    /// Cancelled when the attachment ends.
+    stop: &'a tokio_util::sync::CancellationToken,
+}
+
+impl AiReplyPlayer<'_> {
+    /// Synthesize and play one reply. Returns when it has finished, was cut
+    /// off or dropped, failed, or the attachment ends.
+    async fn play(
+        &self,
+        text: String,
+        voice: Option<String>,
+        input: &mut crate::ai_input::AiInputQueue,
+        speech: &mut crate::ai_speech::AiSpeech<'_>,
+        dialog: &mut OpenDialogSession,
+    ) {
+        // The caller pressed a key while this reply was being decided; it
+        // would be cut off at once.
+        if input.has_waiting() {
+            return;
+        }
+        // Resolve the destination first so synthesis targets its negotiated
+        // codec.
+        let destination = self.orchestrator.ai_audio_stream(self.connection_id).await;
+        let reply = text.clone();
+        // Speech drops a reply that is not playing yet, as a keypress does.
+        // Biased, so a reply the caller already spoke over is not requested.
+        let synthesized = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return,
+            _ = input.arrived(), if input.is_enabled() => return,
+            _ = speech.arrived() => return,
+            synthesized = self.tts.synthesize(crate::harness::TtsRequest {
+                voice,
+                text,
+                sample_rate_hz: None,
+                destination_codec: destination.as_ref().map(|a| a.codec()),
+            }) => synthesized,
+        };
+        let playback = match synthesized {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let mut playback = TtsPlaybackCancelGuard::new(playback);
+        let mut playback_completed = false;
+        let mut barge_in = false;
+        let mut key_pressed = false;
+        let mut frames_sent = 0u64;
+        'playback: {
+            let Some(audio) = destination else {
+                break 'playback;
+            };
+            let Ok(tx) = audio.try_frames_out() else {
+                break 'playback;
+            };
+            let Ok(mut frames) = crate::playback::TtsFrameAdapter::new(
+                playback.playback().audio_format(),
+                audio.id(),
+                audio.codec(),
+            ) else {
+                break 'playback;
+            };
+            let mut pacer = crate::playback::FramePacer::default();
+            loop {
+                // Biased, so a reply that has ended counts as finished even if
+                // the caller answered at that moment.
+                let frame = tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => break 'playback,
+                    frame = frames.next_frame(playback.playback()) => frame,
+                    _ = input.arrived(), if input.is_enabled() => {
+                        key_pressed = true;
+                        break 'playback;
+                    }
+                    _ = speech.arrived() => {
+                        barge_in = true;
+                        break 'playback;
+                    }
+                };
+                let frame = match frame {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        playback_completed = true;
+                        break 'playback;
+                    }
+                    Err(_) => break 'playback,
+                };
+                let release = pacer.next_release();
+                let sent = tokio::select! {
+                    _ = self.stop.cancelled() => break 'playback,
+                    _ = input.arrived(), if input.is_enabled() => {
+                        key_pressed = true;
+                        break 'playback;
+                    }
+                    _ = speech.arrived() => {
+                        barge_in = true;
+                        break 'playback;
+                    }
+                    sent = async {
+                        tokio::time::sleep_until(release).await;
+                        tx.send(frame).await
+                    } => sent,
+                };
+                if sent.is_err() {
+                    break 'playback;
+                }
+                frames_sent += 1;
+            }
+        }
+        // Before the provider is cancelled, which can take until the
+        // attachment itself is stopped.
+        if (barge_in || key_pressed) && frames_sent > 0 {
+            let frame_ms = crate::playback::FRAME_PERIOD.as_millis() as u64;
+            dialog
+                .session()
+                .reply_interrupted(crate::harness::InterruptedReply::new(
+                    reply,
+                    frames_sent * frame_ms,
+                ));
+        }
+        // Once synthesis succeeds, every exit other than the provider's
+        // natural end-of-stream must cancel the provider explicitly.
+        // `TtsPlayback` has no Drop-cancels contract, so merely dropping it
+        // can otherwise leave remote synthesis work running.
+        if !playback_completed {
+            playback.cancel().await;
+        } else {
+            playback.complete();
+        }
+        if barge_in {
+            self.orchestrator.emit(Event::BargeInDetected {
+                connection_id: self.connection_id.clone(),
+                ai_attachment_id: self.attachment_id.clone(),
+                at: Utc::now(),
+            });
+        }
     }
 }
 
@@ -9678,9 +9823,10 @@ impl Orchestrator {
     }
 
     /// Let AI activity events carry content: the text on
-    /// [`Event::AiTranscript`] and the arguments on [`Event::AiToolIntent`].
-    /// Off by default, so those fields are `None` and only attribution is
-    /// published. Content never reaches the cross-crate bus either way.
+    /// [`Event::AiTranscript`], the arguments on [`Event::AiToolIntent`], and
+    /// the names of the tools an `attach_ai` agent calls. Off by default, so
+    /// those fields are `None` and only attribution is published. Transcripts
+    /// and arguments never reach the cross-crate bus either way.
     pub fn set_ai_activity_content(&self, enabled: bool) {
         self.ai_activity_content.store(enabled, Ordering::Relaxed);
     }
@@ -9760,6 +9906,7 @@ impl Orchestrator {
                 session_id,
                 participant_id,
                 connection_id: source,
+                call_id: None,
                 tool_name: sanitize_tool_name(tool_name),
                 arguments: arguments.filter(|_| content),
                 at,
@@ -9771,7 +9918,7 @@ impl Orchestrator {
 
     /// Publish an event on the in-process broadcast channel and, if a
     /// coordinator is configured, enqueue it on the bounded cross-crate FIFO.
-    fn emit(&self, event: Event) {
+    pub(crate) fn emit(&self, event: Event) {
         let _ = Self::emit_to_channels(&self.events, self.cross_crate_publisher.as_deref(), event);
     }
 
@@ -14210,6 +14357,16 @@ impl Orchestrator {
     /// ASR provider, and handed to the session, only with
     /// [`AiAttachOptions::with_partial_results`](crate::commands::AiAttachOptions::with_partial_results).
     ///
+    /// Tools: the session can ask for tools, which run on the executor given
+    /// with
+    /// [`AiAttachOptions::with_tools`](crate::commands::AiAttachOptions::with_tools),
+    /// and gets their results in
+    /// [`on_tool_results`](crate::harness::DialogSession::on_tool_results).
+    /// They keep running when the caller speaks, except calls that opted in to
+    /// [`cancel_on_speech`](crate::harness::ToolCall::cancel_on_speech), and
+    /// stop when the attachment ends. [`Event::AiToolIntent`] and
+    /// [`Event::AiToolCompleted`] report each call.
+    ///
     /// A result whose text is empty or only whitespace is not speech: it
     /// leaves the reply alone, and a final one gets its `turn` after the
     /// reply, in order. At most 64 such finals are held; a further one is
@@ -14307,6 +14464,8 @@ impl Orchestrator {
         let dialog_timeout = options.dialog_timeout;
         let partial_results = options.partial_results;
         let agent_version = options.agent_version;
+        let tools = options.tools;
+        let tool_timeout = options.tool_timeout;
         let provider_ref = options.agent;
 
         // Opened before the ASR stream, so a slow open leaves no stream idle.
@@ -14425,11 +14584,24 @@ impl Orchestrator {
                     announced = wait_announced => if announced.is_err() { return },
                 }
                 let mut speech = crate::ai_speech::AiSpeech::new(&*stream);
+                let player = AiReplyPlayer {
+                    orchestrator: &me,
+                    connection_id: &connection_id,
+                    attachment_id: &aid_for_task,
+                    tts: &*tts,
+                    stop: &stop,
+                };
                 let mut starting = true;
+                let mut tool_results = None;
+                // Since the caller's last input.
+                let mut tool_rounds = 0;
                 loop {
                     let next = if std::mem::take(&mut starting) {
                         AiDialogStep::Start
+                    } else if let Some(results) = tool_results.take() {
+                        AiDialogStep::ToolResults(results)
                     } else {
+                        tool_rounds = 0;
                         tokio::select! {
                             biased;
                             _ = stop.cancelled() => break,
@@ -14479,6 +14651,13 @@ impl Orchestrator {
                                 dialog.session().turn(&transcript),
                             ) => replied,
                         },
+                        AiDialogStep::ToolResults(results) => tokio::select! {
+                            _ = stop.cancelled() => break,
+                            replied = tokio::time::timeout(
+                                dialog_timeout,
+                                dialog.session().on_tool_results(results),
+                            ) => replied,
+                        },
                         AiDialogStep::Partial(partial) => {
                             let handled = tokio::time::timeout(
                                 dialog_timeout,
@@ -14510,129 +14689,60 @@ impl Orchestrator {
                         crate::harness::DialogAction::Listen => continue,
                         crate::harness::DialogAction::End => break,
                         crate::harness::DialogAction::Say { text, voice } => {
-                            // The caller pressed a key while this reply was
-                            // being decided; it would be cut off at once.
-                            if input.has_waiting() {
-                                continue;
+                            player
+                                .play(text, voice, &mut input, &mut speech, &mut dialog)
+                                .await;
+                        }
+                        crate::harness::DialogAction::CallTools { calls, say } => {
+                            tool_rounds += 1;
+                            let too_many = tool_rounds > crate::harness::MAX_TOOL_ROUNDS;
+                            if tool_rounds > crate::harness::MAX_TOOL_ROUNDS + 1 {
+                                // It was told to stop, and would go on forever.
+                                status.end_with(AiTerminalOutcome::Failed(
+                                    AiTerminalFailure::Provider,
+                                ));
+                                break;
                             }
-                            // Resolve the destination first so synthesis
-                            // targets its negotiated codec.
-                            let destination = me.ai_audio_stream(&connection_id).await;
-                            let reply = text.clone();
-                            // Speech drops a reply that is not playing yet,
-                            // as a keypress does. Biased, so a reply the
-                            // caller already spoke over is not requested.
-                            let synthesized = tokio::select! {
-                                biased;
-                                _ = stop.cancelled() => break,
-                                _ = input.arrived(), if input.is_enabled() => continue,
-                                _ = speech.arrived() => continue,
-                                synthesized = tts.synthesize(crate::harness::TtsRequest {
-                                    voice,
-                                    text,
-                                    sample_rate_hz: None,
-                                    destination_codec: destination.as_ref().map(|a| a.codec()),
-                                }) => synthesized,
-                            };
-                            let playback = match synthesized {
-                                Ok(p) => p,
-                                Err(_) => continue,
-                            };
-                            let mut playback = TtsPlaybackCancelGuard::new(playback);
-                            let mut playback_completed = false;
-                            let mut barge_in = false;
-                            let mut key_pressed = false;
-                            let mut frames_sent = 0u64;
-                            'playback: {
-                                let Some(audio) = destination else {
-                                    break 'playback;
-                                };
-                                let Ok(tx) = audio.try_frames_out() else {
-                                    break 'playback;
-                                };
-                                let Ok(mut frames) = crate::playback::TtsFrameAdapter::new(
-                                    playback.playback().audio_format(),
-                                    audio.id(),
-                                    audio.codec(),
-                                ) else {
-                                    break 'playback;
-                                };
-                                let mut pacer = crate::playback::FramePacer::default();
+                            let mut batch = crate::ai_tools::ToolBatch::start(
+                                Arc::clone(&me),
+                                me.ai_tool_context(&connection_id, &aid_for_task),
+                                tools.as_ref(),
+                                calls,
+                                tool_timeout,
+                                too_many,
+                                speech.is_waiting(),
+                            );
+                            if let Some(say) = say {
+                                let playing = player.play(
+                                    say.text,
+                                    say.voice,
+                                    &mut input,
+                                    &mut speech,
+                                    &mut dialog,
+                                );
+                                tokio::pin!(playing);
                                 loop {
-                                    // Biased, so a reply that has ended
-                                    // counts as finished even if the caller
-                                    // answered at that moment.
-                                    let frame = tokio::select! {
+                                    tokio::select! {
                                         biased;
-                                        _ = stop.cancelled() => break 'playback,
-                                        frame = frames.next_frame(playback.playback()) => frame,
-                                        _ = input.arrived(), if input.is_enabled() => {
-                                            key_pressed = true;
-                                            break 'playback;
-                                        }
-                                        _ = speech.arrived() => {
-                                            barge_in = true;
-                                            break 'playback;
-                                        }
-                                    };
-                                    let frame = match frame {
-                                        Ok(Some(frame)) => frame,
-                                        Ok(None) => {
-                                            playback_completed = true;
-                                            break 'playback;
-                                        }
-                                        Err(_) => break 'playback,
-                                    };
-                                    let release = pacer.next_release();
-                                    let sent = tokio::select! {
-                                        _ = stop.cancelled() => break 'playback,
-                                        _ = input.arrived(), if input.is_enabled() => {
-                                            key_pressed = true;
-                                            break 'playback;
-                                        }
-                                        _ = speech.arrived() => {
-                                            barge_in = true;
-                                            break 'playback;
-                                        }
-                                        sent = async {
-                                            tokio::time::sleep_until(release).await;
-                                            tx.send(frame).await
-                                        } => sent,
-                                    };
-                                    if sent.is_err() {
-                                        break 'playback;
+                                        _ = &mut playing => break,
+                                        _ = batch.progress(), if !batch.is_settled() => {}
                                     }
-                                    frames_sent += 1;
                                 }
                             }
-                            // Before the provider is cancelled, which can
-                            // take until the attachment itself is stopped.
-                            if (barge_in || key_pressed) && frames_sent > 0 {
-                                let frame_ms = crate::playback::FRAME_PERIOD.as_millis() as u64;
-                                dialog.session().reply_interrupted(
-                                    crate::harness::InterruptedReply::new(
-                                        reply,
-                                        frames_sent * frame_ms,
-                                    ),
-                                );
+                            while !batch.is_settled() && !stop.is_cancelled() {
+                                let listens = batch.listens_for_speech();
+                                tokio::select! {
+                                    biased;
+                                    _ = stop.cancelled() => {}
+                                    _ = speech.arrived(), if listens => batch.cancel_on_speech(),
+                                    _ = batch.progress() => {}
+                                }
                             }
-                            // Once synthesis succeeds, every exit other than
-                            // the provider's natural end-of-stream must cancel
-                            // the provider explicitly. `TtsPlayback` has no
-                            // Drop-cancels contract, so merely dropping it can
-                            // otherwise leave remote synthesis work running.
-                            if !playback_completed {
-                                playback.cancel().await;
-                            } else {
-                                playback.complete();
+                            if stop.is_cancelled() {
+                                batch.shutdown().await;
+                                break;
                             }
-                            if barge_in {
-                                me.emit(Event::BargeInDetected {
-                                    connection_id: connection_id.clone(),
-                                    ai_attachment_id: aid_for_task.clone(),
-                                    at: Utc::now(),
-                                });
-                            }
+                            tool_results = Some(batch.into_results());
                         }
                         // `DialogAction` is `#[non_exhaustive]`. Every action
                         // this version defines is handled above.
@@ -14776,6 +14886,29 @@ impl Orchestrator {
         drop(lifecycle_guards);
         self.supervise_ai_routes(aid.clone(), statuses);
         Ok(aid)
+    }
+
+    /// Which call an AI attachment's tools run for.
+    fn ai_tool_context(
+        &self,
+        connection_id: &ConnectionId,
+        attachment_id: &crate::ids::AiAttachmentId,
+    ) -> crate::harness::ToolContext {
+        let mut context = crate::harness::ToolContext::new(connection_id.clone());
+        context.attachment_id = Some(attachment_id.clone());
+        let participant = self
+            .ai_attachments
+            .get(attachment_id)
+            .and_then(|handle| handle.participant.clone());
+        if let Some((session_id, agent)) = participant {
+            context.conversation_id = self.sessions.get(&session_id).map(|entry| {
+                let session = entry.value().read().expect("sess lock poisoned");
+                session.conversation_id.clone()
+            });
+            context.session_id = Some(session_id);
+            context.agent = Some(agent);
+        }
+        context
     }
 
     /// The audio stream of an AI attachment's Connection.

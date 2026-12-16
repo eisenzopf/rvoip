@@ -1,6 +1,6 @@
 # AI dialog sessions and tool calls (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 and 2 are
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 3 are
 implemented.
 Roadmap items: stateful dialog sessions (was #81), with parts of AI terminal
 lifecycle (#82), AI participant provenance (#98) and AI input events (#101).
@@ -129,8 +129,9 @@ CallTools {
 ```
 
 rvoip runs the calls and passes all the results to `on_tool_results`. That can
-return `Say`, `Listen`, `End` or more tools. `say` plays while the tools run, and
-the next reply waits for it to finish.
+return `Say`, `Listen`, `End` or more tools. `say` plays while the tools run.
+The results are delivered once every call has ended and `say` has finished or
+was cut off, so calls to the session never overlap.
 
 The application supplies the tools:
 
@@ -144,15 +145,23 @@ pub trait ToolExecutor: Send + Sync {
 Rules:
 
 - Calls in one action run concurrently. Each has a time limit, 10 seconds by
-  default.
+  default; `with_tool_timeout` sets another for the attachment.
 - Each call gets exactly one result: `Completed`, `Failed`, `TimedOut` or
   `Cancelled`.
+- A call that times out or is cancelled is dropped at an await point. A tool
+  that blocks its thread returns later all the same; that result is counted in
+  `rvoip_ai_tool_late_results_total` and discarded.
+- A tool that panics gives a `Failed` result. `Failed` carries a fixed category
+  and a message for the agent.
 - rvoip never retries a tool. A timed-out call may still have taken effect, and
   the session is told so by the `TimedOut` outcome.
 - Asking for tools with no executor attached gives each call a `Failed` result;
   it does not end the agent.
 - Limits: 16 calls per action, 8 rounds per turn, and 64 KiB each for a call's
-  arguments and result. Past a limit, the call fails with a fixed reason.
+  arguments and result. Past a limit, the call fails with a fixed reason. A turn
+  here starts with any caller input, or with `start`. A session that asks for
+  tools again after a round was refused ends its attachment as
+  `Failed(Provider)`, because it would go on forever.
 
 ### 3. The caller speaks while tools run
 
@@ -161,7 +170,8 @@ caller said "okay". The spoken filler stops, the results are delivered, and then
 the held speech is delivered as the next `turn`.
 
 `ToolCall::cancel_on_speech(true)` opts a call into being cancelled, for lookups
-whose answer is no longer wanted.
+whose answer is no longer wanted. A keypress stops the spoken filler, as it does
+a reply, but cancels no tool.
 
 The rule for a reply also applies: if the caller spoke while it was being
 prepared, it is not played.
@@ -225,8 +235,12 @@ The session is opened before the attachment is announced. If `open` fails,
   `#[non_exhaustive]`. The participant ID is `None` when the Connection is not
   in a Session. The cross-crate event carries both fields too.
 - `AiToolIntent` is emitted for each tool call. A new `AiToolCompleted` reports
-  the outcome category and duration. Names and arguments follow today's rule:
-  content is left out unless the application turns it on.
+  the outcome category and duration, once for each call, also when the
+  attachment ends first. Both carry the call's ID when it is a plain identifier.
+  Names and arguments are left out unless the application turns content on with
+  `set_ai_activity_content`; results are never in an event. Like the other AI
+  activity events, they name the agent's Participant, so none are sent for a
+  Connection without a Session.
 - `AiTerminalOutcome` gains `Cancelled`, for an attachment the application
   detached. A caller hangup still reports `Ended`, as does a drain. A `turn` that exceeds its
   time limit reports `TimedOut`. The type moves from `rvoip-core` to

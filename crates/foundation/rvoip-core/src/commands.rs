@@ -1,6 +1,7 @@
 use crate::adapter::{EndReason, OriginateRequest, RejectReason, TransferTarget};
 use crate::capability::CapabilityDescriptor;
 use crate::conversation::ConversationPolicy;
+use crate::harness::ToolExecutor;
 use crate::ids::{
     AiAttachmentId, BridgeId, ConnectionId, ConversationId, ListenerId, ParticipantId, RecordingId,
     SessionId, TenantId,
@@ -10,6 +11,7 @@ use crate::participant::{ParticipantKind, ParticipantRole};
 use crate::session::SessionMedium;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Consumer-facing commands dispatched into the [`crate::Orchestrator`]. Each
@@ -246,6 +248,10 @@ pub struct AiAttachOptions {
     /// Whether the agent follows the caller's words before an utterance is
     /// final.
     pub partial_results: bool,
+    /// Runs the tools the agent asks for.
+    pub tools: Option<Arc<dyn ToolExecutor>>,
+    /// How long each tool call may take.
+    pub tool_timeout: Duration,
     /// Handed to the agent in
     /// [`DialogContext::metadata`](crate::harness::DialogContext::metadata).
     pub metadata: HashMap<String, String>,
@@ -254,6 +260,9 @@ pub struct AiAttachOptions {
 impl AiAttachOptions {
     /// The dialog timeout unless the application sets one.
     pub const DEFAULT_DIALOG_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The limit on one tool call unless the application sets one.
+    pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Attach `agent`, using the ASR, TTS and dialog providers registered
     /// under that name.
@@ -267,6 +276,8 @@ impl AiAttachOptions {
             dialog: None,
             dialog_timeout: Self::DEFAULT_DIALOG_TIMEOUT,
             partial_results: false,
+            tools: None,
+            tool_timeout: Self::DEFAULT_TOOL_TIMEOUT,
             metadata: HashMap::new(),
         }
     }
@@ -325,6 +336,25 @@ impl AiAttachOptions {
         self
     }
 
+    /// Run the agent's
+    /// [`DialogAction::CallTools`](crate::harness::DialogAction::CallTools)
+    /// with `tools`. Without this, every tool call fails as
+    /// [`ToolFailure::NoExecutor`](crate::harness::ToolFailure::NoExecutor).
+    #[must_use]
+    pub fn with_tools(mut self, tools: Arc<dyn ToolExecutor>) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// Give each tool call at most `timeout`. The default is
+    /// [`Self::DEFAULT_TOOL_TIMEOUT`]. Waiting for tools does not count
+    /// towards the dialog timeout.
+    #[must_use]
+    pub fn with_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.tool_timeout = timeout;
+        self
+    }
+
     /// Add one metadata entry for the agent, replacing one with the same key.
     #[must_use]
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -356,6 +386,8 @@ impl fmt::Debug for AiAttachOptions {
             .field("dialog_present", &self.dialog.is_some())
             .field("dialog_timeout", &self.dialog_timeout)
             .field("partial_results", &self.partial_results)
+            .field("tools_present", &self.tools.is_some())
+            .field("tool_timeout", &self.tool_timeout)
             .field("metadata_entries", &self.metadata.len())
             .finish()
     }

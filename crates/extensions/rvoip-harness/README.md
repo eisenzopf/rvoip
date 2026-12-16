@@ -80,6 +80,60 @@ results, which let the caller interrupt sooner and reach the session through
 `on_partial` runs, only the latest partial result is kept; final results are
 never dropped for it.
 
+An agent that needs data returns `DialogAction::CallTools`, with something to say
+meanwhile if you like. rvoip runs the calls at the same time on the
+`ToolExecutor` given to `AiAttachOptions::with_tools`, then passes every result
+to `on_tool_results`:
+
+```rust
+use async_trait::async_trait;
+use rvoip_core_traits::error::Result;
+use rvoip_harness::{
+    AsrResult, DialogAction, DialogSession, Speech, ToolCall, ToolContext, ToolExecutor,
+    ToolOutcome, ToolResult,
+};
+
+struct Orders;
+
+#[async_trait]
+impl ToolExecutor for Orders {
+    async fn call(&self, _context: &ToolContext, call: &ToolCall) -> ToolOutcome {
+        match call.name.as_str() {
+            "order_status" => ToolOutcome::Completed("shipped".into()),
+            _ => ToolOutcome::failed("unknown tool"),
+        }
+    }
+}
+
+struct OrderAgent;
+
+#[async_trait]
+impl DialogSession for OrderAgent {
+    async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction> {
+        let arguments = serde_json::json!({ "question": transcript.text });
+        Ok(DialogAction::CallTools {
+            calls: vec![ToolCall::new("call_1", "order_status", arguments)],
+            say: Some(Speech::new("One moment while I check.")),
+        })
+    }
+
+    async fn on_tool_results(&mut self, results: Vec<ToolResult>) -> Result<DialogAction> {
+        let text = match &results[0].outcome {
+            ToolOutcome::Completed(status) => format!("Your order is {status}."),
+            _ => "I could not look that up.".into(),
+        };
+        Ok(DialogAction::Say { text, voice: None })
+    }
+}
+```
+
+Each call has 10 seconds, or what `with_tool_timeout` sets, and gets exactly one
+result. Tools keep running when the caller speaks, unless the call has
+`cancel_on_speech(true)`; they stop when the attachment ends. rvoip never retries
+one, and a call that timed out may still have taken effect. One action can have
+16 calls, one turn 8 rounds, and arguments and results 64 KiB each. The model
+chooses a tool's name and arguments, so validate them.
+
 Detaching the agent ends it as `AiTerminalOutcome::Cancelled`. A hangup or a
 drain ends it as `Ended`.
 
