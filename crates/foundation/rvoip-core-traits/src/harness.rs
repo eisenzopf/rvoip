@@ -23,6 +23,8 @@ use std::sync::Arc;
 pub struct AsrConfig {
     pub language: Option<String>,
     pub model: Option<String>,
+    /// Whether results with `is_final: false` are wanted. A provider that
+    /// cannot turn them off may send them anyway.
     pub partial_results: bool,
 }
 
@@ -282,10 +284,12 @@ pub enum InputSupport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AiTerminalOutcome {
-    /// The attachment ended normally: it was detached, its Connection or
-    /// Session ended, its media source closed, or the agent ended the
-    /// dialog itself.
+    /// The attachment ended normally: its Connection or Session ended, its
+    /// media source closed, AI attachments were drained, or the agent ended
+    /// the dialog itself.
     Ended,
+    /// The application detached the agent while it was still running.
+    Cancelled,
     /// The attachment ended because something failed.
     Failed(AiTerminalFailure),
     /// The attachment ended because a time limit ran out: a call to its
@@ -309,10 +313,11 @@ pub enum AiTerminalFailure {
 
 impl AiTerminalOutcome {
     /// Stable lowercase name, used by the cross-crate projection:
-    /// `ended`, `failed` or `timed_out`.
+    /// `ended`, `cancelled`, `failed` or `timed_out`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ended => "ended",
+            Self::Cancelled => "cancelled",
             Self::Failed(_) => "failed",
             Self::TimedOut => "timed_out",
         }
@@ -335,6 +340,45 @@ impl AiTerminalFailure {
             Self::Provider => "provider",
             Self::Media => "media",
         }
+    }
+}
+
+/// A reply the caller cut off, given to [`DialogSession::reply_interrupted`].
+///
+/// `Debug` reports the size of the text, never its content.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InterruptedReply {
+    /// The whole reply, as [`DialogAction::Say`] gave it.
+    pub text: String,
+    /// How many milliseconds of the reply's audio were sent toward the caller,
+    /// counted in 20 ms frames.
+    ///
+    /// This is close to what the caller heard, not a measurement of it. Frames
+    /// still on their way are counted, the network may lose some, and a last
+    /// frame filled up with silence counts in full. It does not say which
+    /// words were spoken.
+    pub played_ms: u64,
+}
+
+impl InterruptedReply {
+    #[must_use]
+    pub fn new(text: impl Into<String>, played_ms: u64) -> Self {
+        Self {
+            text: text.into(),
+            played_ms,
+        }
+    }
+}
+
+impl fmt::Debug for InterruptedReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InterruptedReply")
+            .field("text_present", &!self.text.is_empty())
+            .field("text_bytes", &self.text.len())
+            .field("played_ms", &self.played_ms)
+            .finish()
     }
 }
 
@@ -412,7 +456,8 @@ pub trait DialogProvider: Send + Sync {
 ///
 /// Calls to one session never overlap, so a session needs no locks.
 ///
-/// [`Self::start`], [`Self::turn`] and [`Self::on_input`] share these rules:
+/// [`Self::start`], [`Self::turn`], [`Self::on_input`] and [`Self::on_partial`]
+/// share these rules:
 ///
 /// - An error ends the attachment as [`AiTerminalFailure::Provider`].
 /// - A call that exceeds the attachment's dialog timeout (30 seconds unless
@@ -431,6 +476,21 @@ pub trait DialogSession: Send {
 
     /// Handle one final caller utterance.
     async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction>;
+
+    /// What the caller has said so far in an utterance that is not final yet.
+    /// Called only when the application attached the agent with partial
+    /// results turned on, and never for a result without text.
+    ///
+    /// Use it to prepare, for example to start a lookup. The final text
+    /// follows in [`Self::turn`] and may differ.
+    ///
+    /// A partial result is replaced by a newer one, so not every one is
+    /// delivered: while this runs, only the latest is kept for the next call.
+    /// A final result is never replaced by another, and none is delivered out of order.
+    /// Speech that comes while this runs waits for it, so return quickly.
+    ///
+    /// The default does nothing.
+    async fn on_partial(&mut self, _partial: &AsrResult) {}
 
     /// Handle one caller input other than speech. Called only for the kinds
     /// [`DialogProvider::supports_input`] accepts.
@@ -452,6 +512,18 @@ pub trait DialogSession: Send {
     async fn on_input(&mut self, _input: &DialogInput) -> Result<DialogAction> {
         Ok(DialogAction::Listen)
     }
+
+    /// The caller cut off a reply that had started playing, by speaking or by
+    /// pressing a key. Called once for that reply, before the input that cut
+    /// it off is delivered, so that the session can correct its history.
+    ///
+    /// Not called for a reply that played to its end, that was dropped before
+    /// any of it was sent, that failed, or that stopped because the attachment
+    /// ended. A reply whose audio was all sent can still be reported when its
+    /// TTS provider had not signalled the end yet.
+    ///
+    /// Not async, and it must not block: the caller is waiting.
+    fn reply_interrupted(&mut self, _reply: InterruptedReply) {}
 
     /// The attachment ended. Called exactly once for every session that
     /// opened, after any call in progress was dropped. It must finish within
@@ -695,6 +767,7 @@ mod diagnostic_tests {
                 context.metadata.insert(CANARY.into(), CANARY.into());
                 context
             }),
+            format!("{:?}", InterruptedReply::new(CANARY, 40)),
             format!(
                 "{:?}",
                 RecordingArtifact {

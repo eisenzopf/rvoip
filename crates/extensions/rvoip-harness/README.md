@@ -69,6 +69,20 @@ Calls to one session never overlap. Each may take 30 seconds, or what
 `AiTerminalOutcome::TimedOut`. An agent that keeps no state can be a closure:
 see `dialog_fn`.
 
+When the caller cuts off a reply, by speaking or pressing a key,
+`reply_interrupted` gives the session the reply's text and how many milliseconds
+of it were sent, so that its history need not claim the whole reply was heard.
+The time is close to what the caller heard, not a measurement of it.
+
+`AiAttachOptions::with_partial_results(true)` asks the ASR provider for partial
+results, which let the caller interrupt sooner and reach the session through
+`on_partial`. It is off by default because it can add provider cost. While
+`on_partial` runs, only the latest partial result is kept; final results are
+never dropped for it.
+
+Detaching the agent ends it as `AiTerminalOutcome::Cancelled`. A hangup or a
+drain ends it as `Ended`.
+
 ## In-process AI connections
 
 `InProcessAiAdapter` turns an AI runtime into an ordinary outbound

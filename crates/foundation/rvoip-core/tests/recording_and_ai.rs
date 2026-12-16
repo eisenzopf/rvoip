@@ -1610,8 +1610,17 @@ async fn terminal_events(
 }
 
 #[tokio::test]
-async fn ai_terminated_reports_ended_for_detach_and_connection_end() {
-    for path in [TeardownPath::Detach, TeardownPath::ConnectionEnd] {
+async fn ai_terminated_reports_cancelled_for_detach_and_ended_for_connection_end() {
+    for (path, expected) in [
+        (
+            TeardownPath::Detach,
+            rvoip_core::AiTerminalOutcome::Cancelled,
+        ),
+        (
+            TeardownPath::ConnectionEnd,
+            rvoip_core::AiTerminalOutcome::Ended,
+        ),
+    ] {
         let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
         let options = AiAttachOptions::new("blocking");
         let mut events = fx.orch.subscribe_events();
@@ -1633,11 +1642,7 @@ async fn ai_terminated_reports_ended_for_detach_and_connection_end() {
         }
         let (order, outcome) = terminal_events(&mut events, &aid).await;
         assert_eq!(order, ["terminated", "detached"], "{path:?}");
-        assert_eq!(
-            outcome,
-            Some(rvoip_core::AiTerminalOutcome::Ended),
-            "{path:?}"
-        );
+        assert_eq!(outcome, Some(expected), "{path:?}");
     }
 }
 
@@ -1686,7 +1691,7 @@ async fn ai_terminated_follows_a_teardown_failure_and_keeps_the_outcome() {
         .unwrap();
     let (order, outcome) = terminal_events(&mut events, &aid).await;
     assert_eq!(order, ["teardown_failed", "terminated", "detached"]);
-    assert_eq!(outcome, Some(rvoip_core::AiTerminalOutcome::Ended));
+    assert_eq!(outcome, Some(rvoip_core::AiTerminalOutcome::Cancelled));
 }
 
 // --- AI activity events -----------------------------------------------------

@@ -485,8 +485,8 @@ Events are emitted on `infra-common::events::GlobalEventCoordinator` (per PRD §
 | `ConnectionsBridged` / `ConnectionsUnbridged` | Bridge state changes |
 | `ConnectionTransferred` | Transfer completed (with type and target) |
 | `ParticipantJoined` / `ParticipantLeft` | Per-Session participant changes |
-| `AiAttached` / `AiDetached` | In-process AI runtime lifecycle |
-| `AiTerminated` | How an AI attachment ended (`AiTerminalOutcome`: ended, failed with a fixed category, or timed out), emitted right before `AiDetached` |
+| `AiAttached` / `AiDetached` | In-process AI runtime lifecycle. `AiAttached` names the agent, its version and the Participant it joined as |
+| `AiTerminated` | How an AI attachment ended (`AiTerminalOutcome`: ended, cancelled by the application's detach, failed with a fixed category, or timed out), emitted right before `AiDetached` |
 | `AiSpeechStarted` / `AiSpeechStopped` / `AiTranscript` / `AiToolIntent` | What an AI provider observed, attributed to the speaker's `ParticipantId` (reported through `Orchestrator::report_ai_activity`). Transcript text and tool arguments only after `set_ai_activity_content(true)`; never on the cross-crate bus |
 | `ListenerAttached` / `ListenerDetached` | Tap lifecycle |
 | `MessageReceived` / `MessageSent` / `MessageDelivered` / `MessageRead` | Messaging events |

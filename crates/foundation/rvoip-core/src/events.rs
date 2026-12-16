@@ -346,10 +346,18 @@ pub enum Event {
     },
 
     // --- AI / listener attach ---
+    /// An AI agent was attached to a Connection.
+    #[non_exhaustive]
     AiAttached {
         connection_id: ConnectionId,
         attachment_id: AiAttachmentId,
+        /// The Participant the agent joined the Connection's Session as.
+        /// `None` when the Connection is not bound to a Session.
+        participant_id: Option<ParticipantId>,
+        /// The agent's name: `AiAttachOptions::agent`.
         provider_ref: String,
+        /// `AiAttachOptions::agent_version`, as the application gave it.
+        agent_version: Option<String>,
         at: DateTime<Utc>,
     },
     AiDetached {
@@ -698,10 +706,17 @@ impl fmt::Debug for Event {
                 .field("from", from)
                 .field("to", to)
                 .finish(),
-            Self::AiAttached { provider_ref, .. } => formatter
+            Self::AiAttached {
+                provider_ref,
+                participant_id,
+                agent_version,
+                ..
+            } => formatter
                 .debug_struct("AiAttached")
+                .field("participant_present", &participant_id.is_some())
                 .field("provider_ref_present", &!provider_ref.is_empty())
                 .field("provider_ref_bytes", &provider_ref.len())
+                .field("agent_version_present", &agent_version.is_some())
                 .finish(),
             Self::AiDetached { .. } => formatter.write_str("AiDetached"),
             Self::AiTerminated { outcome, .. } => formatter
@@ -1124,12 +1139,16 @@ impl Event {
             AiAttached {
                 connection_id,
                 attachment_id,
+                participant_id,
                 provider_ref,
+                agent_version,
                 ..
             } => RvoipCoreCrossCrateEvent::AiAttached {
                 connection_id: connection_id.to_string(),
                 attachment_id: attachment_id.to_string(),
+                participant_id: participant_id.as_ref().map(ToString::to_string),
                 provider_ref: provider_ref.clone(),
+                agent_version: agent_version.clone(),
             },
             AiDetached { attachment_id, .. } => RvoipCoreCrossCrateEvent::AiDetached {
                 attachment_id: attachment_id.to_string(),
@@ -1590,6 +1609,7 @@ mod credential_diagnostic_tests {
     fn ai_terminated_projects_fixed_strings() {
         for (outcome, expected_outcome, expected_failure) in [
             (AiTerminalOutcome::Ended, "ended", None),
+            (AiTerminalOutcome::Cancelled, "cancelled", None),
             (AiTerminalOutcome::TimedOut, "timed_out", None),
             (
                 AiTerminalOutcome::Failed(AiTerminalFailure::Provider),
@@ -1618,6 +1638,36 @@ mod credential_diagnostic_tests {
                     assert_eq!(attachment_id, aid.to_string());
                     assert_eq!(outcome, expected_outcome);
                     assert_eq!(failure.as_deref(), expected_failure);
+                }
+                other => panic!("unexpected projection {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ai_attached_projects_participant_and_version_and_redacts_debug() {
+        for bound in [true, false] {
+            let participant_id = bound.then(ParticipantId::new);
+            let agent_version = bound.then(|| "version-canary".to_string());
+            let event = Event::AiAttached {
+                connection_id: ConnectionId::new(),
+                attachment_id: AiAttachmentId::new(),
+                participant_id: participant_id.clone(),
+                provider_ref: "agent-canary".into(),
+                agent_version: agent_version.clone(),
+                at: Utc::now(),
+            };
+            assert!(!format!("{event:?}").contains("canary"));
+            match projected_core(event) {
+                RvoipCoreCrossCrateEvent::AiAttached {
+                    participant_id: projected,
+                    provider_ref,
+                    agent_version: version,
+                    ..
+                } => {
+                    assert_eq!(projected, participant_id.map(|id| id.to_string()));
+                    assert_eq!(provider_ref, "agent-canary");
+                    assert_eq!(version, agent_version);
                 }
                 other => panic!("unexpected projection {other:?}"),
             }
