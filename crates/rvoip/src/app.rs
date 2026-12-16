@@ -1310,7 +1310,7 @@ impl RvoipAppBuilder {
     ///
     /// It runs in the call's own task: the caller's next message waits for it,
     /// other calls do not. An error is logged and the call goes on; a panic
-    /// ends the call. A message that arrived just before a hangup is still
+    /// ends the call. A message that core had received before a hangup is still
     /// handled, within [`Self::hangup_grace`], but can no longer be answered.
     pub fn on_message<F, Fut>(mut self, handler: F) -> Self
     where
@@ -2049,6 +2049,14 @@ impl AppState {
                 Ok(evidence)
             }
             Err(error) => {
+                // Cleanup hangs up on an employee who is still ringing. What
+                // core then reports about that leg depends on how far it got;
+                // the reason is that the call is over.
+                let error = if call.is_over() {
+                    AppError::CallEnded
+                } else {
+                    error
+                };
                 self.emit(AppEvent::CallFailed {
                     conversation_id: call.conversation_id().clone(),
                     assigned_employee: self.assigned_employee.clone(),

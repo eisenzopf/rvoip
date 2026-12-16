@@ -267,8 +267,8 @@ impl Call {
 
     /// The caller's next message, oldest first. Waits until there is one.
     ///
-    /// Returns `None` once the call is over and the messages that arrived
-    /// before the hangup have been read. Each message is returned once, also
+    /// Returns `None` once the call is over and the messages that core had
+    /// received before the hangup have been read. Each message is returned once, also
     /// when several handles to the call are reading. Dropping the future
     /// loses nothing, so it can be used in `tokio::select!`.
     ///
@@ -444,7 +444,7 @@ impl Call {
         });
     }
 
-    fn is_over(&self) -> bool {
+    pub(super) fn is_over(&self) -> bool {
         self.inner.end.borrow().is_some()
     }
 

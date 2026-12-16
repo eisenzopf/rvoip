@@ -18,10 +18,11 @@ Behavior changes for `on_message`:
 - It runs in the call's own task. Before, one slow callback delayed every call,
   and a callback that panicked stopped the whole app. Now the caller's next
   message waits for it and no other call does, and a panic ends that call only.
-- A message that arrived just before a hangup is still handled, though it can no
-  longer be answered.
+- A message that core had received before a hangup is still handled, though it
+  can no longer be answered.
 - When the call ends, a callback that is still running is cancelled after the
   grace period.
 
-If the caller leaves while the assigned employee is being rung, the escalation
-now fails at once with `AppError::CallEnded` instead of after 10 seconds.
+If the caller leaves while the assigned employee is being rung, the employee is
+hung up and `escalate_to_voice` fails with `AppError::CallEnded`. Before, the
+escalation command held up the app until the ringing stopped.

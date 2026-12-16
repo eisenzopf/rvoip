@@ -12,6 +12,7 @@ use rvoip_core::connection::{Connection, ConnectionState, TransportHandle};
 use rvoip_core::error::{Result as CoreResult, RvoipError};
 use rvoip_core::ids::{ParticipantId, SessionId};
 use rvoip_core::message::Message;
+use rvoip_core::store::MessageFilter;
 use rvoip_core::stream::MediaStream;
 
 /// A SIP-shaped adapter driven by the test. It ends a connection the way the
@@ -374,11 +375,31 @@ fn the_call(app: &RvoipApp, connection: &ConnectionId) -> Call {
 
 async fn stored_messages(app: &RvoipApp, conversation: &ConversationId) -> usize {
     app.orchestrator()
-        .list_messages(conversation.clone(), Default::default(), None)
+        .list_messages(
+            conversation.clone(),
+            MessageFilter {
+                page_size: Some(1_000),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("list messages")
         .messages
         .len()
+}
+
+/// Wait until core has taken in this many messages. Core ignores what an
+/// adapter still had queued for a connection that has already ended, so a test
+/// about messages before a hangup has to see them arrive first.
+async fn messages_arrive(app: &RvoipApp, call: &Call, count: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while stored_messages(app, call.conversation_id()).await < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("core stores the messages");
 }
 
 #[tokio::test]
@@ -866,6 +887,7 @@ async fn a_slow_handler_gets_every_message_and_then_none() {
     for text in &expected {
         adapter.message(&caller, text).await;
     }
+    messages_arrive(&app, &call, MESSAGES).await;
     adapter.hang_up(&caller).await;
     call.ended().await;
     gate.add_permits(1);
@@ -899,10 +921,12 @@ async fn giving_up_on_next_message_loses_nothing() {
     let mut events = app.subscribe_events();
     let caller = adapter.call().await;
     next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
     let expected: Vec<String> = (0..MESSAGES).map(|n| format!("message {n}")).collect();
     for text in &expected {
         adapter.message(&caller, text).await;
     }
+    messages_arrive(&app, &call, MESSAGES).await;
     adapter.hang_up(&caller).await;
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
     assert_eq!(*seen.lock().unwrap(), expected);
@@ -1417,19 +1441,31 @@ async fn a_ringing_employee_is_released_when_the_caller_leaves() {
         .await
         .expect("alice's phone rings")
         .expect("incoming call");
+    let mut phone = alice
+        .session(&ringing.session_id)
+        .events()
+        .await
+        .expect("watch alice's phone");
 
     caller.bye(&leg).send().await.expect("caller BYE");
     let failed = escalation_outcome(&mut events).await;
     assert!(matches!(failed, AppEvent::CallFailed { .. }));
-    assert!(matches!(
-        *outcome.lock().unwrap(),
-        Some(Err(AppError::CallEnded))
-    ));
-    alice
-        .session(&ringing.session_id)
-        .wait_for_end(Some(Duration::from_secs(10)))
-        .await
-        .expect("alice's phone stops ringing");
+    let outcome = outcome.lock().unwrap().take();
+    assert!(
+        matches!(outcome, Some(Err(AppError::CallEnded))),
+        "{outcome:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match phone.next().await.expect("alice's phone events") {
+                rvoip_sip::Event::CallCancelled { .. } => break,
+                rvoip_sip::Event::CallAnswered { .. } => panic!("nobody answered"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("alice's phone gets a CANCEL");
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
 
     let _ = caller.shutdown_gracefully(None).await;
@@ -1458,4 +1494,80 @@ async fn a_sip_caller_gets_a_bye_when_the_handler_returns() {
         .expect("the app hangs up");
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
     let _ = caller.shutdown_gracefully(None).await;
+}
+
+/// The same attachment as the Vapi example, with a real WebRTC caller and a
+/// local server in Vapi's place. The caller speaks Opus, so core can only
+/// bridge the two when it is built with that codec.
+#[cfg(feature = "vapi")]
+#[tokio::test]
+async fn a_webrtc_caller_reaches_a_vapi_agent_only_with_opus() {
+    use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+    use rvoip_vapi::{
+        VapiAdapter, VapiApiKey, VapiAssistant, VapiAudioFormat, VapiCallOptions, VapiConfig,
+        VapiExistingCall,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind agent");
+    let agent_addr = listener.local_addr().expect("agent address");
+    let agent = tokio::spawn(async move {
+        let listen = |upgrade: WebSocketUpgrade| async {
+            upgrade.on_upgrade(|mut socket: WebSocket| async move {
+                while let Some(Ok(_)) = socket.recv().await {}
+            })
+        };
+        let routes = Router::new().route("/transport", get(listen));
+        axum::serve(listener, routes).await.expect("serve agent");
+    });
+    let key = VapiApiKey::new(registrar_password()).expect("generated key");
+    let vapi = VapiAdapter::new(VapiConfig::new(key).with_loopback_test_transport())
+        .expect("Vapi adapter");
+    let existing = VapiExistingCall::new(
+        VapiCallOptions::new(VapiAssistant::saved("assistant"))
+            .with_audio_format(VapiAudioFormat::PcmS16Le16Khz),
+        "existing-call".into(),
+        format!("ws://{agent_addr}/transport")
+            .parse()
+            .expect("agent URL"),
+    )
+    .expect("existing call");
+
+    let app = chat_app(&registrar_password()).await;
+    let core = app.orchestrator();
+    let caller = ChatCaller::connect(&app).await;
+    let codec = app
+        .webrtc_adapter()
+        .expect("WebRTC adapter")
+        .streams(caller.connection.clone())
+        .await
+        .expect("caller streams")
+        .first()
+        .expect("caller audio")
+        .codec();
+    assert!(codec.name.eq_ignore_ascii_case("opus"), "{codec:?}");
+    eventually("the caller is admitted", || app.call_count() == 1).await;
+    let call = the_call(&app, &caller.connection);
+    eventually("the call is active", || call.state() == CallState::Active).await;
+
+    let attached = vapi
+        .attach_existing_agent(&core, caller.connection.clone(), existing)
+        .await;
+    if cfg!(feature = "opus") {
+        let agent_call = attached.expect("bridge the caller to the agent");
+        assert!(core
+            .media_graph_snapshot(agent_call.vapi_connection_id())
+            .await
+            .is_some());
+    } else {
+        let error = attached.err().expect("no codec for the caller's audio");
+        assert!(
+            matches!(error, RvoipError::UnsupportedCodec(_)),
+            "{error:?}"
+        );
+    }
+
+    call.end(EndReason::Normal).await.expect("end the call");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    agent.abort();
+    let _ = caller.peer.close().await;
 }
