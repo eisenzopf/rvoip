@@ -1,0 +1,303 @@
+# `RvoipApp` multi-call design (0.6)
+
+Status: accepted on 2026-12-16 for 0.6. Not implemented yet.
+Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
+
+## Summary
+
+`RvoipApp` should run many calls at once. Each call gets its own Conversation,
+Session, participants, task and cleanup, and the application handles it through
+a `Call` value:
+
+```rust
+let app = RvoipApp::builder()
+    .sip(sip)
+    .max_calls(500)
+    .on_call(|call| async move {
+        let leg = call.connect_employee("alice").await?;
+        leg.ended().await;
+        Ok(())                       // returning ends the call
+    })
+    .build()
+    .await?;
+```
+
+This is a breaking change to `rvoip::app`, which is a developer preview. The
+media path does not change.
+
+## What happens today
+
+`build()` opens one Conversation and one Session, and `AppState` holds one
+customer connection and one bridge for the life of the process
+(`crates/rvoip/src/app.rs`). The points below come from reading the 0.5.11 code;
+they have not been reproduced with a test yet.
+
+| # | Today | Effect |
+|---|---|---|
+| 1 | The Session ends when its last Connection leaves, and nothing starts another. | After the only caller hangs up, later callers cannot join the ended Session. The app logs a warning and neither accepts nor rejects them. |
+| 2 | Every caller joins the same Conversation as the same participant, and the newest caller overwrites `customer_connection`. | With two callers connected, a reply to the first is sent to the second. |
+| 3 | `bridge` is set once and never cleared. | A later escalation returns the old bridge and connects nobody. |
+| 4 | Escalation and message handlers run inside the only event loop. | One escalation can hold up every other call for 10 seconds or more. |
+| 5 | If the employee does not answer within 10 seconds, the outbound leg is not ended. | The employee's phone can keep ringing. |
+| 6 | An employee's active connection is added to the directory and never removed. | A reconnected employee can resolve to the old connection. |
+| 7 | The app reads core events from a broadcast that drops events under load. | Harmless with one call; with many, a lost "ended" event would leak a call. |
+| 8 | Conversations and Sessions are never released. | With one per call, memory would grow without limit. |
+| 9 | Dropping `RvoipApp` does not stop its event loop. | An embedded app cannot be shut down by dropping it. |
+| 10 | Message text is looked up in the first page of history, which is the oldest 50 messages. | Once the Conversation holds 50 messages, new ones are silently ignored. |
+
+In authoritative mode the owner admits connections itself, and the app's
+message, escalation and call state are not connected to those calls at all.
+
+## Goals
+
+- Many concurrent calls, with no state shared between them.
+- A call is always cleaned up: on hangup, handler return, error or panic.
+- A limit on concurrent calls, with a clear refusal when it is reached.
+- One slow call never delays another.
+- The single-call examples stay short.
+
+## Not in this design
+
+- Queues, skills routing and wrap-up, beyond leaving a place to plug them in.
+- Starting a UCTP listener. That is the next roadmap item (#113).
+- Outbound campaigns, calls that survive a restart, and video.
+
+## Design
+
+### 1. One `Call` per inbound connection
+
+```rust
+#[derive(Clone)]
+pub struct Call { /* Arc<CallInner> */ }
+
+impl Call {
+    pub fn id(&self) -> &CallId;
+    pub fn conversation_id(&self) -> &ConversationId;
+    pub fn session_id(&self) -> &SessionId;
+    pub fn connection_id(&self) -> &ConnectionId;
+    pub fn caller(&self) -> &CallerInfo;      // transport, principal, dialed number
+    pub fn state(&self) -> CallState;
+
+    pub async fn next_message(&self) -> Option<AppMessage>;
+    pub async fn send_text(&self, text: impl Into<String>) -> AppResult<()>;
+
+    pub async fn connect_employee(&self, employee: &str) -> AppResult<ConnectedLeg>;
+    pub async fn ended(&self) -> CallEndReason;
+    pub async fn end(&self, reason: EndReason) -> AppResult<()>;
+}
+```
+
+`CallId` is new. A Conversation can outlive a call and a connection can be
+replaced by a handoff, so neither can be the call's identity.
+
+`orchestrator()` stays available, so recording, `attach_ai` and provider
+adapters work on `call.connection_id()` as they do now.
+
+### 2. The call registry
+
+`AppState` keeps only shared, process-wide parts: the orchestrator, directory,
+resolver, policies and a registry. The registry finds a call by `CallId`, by
+`ConnectionId` (for lifecycle events) and by `ConversationId` (for messages). It
+is a sharded map; no lock is held across an `await`.
+
+`app.call(&id)`, `app.calls()` and `app.call_count()` expose it.
+
+### 3. Admission
+
+For each inbound connection, in order:
+
+1. Refuse it if the app is draining or the call limit is reached.
+2. Check transport and role policy, as today.
+3. Ask the `CallRouter`, if one is set.
+4. Open a Conversation and Session, accept the connection, and start the call's
+   task.
+
+Every path that does not accept must reject. A failure in step 4 rejects the
+connection and releases whatever was created. This fixes point 1 in the table.
+
+```rust
+#[async_trait]
+pub trait CallRouter: Send + Sync {
+    async fn route(&self, call: &IncomingCall) -> CallDecision;
+}
+
+#[non_exhaustive]
+pub enum CallDecision {
+    Accept { assign_to: Option<String> },
+    Reject(RejectReason),
+}
+```
+
+`AssignmentPolicy::Fixed` becomes the built-in router. Routing runs in the
+call's own task under a timeout, so a slow lookup delays only its own caller.
+This is the seam #113 builds on. Assignment becomes optional, so an app with
+only an AI agent no longer has to invent an employee.
+
+### 4. One task per call
+
+A single dispatcher reads core events and passes each to its call. It never
+waits on application code.
+
+- **End of call** is a cancellation signal plus the final state. It cannot be
+  dropped.
+- **Messages** go to a bounded queue per call (64 by default), handled in order.
+  If it is full, the message is dropped for that call only and counted.
+
+`on_call` runs in the call's task. The call ends when the handler returns, fails
+or panics, or when the caller hangs up. On hangup, `call.ended()` resolves and
+the handler has a grace period (5 seconds by default) to finish before it is
+cancelled.
+
+`on_message` stays as a shortcut. Without `on_call`, a built-in handler reads
+the messages, runs the escalation command and calls `on_message`. That keeps the
+customer escalation example almost unchanged.
+
+### 5. Reliable lifecycle events
+
+A lost "connection ended" event must not leak a call. The app will use core's
+existing lossless path in both modes: the inbound admission gate and the
+operational event stream.
+
+Both are backpressured, so the dispatcher must stay fast. It only looks up a
+call and signals it.
+
+Text messages still arrive on the lossy broadcast. If the dispatcher falls
+behind, it re-reads the stored messages of live calls, page by page, from the
+last one it handled. Messages may then arrive late but are not lost, unless the
+call's own queue is full. This also fixes point 10.
+
+### 6. Cleanup
+
+When a call ends, its task does the following once, in this order:
+
+1. Stop accepting new work for the call.
+2. `end_session_bounded`, which ends the caller and employee legs within a time
+   limit and closes AI, recording and transcription work.
+3. `close_conversation`, `release_closed_conversation`, and delete the
+   Conversation's messages from the in-memory store.
+4. Remove the call from the registry, return its slot and emit `CallEnded`.
+
+Step 3 needs two things from core. Bounded lifecycle mode must be set before any
+adapter is registered; the app will size it from the call limit. And
+`MessageStore` has no way to delete a Conversation's messages, so it gains one.
+An application that supplies its own message store keeps its history.
+
+An RAII guard owns the call's slot, so a cancelled or panicking task still
+returns it.
+
+### 7. Employees
+
+`connect_employee` resolves the contact, rings it with a configurable timeout
+and bridges it.
+
+- If it fails, times out or is cancelled, the outbound leg is ended.
+- An employee on an active connection can be on one call at a time; a second
+  request returns `AppError::EmployeeBusy`. SIP employees are left to their
+  phone, which can answer busy itself.
+- A directory entry is removed when its connection ends.
+- `ConnectedLeg::ended()` resolves when the employee leaves. The caller stays
+  connected and the handler decides what happens next.
+
+### 8. Limits and tenants
+
+- `max_calls(n)` caps concurrent calls. Over the limit, SIP callers get
+  `503 Service Unavailable`; other transports get their equivalent.
+- A call's tenant comes from the caller's authenticated principal when it has
+  one, otherwise from the app's configured tenant. Today it is a random ID per
+  process, so tenant quotas cannot be used. Existing core quotas then apply.
+
+### 9. Events
+
+```rust
+#[non_exhaustive]
+pub struct AppEvent {
+    pub call_id: CallId,
+    pub at: DateTime<Utc>,
+    pub kind: AppEventKind,          // #[non_exhaustive]
+}
+```
+
+The kinds are today's events plus `CallEnded { reason, duration }`,
+`CallRejected` and `EmployeeLeft`. A rejected call still has a `CallId`. The
+stream stays observational and may drop events if a subscriber is slow; the docs
+will say so. Per-call logic belongs in `on_call`.
+
+### 10. Authoritative mode
+
+The owner keeps full control of admission. A new `app.adopt(admission, setup)`
+lets it hand an accepted caller to the app, which then runs the call like any
+other. Owners that do not use it keep their current flow, and the app no longer
+opens an unused Conversation for them.
+
+### 11. Shutdown
+
+- `drain` stops new calls and leaves current ones running.
+- `drain_for_shutdown` ends every call through the cleanup above.
+- `DrainOutcome` gains `calls_remaining`.
+- Dropping the last `RvoipApp` stops the dispatcher and cancels its calls.
+
+## Migration from 0.5
+
+| 0.5 | 0.6 |
+|---|---|
+| `AppEvent::InboundCallAccepted { connection_id, .. }` | `.on_call(\|call\| ..)`, or `AppEventKind::CallAccepted` |
+| `match event { AppEvent::X { .. } }` | `match event.kind { AppEventKind::X { .. }, _ => {} }` |
+| `ConversationContext` in `on_message` | `Call` |
+| `ctx.reply(from, text)` | `call.send_text(text)`; `from` was ignored |
+| `ctx.escalate_to_voice()` | `call.connect_employee(name)` |
+| `app.escalate_assigned_voice()` | `app.call(&id)` then `connect_employee` |
+| `.assignment(..)` required | Optional |
+| `BridgeEvidence` | `ConnectedLeg`, with the same IDs |
+
+## Cost
+
+- **Per packet or frame:** nothing. The app is not on the media path.
+- **Per call:** one task, one registry entry, one message queue, one
+  Conversation and one Session.
+- **Per core event:** one map lookup.
+- **Without `rvoip::app`:** nothing. No core or adapter hot path changes.
+
+## Tests
+
+- Two callers: each gets only its own replies.
+- Call, hang up, call again, 1,000 times: every call is accepted, and the
+  registry, Conversations and Sessions return to zero.
+- 200 concurrent SIP calls, mixed with WebRTC where the runner allows it.
+- One handler that never finishes does not delay another call.
+- More than 50 messages in one call all reach the handler.
+- A handler that errors, panics or outlives the caller is cleaned up.
+- Caller cancels at each admission step; employee never answers; employee hangs
+  up first.
+- At the limit, the next call gets `503`, and a slot frees when a call ends.
+- Dropped broadcast events do not leak a call or lose a message.
+- Drain during admission and during an active bridge.
+
+## Delivery
+
+Each step is one reviewable pull request.
+
+1. Registry, `Call`, admission and cleanup, including bounded lifecycles.
+2. `on_call`, per-call tasks and the built-in `on_message` handler.
+3. Lossless lifecycle events and limits.
+4. `connect_employee`, `ConnectedLeg` and directory fixes.
+5. New events, `CallRouter`, `adopt`, and drain.
+6. Examples, migration guide and the concurrent-call tests in CI.
+
+## To check before coding
+
+- **Bounded lifecycle mode with real adapters.** Core's tests cover it, but no
+  in-tree app or example turns it on. SIP, WebRTC and Vapi need a test first.
+- **Closing while a message is being stored.** Deleting a Conversation's messages
+  must not race with a late message that puts them back.
+- **Event volume.** The operational stream also carries media activity and
+  quality. Measure the dispatcher with 1,000 calls before relying on it.
+
+## Decisions (accepted 2026-12-16)
+
+| Question | Decision |
+|---|---|
+| Default call limit? | 1,000, so an unconfigured app is bounded. |
+| Does the call end when `on_call` returns? | Yes. It makes ownership obvious and prevents leaks. |
+| What happens to the caller when the employee hangs up? | Stay connected and let the handler decide. The built-in handler ends voice-only calls and keeps chat open. |
+| Keep `on_message`? | Yes, as a shortcut. |
+| Do repeat callers reuse a Conversation? | Not in 0.6. One per call; add a router option later. |
