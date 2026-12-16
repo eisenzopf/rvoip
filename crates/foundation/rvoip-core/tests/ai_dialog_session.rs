@@ -4,16 +4,18 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use rvoip_core::adapter::{AdapterEvent, EndReason};
+use rvoip_core::capability::{CapabilityDescriptor, NegotiatedCodecs};
 use rvoip_core::commands::{AiAttachOptions, AttachmentRef};
 use rvoip_core::config::TenantQuotas;
+use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
 use rvoip_core::error::{Result as RvResult, RvoipError};
 use rvoip_core::events::{AiTerminalFailure, AiTerminalOutcome, Event, ProviderTeardownFailure};
 use rvoip_core::harness::{
     dialog_fn, AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogContext,
-    DialogInput, DialogInputEvent, DialogInputKind, DialogProvider, DialogSession, TtsAudioFormat,
-    TtsPlayback, TtsProvider, TtsRequest,
+    DialogInput, DialogInputEvent, DialogInputKind, DialogProvider, DialogSession,
+    InterruptedReply, TtsAudioFormat, TtsPlayback, TtsProvider, TtsRequest,
 };
-use rvoip_core::ids::{AiAttachmentId, ConnectionId, StreamId};
+use rvoip_core::ids::{AiAttachmentId, ConnectionId, ParticipantId, SessionId, StreamId};
 use rvoip_core::stream::{MediaFrame, StreamKind};
 use rvoip_testkit::{accepted_inbound_call, AcceptedCall};
 use std::collections::HashSet;
@@ -52,7 +54,9 @@ enum Behave {
 enum Method {
     Start,
     Turn,
+    Partial,
     Input,
+    Interrupted,
     Close,
 }
 
@@ -68,10 +72,13 @@ struct Script {
 #[derive(Default)]
 struct Agent {
     script: Script,
-    /// Releases a `Method::Start` or `Method::Turn` that hangs.
+    /// Releases a `Start`, `Turn` or `Partial` that hangs.
     release: Notify,
     opened: Mutex<Vec<DialogContext>>,
     calls: Mutex<Vec<Method>>,
+    partials: Mutex<Vec<String>>,
+    turns: Mutex<Vec<String>>,
+    interrupted: Mutex<Vec<InterruptedReply>>,
     /// Attachments with a call in progress.
     active: Mutex<HashSet<String>>,
     overlapped: AtomicBool,
@@ -198,7 +205,22 @@ impl DialogSession for Session {
     async fn turn(&mut self, transcript: &AsrResult) -> RvResult<DialogAction> {
         let _call = self.enter(Method::Turn);
         self.heard.push(transcript.text.clone());
+        let text = transcript.text.clone();
+        self.agent.turns.lock().unwrap().push(text);
         self.behave(Method::Turn, say(self.heard.join(" "))).await
+    }
+    async fn on_partial(&mut self, partial: &AsrResult) {
+        let _call = self.enter(Method::Partial);
+        assert!(!partial.is_final);
+        let text = partial.text.clone();
+        self.agent.partials.lock().unwrap().push(text);
+        let _ = self.behave(Method::Partial, DialogAction::Listen).await;
+    }
+    fn reply_interrupted(&mut self, reply: InterruptedReply) {
+        let _call = self.enter(Method::Interrupted);
+        self.agent.interrupted.lock().unwrap().push(reply);
+        let scripted = self.agent.script.session;
+        assert_ne!(scripted, Some((Method::Interrupted, Behave::Panic)));
     }
     async fn on_input(&mut self, input: &DialogInput) -> RvResult<DialogAction> {
         let _call = self.enter(Method::Input);
@@ -227,7 +249,13 @@ struct Voice {
     pushes: AtomicUsize,
     streams_opened: AtomicUsize,
     streams_closed: AtomicUsize,
+    asked_for_partials: AtomicBool,
     spoken: Mutex<Vec<String>>,
+    /// How many 20 ms frames each reply has.
+    frames: AtomicUsize,
+    /// Whether a reply then ends, rather than going silent until an
+    /// interruption ends it.
+    ends: AtomicBool,
     cancelled: AtomicUsize,
 }
 
@@ -235,7 +263,14 @@ struct Speaks(Arc<Voice>);
 
 #[async_trait]
 impl AsrProvider for Speaks {
-    async fn open_stream(&self, _: ConnectionId, _: AsrConfig) -> RvResult<Box<dyn AsrStream>> {
+    async fn open_stream(
+        &self,
+        _: ConnectionId,
+        config: AsrConfig,
+    ) -> RvResult<Box<dyn AsrStream>> {
+        self.0
+            .asked_for_partials
+            .store(config.partial_results, Ordering::SeqCst);
         match self.0.open {
             Behave::Fail => return Err(RvoipError::InvalidState("no ASR")),
             Behave::Hang => std::future::pending().await,
@@ -270,15 +305,15 @@ impl TtsProvider for Speaks {
         self.0.spoken.lock().unwrap().push(request.text);
         Ok(Box::new(Playback {
             voice: self.0.clone(),
-            sent: AtomicBool::new(false),
+            sent: AtomicUsize::new(0),
         }))
     }
 }
 
-/// One 20 ms PCM frame, then silence that only an interruption ends.
+/// `Voice::frames` frames of PCM, as one reply.
 struct Playback {
     voice: Arc<Voice>,
-    sent: AtomicBool,
+    sent: AtomicUsize,
 }
 
 #[async_trait]
@@ -289,7 +324,10 @@ impl TtsPlayback for Playback {
         }
     }
     async fn next_frame(&self) -> Option<MediaFrame> {
-        if self.sent.swap(true, Ordering::SeqCst) {
+        if self.sent.fetch_add(1, Ordering::SeqCst) >= self.voice.frames.load(Ordering::SeqCst) {
+            if self.voice.ends.load(Ordering::SeqCst) {
+                return None;
+            }
             std::future::pending::<()>().await;
         }
         Some(MediaFrame {
@@ -342,7 +380,10 @@ impl Fixture {
             pushes: AtomicUsize::new(0),
             streams_opened: AtomicUsize::new(0),
             streams_closed: AtomicUsize::new(0),
+            asked_for_partials: AtomicBool::new(false),
             spoken: Mutex::default(),
+            frames: AtomicUsize::new(1),
+            ends: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
         });
         let orch = &call.orch;
@@ -366,13 +407,21 @@ impl Fixture {
     }
 
     fn say(&self, text: &str) {
+        self.result(text, true);
+    }
+
+    fn partial(&self, text: &str) {
+        self.result(text, false);
+    }
+
+    fn result(&self, text: &str, is_final: bool) {
         // A finished attachment may have dropped the stream.
         let _ = self.speech.send(AsrResult {
             stream_id: StreamId::new(),
             speaker: None,
             text: text.into(),
             confidence: 1.0,
-            is_final: true,
+            is_final,
         });
     }
 
@@ -450,8 +499,9 @@ impl Fixture {
     /// Make the caller do what leads to `method`, and wait until it is called.
     async fn reach(&self, agent: &Agent, method: Method) {
         match method {
-            Method::Start | Method::Close => {}
+            Method::Start | Method::Interrupted | Method::Close => {}
             Method::Turn => self.say("hello"),
+            Method::Partial => self.partial("hel"),
             Method::Input => self.press("1").await,
         }
         if method != Method::Close {
@@ -535,12 +585,12 @@ async fn two_calls_on_one_provider_keep_separate_state() {
         [
             (
                 first_id.to_string(),
-                AiTerminalOutcome::Ended,
+                AiTerminalOutcome::Cancelled,
                 heard(&["a", "b"])
             ),
             (
                 second_id.to_string(),
-                AiTerminalOutcome::Ended,
+                AiTerminalOutcome::Cancelled,
                 heard(&["x", "y", "z"])
             ),
         ]
@@ -583,7 +633,10 @@ async fn a_greeting_plays_first_and_speech_interrupts_it() {
         .expect("outbound open");
     assert_eq!(fixture.voice.cancelled.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.spoken(), ["welcome", "hello"]);
-    assert_eq!(*agent.calls.lock().unwrap(), [Method::Start, Method::Turn]);
+    assert_eq!(
+        *agent.calls.lock().unwrap(),
+        [Method::Start, Method::Interrupted, Method::Turn]
+    );
 }
 
 /// The caller was first: the greeting is dropped, and what they said or
@@ -701,6 +754,7 @@ async fn every_teardown_closes_the_session_once_whatever_it_is_doing() {
     for busy in [
         Some(Method::Start),
         Some(Method::Turn),
+        Some(Method::Partial),
         Some(Method::Input),
         None,
     ] {
@@ -711,7 +765,8 @@ async fn every_teardown_closes_the_session_once_whatever_it_is_doing() {
                 ..Script::default()
             });
             let mut fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
-            let id = fixture.attach(options()).await.unwrap();
+            let options = options().with_partial_results(true);
+            let id = fixture.attach(options).await.unwrap();
             fixture.reach(&agent, busy.unwrap_or(Method::Start)).await;
             // More input than the session can take now.
             fixture.say("waiting");
@@ -727,16 +782,14 @@ async fn every_teardown_closes_the_session_once_whatever_it_is_doing() {
                 "hangup" => fixture.hang_up().await,
                 _ => assert_eq!(fixture.call.orch.drain_ai_attachments().await, 0),
             }
-            assert_eq!(
-                fixture.reported_outcome().await,
-                AiTerminalOutcome::Ended,
-                "{what}"
-            );
+            let outcome = match how {
+                "detach" => AiTerminalOutcome::Cancelled,
+                _ => AiTerminalOutcome::Ended,
+            };
+            assert_eq!(fixture.reported_outcome().await, outcome, "{what}");
             // The end is reported after the session closed.
-            assert_eq!(agent.outcomes(), [AiTerminalOutcome::Ended], "{what}");
-            agent
-                .assert_closed_once(AiTerminalOutcome::Ended, &what)
-                .await;
+            assert_eq!(agent.outcomes(), [outcome], "{what}");
+            agent.assert_closed_once(outcome, &what).await;
             let orch = &fixture.call.orch;
             assert_eq!(orch.ai_attachment_count(), 0, "{what}");
             assert_eq!(orch.ai_teardown_count(), 0, "{what}");
@@ -893,10 +946,9 @@ async fn a_hung_close_is_bounded_and_reported() {
         ),
         "{event:?}"
     );
-    assert_eq!(fixture.reported_outcome().await, AiTerminalOutcome::Ended);
-    agent
-        .assert_closed_once(AiTerminalOutcome::Ended, "hung close")
-        .await;
+    let cancelled = AiTerminalOutcome::Cancelled;
+    assert_eq!(fixture.reported_outcome().await, cancelled);
+    agent.assert_closed_once(cancelled, "hung close").await;
     assert_eq!(fixture.voice.streams_closed.load(Ordering::SeqCst), 1);
     assert_eq!(orch.tenant_ai_usage(&fixture.call.tenant).in_use, 0);
 }
@@ -919,4 +971,355 @@ async fn dialog_fn_answers_each_turn() {
         .detach(AttachmentRef::Ai(id))
         .await
         .unwrap();
+}
+
+/// How a caller cuts off a reply, and the call that delivers it.
+async fn cut_off(fixture: &Fixture, pressed: bool) -> Method {
+    if pressed {
+        fixture.press("1").await;
+        Method::Input
+    } else {
+        fixture.say("wait");
+        Method::Turn
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_reply_is_reported_once_before_the_input_that_cut_it_off() {
+    for pressed in [false, true] {
+        let agent = Agent::new(Script {
+            greeting: Some("welcome"),
+            ..Script::default()
+        });
+        let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+        fixture.voice.frames.store(3, Ordering::SeqCst);
+        let mut outbound = fixture.call.stream.take_outbound().expect("outbound audio");
+        let id = fixture.attach(options()).await.unwrap();
+        for _ in 0..3 {
+            tokio::time::timeout(DEADLINE, outbound.recv())
+                .await
+                .expect("the greeting plays")
+                .expect("outbound open");
+        }
+        // The reply is silent from here on, which does not count as played.
+        tokio::time::sleep(SETTLE).await;
+
+        let next = cut_off(&fixture, pressed).await;
+        wait_until("the caller's input", || agent.called(next) == 1).await;
+        tokio::time::sleep(SETTLE).await;
+        // Stopping the second reply, if there is one, is no interruption.
+        fixture
+            .call
+            .orch
+            .detach(AttachmentRef::Ai(id))
+            .await
+            .unwrap();
+        assert_eq!(
+            *agent.calls.lock().unwrap(),
+            [Method::Start, Method::Interrupted, next, Method::Close],
+            "pressed: {pressed}"
+        );
+        assert_eq!(
+            *agent.interrupted.lock().unwrap(),
+            [InterruptedReply::new("welcome", 60)]
+        );
+        assert!(!agent.overlapped.load(Ordering::SeqCst));
+    }
+}
+
+/// `played_ms` is the audio that was really handed to the caller's stream.
+#[tokio::test]
+async fn the_played_time_of_a_reply_cut_off_midway_matches_what_was_sent() {
+    let agent = Agent::new(Script {
+        greeting: Some("a long welcome"),
+        ..Script::default()
+    });
+    let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+    fixture.voice.frames.store(1_000, Ordering::SeqCst);
+    let mut outbound = fixture.call.stream.take_outbound().expect("outbound audio");
+    fixture.attach(options()).await.unwrap();
+    let mut sent = 0;
+    while sent < 5 {
+        tokio::time::timeout(DEADLINE, outbound.recv())
+            .await
+            .expect("the greeting plays")
+            .expect("outbound open");
+        sent += 1;
+    }
+    // A keypress is answered with silence, so every frame is the greeting's.
+    fixture.press("1").await;
+    wait_until("the keypress", || agent.called(Method::Input) == 1).await;
+    while let Ok(Some(_)) = tokio::time::timeout(SETTLE, outbound.recv()).await {
+        sent += 1;
+    }
+    assert!(sent < 1_000, "cut off");
+    assert_eq!(
+        *agent.interrupted.lock().unwrap(),
+        [InterruptedReply::new("a long welcome", sent * 20)]
+    );
+}
+
+#[tokio::test]
+async fn a_reply_that_finished_or_never_started_playing_is_not_reported() {
+    for (frames, ends) in [(3, true), (0, true), (0, false)] {
+        for pressed in [false, true] {
+            let what = format!("{frames} frames, ends: {ends}, pressed: {pressed}");
+            let agent = Agent::new(Script {
+                greeting: Some("welcome"),
+                ..Script::default()
+            });
+            let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+            fixture.voice.frames.store(frames, Ordering::SeqCst);
+            fixture.voice.ends.store(ends, Ordering::SeqCst);
+            let mut outbound = fixture.call.stream.take_outbound().expect("outbound audio");
+            fixture.attach(options()).await.unwrap();
+            for _ in 0..frames {
+                tokio::time::timeout(DEADLINE, outbound.recv())
+                    .await
+                    .expect("the greeting plays")
+                    .expect("outbound open");
+            }
+            wait_until("synthesis", || fixture.spoken().len() == 1).await;
+            tokio::time::sleep(SETTLE).await;
+
+            let next = cut_off(&fixture, pressed).await;
+            wait_until(&what, || agent.called(next) == 1).await;
+            tokio::time::sleep(SETTLE).await;
+            assert_eq!(
+                *agent.calls.lock().unwrap(),
+                [Method::Start, next],
+                "{what}"
+            );
+            if ends {
+                assert_eq!(fixture.voice.cancelled.load(Ordering::SeqCst), 0, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_panic_about_an_interrupted_reply_ends_the_attachment_once() {
+    let agent = Agent::new(Script {
+        greeting: Some("welcome"),
+        session: Some((Method::Interrupted, Behave::Panic)),
+        ..Script::default()
+    });
+    let mut fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+    let mut outbound = fixture.call.stream.take_outbound().expect("outbound audio");
+    fixture.attach(options()).await.unwrap();
+    let audio = fixture.caller_audio();
+    tokio::time::timeout(DEADLINE, outbound.recv())
+        .await
+        .expect("the greeting plays")
+        .expect("outbound open");
+    tokio::time::sleep(SETTLE).await;
+    fixture.say("wait");
+    let failed = AiTerminalOutcome::Failed(AiTerminalFailure::Provider);
+    assert_eq!(fixture.reported_outcome().await, failed);
+    agent.assert_closed_once(failed, "panic").await;
+    wait_until("the reply to be cancelled", || {
+        fixture.voice.cancelled.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    audio.abort();
+}
+
+/// Some providers send partial results whatever they are asked for.
+#[tokio::test]
+async fn partial_results_are_off_by_default_and_then_never_delivered() {
+    let agent = Agent::new(Script {
+        greeting: Some("welcome"),
+        ..Script::default()
+    });
+    let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+    let mut outbound = fixture.call.stream.take_outbound().expect("outbound audio");
+    fixture.attach(options()).await.unwrap();
+    assert!(!fixture.voice.asked_for_partials.load(Ordering::SeqCst));
+    tokio::time::timeout(DEADLINE, outbound.recv())
+        .await
+        .expect("the greeting plays")
+        .expect("outbound open");
+    tokio::time::sleep(SETTLE).await;
+    for text in ["I", "I would", "I would like"] {
+        fixture.partial(text);
+    }
+    fixture.say("I would like a table");
+    wait_until("the turn", || agent.called(Method::Turn) == 1).await;
+    tokio::time::sleep(SETTLE).await;
+    // The first partial result still cut off the greeting.
+    assert_eq!(
+        *agent.calls.lock().unwrap(),
+        [Method::Start, Method::Interrupted, Method::Turn]
+    );
+    assert_eq!(*agent.turns.lock().unwrap(), ["I would like a table"]);
+}
+
+#[tokio::test]
+async fn partial_results_reach_the_session_when_turned_on() {
+    let agent = Agent::new(Script::default());
+    let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+    fixture
+        .attach(options().with_partial_results(true))
+        .await
+        .unwrap();
+    assert!(fixture.voice.asked_for_partials.load(Ordering::SeqCst));
+    for (count, text) in ["book", "book a"].into_iter().enumerate() {
+        fixture.partial(text);
+        wait_until(text, || agent.called(Method::Partial) == count + 1).await;
+    }
+    fixture.partial(" ");
+    fixture.say("book a table");
+    wait_until("the turn", || agent.called(Method::Turn) == 1).await;
+    assert_eq!(*agent.partials.lock().unwrap(), ["book", "book a"]);
+    assert_eq!(*agent.turns.lock().unwrap(), ["book a table"]);
+    assert!(!agent.overlapped.load(Ordering::SeqCst));
+}
+
+/// While the session handles one partial result, newer ones replace each
+/// other, and final ones wait in order.
+#[tokio::test]
+async fn a_slow_partial_handler_builds_no_backlog_and_loses_no_final() {
+    for finals in [&[][..], &["first", "second", "third"][..]] {
+        let agent = Agent::new(Script {
+            session: Some((Method::Partial, Behave::Hang)),
+            ..Script::default()
+        });
+        let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+        fixture
+            .attach(options().with_partial_results(true))
+            .await
+            .unwrap();
+        fixture.partial("word 0");
+        wait_until("the first partial", || agent.called(Method::Partial) == 1).await;
+        for n in 1..=2_000 {
+            fixture.partial(&format!("word {n}"));
+        }
+        for text in finals {
+            fixture.say(text);
+        }
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(agent.called(Method::Partial), 1, "one at a time");
+        agent.release.notify_one();
+        if finals.is_empty() {
+            wait_until("the latest partial", || agent.called(Method::Partial) == 2).await;
+            agent.release.notify_one();
+        }
+        wait_until("every final", || agent.called(Method::Turn) == finals.len()).await;
+        tokio::time::sleep(SETTLE).await;
+        let partials = agent.partials.lock().unwrap().clone();
+        if finals.is_empty() {
+            assert_eq!(partials, ["word 0", "word 2000"]);
+        } else {
+            assert_eq!(partials, ["word 0"]);
+        }
+        assert_eq!(*agent.turns.lock().unwrap(), finals);
+        assert!(!agent.overlapped.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn a_stuck_partial_handler_times_out() {
+    let agent = Agent::new(Script {
+        session: Some((Method::Partial, Behave::Hang)),
+        ..Script::default()
+    });
+    let mut fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+    let options = options()
+        .with_partial_results(true)
+        .with_dialog_timeout(Duration::from_millis(80));
+    fixture.attach(options).await.unwrap();
+    let audio = fixture.caller_audio();
+    fixture.reach(&agent, Method::Partial).await;
+    let timed_out = AiTerminalOutcome::TimedOut;
+    assert_eq!(fixture.reported_outcome().await, timed_out);
+    agent.assert_closed_once(timed_out, "stuck partial").await;
+    audio.abort();
+}
+
+#[tokio::test]
+async fn the_attached_event_names_the_participant_and_agent_version() {
+    for version in [None, Some("2026-12")] {
+        let agent = Agent::new(Script::default());
+        let mut fixture = Fixture::new(Arc::new(Opens(agent))).await;
+        let options = match version {
+            Some(version) => options().with_agent_version(version),
+            None => options(),
+        };
+        let id = fixture.attach(options).await.unwrap();
+        let event = fixture
+            .wait_event(|event| matches!(event, Event::AiAttached { .. }))
+            .await;
+        let Event::AiAttached {
+            connection_id,
+            attachment_id,
+            participant_id,
+            provider_ref,
+            agent_version,
+            ..
+        } = event
+        else {
+            unreachable!()
+        };
+        assert_eq!(connection_id, fixture.call.connection_id);
+        assert_eq!(attachment_id, id);
+        assert!(participant_id.is_some());
+        assert_ne!(participant_id.as_ref(), Some(&fixture.call.caller));
+        assert_eq!(
+            participant_id,
+            fixture.call.orch.ai_attachment_participant(&id)
+        );
+        assert_eq!(provider_ref, "agent");
+        assert_eq!(agent_version.as_deref(), version);
+    }
+}
+
+/// An inbound Connection the application has not routed yet is in no Session.
+#[tokio::test]
+async fn the_attached_event_has_no_participant_without_a_session() {
+    let agent = Agent::new(Script::default());
+    let mut fixture = Fixture::new(Arc::new(Opens(agent))).await;
+    let connection_id = ConnectionId::new();
+    fixture
+        .call
+        .events
+        .send(AdapterEvent::InboundConnection {
+            connection: Connection {
+                id: connection_id.clone(),
+                session_id: SessionId::new(),
+                participant_id: ParticipantId::new(),
+                transport: Transport::Sip,
+                direction: Direction::Inbound,
+                state: ConnectionState::Connecting,
+                capabilities: CapabilityDescriptor::default(),
+                negotiated_codecs: NegotiatedCodecs::default(),
+                streams: vec![],
+                messaging_enabled: false,
+                transport_handle: TransportHandle(Arc::new(())),
+                opened_at: chrono::Utc::now(),
+                closed_at: None,
+            },
+        })
+        .await
+        .expect("send inbound connection");
+    fixture
+        .wait_event(
+            |event| matches!(event, Event::ConnectionInbound { connection_id: id, .. } if id == &connection_id),
+        )
+        .await;
+    let orch = fixture.call.orch.clone();
+    assert!(orch.session_of(&connection_id).is_none());
+    orch.attach_ai(connection_id.clone(), options())
+        .await
+        .unwrap();
+    let event = fixture
+        .wait_event(|event| matches!(event, Event::AiAttached { .. }))
+        .await;
+    assert!(matches!(
+        event,
+        Event::AiAttached {
+            connection_id: id,
+            participant_id: None,
+            ..
+        } if id == connection_id
+    ));
 }

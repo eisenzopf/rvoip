@@ -1,6 +1,7 @@
 # AI dialog sessions and tool calls (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery step 1 is implemented.
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 and 2 are
+implemented.
 Roadmap items: stateful dialog sessions (was #81), with parts of AI terminal
 lifecycle (#82), AI participant provenance (#98) and AI input events (#101).
 
@@ -80,6 +81,9 @@ pub trait DialogSession: Send {
     async fn on_tool_results(&mut self, results: Vec<ToolResult>) -> Result<DialogAction> {
         Ok(DialogAction::Listen)
     }
+
+    /// What the caller has said so far. Only with partial results turned on.
+    async fn on_partial(&mut self, partial: &AsrResult) {}
 
     /// The caller cut off a reply that had started playing.
     fn reply_interrupted(&mut self, reply: InterruptedReply) {}
@@ -168,7 +172,33 @@ prepared, it is not played.
 milliseconds were played, counted from the paced frames. The session can then
 correct its history. rvoip does not guess which words were heard.
 
-### 5. Attaching
+It is called once, after the reply stops and before the speech or keypress that
+cut it off is delivered. It is not called for a reply that finished, that was
+dropped before its first frame was sent, that failed, or that stopped because
+the attachment ended.
+
+The time counts 20 ms frames handed to the Connection's audio stream. That is
+close to what the caller heard, not proof of it: frames on their way count, as
+does silence that fills up the last frame. A reply counts as finished once its
+TTS provider signals the end, so one whose audio was all sent can still be
+reported if that signal is late.
+
+### 5. Partial results
+
+With `with_partial_results(true)`, the ASR provider is asked for partial
+results. They interrupt a reply, and each one with text goes to `on_partial`,
+which can prepare for the turn but returns no action. A failed or stuck handler
+is treated like one in `turn`.
+
+rvoip keeps no queue of them. While `on_partial` runs, newer partial results
+replace each other, and the utterance's final result replaces them all; reading
+then stops until that final result has been handled. So a slow handler sees the
+latest words next, and final results are never lost or reordered.
+
+With partial results off, a provider that sends them anyway still interrupts a
+reply with them, as in 0.5, but none reaches the session.
+
+### 6. Attaching
 
 ```rust
 orchestrator.attach_ai(connection_id, AiAttachOptions::new("support-agent")
@@ -189,28 +219,29 @@ becomes `register_dialog_provider`.
 The session is opened before the attachment is announced. If `open` fails,
 `attach_ai` returns the error and nothing is left behind.
 
-### 6. Events
+### 7. Events
 
 - `AiAttached` gains the AI's participant ID and agent version, and becomes
-  `#[non_exhaustive]`.
+  `#[non_exhaustive]`. The participant ID is `None` when the Connection is not
+  in a Session. The cross-crate event carries both fields too.
 - `AiToolIntent` is emitted for each tool call. A new `AiToolCompleted` reports
   the outcome category and duration. Names and arguments follow today's rule:
   content is left out unless the application turns it on.
 - `AiTerminalOutcome` gains `Cancelled`, for an attachment the application
-  detached. A caller hangup still reports `Ended`. A `turn` that exceeds its
+  detached. A caller hangup still reports `Ended`, as does a drain. A `turn` that exceeds its
   time limit reports `TimedOut`. The type moves from `rvoip-core` to
   `rvoip-core-traits`, so that `DialogSession::close` can take it, and stays
   re-exported from core.
 
 Arguments and results are never logged and never appear in `Debug`.
 
-### 7. In-process agents
+### 8. In-process agents
 
 `InProcessAiSession` keeps its shape. `InProcessAiMedia` gains a tool handle
 that runs the same `ToolExecutor` with the same limits, results and events, so
 both kinds of agent behave alike.
 
-### 8. Room for listen-only and pause
+### 9. Room for listen-only and pause
 
 Those modes are not in this design, but they must not need another breaking
 release. The session outlives any one turn, the new types are
@@ -251,6 +282,10 @@ release. The session outlives any one turn, the new types are
 - Open failure leaves no attachment, participant or quota slot.
 - Limits on calls, rounds, arguments and results.
 - No tool content in logs, `Debug`, or events unless turned on.
+- An interrupted reply is reported once with the time played; a finished one, or
+  one that never started, is not.
+- Partial results off: none delivered. On: a slow handler builds no backlog, and
+  no final result is lost or reordered.
 - An application detach reports `Cancelled`; a hangup reports `Ended`.
 
 ## Delivery

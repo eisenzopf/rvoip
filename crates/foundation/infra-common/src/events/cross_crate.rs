@@ -2879,18 +2879,23 @@ pub enum RvoipCoreCrossCrateEvent {
     },
 
     // --- AI / listener attach ---
+    /// `participant_id` is the Participant the agent joined the Session as,
+    /// and `None` when the Connection is not bound to a Session.
     AiAttached {
         connection_id: String,
         attachment_id: String,
+        participant_id: Option<String>,
         provider_ref: String,
+        agent_version: Option<String>,
     },
     AiDetached {
         attachment_id: String,
     },
     /// How an AI attachment ended, emitted right before its `AiDetached`.
-    /// `outcome` is `ended`, `failed` or `timed_out`; `failure` is set only
-    /// for `failed`, and is `provider` or `media`. Later versions may add
-    /// values, so treat an unknown one as `failed`.
+    /// `outcome` is `ended`, `cancelled` (the application detached the agent),
+    /// `failed` or `timed_out`; `failure` is set only for `failed`, and is
+    /// `provider` or `media`. Later versions may add values, so treat an
+    /// unknown one as `failed`.
     AiTerminated {
         attachment_id: String,
         outcome: String,
@@ -3306,6 +3311,13 @@ mod tests {
             RvoipCoreCrossCrateEvent::IdentityStepUpResponseReceived {
                 connection_id: "conn-response".into(),
                 method: "bearer".into(),
+            },
+            RvoipCoreCrossCrateEvent::AiAttached {
+                connection_id: "conn-attach".into(),
+                attachment_id: "ai-1".into(),
+                participant_id: Some("part-1".into()),
+                provider_ref: "agent".into(),
+                agent_version: Some("2026-12".into()),
             },
             RvoipCoreCrossCrateEvent::AiTerminated {
                 attachment_id: "ai-1".into(),

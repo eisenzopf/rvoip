@@ -2,6 +2,7 @@
 //! can interrupt a reply without being lost.
 
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -21,8 +22,9 @@ pub(crate) struct AiSpeech<'a> {
     /// to: `AsrStream::next` is not documented as cancel safe, so dropping it
     /// could lose speech.
     pending: Option<NextResult<'a>>,
-    /// Results that came in while a reply was being prepared or played and are
-    /// not yet handled, in order: empty finals, then at most one with speech.
+    /// Results that came in while a reply was being prepared or played, or a
+    /// partial result was being handled, and are not yet handled themselves.
+    /// In order: empty finals, then at most one with speech.
     held: VecDeque<AsrResult>,
     ended: bool,
     warned: bool,
@@ -30,7 +32,7 @@ pub(crate) struct AiSpeech<'a> {
 
 /// Whether the caller said anything. Some providers report silence as results
 /// without text.
-fn has_speech(result: &AsrResult) -> bool {
+pub(crate) fn has_speech(result: &AsrResult) -> bool {
     !result.text.trim().is_empty()
 }
 
@@ -83,6 +85,33 @@ impl<'a> AiSpeech<'a> {
             None if self.ended => None,
             None => self.receive().await,
         }
+    }
+
+    /// Read on while the session handles a partial result, so that a slow
+    /// session next sees what the caller said last, not a backlog. Holds one
+    /// result for [`Self::next`]: the latest partial one with speech, until a
+    /// final one takes its place and stops the reading. Never returns. Cancel
+    /// safe.
+    pub(crate) async fn keep_latest_partial(&mut self) -> Infallible {
+        let mut read = 0usize;
+        while !self.ended && !self.held.back().is_some_and(|held| held.is_final) {
+            match self.receive().await {
+                None => self.ended = true,
+                // The utterance's final result says it all, so it replaces
+                // the partial one as well.
+                Some(result) if result.is_final || has_speech(&result) => {
+                    self.held.clear();
+                    self.held.push_back(result);
+                }
+                Some(_) => {}
+            }
+            // Let the session run even if a result is always ready.
+            read += 1;
+            if read % 64 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        std::future::pending().await
     }
 
     /// When the queue is full the new result is dropped: that loses a turn
@@ -197,6 +226,48 @@ mod tests {
             .await
             .is_err());
         assert!(speech.next().await.unwrap().is_final);
+        assert!(speech.next().await.is_none());
+    }
+
+    fn partial(text: &str) -> (String, bool) {
+        (text.into(), false)
+    }
+
+    /// Read ahead as far as possible, as during a slow `on_partial`.
+    async fn read_ahead(speech: &mut AiSpeech<'_>) {
+        let waited = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(waited, speech.keep_latest_partial())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn partials_do_not_pile_up_and_the_final_is_next() {
+        let stream = ready((0..10_000).map(|n| partial(&format!("word {n}"))).chain([
+            ("the end".into(), true),
+            partial("next"),
+            (" ".into(), true),
+        ]));
+        let mut speech = AiSpeech::new(&stream);
+        assert_eq!(speech.next().await.unwrap().text, "word 0");
+        read_ahead(&mut speech).await;
+        assert_eq!(speech.held.len(), 1);
+        let last = speech.next().await.unwrap();
+        assert!(last.is_final);
+        assert_eq!(last.text, "the end");
+        // Nothing was read past the final result, or lost after it.
+        assert_eq!(speech.next().await.unwrap().text, "next");
+        assert!(speech.next().await.unwrap().is_final);
+        assert!(speech.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_latest_partial_survives_blanks_and_the_end_of_the_stream() {
+        let stream = ready([partial("a"), partial("a b"), partial(" ")]);
+        let mut speech = AiSpeech::new(&stream);
+        assert_eq!(speech.next().await.unwrap().text, "a");
+        read_ahead(&mut speech).await;
+        assert_eq!(speech.next().await.unwrap().text, "a b");
         assert!(speech.next().await.is_none());
     }
 }

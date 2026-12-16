@@ -2602,6 +2602,8 @@ enum AiDialogStep {
     Start,
     Input(crate::harness::DialogInputEvent),
     Turn(crate::harness::AsrResult),
+    /// Only when the application turned partial results on.
+    Partial(crate::harness::AsrResult),
 }
 
 pub(crate) struct AiAttachmentHandle {
@@ -14201,6 +14203,13 @@ impl Orchestrator {
     /// An echo of the agent's own audio that the ASR provider transcribes
     /// counts as speech.
     ///
+    /// When speech or a keypress cuts off a reply that had started playing,
+    /// the session's
+    /// [`reply_interrupted`](crate::harness::DialogSession::reply_interrupted)
+    /// is told how much of it was sent. Partial results are requested from the
+    /// ASR provider, and handed to the session, only with
+    /// [`AiAttachOptions::with_partial_results`](crate::commands::AiAttachOptions::with_partial_results).
+    ///
     /// A result whose text is empty or only whitespace is not speech: it
     /// leaves the reply alone, and a final one gets its `turn` after the
     /// reply, in order. At most 64 such finals are held; a further one is
@@ -14296,6 +14305,8 @@ impl Orchestrator {
 
         let aid = crate::ids::AiAttachmentId::new();
         let dialog_timeout = options.dialog_timeout;
+        let partial_results = options.partial_results;
+        let agent_version = options.agent_version;
         let provider_ref = options.agent;
 
         // Opened before the ASR stream, so a slow open leaves no stream idle.
@@ -14317,16 +14328,18 @@ impl Orchestrator {
             status: Arc::clone(&status),
         };
 
-        let stream: Arc<dyn crate::harness::AsrStream> = match asr
-            .open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
-            .await
-        {
-            Ok(stream) => Arc::from(stream),
-            Err(error) => {
-                status.end_with(AiTerminalOutcome::Failed(AiTerminalFailure::Provider));
-                return Err(error);
-            }
+        let asr_config = crate::harness::AsrConfig {
+            partial_results,
+            ..Default::default()
         };
+        let stream: Arc<dyn crate::harness::AsrStream> =
+            match asr.open_stream(connection_id.clone(), asr_config).await {
+                Ok(stream) => Arc::from(stream),
+                Err(error) => {
+                    status.end_with(AiTerminalOutcome::Failed(AiTerminalFailure::Provider));
+                    return Err(error);
+                }
+            };
         let (route, mut receiver) = match self
             .media_tap_for_connection(connection_id.clone(), 64)
             .await
@@ -14423,6 +14436,11 @@ impl Orchestrator {
                             event = input.next(), if input.is_enabled() => AiDialogStep::Input(event),
                             next = speech.next() => match next {
                                 Some(result) if result.is_final => AiDialogStep::Turn(result),
+                                Some(result)
+                                    if partial_results && crate::ai_speech::has_speech(&result) =>
+                                {
+                                    AiDialogStep::Partial(result)
+                                }
                                 Some(_) => continue,
                                 None => break,
                             },
@@ -14461,6 +14479,20 @@ impl Orchestrator {
                                 dialog.session().turn(&transcript),
                             ) => replied,
                         },
+                        AiDialogStep::Partial(partial) => {
+                            let handled = tokio::time::timeout(
+                                dialog_timeout,
+                                dialog.session().on_partial(&partial),
+                            );
+                            tokio::select! {
+                                biased;
+                                _ = stop.cancelled() => break,
+                                handled = handled => {
+                                    handled.map(|()| Ok(crate::harness::DialogAction::Listen))
+                                }
+                                never = speech.keep_latest_partial() => match never {},
+                            }
+                        }
                     };
                     let action = match replied {
                         Ok(Ok(action)) => action,
@@ -14486,6 +14518,7 @@ impl Orchestrator {
                             // Resolve the destination first so synthesis
                             // targets its negotiated codec.
                             let destination = me.ai_audio_stream(&connection_id).await;
+                            let reply = text.clone();
                             // Speech drops a reply that is not playing yet,
                             // as a keypress does. Biased, so a reply the
                             // caller already spoke over is not requested.
@@ -14508,6 +14541,8 @@ impl Orchestrator {
                             let mut playback = TtsPlaybackCancelGuard::new(playback);
                             let mut playback_completed = false;
                             let mut barge_in = false;
+                            let mut key_pressed = false;
+                            let mut frames_sent = 0u64;
                             'playback: {
                                 let Some(audio) = destination else {
                                     break 'playback;
@@ -14524,14 +14559,21 @@ impl Orchestrator {
                                 };
                                 let mut pacer = crate::playback::FramePacer::default();
                                 loop {
+                                    // Biased, so a reply that has ended
+                                    // counts as finished even if the caller
+                                    // answered at that moment.
                                     let frame = tokio::select! {
+                                        biased;
                                         _ = stop.cancelled() => break 'playback,
-                                        _ = input.arrived(), if input.is_enabled() => break 'playback,
+                                        frame = frames.next_frame(playback.playback()) => frame,
+                                        _ = input.arrived(), if input.is_enabled() => {
+                                            key_pressed = true;
+                                            break 'playback;
+                                        }
                                         _ = speech.arrived() => {
                                             barge_in = true;
                                             break 'playback;
                                         }
-                                        frame = frames.next_frame(playback.playback()) => frame,
                                     };
                                     let frame = match frame {
                                         Ok(Some(frame)) => frame,
@@ -14544,7 +14586,10 @@ impl Orchestrator {
                                     let release = pacer.next_release();
                                     let sent = tokio::select! {
                                         _ = stop.cancelled() => break 'playback,
-                                        _ = input.arrived(), if input.is_enabled() => break 'playback,
+                                        _ = input.arrived(), if input.is_enabled() => {
+                                            key_pressed = true;
+                                            break 'playback;
+                                        }
                                         _ = speech.arrived() => {
                                             barge_in = true;
                                             break 'playback;
@@ -14557,7 +14602,19 @@ impl Orchestrator {
                                     if sent.is_err() {
                                         break 'playback;
                                     }
+                                    frames_sent += 1;
                                 }
+                            }
+                            // Before the provider is cancelled, which can
+                            // take until the attachment itself is stopped.
+                            if (barge_in || key_pressed) && frames_sent > 0 {
+                                let frame_ms = crate::playback::FRAME_PERIOD.as_millis() as u64;
+                                dialog.session().reply_interrupted(
+                                    crate::harness::InterruptedReply::new(
+                                        reply,
+                                        frames_sent * frame_ms,
+                                    ),
+                                );
                             }
                             // Once synthesis succeeds, every exit other than
                             // the provider's natural end-of-stream must cancel
@@ -14674,6 +14731,7 @@ impl Orchestrator {
             }
             None => None,
         };
+        let participant_id = participant.as_ref().map(|(_, id)| id.clone());
         self.ai_attachments.insert(
             aid.clone(),
             AiAttachmentHandle {
@@ -14709,7 +14767,9 @@ impl Orchestrator {
         self.emit(Event::AiAttached {
             connection_id,
             attachment_id: aid.clone(),
+            participant_id,
             provider_ref,
+            agent_version,
             at: Utc::now(),
         });
         let _ = announced.send(());
@@ -14934,13 +14994,16 @@ impl Orchestrator {
             .and_then(|e| e.value().lock().expect("listener lock poisoned").take())
     }
 
+    /// Detach an AI agent, listener or recording. An AI attachment that was
+    /// still running reports [`AiTerminalOutcome::Cancelled`]; one that had
+    /// already ended keeps its own outcome.
     pub async fn detach(&self, attachment: crate::commands::AttachmentRef) -> Result<()> {
         use crate::commands::AttachmentRef;
         match attachment {
             AttachmentRef::Ai(id) => {
                 if let Some((_, mut handle)) = self.ai_attachments.remove(&id) {
                     self.leave_ai_participant(handle.participant.take());
-                    handle.status.end_with(AiTerminalOutcome::Ended);
+                    handle.status.end_with(AiTerminalOutcome::Cancelled);
                     let stop = handle.media.begin_cooperative_stop();
                     let permit = handle._permit.take();
                     let status = Arc::clone(&handle.status);

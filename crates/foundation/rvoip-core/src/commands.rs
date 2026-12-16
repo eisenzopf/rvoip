@@ -234,12 +234,18 @@ pub struct AiAttachOptions {
     /// [`Event::AiAttached`](crate::Event::AiAttached). Also the name of the
     /// ASR, TTS and dialog providers, except where one is set separately.
     pub agent: String,
+    /// Which version of the agent this is, reported by
+    /// [`Event::AiAttached`](crate::Event::AiAttached).
+    pub agent_version: Option<String>,
     pub asr: Option<String>,
     pub tts: Option<String>,
     pub dialog: Option<String>,
     /// How long opening the agent's dialog session, and each later call to
     /// it, may take.
     pub dialog_timeout: Duration,
+    /// Whether the agent follows the caller's words before an utterance is
+    /// final.
+    pub partial_results: bool,
     /// Handed to the agent in
     /// [`DialogContext::metadata`](crate::harness::DialogContext::metadata).
     pub metadata: HashMap<String, String>,
@@ -255,12 +261,23 @@ impl AiAttachOptions {
     pub fn new(agent: impl Into<String>) -> Self {
         Self {
             agent: agent.into(),
+            agent_version: None,
             asr: None,
             tts: None,
             dialog: None,
             dialog_timeout: Self::DEFAULT_DIALOG_TIMEOUT,
+            partial_results: false,
             metadata: HashMap::new(),
         }
+    }
+
+    /// Report `version` as the agent's version in
+    /// [`Event::AiAttached`](crate::Event::AiAttached). rvoip does not
+    /// interpret it.
+    #[must_use]
+    pub fn with_agent_version(mut self, version: impl Into<String>) -> Self {
+        self.agent_version = Some(version.into());
+        self
     }
 
     /// Use the ASR provider registered as `name`.
@@ -295,6 +312,19 @@ impl AiAttachOptions {
         self
     }
 
+    /// Ask the ASR provider for partial results and hand them to
+    /// [`DialogSession::on_partial`](crate::harness::DialogSession::on_partial).
+    /// The caller can then interrupt a reply as soon as the first words are
+    /// recognized. Off by default, because it can add provider cost.
+    ///
+    /// A provider that sends partial results although they are off still
+    /// interrupts replies with them, but none reaches the session.
+    #[must_use]
+    pub fn with_partial_results(mut self, enabled: bool) -> Self {
+        self.partial_results = enabled;
+        self
+    }
+
     /// Add one metadata entry for the agent, replacing one with the same key.
     #[must_use]
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -320,10 +350,12 @@ impl fmt::Debug for AiAttachOptions {
         formatter
             .debug_struct("AiAttachOptions")
             .field("agent_bytes", &self.agent.len())
+            .field("agent_version_present", &self.agent_version.is_some())
             .field("asr_present", &self.asr.is_some())
             .field("tts_present", &self.tts.is_some())
             .field("dialog_present", &self.dialog.is_some())
             .field("dialog_timeout", &self.dialog_timeout)
+            .field("partial_results", &self.partial_results)
             .field("metadata_entries", &self.metadata.len())
             .finish()
     }
@@ -513,6 +545,7 @@ mod diagnostic_tests {
             format!(
                 "{:?}",
                 AiAttachOptions::new(secret)
+                    .with_agent_version(secret)
                     .with_asr(secret)
                     .with_tts(secret)
                     .with_dialog(secret)

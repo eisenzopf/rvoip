@@ -119,7 +119,7 @@ leg is ended with a failure or timeout (0.5.8).
 - [x] First slice: a distinct `VapiAgentOutcome::AgentFailed`.
 - [x] A provider-neutral terminal outcome on AI detach (ended, failed, timed
       out), with a redacted reason.
-- [ ] A `Cancelled` outcome.
+- [x] A `Cancelled` outcome, for an attachment the application detached.
 - [ ] Harness and Vapi both report through it.
 - [ ] Tests for each terminal path, including cleanup ordering.
 
@@ -226,9 +226,8 @@ through `Orchestrator::ai_attachment_participant`; a human plus AI call yields a
 two-Party vCon (0.5.8).
 
 **Gap:**
-- [ ] `AiAttached` carries the Participant id and agent version. This waits for
-      0.6: `Event::AiAttached` is an exhaustive variant, so adding fields is a
-      breaking change.
+- [x] `AiAttached` carries the Participant id and agent version. The variant is
+      now `#[non_exhaustive]`, so later fields are not a breaking change.
 - [x] The legacy `attach_ai` path joins a Participant too.
 - [x] A test that a human plus AI call yields a two-Party vCon.
 

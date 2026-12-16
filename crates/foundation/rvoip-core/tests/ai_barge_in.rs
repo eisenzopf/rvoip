@@ -624,7 +624,11 @@ async fn teardown_stops_playback_promptly() {
                     .unwrap(),
             }
             fixture.script.wait_for(Step::PlaybackCancelled, 1).await;
-            assert_eq!(fixture.outcome().await, (AiTerminalOutcome::Ended, 0));
+            let outcome = match how {
+                "detach" => AiTerminalOutcome::Cancelled,
+                _ => AiTerminalOutcome::Ended,
+            };
+            assert_eq!(fixture.outcome().await, (outcome, 0));
         })
         .await
         .unwrap_or_else(|_| panic!("{how} did not stop playback promptly"));

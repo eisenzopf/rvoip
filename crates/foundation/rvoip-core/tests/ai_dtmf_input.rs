@@ -572,7 +572,12 @@ async fn teardown_discards_queued_digits() {
             let attachment = AttachmentRef::Ai(fixture.attachment.clone());
             fixture.call.orch.detach(attachment).await.unwrap();
         }
-        assert_eq!(fixture.outcome().await, AiTerminalOutcome::Ended);
+        let outcome = if connection_ends {
+            AiTerminalOutcome::Ended
+        } else {
+            AiTerminalOutcome::Cancelled
+        };
+        assert_eq!(fixture.outcome().await, outcome);
         assert_eq!(fixture.call.orch.ai_attachment_count(), 0);
         assert_eq!(log.steps(), [Step::TurnStarted]);
     }
