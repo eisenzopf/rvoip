@@ -64,6 +64,9 @@ Connect an audio caller to the printed WebSocket signaling URL. Auto audio mode
 uses signed little-endian PCM at 16 kHz so the WebRTC Opus leg keeps a wideband
 path. `--audio mulaw` is available when narrowband interoperability is desired.
 
+The example enables `rvoip`'s `opus` feature for this, which needs libopus on the
+build host. Without it, the bridge between an Opus caller and Vapi is refused.
+
 The WebSocket signaler accepts rvoip offer/answer messages. The simplest
 legacy-compatible socket sends:
 

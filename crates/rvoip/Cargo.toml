@@ -202,6 +202,8 @@ description = "Every facade surface and every mainline audio codec, including na
 [dev-dependencies]
 tokio              = { workspace = true }
 anyhow             = { workspace = true }
+# The local server that stands in for Vapi in the app tests.
+axum               = { workspace = true, features = ["ws"] }
 async-trait        = { workspace = true }
 serial_test        = { workspace = true }
 tracing            = { workspace = true }

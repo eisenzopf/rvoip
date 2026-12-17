@@ -38,20 +38,20 @@
 //!
 //! ## Cargo features
 //!
-//! | Feature | Default | Pulls in |
+//! | Feature | On by default | Pulls in |
 //! |---|:---:|---|
-//! | `sip` | ✅ | SIP interop adapter (`rvoip::sip`) — **beta** |
-//! | `sip-policy` | | Standalone evaluator (`rvoip::sip::policy`); implies `sip` |
-//! | `webrtc` | | WebRTC interop adapter (`rvoip::webrtc`) — developer preview |
-//! | `uctp` | | UCTP substrate adapters — QUIC / WebTransport / WebSocket (`rvoip::uctp`) — developer preview |
-//! | `amazon-a2a` | | Amazon Connect A2A external-agent transport (`rvoip::amazon_a2a`) — developer preview |
-//! | `webex-byova` | | Webex Contact Center BYOVA virtual-agent transport (`rvoip::webex_byova`) — experimental |
-//! | `vapi` | | Vapi bidirectional WebSocket agent adapter (`rvoip::vapi`) — developer preview |
-//! | `sip-stir-shaken` | | RFC 8224 caller-ID attestation; requires `sip` (`rvoip::stir_shaken`) — developer preview |
-//! | `voip-3` | | SIP + WebRTC + UCTP **+** vCon / identity / AI-harness extensions — developer preview |
-//! | `client` | | Cross-transport client SDK (`rvoip::client`) — developer preview |
-//! | `app` | | High-level gateway builder (`rvoip::app`) — developer preview |
-//! | `full` | | `voip-3` + `vapi` + `amazon-a2a` + `webex-byova` + `sip-stir-shaken` + `client` + `app` |
+//! | `sip` | yes | SIP interop adapter (`rvoip::sip`) — **beta** |
+//! | `sip-policy` | no | Standalone evaluator (`rvoip::sip::policy`); implies `sip` |
+//! | `webrtc` | no | WebRTC interop adapter (`rvoip::webrtc`) — developer preview |
+//! | `uctp` | no | UCTP substrate adapters — QUIC / WebTransport / WebSocket (`rvoip::uctp`) — developer preview |
+//! | `amazon-a2a` | no | Amazon Connect A2A external-agent transport (`rvoip::amazon_a2a`) — developer preview |
+//! | `webex-byova` | no | Webex Contact Center BYOVA virtual-agent transport (`rvoip::webex_byova`) — experimental |
+//! | `vapi` | no | Vapi bidirectional WebSocket agent adapter (`rvoip::vapi`) — developer preview |
+//! | `sip-stir-shaken` | no | RFC 8224 caller-ID attestation; requires `sip` (`rvoip::stir_shaken`) — developer preview |
+//! | `voip-3` | no | SIP + WebRTC + UCTP **+** vCon / identity / AI-harness extensions — developer preview |
+//! | `client` | no | Cross-transport client SDK (`rvoip::client`) — developer preview |
+//! | `app` | no | High-level SIP and WebRTC gateway builder (`rvoip::app`); starts no UCTP listener yet — developer preview |
+//! | `full` | no | `voip-3` + `vapi` + `amazon-a2a` + `webex-byova` + `sip-stir-shaken` + `client` + `app` |
 //!
 //! Deployment-oriented `bundle-*` features group these flags into tested
 //! starting points. See the repository's `docs/FEATURE_BUNDLES.md` for the
