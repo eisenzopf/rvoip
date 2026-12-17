@@ -91,7 +91,7 @@ state, can greet the caller, and is closed exactly once.
 - [x] A per-attachment dialog session object that owns context and history.
 - [x] Typed tool request and tool result messages, with correlation ids.
 - [x] Turn continuation after a tool result, with timeouts and cancellation.
-- [ ] The same tools for in-process agents.
+- [x] The same tools for in-process agents.
 - [x] Session start and end hooks, so providers can set up and release state.
 - [ ] A migration guide for existing `DialogManager` implementations. The change
   entry and the design cover this step.

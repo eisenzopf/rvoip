@@ -20,6 +20,8 @@ use rvoip_core::stream::{MediaFrame, StreamKind};
 use rvoip_testkit::{accepted_inbound_call, AcceptedCall};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -442,6 +444,40 @@ async fn several_tools_run_at_once_and_each_gets_one_result_in_order() {
     let events = fixture.events_to_the_end().await;
     assert_eq!(completed(&events).len(), 4, "one event for each");
     assert_eq!(fixture.agent.results().len(), 1);
+}
+
+/// `ToolExecutor::call` written without `async`, which panics before there is
+/// a future to poll.
+struct PanicsDirectly;
+
+impl ToolExecutor for PanicsDirectly {
+    fn call<'a, 'b, 'c, 'd>(
+        &'a self,
+        _: &'b ToolContext,
+        _: &'c ToolCall,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'd>>
+    where
+        'a: 'd,
+        'b: 'd,
+        'c: 'd,
+        Self: 'd,
+    {
+        panic!("scripted panic before the future")
+    }
+}
+
+#[tokio::test]
+async fn an_executor_that_panics_directly_fails_the_call_at_once() {
+    let fixture = Fixture::with([ask([call("a", "echo")])], false, |options| {
+        // Far beyond what the test waits for.
+        options
+            .with_tools(Arc::new(PanicsDirectly))
+            .with_tool_timeout(Duration::from_secs(600))
+    })
+    .await;
+    fixture.say("go");
+    let failed = ToolOutcomeKind::Failed(ToolFailure::Panicked);
+    assert_eq!(outcomes(&fixture.first_results().await), [("a", failed)]);
 }
 
 #[tokio::test]
