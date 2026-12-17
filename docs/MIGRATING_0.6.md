@@ -1,0 +1,499 @@
+# Migrating from rvoip 0.5 to 0.6.0
+
+0.6.0 is not released yet. This guide follows the changes as they are merged,
+and is written for an application on 0.5.11. It shows each breaking change with
+before and after code. The [changelog](../CHANGELOG.md) will list every change.
+
+<!--
+Each area of rvoip has its own top-level section, so add a new one next to
+"AI agents" and to the contents and the checklist.
+Rust blocks without `ignore` are compiled as doctests of rvoip-core.
+-->
+
+## Contents
+
+- [Update the dependency](#update-the-dependency)
+- [AI agents](#ai-agents)
+  - [One `DialogSession` per call replaces `DialogManager`](#one-dialogsession-per-call-replaces-dialogmanager)
+  - [Agents without state](#agents-without-state)
+  - [Attach with `AiAttachOptions`](#attach-with-aiattachoptions)
+  - [Wildcard arm for `DialogAction`](#wildcard-arm-for-dialogaction)
+  - [A slow or panicking agent](#a-slow-or-panicking-agent)
+  - [A detached agent ends as `Cancelled`](#a-detached-agent-ends-as-cancelled)
+  - [`AiAttached` fields](#aiattached-fields)
+  - [`AiToolIntent` has a `call_id`](#aitoolintent-has-a-call_id)
+  - [Tools called inside `turn` keep working](#tools-called-inside-turn-keep-working)
+  - [In-process agents](#in-process-agents)
+  - [Test reference provider](#test-reference-provider)
+  - [Worth adopting](#worth-adopting)
+- [Upgrade checklist](#upgrade-checklist)
+
+## Update the dependency
+
+All rvoip crates move together. Change every rvoip requirement at once: mixing
+0.5 and 0.6 crates gives two copies of the shared types.
+
+```toml
+# Before
+rvoip-core = "0.5.11"
+rvoip-harness = "0.5.11"
+
+# After
+rvoip-core = "0.6.0"
+rvoip-harness = "0.6.0"
+```
+
+## AI agents
+
+This section is for applications that attach an agent with
+`Orchestrator::attach_ai`, that implement `DialogManager`, or that read the AI
+events. Agents connected through `InProcessAiAdapter` or `rvoip-vapi` need only
+the [event changes](#aiattached-fields). ASR and TTS providers do not change.
+
+### One `DialogSession` per call replaces `DialogManager`
+
+`DialogManager` and `register_dialog_manager` are removed. In 0.5 one manager
+served every call, so state for a call lived in a map. Now a `DialogProvider`
+opens a `DialogSession` for each call, and the state is in its fields.
+
+```rust,ignore
+// Before
+#[derive(Default)]
+struct Support {
+    turns: Mutex<HashMap<StreamId, usize>>,
+}
+
+#[async_trait]
+impl DialogManager for Support {
+    async fn turn(&self, transcript: &AsrResult) -> Result<DialogAction> {
+        let mut turns = self.turns.lock().unwrap();
+        let count = turns.entry(transcript.stream_id.clone()).or_default();
+        *count += 1;
+        Ok(DialogAction::Say {
+            text: format!("That was question {count}."),
+            voice: None,
+        })
+    }
+
+    fn supports_input(&self, kind: DialogInputKind) -> bool {
+        kind == DialogInputKind::Dtmf
+    }
+
+    async fn on_input(&self, _input: &DialogInput) -> Result<DialogAction> {
+        Ok(DialogAction::End)
+    }
+}
+
+orchestrator.register_dialog_manager("support", Arc::new(Support::default()));
+```
+
+```rust
+// After
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rvoip_core::error::Result;
+use rvoip_core::harness::{
+    AiTerminalOutcome, AsrResult, DialogAction, DialogContext, DialogInput, DialogInputKind,
+    DialogProvider, DialogSession,
+};
+use rvoip_core::Orchestrator;
+
+struct Support;
+
+#[async_trait]
+impl DialogProvider for Support {
+    async fn open(&self, _context: DialogContext) -> Result<Box<dyn DialogSession>> {
+        Ok(Box::new(SupportCall { turns: 0 }))
+    }
+
+    // Stays on the provider.
+    fn supports_input(&self, kind: DialogInputKind) -> bool {
+        kind == DialogInputKind::Dtmf
+    }
+}
+
+struct SupportCall {
+    turns: usize,
+}
+
+#[async_trait]
+impl DialogSession for SupportCall {
+    async fn turn(&mut self, _transcript: &AsrResult) -> Result<DialogAction> {
+        self.turns += 1;
+        Ok(DialogAction::Say {
+            text: format!("That was question {}.", self.turns),
+            voice: None,
+        })
+    }
+
+    async fn on_input(&mut self, _input: &DialogInput) -> Result<DialogAction> {
+        Ok(DialogAction::End)
+    }
+
+    // Optional: release what belongs to the call here.
+    async fn close(&mut self, _outcome: AiTerminalOutcome) {}
+}
+
+fn register(orchestrator: &Orchestrator) {
+    orchestrator.register_dialog_provider("support", Arc::new(Support));
+}
+```
+
+- `turn` and `on_input` take `&mut self`. rvoip never overlaps calls to one
+  session, so the fields need no lock.
+- `open` receives a `DialogContext` with the Connection, Session, Conversation
+  and caller. An error from it fails `attach_ai` and leaves nothing behind.
+- `close` runs once for every session that opened, however the attachment ends.
+  Drop the code that removed a call's entry from the map.
+- `start` can greet the caller. It does nothing unless you write it.
+
+### Agents without state
+
+```rust,ignore
+// Before
+struct Echo;
+
+#[async_trait]
+impl DialogManager for Echo {
+    async fn turn(&self, transcript: &AsrResult) -> Result<DialogAction> {
+        Ok(DialogAction::Say { text: transcript.text.clone(), voice: None })
+    }
+}
+
+orchestrator.register_dialog_manager("echo", Arc::new(Echo));
+```
+
+```rust
+// After
+use std::sync::Arc;
+
+use rvoip_core::harness::{dialog_fn, AsrResult, DialogAction};
+use rvoip_core::Orchestrator;
+
+fn register(orchestrator: &Orchestrator) {
+    let echo = dialog_fn(|transcript: AsrResult| async move {
+        Ok(DialogAction::Say { text: transcript.text, voice: None })
+    });
+    orchestrator.register_dialog_provider("echo", Arc::new(echo));
+}
+```
+
+### Attach with `AiAttachOptions`
+
+The name and the string map become one typed value.
+
+```rust,ignore
+// Before
+let config = HashMap::from([
+    ("asr".to_string(), "fast-asr".to_string()),
+    ("tts".to_string(), "warm-voice".to_string()),
+]);
+let attachment = orchestrator
+    .attach_ai(connection_id, "support", config)
+    .await?;
+```
+
+```rust
+// After
+use std::sync::Arc;
+
+use rvoip_core::error::Result;
+use rvoip_core::ids::{AiAttachmentId, ConnectionId};
+use rvoip_core::{AiAttachOptions, Orchestrator};
+
+async fn attach(
+    orchestrator: &Arc<Orchestrator>,
+    connection_id: ConnectionId,
+) -> Result<AiAttachmentId> {
+    let options = AiAttachOptions::new("support")
+        .with_asr("fast-asr")
+        .with_tts("warm-voice");
+    orchestrator.attach_ai(connection_id, options).await
+}
+```
+
+| In the 0.5 map | In 0.6 |
+|---|---|
+| `"asr"` | `with_asr` |
+| `"tts"` | `with_tts` |
+| `"dialog"` | `with_dialog` |
+| anything else | `with_metadata`, which the session gets in `DialogContext::metadata` |
+
+As before, a provider you do not name is the one registered under the agent's
+name. `Command::AttachAi` carries the same value: its `provider_ref` and
+`config` fields are replaced by `options`.
+
+```rust
+use rvoip_core::ids::ConnectionId;
+use rvoip_core::{AiAttachOptions, Command};
+
+// Before: Command::AttachAi { connection_id, provider_ref, config, correlation_id }
+fn command(connection_id: ConnectionId, correlation_id: String) -> Command {
+    Command::AttachAi {
+        connection_id,
+        options: AiAttachOptions::new("support"),
+        correlation_id,
+    }
+}
+```
+
+### Wildcard arm for `DialogAction`
+
+`DialogAction` is now `#[non_exhaustive]` and gained `CallTools`. Returning an
+action needs no change. Code that matches one, such as a test of your agent,
+needs a wildcard arm.
+
+```rust
+use rvoip_core::harness::DialogAction;
+
+fn spoken(action: DialogAction) -> Option<String> {
+    match action {
+        DialogAction::Say { text, .. } => Some(text),
+        DialogAction::Listen | DialogAction::End => None,
+        // New in 0.6
+        _ => None,
+    }
+}
+```
+
+### A slow or panicking agent
+
+No signature changes here, but the behaviour does:
+
+- A call to the session that takes longer than 30 seconds ends the attachment as
+  `AiTerminalOutcome::TimedOut`. In 0.5 there was no limit. `open` has the same
+  limit, and fails `attach_ai`. Set another with
+  `AiAttachOptions::with_dialog_timeout`.
+- An agent that panics ends its attachment as `Failed(Provider)`. In 0.5 that was
+  reported as `Ended`.
+- When the attachment ends during a call to the session, or the call times out,
+  its future is dropped at an await and `close` follows. Leave the fields usable
+  at every await.
+
+```rust
+use std::time::Duration;
+
+use rvoip_core::AiAttachOptions;
+
+fn options() -> AiAttachOptions {
+    AiAttachOptions::new("support").with_dialog_timeout(Duration::from_secs(90))
+}
+```
+
+### A detached agent ends as `Cancelled`
+
+An agent that your application detaches now ends as
+`AiTerminalOutcome::Cancelled`, or `"cancelled"` in the cross-crate event. In 0.5
+it ended as `Ended`. A caller hangup, the end of the Session, a drain, and an
+agent that returns `DialogAction::End` still report `Ended`.
+
+If you treat every outcome except `Ended` as a failure, a normal detach now looks
+like one.
+
+```rust,ignore
+// Before
+Event::AiTerminated { outcome, .. } => outcome != AiTerminalOutcome::Ended,
+```
+
+```rust
+// After
+use rvoip_core::events::{AiTerminalOutcome, Event};
+
+fn agent_failed(event: &Event) -> bool {
+    match event {
+        Event::AiTerminated { outcome, .. } => !matches!(
+            outcome,
+            AiTerminalOutcome::Ended | AiTerminalOutcome::Cancelled
+        ),
+        _ => false,
+    }
+}
+```
+
+`AiTerminalOutcome` and `AiTerminalFailure` now come from `rvoip-core-traits`.
+The `rvoip-core` paths still work.
+
+### `AiAttached` fields
+
+`Event::AiAttached` gained `participant_id` and `agent_version`, and is
+`#[non_exhaustive]`, so a pattern needs `..`. `participant_id` is the Participant
+the agent joined as. It is `None` when the Connection is not in a Session.
+`agent_version` is what you pass to `AiAttachOptions::with_agent_version`.
+
+```rust,ignore
+// Before
+Event::AiAttached { connection_id, attachment_id, provider_ref, at } => { /* ... */ }
+```
+
+```rust
+// After
+use rvoip_core::events::Event;
+
+fn log_attached(event: &Event) {
+    if let Event::AiAttached { provider_ref, agent_version, participant_id, .. } = event {
+        println!("{provider_ref} {agent_version:?} joined as {participant_id:?}");
+    }
+}
+```
+
+`RvoipCoreCrossCrateEvent::AiAttached` gained the same two fields. Use `..` where
+you match it, and add them where you build one:
+
+```rust
+use rvoip_infra_common::events::cross_crate::RvoipCoreCrossCrateEvent;
+
+fn attached() -> RvoipCoreCrossCrateEvent {
+    RvoipCoreCrossCrateEvent::AiAttached {
+        connection_id: "conn_1".into(),
+        attachment_id: "ai_1".into(),
+        provider_ref: "support".into(),
+        // New in 0.6
+        participant_id: None,
+        agent_version: None,
+    }
+}
+```
+
+### `AiToolIntent` has a `call_id`
+
+`call_id` links a tool call to its result, which the new `AiToolCompleted` event
+reports. It is set for tools that rvoip runs, when the agent's ID for the call
+is a plain identifier. It is `None` for tools an agent such as Vapi runs itself
+and only reports.
+
+`Event::AiToolIntent` was already `#[non_exhaustive]`, so code that matches it
+still compiles. `RvoipCoreCrossCrateEvent::AiToolIntent` was not: use `..` where
+you match it, and add the field where you build one.
+
+```rust,ignore
+// Before
+RvoipCoreCrossCrateEvent::AiToolIntent {
+    session_id, participant_id, connection_id, tool_name,
+} => { /* ... */ }
+```
+
+```rust
+// After
+use rvoip_infra_common::events::cross_crate::RvoipCoreCrossCrateEvent;
+
+fn tool_call_id(event: &RvoipCoreCrossCrateEvent) -> Option<&str> {
+    match event {
+        RvoipCoreCrossCrateEvent::AiToolIntent { call_id, .. } => call_id.as_deref(),
+        _ => None,
+    }
+}
+```
+
+For tools that rvoip runs, both events carry the tool's name only after
+`Orchestrator::set_ai_activity_content(true)`.
+
+### Tools called inside `turn` keep working
+
+An agent that calls its own tools inside `turn`, and returns `Say` with the
+answer, needs no further change. Two limits apply: the whole `turn` must fit in
+the dialog timeout, and the caller hears nothing until it returns.
+
+To let the agent speak meanwhile, return `DialogAction::CallTools` and let rvoip
+run the tools:
+
+```rust,ignore
+// Still works
+async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction> {
+    let status = self.orders.status(&transcript.text).await?;
+    Ok(DialogAction::Say { text: format!("Your order is {status}."), voice: None })
+}
+```
+
+```rust
+// Optional in 0.6
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rvoip_core::error::Result;
+use rvoip_core::harness::{
+    AsrResult, DialogAction, DialogSession, Speech, ToolCall, ToolContext, ToolExecutor,
+    ToolOutcome, ToolResult,
+};
+use rvoip_core::AiAttachOptions;
+use serde_json::json;
+
+struct Orders;
+
+#[async_trait]
+impl ToolExecutor for Orders {
+    async fn call(&self, _context: &ToolContext, call: &ToolCall) -> ToolOutcome {
+        match call.name.as_str() {
+            "order_status" => ToolOutcome::Completed(json!("shipped")),
+            _ => ToolOutcome::failed("unknown tool"),
+        }
+    }
+}
+
+struct OrderAgent;
+
+#[async_trait]
+impl DialogSession for OrderAgent {
+    async fn turn(&mut self, transcript: &AsrResult) -> Result<DialogAction> {
+        let arguments = json!({ "question": transcript.text });
+        Ok(DialogAction::CallTools {
+            calls: vec![ToolCall::new("call_1", "order_status", arguments)],
+            say: Some(Speech::new("One moment while I check.")),
+        })
+    }
+
+    async fn on_tool_results(&mut self, results: Vec<ToolResult>) -> Result<DialogAction> {
+        let text = match results.first().map(|result| &result.outcome) {
+            Some(ToolOutcome::Completed(status)) => format!("Your order is {status}."),
+            _ => "I could not look that up.".into(),
+        };
+        Ok(DialogAction::Say { text, voice: None })
+    }
+}
+
+fn options() -> AiAttachOptions {
+    AiAttachOptions::new("orders").with_tools(Arc::new(Orders))
+}
+```
+
+Each call may take 10 seconds, or what `with_tool_timeout` sets.
+
+### In-process agents
+
+`InProcessAiSession` is unchanged, and nothing here breaks. Agents can now call
+tools too: see `InProcessAiAdapter::register_tools` in the
+[harness guide](../crates/extensions/rvoip-harness/README.md).
+
+### Test reference provider
+
+With the `test-reference` feature of `rvoip-harness`, `ReferenceDialogManager` is
+now `ReferenceDialogProvider`. Its constructor is the same. A test that called
+`turn` on the manager opens a session first, and calls `turn` on that.
+
+### Worth adopting
+
+None of these is needed to upgrade:
+
+- `DialogSession::reply_interrupted` says which reply the caller cut off and how
+  much of it was sent, so the agent's history can be right.
+- `AiAttachOptions::with_partial_results(true)` hands the caller's words to
+  `DialogSession::on_partial` before the sentence is final. It can add provider
+  cost.
+- [Example 11](../examples/11-ai-harness-demo/) is an agent that uses sessions,
+  tools, interruptions and keypresses, and runs without accounts or keys.
+
+## Upgrade checklist
+
+Search your code for what needs attention:
+
+```sh
+# AI agents
+rg 'DialogManager|register_dialog_manager|ReferenceDialogManager' --type rust
+rg 'attach_ai\(|AttachAi \{' --type rust
+rg 'DialogAction::' --type rust
+rg 'AiTerminalOutcome|"ended"' --type rust
+rg 'AiAttached \{|AiToolIntent \{' --type rust
+```
+
+Then build and test with the features you ship, and with `--all-features` if you
+can.

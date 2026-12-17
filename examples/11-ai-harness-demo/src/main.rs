@@ -1,247 +1,361 @@
-use std::collections::VecDeque;
-use std::sync::Mutex;
+//! A voice agent on a live rvoip call, with a scripted caller and scripted
+//! speech providers, and a self-check of what happened.
+//!
+//! `agent.rs` is the part to read first: it is what you write. `speech.rs`
+//! stands in for ASR and TTS providers, and this file for the phone call and
+//! the caller.
 
-use async_trait::async_trait;
-use bytes::Bytes;
+mod agent;
+mod speech;
+mod trace;
+
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
 use chrono::Utc;
-use rvoip_core_traits::ids::{AiAttachmentId, ConnectionId, ParticipantId, StreamId};
-use rvoip_core_traits::stream::{MediaFrame, StreamKind};
-use rvoip_harness::{
-    AiTerminalOutcome, AsrConfig, AsrProvider, AsrResult, AsrStream, DialogAction, DialogContext,
-    DialogProvider, DialogSession, RecordingSink, TtsAudioFormat, TtsPlayback, TtsProvider,
-    TtsRequest, VecRecordingSink,
-};
-use rvoip_vcon::{DialogKind, Party, VconBuilder};
+use rvoip_core::adapter::AdapterEvent;
+use rvoip_core::events::Event;
+use rvoip_core::stream::MediaFrame;
+use rvoip_core::AiAttachOptions;
+use rvoip_harness::{AiTerminalOutcome, RecordingSink, ToolOutcomeKind, VecRecordingSink};
+use rvoip_testkit::{accepted_inbound_call, AcceptedCall};
+use rvoip_vcon::{Party, VconBuilder};
+use tokio::sync::{mpsc, watch};
 
-struct FakeAsrProvider;
+use agent::{Line, ParcelDesk, ParcelSystem};
+use speech::{ScriptedAsr, ToneTts};
+use trace::{Moment, Trace};
 
-struct FakeAsrStream {
-    stream_id: StreamId,
-    speaker: ParticipantId,
-    queued: Mutex<VecDeque<AsrResult>>,
-}
-
-#[async_trait]
-impl AsrProvider for FakeAsrProvider {
-    async fn open_stream(
-        &self,
-        _conn: ConnectionId,
-        _config: AsrConfig,
-    ) -> rvoip_core_traits::error::Result<Box<dyn AsrStream>> {
-        Ok(Box::new(FakeAsrStream {
-            stream_id: StreamId::new(),
-            speaker: ParticipantId::from_string("part_caller"),
-            queued: Mutex::new(VecDeque::new()),
-        }))
-    }
-}
-
-#[async_trait]
-impl AsrStream for FakeAsrStream {
-    async fn push(&self, frame: MediaFrame) -> rvoip_core_traits::error::Result<()> {
-        let text = format!("caller said {} bytes", frame.payload.len());
-        self.queued
-            .lock()
-            .expect("fake ASR queue lock poisoned")
-            .push_back(AsrResult {
-                stream_id: self.stream_id.clone(),
-                speaker: Some(self.speaker.clone()),
-                text,
-                confidence: 1.0,
-                is_final: true,
-            });
-        Ok(())
-    }
-
-    async fn next(&self) -> Option<AsrResult> {
-        self.queued
-            .lock()
-            .expect("fake ASR queue lock poisoned")
-            .pop_front()
-    }
-
-    async fn close(&self) -> rvoip_core_traits::error::Result<()> {
-        Ok(())
-    }
-}
-
-/// Opens one session per call, so each call keeps its own state.
-struct FakeDialog;
-
-#[derive(Default)]
-struct FakeDialogSession {
-    turns: usize,
-}
-
-#[async_trait]
-impl DialogProvider for FakeDialog {
-    async fn open(
-        &self,
-        _context: DialogContext,
-    ) -> rvoip_core_traits::error::Result<Box<dyn DialogSession>> {
-        Ok(Box::new(FakeDialogSession::default()))
-    }
-}
-
-#[async_trait]
-impl DialogSession for FakeDialogSession {
-    async fn start(&mut self) -> rvoip_core_traits::error::Result<DialogAction> {
-        Ok(DialogAction::Say {
-            text: "hello, how can I help?".into(),
-            voice: Some("test-voice".into()),
-        })
-    }
-
-    async fn turn(
-        &mut self,
-        transcript: &AsrResult,
-    ) -> rvoip_core_traits::error::Result<DialogAction> {
-        self.turns += 1;
-        Ok(DialogAction::Say {
-            text: format!("ack {}: {}", self.turns, transcript.text),
-            voice: Some("test-voice".into()),
-        })
-    }
-
-    async fn close(&mut self, outcome: AiTerminalOutcome) {
-        println!("dialog {} after {} turn(s)", outcome.as_str(), self.turns);
-    }
-}
-
-struct FakeTtsProvider;
-
-struct FakeTtsPlayback {
-    next: Mutex<Option<MediaFrame>>,
-}
-
-#[async_trait]
-impl TtsProvider for FakeTtsProvider {
-    async fn synthesize(
-        &self,
-        request: TtsRequest,
-    ) -> rvoip_core_traits::error::Result<Box<dyn TtsPlayback>> {
-        Ok(Box::new(FakeTtsPlayback {
-            next: Mutex::new(Some(MediaFrame {
-                stream_id: StreamId::new(),
-                kind: StreamKind::Audio,
-                payload: Bytes::from(request.text),
-                timestamp_rtp: 0,
-                captured_at: Utc::now(),
-                payload_type: None,
-            })),
-        }))
-    }
-}
-
-#[async_trait]
-impl TtsPlayback for FakeTtsPlayback {
-    fn audio_format(&self) -> TtsAudioFormat {
-        TtsAudioFormat::PcmS16Le {
-            sample_rate_hz: 8_000,
-        }
-    }
-    async fn next_frame(&self) -> Option<MediaFrame> {
-        self.next
-            .lock()
-            .expect("fake TTS playback lock poisoned")
-            .take()
-    }
-
-    async fn cancel(&self) -> rvoip_core_traits::error::Result<()> {
-        Ok(())
-    }
-}
+type AnyError = Box<dyn std::error::Error + Send + Sync>;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let conn = ConnectionId::new();
-    let input = MediaFrame {
-        stream_id: StreamId::new(),
-        kind: StreamKind::Audio,
-        payload: Bytes::from_static(b"deterministic caller audio"),
-        timestamp_rtp: 0,
-        captured_at: Utc::now(),
-        payload_type: None,
-    };
-
-    let asr = FakeAsrProvider;
-    let asr_stream = asr.open_stream(conn.clone(), AsrConfig::default()).await?;
-    asr_stream.push(input).await?;
-    let transcript = asr_stream.next().await.expect("fake transcript");
-
-    // `Orchestrator::attach_ai` makes these calls on a live Connection.
-    let mut dialog = FakeDialog
-        .open(DialogContext::new(AiAttachmentId::new(), conn))
-        .await?;
-    if let DialogAction::Say { text, .. } = dialog.start().await? {
-        println!("greeting: {text}");
-    }
-    let response = match dialog.turn(&transcript).await? {
-        DialogAction::Say { text, voice } => {
-            let tts = FakeTtsProvider;
-            let playback = tts
-                .synthesize(TtsRequest {
-                    voice,
-                    text: text.clone(),
-                    sample_rate_hz: Some(8_000),
-                    destination_codec: None,
-                })
-                .await?;
-            let sink = VecRecordingSink::new("memory://ai-harness-demo.raw");
-            while let Some(frame) = playback.next_frame().await {
-                sink.write(frame).await?;
-            }
-            let artifact = sink.close().await?;
-            (text, artifact)
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => {
+            println!("PASS: the agent handled the whole call");
+            ExitCode::SUCCESS
         }
-        DialogAction::Listen => (
-            "listen".into(),
-            VecRecordingSink::new("memory://empty").close().await?,
-        ),
-        DialogAction::End => (
-            "end".into(),
-            VecRecordingSink::new("memory://empty").close().await?,
-        ),
-        // `DialogAction` can gain variants.
-        _ => return Err("unsupported dialog action".into()),
-    };
-    dialog.close(AiTerminalOutcome::Ended).await;
+        Err(error) => {
+            eprintln!("FAIL: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let mut builder = VconBuilder::new().subject("AI harness demo");
+async fn run() -> Result<(), AnyError> {
+    // An answered call, without a network. A SIP, WebRTC or other adapter
+    // gives your application the same `connection_id`.
+    let call = accepted_inbound_call(None).await;
+    let mut events = call.orch.subscribe_events();
+    let trace = Arc::new(Trace::new());
+
+    // Register the providers once; attach the agent to each call.
+    let (asr, lines) = ScriptedAsr::new();
+    let (finished, mut conversations) = mpsc::unbounded_channel();
+    let desk = ParcelDesk {
+        trace: Arc::clone(&trace),
+        finished,
+    };
+    let tts = ToneTts {
+        trace: Arc::clone(&trace),
+    };
+    let tools = ParcelSystem {
+        trace: Arc::clone(&trace),
+    };
+    call.orch
+        .register_asr_provider("parcel-desk", Arc::new(asr));
+    call.orch
+        .register_tts_provider("parcel-desk", Arc::new(tts));
+    call.orch
+        .register_dialog_provider("parcel-desk", Arc::new(desk));
+    let (line, recording) = open_line(&call)?;
+    call.orch
+        .attach_ai(
+            call.connection_id.clone(),
+            AiAttachOptions::new("parcel-desk")
+                .with_agent_version("1")
+                .with_tools(Arc::new(tools)),
+        )
+        .await?;
+
+    let caller = Caller {
+        call: &call,
+        trace: &trace,
+        lines,
+        heard_frames: line,
+    };
+    caller.follow_script().await?;
+
+    let conversation = tokio::time::timeout(Duration::from_secs(5), conversations.recv())
+        .await?
+        .ok_or("the agent kept no conversation")?;
+    let report = events_to_the_end(&mut events).await?;
+    let audio = recording.close().await?;
+    // The line carries G.711: 8 bytes a millisecond.
+    let recorded_ms = audio.bytes_written / 8;
+    println!("recording: {} bytes, {recorded_ms} ms", audio.bytes_written);
+    write_vcon(&conversation, recorded_ms);
+
+    check(&trace.moments(), &conversation, &report)
+}
+
+/// The caller's side of the line: silence in, as any phone sends, and the
+/// agent's audio out, which is recorded and counted.
+fn open_line(
+    call: &AcceptedCall,
+) -> Result<(watch::Receiver<u64>, Arc<VecRecordingSink>), AnyError> {
+    let silence = call.stream.inbound_sender();
+    let stream = Arc::clone(&call.stream);
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_millis(20));
+        let mut timestamp = 0_u32;
+        loop {
+            every.tick().await;
+            if silence
+                .send(stream.frame(vec![0xff_u8; 160], timestamp))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            timestamp = timestamp.wrapping_add(160);
+        }
+    });
+
+    let mut outbound = call.stream.take_outbound().ok_or("the line is in use")?;
+    let recording = Arc::new(VecRecordingSink::new("memory://parcel-desk.pcmu"));
+    let sink = Arc::clone(&recording);
+    let (heard, heard_frames) = watch::channel(0);
+    tokio::spawn(async move {
+        while let Some(frame) = outbound.recv().await {
+            let frame: MediaFrame = frame;
+            if sink.write(frame).await.is_err() {
+                return;
+            }
+            heard.send_modify(|frames| *frames += 1);
+        }
+    });
+    Ok((heard_frames, recording))
+}
+
+struct Caller<'a> {
+    call: &'a AcceptedCall,
+    trace: &'a Trace,
+    lines: mpsc::UnboundedSender<String>,
+    heard_frames: watch::Receiver<u64>,
+}
+
+impl Caller<'_> {
+    async fn follow_script(mut self) -> Result<(), AnyError> {
+        self.hear_all("Hello").await?;
+        self.say("Hi, it is order 4417.")?;
+
+        // The agent says "One moment" while the tool runs, then answers. Cut
+        // the answer off after about half a second.
+        self.hear_start("Your parcel arrives").await?;
+        self.say("Can it come on Wednesday instead?")?;
+
+        self.hear_all("I can move order").await?;
+        self.press('1').await?;
+
+        self.hear_all("Done").await?;
+        self.say("Thanks, bye.")?;
+        self.trace
+            .until("the agent ends", |m| matches!(m, Moment::Closed(_)))
+            .await?;
+        Ok(())
+    }
+
+    fn say(&self, text: &str) -> Result<(), AnyError> {
+        self.trace.add(Moment::CallerSaid(text.into()));
+        Ok(self.lines.send(text.into())?)
+    }
+
+    async fn press(&self, digit: char) -> Result<(), AnyError> {
+        self.trace.add(Moment::KeyPressed(digit));
+        let key = AdapterEvent::Dtmf {
+            connection_id: self.call.connection_id.clone(),
+            digits: digit.to_string(),
+            duration_ms: 100,
+        };
+        Ok(self.call.events.send(key).await?)
+    }
+
+    async fn hear_all(&self, start: &str) -> Result<(), AnyError> {
+        self.trace
+            .until(
+                start,
+                |m| matches!(m, Moment::AgentFinished(text) if text.starts_with(start)),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn hear_start(&mut self, start: &str) -> Result<(), AnyError> {
+        self.trace
+            .until(
+                start,
+                |m| matches!(m, Moment::AgentSpeaks(text) if text.starts_with(start)),
+            )
+            .await?;
+        let enough = *self.heard_frames.borrow() + 25;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.heard_frames.wait_for(|frames| *frames >= enough),
+        )
+        .await??;
+        Ok(())
+    }
+}
+
+/// What rvoip reported about the agent.
+#[derive(Default)]
+struct Report {
+    joined_as_participant: bool,
+    tools_completed: usize,
+    outcome: Option<AiTerminalOutcome>,
+}
+
+async fn events_to_the_end(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+) -> Result<Report, AnyError> {
+    let mut report = Report::default();
+    while report.outcome.is_none() {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await?? {
+            Event::AiAttached { participant_id, .. } => {
+                report.joined_as_participant = participant_id.is_some();
+            }
+            Event::AiToolCompleted {
+                outcome: ToolOutcomeKind::Completed,
+                ..
+            } => report.tools_completed += 1,
+            Event::AiTerminated { outcome, .. } => report.outcome = Some(outcome),
+            _ => {}
+        }
+    }
+    Ok(report)
+}
+
+/// Keep the conversation as a vCon, the standard record of one.
+fn write_vcon(conversation: &[Line], recorded_ms: u64) {
+    let mut builder = VconBuilder::new().subject("Parcel desk call");
     let caller = builder.party(Party {
         name: Some("Caller".into()),
         kind: Some("person".into()),
-        uuid: transcript.speaker.as_ref().map(ToString::to_string),
         ..Party::default()
     });
-    let bot = builder.party(Party {
-        name: Some("Deterministic Bot".into()),
+    let agent = builder.party(Party {
+        name: Some("Parcel desk".into()),
         kind: Some("bot".into()),
-        uuid: Some("part_bot".into()),
         ..Party::default()
     });
+    for line in conversation {
+        builder = match line {
+            Line::Caller(text) => builder.text(Utc::now(), caller, text.clone()),
+            Line::Agent { text, .. } => builder.text(Utc::now(), agent, text.clone()),
+        };
+    }
     let vcon = builder
-        .text(Utc::now(), caller, transcript.text.clone())
-        .text(Utc::now(), bot, response.0.clone())
         .recording(
             Utc::now(),
-            response.1.duration_ms as f64 / 1_000.0,
-            vec![caller, bot],
-            "audio/raw",
+            recorded_ms as f64 / 1_000.0,
+            vec![caller, agent],
+            "audio/basic",
         )
         .build();
+    println!("vcon: {} with {} dialogs", vcon.uuid, vcon.dialog.len());
+}
 
-    println!("transcript: {}", transcript.text);
-    println!("response: {}", response.0);
-    println!(
-        "recording: {} bytes at {}",
-        response.1.bytes_written, response.1.url
-    );
-    println!("vcon: {} dialogs={}", vcon.uuid, vcon.dialog.len());
-    println!(
-        "evidence: transcript + {:?} dialog + recording artifact",
-        DialogKind::Recording
-    );
+/// Fail unless everything the example is meant to show took place.
+fn check(moments: &[Moment], conversation: &[Line], report: &Report) -> Result<(), AnyError> {
+    let at = |wanted: &dyn Fn(&Moment) -> bool| moments.iter().position(wanted);
+    let finished =
+        |start: &str| at(&|m| matches!(m, Moment::AgentFinished(text) if text.starts_with(start)));
+    let in_order = |first: Option<usize>, then: Option<usize>| matches!((first, then), (Some(a), Some(b)) if a < b);
+    let interrupted: Vec<_> = moments
+        .iter()
+        .filter_map(|m| match m {
+            Moment::Interrupted { text, played_ms } => Some((text.as_str(), *played_ms)),
+            _ => None,
+        })
+        .collect();
 
-    Ok(())
+    let checks = [
+        (
+            "the agent greeted the caller first",
+            matches!(moments.first(), Some(Moment::AgentSpeaks(text)) if text.starts_with("Hello")),
+        ),
+        (
+            "the tool started while the agent was still speaking",
+            in_order(
+                at(&|m| *m == Moment::ToolStarted("find_order".into())),
+                finished("One moment"),
+            ),
+        ),
+        (
+            "the caller cut off one reply, part of which was heard",
+            matches!(interrupted[..], [(text, played_ms)]
+                if text.starts_with("Your parcel arrives") && played_ms >= 400)
+                && finished("Your parcel arrives").is_none(),
+        ),
+        (
+            "the agent's history says which reply was cut off",
+            conversation
+                .iter()
+                .filter(|line| {
+                    matches!(line, Line::Agent { cut_off_after_ms: Some(_), text }
+                        if text.starts_with("Your parcel arrives"))
+                })
+                .count()
+                == 1,
+        ),
+        (
+            "the agent remembered the order number",
+            finished("I can move order 4417").is_some(),
+        ),
+        (
+            "the key moved the delivery",
+            in_order(
+                at(&|m| *m == Moment::KeyPressed('1')),
+                at(&|m| *m == Moment::ToolDone("move_delivery".into())),
+            ) && finished("Done. Your parcel now arrives on Wednesday").is_some(),
+        ),
+        (
+            "rvoip reported both tool calls and the agent's Participant",
+            report.tools_completed == 2 && report.joined_as_participant,
+        ),
+        (
+            "the agent ended the conversation, and was closed once",
+            report.outcome == Some(AiTerminalOutcome::Ended)
+                && moments
+                    .iter()
+                    .filter(|m| matches!(m, Moment::Closed(_)))
+                    .eq([&Moment::Closed(AiTerminalOutcome::Ended)]),
+        ),
+    ];
+    let mut failed = 0;
+    for (what, passed) in checks {
+        println!("{} {what}", if passed { "ok  " } else { "FAIL" });
+        failed += usize::from(!passed);
+    }
+    match failed {
+        0 => Ok(()),
+        _ => Err(format!("{failed} of {} checks failed", checks.len()).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_example_passes_its_own_check() {
+        run().await.expect("self-check");
+    }
+
+    #[test]
+    fn the_check_fails_when_nothing_happened() {
+        assert!(check(&[], &[], &Report::default()).is_err());
+    }
 }

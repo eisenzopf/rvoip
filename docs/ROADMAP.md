@@ -93,8 +93,10 @@ state, can greet the caller, and is closed exactly once.
 - [x] Turn continuation after a tool result, with timeouts and cancellation.
 - [x] The same tools for in-process agents.
 - [x] Session start and end hooks, so providers can set up and release state.
-- [ ] A migration guide for existing `DialogManager` implementations. The change
-  entry and the design cover this step.
+- [x] A migration guide for existing `DialogManager` implementations:
+  [Migrating to 0.6](MIGRATING_0.6.md).
+- [x] An example agent with a tool:
+  [example 11](../examples/11-ai-harness-demo/).
 
 **Depends on:** nothing; the AI input events item builds on it.
 
