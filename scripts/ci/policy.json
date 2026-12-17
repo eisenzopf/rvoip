@@ -444,6 +444,7 @@
         "crates/extensions/rvoip-webex-byova/README.md",
         "crates/sip/sip-core/src/builder/builder.md",
         "crates/tools/rvoip-testkit/README.md",
+        "docs/MIGRATING_0.6.md",
         "rust-toolchain",
         "rust-toolchain.toml",
         "scripts/ci/fetch_webex_byova_protos.py",
