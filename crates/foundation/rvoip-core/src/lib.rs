@@ -265,3 +265,8 @@ pub mod signed_vcon {
     //! dep on rvoip-core.
     pub use rvoip_vcon::*;
 }
+
+/// Compiles the migration guide's Rust examples as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../../docs/MIGRATING_0.6.md")]
+struct MigrationGuideDoctests;

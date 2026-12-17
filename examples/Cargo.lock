@@ -4045,9 +4045,11 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
- "rvoip-core-traits",
+ "rvoip-core",
  "rvoip-harness",
+ "rvoip-testkit",
  "rvoip-vcon",
+ "serde_json",
  "tokio",
 ]
 
@@ -4543,6 +4545,18 @@ dependencies = [
  "tracing",
  "webpki-roots 1.0.12",
  "winapi",
+]
+
+[[package]]
+name = "rvoip-testkit"
+version = "0.5.11"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "rvoip-core",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # AI dialog sessions and tool calls (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 4 are
-implemented.
+Status: accepted on 2026-12-16 for 0.6. All delivery steps are
+implemented on `main`; no release contains them yet.
 Roadmap items: stateful dialog sessions (was #81), with parts of AI terminal
 lifecycle (#82), AI participant provenance (#98) and AI input events (#101).
 
@@ -335,7 +335,9 @@ release. The session outlives any one turn, the new types are
 2. `reply_interrupted`, partial results, and the event changes.
 3. `CallTools`, `ToolExecutor`, limits and tool events.
 4. Tools for in-process agents.
-5. An example agent with a tool, and the migration guide.
+5. An example agent with a tool
+   ([example 11](../../../../examples/11-ai-harness-demo/)), and the
+   [migration guide](../../../../docs/MIGRATING_0.6.md).
 
 ## Decisions (accepted 2026-12-16)
 

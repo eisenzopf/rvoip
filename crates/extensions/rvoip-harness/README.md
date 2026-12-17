@@ -137,6 +137,10 @@ chooses a tool's name and arguments, so validate them.
 Detaching the agent ends it as `AiTerminalOutcome::Cancelled`. A hangup or a
 drain ends it as `Ended`.
 
+[Example 11](../../../examples/11-ai-harness-demo) is such an agent on a live
+call, with a scripted caller. If you have a `DialogManager` from 0.5, see
+[Migrating to 0.6](../../../docs/MIGRATING_0.6.md).
+
 ## In-process AI connections
 
 `InProcessAiAdapter` turns an AI runtime into an ordinary outbound

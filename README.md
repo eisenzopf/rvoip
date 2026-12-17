@@ -319,9 +319,10 @@ see [`13-sip-to-amazon-connect`](examples/13-sip-to-amazon-connect).
 - **Your own pipeline.** [`rvoip-harness`](crates/extensions/rvoip-harness)
   gives you ASR, TTS, dialog, and recording provider traits, and
   [`rvoip-vcon`](crates/extensions/rvoip-vcon) emits signed vCon records of the
-  conversation. [`11-ai-harness-demo`](examples/11-ai-harness-demo) runs the
-  whole loop with deterministic providers, so you can see the shape before you
-  plug in a real model.
+  conversation. [`11-ai-harness-demo`](examples/11-ai-harness-demo) is
+  an agent that remembers the call, uses tools, and handles interruptions and
+  keypresses. It runs with scripted providers, so you can see the shape before
+  you plug in a real model.
 
 ## How it fits together
 
