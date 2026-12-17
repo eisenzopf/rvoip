@@ -80,6 +80,11 @@ any other event is returned for the adapter to map. Replies are the typed
 `ConversationOpenedReply`, `ConversationListReply`, and
 `ConversationClosedReply` in `state::events`.
 
+`conversation.close` hangs up the Conversation's calls, all at once and for at
+most 3 s (or `Config::session_end_timeout`, if that is shorter). It runs in its
+own task, so a call that is slow to hang up does not hold up the peer's other
+events, and `conversation.closed` is sent once the Conversation is closed.
+
 ## Features
 
 - `dev-dangerous` — disables client-side certificate verification. For tests

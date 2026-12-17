@@ -5590,3 +5590,68 @@ async fn provenance_shows_one_span_per_device_after_a_same_participant_handoff()
     );
     assert!(spans[1].2.is_none(), "the recording was still running");
 }
+
+/// Ending one Session hangs up its own call only. A call in another Session
+/// that was bridged to it stays up, unbridged.
+#[tokio::test]
+async fn ending_a_session_leaves_the_other_sessions_bridged_call_up() {
+    let (orch, _stream_a, _stream_b, ours, theirs, adapter) =
+        setup_two_connection_orchestrator_with_adapter(DEFAULT_TEST_CODEC, DEFAULT_TEST_CODEC)
+            .await;
+    let conversation = orch
+        .open_conversation(
+            rvoip_core::ids::TenantId::new(),
+            rvoip_core::conversation::ConversationPolicy::default(),
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("conversation");
+    let mut sessions = Vec::new();
+    for connection in [&ours, &theirs] {
+        let session = orch
+            .start_session(
+                conversation.clone(),
+                rvoip_core::session::SessionMedium::Voice,
+                vec![],
+            )
+            .await
+            .expect("session");
+        orch.route_inbound_connection(
+            connection.clone(),
+            rvoip_core::commands::InboundAction::Accept {
+                session_id: session.clone(),
+                participant_id: ParticipantId::new(),
+            },
+        )
+        .await
+        .expect("accept");
+        sessions.push(session);
+    }
+    orch.bridge_connections(ours.clone(), theirs.clone())
+        .await
+        .expect("bridge");
+    let mut events = orch.subscribe_events();
+
+    let report = orch
+        .end_session(sessions[0].clone(), AdapterEndReason::Normal)
+        .await
+        .expect("end session");
+    assert_eq!(report.connections.len(), 1);
+    assert_eq!(*adapter.ended.lock().unwrap(), vec![ours.clone()]);
+    adapter.announce_end(ours.clone()).await;
+    wait_for_active_bridge_count(&orch, 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(orch.connection_transport(&theirs).is_ok());
+    assert_eq!(orch.session_of(&theirs), Some(sessions[1].clone()));
+    let (mut unbridged, mut ended) = (0, Vec::new());
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::ConnectionsUnbridged { .. } => unbridged += 1,
+            Event::SessionEnded { session_id, .. } => ended.push(session_id),
+            _ => {}
+        }
+    }
+    assert_eq!(unbridged, 1);
+    assert_eq!(ended, vec![sessions[0].clone()]);
+}

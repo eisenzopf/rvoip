@@ -240,8 +240,9 @@ attached agents. What differs:
   `RunningTools::cancel_on_speech`, which cancels only the calls that opted in.
 - **End.** Dropping the `RunningTools` cancels its calls, and so does the end of
   the agent's session, however it ends. A `RunningTools` kept past the end returns
-  the cancelled results. `Orchestrator::end_session` leaves Connections, and so
-  the agent and its tools, running; `end_session_bounded` ends them too.
+  the cancelled results. `Orchestrator::end_session` ends the agent with the
+  rest of the call, so a tool may use it to hang up;
+  `end_session_keep_connections` leaves the agent and its tools running.
 
 `resource_snapshot` exposes only aggregate live route, active/held session,
 session-task, and media-task counts for leak checks.

@@ -209,6 +209,56 @@ struct ConnectionEntry {
     normalized_lifecycle_was_visible: bool,
     deferred_authentication: Option<DeferredAuthentication>,
     deferred_principal_authentication: Option<DeferredPrincipalAuthentication>,
+    /// What became of the application's own `end_connection`, so ending the
+    /// Session afterwards neither repeats it nor waits for it again.
+    end_request: ConnectionEndRequest,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ConnectionEndRequest {
+    /// Never asked, or the adapter refused.
+    #[default]
+    None,
+    /// An `end_connection` is waiting for the adapter.
+    InFlight,
+    /// The adapter accepted the end; its terminal event is on the way.
+    Accepted,
+    /// The caller gave up (dropped `end_connection`) before the adapter
+    /// answered.
+    Abandoned,
+}
+
+/// Tracks one `end_connection` call in its [`ConnectionEntry`].
+struct ConnectionEndRequestGuard<'a> {
+    core: &'a Orchestrator,
+    connection_id: ConnectionId,
+    outcome: ConnectionEndRequest,
+}
+
+impl<'a> ConnectionEndRequestGuard<'a> {
+    fn begin(core: &'a Orchestrator, connection_id: ConnectionId) -> Self {
+        core.note_end_request(&connection_id, ConnectionEndRequest::InFlight);
+        Self {
+            core,
+            connection_id,
+            outcome: ConnectionEndRequest::Abandoned,
+        }
+    }
+
+    fn answered(mut self, accepted: bool) {
+        self.outcome = if accepted {
+            ConnectionEndRequest::Accepted
+        } else {
+            ConnectionEndRequest::None
+        };
+    }
+}
+
+impl Drop for ConnectionEndRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.core
+            .note_end_request(&self.connection_id, self.outcome);
+    }
 }
 
 struct InboundAdmissionTerminalSignal {
@@ -601,6 +651,19 @@ impl ConnectionLifecycleTaskSupervisor {
         tasks.len()
     }
 
+    /// Wait for the tasks running now to finish, until `deadline`. Unlike
+    /// [`Self::drain`] this aborts nothing and stays open. Only shutdown
+    /// calls it, so it polls.
+    async fn settle_until(&self, deadline: tokio::time::Instant) {
+        while self.task_count() > 0 {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline.min(now + Duration::from_millis(5))).await;
+        }
+    }
+
     async fn drain(&self) {
         let _drain = self.drain_lock.lock().await;
         let mut tasks = {
@@ -622,8 +685,9 @@ impl ConnectionLifecycleTaskSupervisor {
     }
 }
 
-/// Finalizes a Session whose [`Orchestrator::end_session_bounded`] future
-/// was dropped before it finished, so the Session never stays `Ending`.
+/// Finalizes a Session whose [`Orchestrator::end_session`] future was dropped
+/// before it finished, so the Session never stays `Ending`. The hang-ups it
+/// started are supervised and carry on.
 struct FinalizeOnDrop<'a> {
     core: &'a Orchestrator,
     /// `None` once the shutdown completed normally.
@@ -637,7 +701,8 @@ impl Drop for FinalizeOnDrop<'_> {
             return;
         };
         // Finalization may spawn vCon work; without a runtime the Session
-        // stays `Ending` and a later `end_session` finalizes it.
+        // stays `Ending` and a later `end_session` finalizes it once its own
+        // time limit passes.
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -1807,6 +1872,11 @@ pub struct Orchestrator {
     /// Owns adapter normalizers and asynchronous connection side effects so
     /// shutdown can abort and join them deterministically.
     connection_lifecycle_tasks: ConnectionLifecycleTaskSupervisor,
+    /// Hang-ups started by ending a Session. Each is bounded by that end's
+    /// time limit and outlives a caller that stops waiting.
+    session_hangup_tasks: ConnectionLifecycleTaskSupervisor,
+    /// Wakes callers waiting for another caller's Session end.
+    session_ended: Notify,
     periodic_tasks: ConnectionLifecycleTaskSupervisor,
     /// Abort handle of the most recent worker per periodic kind. A kind is
     /// running only while its handle reports unfinished, so a worker that
@@ -2982,6 +3052,10 @@ impl Orchestrator {
             connection_lifecycle_tasks: ConnectionLifecycleTaskSupervisor::new(
                 setup_capacity.saturating_mul(4).max(64),
             ),
+            session_hangup_tasks: ConnectionLifecycleTaskSupervisor::new(
+                setup_capacity.saturating_mul(4).max(64),
+            ),
+            session_ended: Notify::new(),
             periodic_tasks: ConnectionLifecycleTaskSupervisor::new(PERIODIC_TASK_CAPACITY),
             periodic_workers: Mutex::new(HashMap::new()),
             self_weak: OnceLock::new(),
@@ -3102,6 +3176,10 @@ impl Orchestrator {
             connection_lifecycle_tasks: ConnectionLifecycleTaskSupervisor::new(
                 setup_capacity.saturating_mul(4).max(64),
             ),
+            session_hangup_tasks: ConnectionLifecycleTaskSupervisor::new(
+                setup_capacity.saturating_mul(4).max(64),
+            ),
+            session_ended: Notify::new(),
             periodic_tasks: ConnectionLifecycleTaskSupervisor::new(PERIODIC_TASK_CAPACITY),
             periodic_workers: Mutex::new(HashMap::new()),
             self_weak: OnceLock::new(),
@@ -3374,10 +3452,13 @@ impl Orchestrator {
     /// This is a terminal shutdown operation: adapter registration and new
     /// connection-side background work are rejected after it begins. Drain
     /// prepared outbound connections first so their cleanup events can still
-    /// be normalized before calling this method.
+    /// be normalized before calling this method. Hang-ups that ending a
+    /// Session started and that are still running are stopped;
+    /// [`Self::drain_sessions`] waits for them first.
     pub async fn drain_connection_lifecycle_tasks(&self) {
         self.drain_playback_tasks().await;
         self.drain_periodic_tasks().await;
+        self.session_hangup_tasks.drain().await;
         self.connection_lifecycle_tasks.drain().await;
     }
 
@@ -3436,11 +3517,12 @@ impl Orchestrator {
         self.periodic_tasks.task_count()
     }
 
-    /// Number of retained adapter-normalizer and connection-side-effect
-    /// tasks. Completed tasks are reaped before the value is returned.
+    /// Number of retained adapter-normalizer, connection-side-effect and
+    /// Session hang-up tasks. Completed tasks are reaped before the value is
+    /// returned.
     #[must_use]
     pub fn connection_lifecycle_task_count(&self) -> usize {
-        self.connection_lifecycle_tasks.task_count()
+        self.connection_lifecycle_tasks.task_count() + self.session_hangup_tasks.task_count()
     }
 
     async fn run_prepared_outbound_supervisor(
@@ -4852,6 +4934,7 @@ impl Orchestrator {
                     normalized_lifecycle_was_visible: false,
                     deferred_authentication: None,
                     deferred_principal_authentication: None,
+                    end_request: ConnectionEndRequest::None,
                 },
             );
         }
@@ -5050,6 +5133,7 @@ impl Orchestrator {
                     normalized_lifecycle_was_visible: false,
                     deferred_authentication: None,
                     deferred_principal_authentication: None,
+                    end_request: ConnectionEndRequest::None,
                 },
             );
         }
@@ -5342,6 +5426,7 @@ impl Orchestrator {
                 normalized_lifecycle_was_visible: false,
                 deferred_authentication: None,
                 deferred_principal_authentication: None,
+                end_request: ConnectionEndRequest::None,
             },
         );
         Ok(ConnectionLifecycleTicket {
@@ -7302,6 +7387,7 @@ impl Orchestrator {
                     end_reason: Some(EndReason::Failed {
                         detail: crate::store::RECOVERED_SESSION_FAILURE_DETAIL.to_owned(),
                     }),
+                    hung_up: HashSet::new(),
                 };
                 self.sessions
                     .insert(recorded.id.clone(), Arc::new(RwLock::new(session)));
@@ -7953,9 +8039,10 @@ impl Orchestrator {
 
     /// Close a Conversation. `force=false` rejects with `InvalidState`
     /// when any Session under the Conversation is still active;
-    /// `force=true` first ends those Sessions (best-effort), then
-    /// transitions the Conversation to Closed and emits
-    /// `Event::ConversationClosed`. Closing an already-Closed
+    /// `force=true` first ends those Sessions, all at once and each as
+    /// [`Self::end_session`] does it, so their calls are hung up within
+    /// [`Config::session_end_timeout`]. It then transitions the Conversation
+    /// to Closed and emits `Event::ConversationClosed`. Closing an already-Closed
     /// Conversation is a no-op (idempotent).
     #[instrument(skip(self), fields(conversation_id = %id, force))]
     pub async fn close_conversation(&self, id: ConversationId, force: bool) -> Result<()> {
@@ -7992,9 +8079,19 @@ impl Orchestrator {
         }
 
         if force {
-            for sid in active_sessions {
-                let _ = self.end_session(sid, EndReason::Normal).await;
-            }
+            let mut ending: Vec<_> = active_sessions
+                .into_iter()
+                .map(|sid| Box::pin(self.end_session(sid, EndReason::Normal)))
+                .collect();
+            std::future::poll_fn(|cx| {
+                ending.retain_mut(|end| end.as_mut().poll(cx).is_pending());
+                if ending.is_empty() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
         }
 
         let now = Utc::now();
@@ -8189,6 +8286,7 @@ impl Orchestrator {
             started_at: now,
             ended_at: None,
             end_reason: None,
+            hung_up: HashSet::new(),
         };
         self.sessions
             .insert(sid.clone(), Arc::new(RwLock::new(session)));
@@ -8234,49 +8332,95 @@ impl Orchestrator {
         Ok(sid)
     }
 
-    /// End a Session. Transitions state to `Ended`, drops multi-party
-    /// subscriptions, clears the reverse Connection→Session index, tears
-    /// down AI attachments on the Session's Connections (bounded provider
-    /// teardown, as on detach), and emits `Event::SessionEnded`. Idempotent: ending an already-
-    /// Ended or Failed Session returns `Ok(())`.
-    #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
-    pub async fn end_session(&self, session_id: SessionId, reason: EndReason) -> Result<()> {
-        self.end_session_inner(session_id, reason).map(|_| ())
-    }
-
-    /// End a Session and each of its transport Connections, within a time
-    /// bound, before finalizing it.
+    /// End a Session and hang up its calls.
     ///
     /// The order is:
     /// 1. The Session moves to [`SessionState::Ending`]. From here on it
     ///    admits no new Connection or Participant (inbound accept, outbound
     ///    originate and `join_session` are refused).
-    /// 2. Every member Connection is ended through its adapter, all at once,
-    ///    each under `per_connection_timeout`. A Connection that has already
-    ///    gone away counts as [`ConnectionShutdownOutcome::Ended`](crate::session::ConnectionShutdownOutcome::Ended); an
-    ///    adapter that does not answer in time is abandoned and reported as
-    ///    [`ConnectionShutdownOutcome::TimedOut`](crate::session::ConnectionShutdownOutcome::TimedOut).
-    ///    An inbound Connection not yet published to the application (still
-    ///    being admitted) cannot be ended through its adapter yet and is
-    ///    reported as [`ConnectionShutdownOutcome::Failed`](crate::session::ConnectionShutdownOutcome::Failed).
-    /// 3. The Session is finalized exactly as [`Self::end_session`] does it
-    ///    (vCon, recording links, AI teardown, `SessionEnded`), whatever the
-    ///    Connection outcomes were.
+    /// 2. Every member Connection is ended through its adapter, all at once:
+    ///    a SIP call gets its BYE (or CANCEL, while it still rings), a WebRTC
+    ///    peer is closed, an in-process AI agent ends and its running tools
+    ///    are cancelled. Each may take up to [`Config::session_end_timeout`]
+    ///    (5 s by default). One that has already gone away, or that
+    ///    [`Self::end_connection`] already ended, counts as
+    ///    [`ConnectionShutdownOutcome::Ended`](crate::session::ConnectionShutdownOutcome::Ended)
+    ///    and is not asked again.
+    /// 3. The Session is finalized, whatever the outcomes were: subscriptions
+    ///    and the Connection bindings are dropped, AI attachments are torn
+    ///    down, the vCon is written and its recordings linked, and
+    ///    `Event::SessionEnded` is emitted.
     ///
-    /// [`Self::end_session`] is unchanged and still leaves the Connections to
-    /// the caller. A Session that already ended returns a report with
-    /// `finalized == false` and no Connections. A Session that is already
-    /// `Ending` (another bounded shutdown is waiting on its Connections, or
-    /// one was abandoned) is finalized at once, with no Connections in the
-    /// report; the other shutdown then reports `finalized == false`.
-    /// If this future is dropped before it completes, the Session is
-    /// finalized on drop, so it never stays `Ending`.
+    /// Each Connection still reports its own `ConnectionEnded` (or
+    /// `ConnectionFailed`) once; whether that comes before or after
+    /// `SessionEnded` is not guaranteed. A Connection that did not answer in
+    /// time stays registered until its adapter gives it up.
+    /// [`Session::hung_up`] lists the Connections this end hung up.
+    ///
+    /// Ending an already ended Session does nothing and returns a report with
+    /// `finalized == false`. When another caller is already ending it, this
+    /// call waits for that one, for at most its own time limit, and then
+    /// finalizes the Session itself if it has to; the first caller's reason
+    /// is kept. So once any call returns, the Session has ended. Dropping
+    /// this future finalizes the Session at once; the hang-ups it started
+    /// carry on, within the same time limit, until
+    /// [`Self::drain_connection_lifecycle_tasks`]. An agent or tool may
+    /// therefore end its own Session.
+    ///
+    /// Only this Session's own Connections are hung up. A call in another
+    /// Session that was bridged to one of them stays up, unbridged. A
+    /// recording of the whole Session keeps running, without its legs, until
+    /// [`Self::stop_recording`] or a drain. A transfer still in progress is
+    /// not waited for.
+    ///
+    /// Use [`Self::end_session_bounded`] to choose the time limit, or
+    /// [`Self::end_session_keep_connections`] to leave the calls up.
+    #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
+    pub async fn end_session(
+        &self,
+        session_id: SessionId,
+        reason: EndReason,
+    ) -> Result<crate::session::SessionShutdownReport> {
+        self.end_session_within(session_id, reason, self.config.session_end_timeout)
+            .await
+    }
+
+    /// [`Self::end_session`] with an explicit time limit per Connection
+    /// instead of [`Config::session_end_timeout`].
     #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
     pub async fn end_session_bounded(
         &self,
         session_id: SessionId,
         reason: EndReason,
         per_connection_timeout: Duration,
+    ) -> Result<crate::session::SessionShutdownReport> {
+        self.end_session_within(session_id, reason, per_connection_timeout)
+            .await
+    }
+
+    /// End a Session but leave its Connections up.
+    ///
+    /// The Session is finalized at once, as in step 3 of
+    /// [`Self::end_session`]. Its Connections lose their Session and any
+    /// attached AI, and stay connected: they can join another Session
+    /// ([`Self::route_inbound_connection`]) or be ended with
+    /// [`Self::end_connection`]. Ending an already ended Session is a no-op.
+    /// When another caller is already hanging up this Session's calls, this
+    /// only finalizes the Session; it does not save the calls.
+    #[instrument(skip(self), fields(session_id = %session_id, reason = ?reason))]
+    pub async fn end_session_keep_connections(
+        &self,
+        session_id: SessionId,
+        reason: EndReason,
+    ) -> Result<()> {
+        self.end_session_inner(session_id, reason).map(|_| ())
+    }
+
+    async fn end_session_within(
+        &self,
+        session_id: SessionId,
+        reason: EndReason,
+        limit: Duration,
     ) -> Result<crate::session::SessionShutdownReport> {
         use crate::session::{ConnectionShutdownOutcome, SessionShutdownReport};
 
@@ -8300,14 +8444,15 @@ impl Orchestrator {
                     // Binding commits check the state under this lock, so no
                     // Connection joins after this snapshot.
                     sess.state = SessionState::Ending;
+                    sess.end_reason = Some(reason.clone());
                     Some(sess.connections.keys().cloned().collect::<Vec<_>>())
                 }
             }
         };
         let Some(members) = members else {
-            // Already Ending: finalize rather than wait on someone else's
-            // (possibly abandoned) shutdown.
-            let finalized = self.end_session_inner(session_id.clone(), reason)?;
+            let finalized = self
+                .finish_ending_session(&sess_arc, session_id.clone(), reason, limit)
+                .await?;
             return Ok(SessionShutdownReport {
                 session_id,
                 connections: Vec::new(),
@@ -8322,18 +8467,60 @@ impl Orchestrator {
             reason: reason.clone(),
         };
 
+        // Who is still up, and what the application already asked of them.
+        // Read outside the Session lock: binding takes the two the other way
+        // round.
+        let members: Vec<_> = members
+            .into_iter()
+            .map(|id| {
+                let request = self.connections.get(&id).map(|entry| entry.end_request);
+                (id, request)
+            })
+            .collect();
+        let hung_up: HashSet<ConnectionId> = members
+            .iter()
+            .filter(|(_, request)| {
+                request.is_some_and(|request| request != ConnectionEndRequest::Accepted)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !hung_up.is_empty() {
+            sess_arc.write().expect("session lock poisoned").hung_up = hung_up;
+        }
+
         let mut connections = Vec::with_capacity(members.len());
-        let mut ending = tokio::task::JoinSet::new();
-        for connection_id in members {
-            match self.adapter_for_cleanup(&connection_id) {
-                Ok(adapter) => {
-                    let reason = reason.clone();
-                    ending.spawn(async move {
-                        let outcome = match tokio::time::timeout(
-                            per_connection_timeout,
-                            adapter.end(connection_id.clone(), reason),
-                        )
-                        .await
+        let mut ending = Vec::with_capacity(members.len());
+        // Only used when the supervisor is full or draining.
+        let mut unsupervised = tokio::task::JoinSet::new();
+        for (connection_id, request) in members {
+            // Gone already, or its `end_connection` succeeded.
+            if matches!(request, None | Some(ConnectionEndRequest::Accepted)) {
+                connections.push((connection_id, ConnectionShutdownOutcome::Ended));
+                continue;
+            }
+            let adapter = match self.adapter_for_cleanup(&connection_id) {
+                Ok(adapter) => adapter,
+                Err(RvoipError::ConnectionNotFound(_)) => {
+                    connections.push((connection_id, ConnectionShutdownOutcome::Ended));
+                    continue;
+                }
+                Err(error) => {
+                    connections.push((
+                        connection_id,
+                        ConnectionShutdownOutcome::Failed {
+                            error: error.to_string(),
+                        },
+                    ));
+                    continue;
+                }
+            };
+            let (done, outcome) = oneshot::channel();
+            let hang_up = {
+                let connection_id = connection_id.clone();
+                let reason = reason.clone();
+                async move {
+                    let outcome =
+                        match tokio::time::timeout(limit, adapter.end(connection_id, reason)).await
                         {
                             Ok(Ok(())) | Ok(Err(RvoipError::ConnectionNotFound(_))) => {
                                 ConnectionShutdownOutcome::Ended
@@ -8343,33 +8530,36 @@ impl Orchestrator {
                             },
                             Err(_) => ConnectionShutdownOutcome::TimedOut,
                         };
-                        (connection_id, outcome)
-                    });
+                    let _ = done.send(outcome);
                 }
-                // Already forgotten: the Connection ended on its own.
-                Err(RvoipError::ConnectionNotFound(_)) => {
-                    connections.push((connection_id, ConnectionShutdownOutcome::Ended));
-                }
-                Err(error) => connections.push((
-                    connection_id,
-                    ConnectionShutdownOutcome::Failed {
-                        error: error.to_string(),
-                    },
-                )),
+            };
+            if let Err(hang_up) = self.session_hangup_tasks.try_spawn(hang_up) {
+                unsupervised.spawn(hang_up);
+            }
+            if request == Some(ConnectionEndRequest::Abandoned) {
+                // The application already waited for this one and gave up.
+                // Ask again, but do not make it wait twice.
+                connections.push((connection_id, ConnectionShutdownOutcome::TimedOut));
+            } else {
+                ending.push((connection_id, outcome));
             }
         }
-        while let Some(joined) = ending.join_next().await {
-            match joined {
-                Ok(entry) => connections.push(entry),
-                Err(error) => warn!(%error, "bounded connection end task failed"),
-            }
+        for (connection_id, outcome) in ending {
+            // The sender only goes away unanswered when shutdown stops the
+            // hang-up, or the adapter panics.
+            let outcome = outcome
+                .await
+                .unwrap_or_else(|_| ConnectionShutdownOutcome::Failed {
+                    error: "the hang-up was stopped before it finished".into(),
+                });
+            connections.push((connection_id, outcome));
         }
         for (connection_id, outcome) in &connections {
             if *outcome != ConnectionShutdownOutcome::Ended {
                 warn!(
                     connection_id = %connection_id,
                     ?outcome,
-                    "connection did not end cleanly during bounded session shutdown"
+                    "connection did not end cleanly while its session was ended"
                 );
             }
         }
@@ -8383,6 +8573,33 @@ impl Orchestrator {
         })
     }
 
+    /// Wait up to `limit` for another caller to finish ending this Session,
+    /// then finalize it here if that did not happen. Returns whether this
+    /// call finalized it.
+    async fn finish_ending_session(
+        &self,
+        session: &RwLock<Session>,
+        session_id: SessionId,
+        reason: EndReason,
+        limit: Duration,
+    ) -> Result<bool> {
+        let finished = async {
+            loop {
+                let ended = self.session_ended.notified();
+                tokio::pin!(ended);
+                // Register before looking, so the wake-up cannot be missed.
+                ended.as_mut().enable();
+                let state = session.read().expect("session lock poisoned").state;
+                if matches!(state, SessionState::Ended | SessionState::Failed) {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, finished).await;
+        self.end_session_inner(session_id, reason)
+    }
+
     /// Drain every Session for process shutdown, within one budget.
     ///
     /// In order:
@@ -8391,8 +8608,10 @@ impl Orchestrator {
     /// 2. Every live Session is ended through [`Self::end_session_bounded`],
     ///    all at once, so each transport Connection is asked to end. A
     ///    Session whose shutdown does not finish in the budget, or that
-    ///    another shutdown was already ending, is finalized directly and
+    ///    another caller was already ending, is finalized directly and
     ///    listed in [`SessionDrainReport::sessions_forced`](crate::session::SessionDrainReport::sessions_forced).
+    ///    Hang-ups still running for a Session that already ended get the
+    ///    same share of the budget to finish.
     /// 3. Remaining recordings are stopped, then transcriptions and AI
     ///    attachments are drained together
     ///    ([`Self::drain_ai_and_transcriptions`]; terminal for both).
@@ -8412,6 +8631,7 @@ impl Orchestrator {
         // 2. End every live Session, all at once. Leave a quarter of the
         // budget for finalizing stragglers and the provider drains.
         let per_connection_timeout = budget.saturating_mul(3) / 4;
+        let hang_up_deadline = tokio::time::Instant::now() + per_connection_timeout;
         let live: Vec<SessionId> = self
             .sessions
             .iter()
@@ -8490,6 +8710,12 @@ impl Orchestrator {
             }
         }
 
+        // Hang-ups whose caller stopped waiting (or whose Session was just
+        // finalized above) still get their share of the budget.
+        self.session_hangup_tasks
+            .settle_until(hang_up_deadline)
+            .await;
+
         // 3. Recordings, then transcriptions and AI.
         let recording_ids: Vec<_> = self
             .recordings
@@ -8555,8 +8781,9 @@ impl Orchestrator {
         }
     }
 
-    /// Body of [`Self::end_session`]. Returns `true` when this call
-    /// finalized the Session, `false` when it had already ended.
+    /// Finalize a Session without touching its Connections. Returns `true`
+    /// when this call finalized it, `false` when it had already ended. A
+    /// reason recorded when the end began is kept.
     fn end_session_inner(&self, session_id: SessionId, reason: EndReason) -> Result<bool> {
         let sess_arc = self
             .sessions
@@ -8572,7 +8799,7 @@ impl Orchestrator {
             }
             sess.state = SessionState::Ended;
             sess.ended_at = Some(now);
-            sess.end_reason = Some(reason);
+            sess.end_reason.get_or_insert(reason);
             self.release_session_admission(&session_id);
             // Binding commits insert the membership and the reverse index
             // together under this session lock and refuse an Ended session,
@@ -8605,6 +8832,7 @@ impl Orchestrator {
         }
 
         self.finalize_ended_session(session_id, conv_id, now);
+        self.session_ended.notify_waiters();
         Ok(true)
     }
 
@@ -12590,7 +12818,20 @@ impl Orchestrator {
         reason: EndReason,
     ) -> Result<()> {
         let adapter = self.adapter_for_cleanup(&connection_id)?;
-        adapter.end(connection_id, reason).await
+        let request = ConnectionEndRequestGuard::begin(self, connection_id.clone());
+        let result = adapter.end(connection_id, reason).await;
+        request.answered(result.is_ok());
+        result
+    }
+
+    /// Record how far an `end_connection` got. An accepted end stays
+    /// accepted; a Connection that is already gone needs no record.
+    fn note_end_request(&self, connection_id: &ConnectionId, request: ConnectionEndRequest) {
+        if let Some(mut entry) = self.connections.get_mut(connection_id) {
+            if entry.end_request != ConnectionEndRequest::Accepted {
+                entry.end_request = request;
+            }
+        }
     }
 
     pub async fn hold(&self, connection_id: ConnectionId) -> Result<()> {
@@ -18144,6 +18385,7 @@ mod cross_crate_publisher_tests {
                 normalized_lifecycle_was_visible: false,
                 deferred_authentication: None,
                 deferred_principal_authentication: None,
+                end_request: ConnectionEndRequest::None,
             },
         );
         assert!(orchestrator.ensure_connection_lifecycle(connection_id));

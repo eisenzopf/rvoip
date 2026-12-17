@@ -276,8 +276,8 @@ both kinds of agent behave alike. One runner in rvoip-core serves both.
 - **End.** When the session ends, by a hangup, a drain, its own return or the
   adapter's shutdown, running calls are cancelled, each is reported once, and a
   `RunningTools` the agent kept returns those results. `Orchestrator::end_session`
-  leaves Connections to the caller, so it does not end an in-process agent or its
-  tools; `end_session_bounded` does.
+  ends in-process agents with the rest of the call, also when one of their own
+  tools calls it; `end_session_keep_connections` leaves them running.
 - **Events** name the agent's own Connection and Participant, and
   `ToolContext::attachment_id` is `None`.
 

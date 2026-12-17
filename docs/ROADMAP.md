@@ -441,13 +441,19 @@ outcome. (#589)
       then finalize.
 - [x] A per-adapter time bound, and what happens when an adapter does not answer.
 - [x] Report the outcome per Connection.
-- [ ] Tests for the race where a Connection joins during shutdown.
+- [x] Tests for the race where a Connection joins during shutdown.
 
 **Depends on:** nothing.
 
 **Decision (2026-12-12):** `end_session` keeps its current behaviour in 0.5.x; `end_session_bounded` is the opt-in path. Making `end_session` end transport Connections by default is a 0.6 change.
 
-**Target:** 0.6 (breaking) to make this the default `end_session` behaviour; the remaining test is additive.
+**Done for 0.6:** `end_session`, and `close_conversation` with `force`, hang up
+every call within `Config::session_end_timeout` (5 s by default) and report each
+outcome. `end_session_keep_connections` keeps the old behaviour. Calls bridged
+from another Session stay up, and a recording of the whole Session runs until it
+is stopped, as before.
+
+**Target:** 0.6 (breaking).
 
 ---
 

@@ -13,7 +13,9 @@ use rvoip_core::connection::{Direction, Transport};
 use rvoip_core::conversation::ConversationPolicy;
 use rvoip_core::error::Result;
 use rvoip_core::events::Event;
-use rvoip_core::ids::{ConnectionId, ConversationId, ParticipantId, SessionId, TenantId};
+use rvoip_core::ids::{
+    AiSessionId, ConnectionId, ConversationId, ParticipantId, SessionId, TenantId,
+};
 use rvoip_core::session::SessionMedium;
 use rvoip_core::{Config, Orchestrator};
 use rvoip_harness::{
@@ -220,6 +222,12 @@ impl Lab {
             .start_session(self.conversation.clone(), SessionMedium::Voice, vec![])
             .await
             .expect("start session");
+        self.join(&session, tools).await
+    }
+
+    /// Another agent in `session`.
+    async fn join(&mut self, session: &SessionId, tools: Option<&str>) -> Call {
+        let session = session.clone();
         let participant = ParticipantId::new();
         let handle = self
             .orchestrator
@@ -236,6 +244,8 @@ impl Lab {
                 )
                 .with_transport(Transport::InProcessAi)
                 .with_context(AiOriginateContext {
+                    // The adapter's default is one agent per Session.
+                    ai_session_id: Some(AiSessionId::new()),
                     providers: AiProviderReferences {
                         tools: tools.map(Into::into),
                         ..AiProviderReferences::default()
@@ -644,10 +654,9 @@ async fn however_the_call_ends_each_running_call_is_cancelled_once() {
                 .await
                 .expect("hang up"),
             End::EndSession => {
-                // `end_session` alone leaves the Connection, and so the agent.
                 let report = lab
                     .orchestrator
-                    .end_session_bounded(call.session.clone(), EndReason::Normal, DEADLINE)
+                    .end_session(call.session.clone(), EndReason::Normal)
                     .await
                     .expect("end session");
                 assert!(report.finalized);
@@ -680,6 +689,72 @@ async fn however_the_call_ends_each_running_call_is_cancelled_once() {
         assert_eq!(late[0].outcome, ToolOutcome::Cancelled, "{end:?}");
         assert!(lab.started.try_recv().is_err(), "{end:?}");
     }
+}
+
+/// A "hang up" tool: ends the Session of the call it runs for.
+struct HangUp {
+    orchestrator: Weak<Orchestrator>,
+    session: SessionId,
+    started: mpsc::UnboundedSender<()>,
+}
+
+#[async_trait]
+impl ToolExecutor for HangUp {
+    async fn call(&self, _: &ToolContext, _: &ToolCall) -> ToolOutcome {
+        let _ = self.started.send(());
+        if let Some(orchestrator) = self.orchestrator.upgrade() {
+            let _ = orchestrator
+                .end_session(self.session.clone(), EndReason::Normal)
+                .await;
+        }
+        ToolOutcome::Completed("hung up".into())
+    }
+}
+
+/// The tool waits for its own agent to end, which waits for the tool. That
+/// must settle at once, and every other agent in the Session ends too.
+#[tokio::test]
+async fn an_agents_tool_can_end_its_own_session() {
+    let mut lab = Lab::with_shop().await;
+    let call = lab.call(Some("shop")).await;
+    let colleague = lab.join(&call.session, Some("shop")).await;
+    let (started, mut hanging_up) = mpsc::unbounded_channel();
+    lab.adapter
+        .register_tools(
+            &lab.orchestrator,
+            "hang-up",
+            Arc::new(HangUp {
+                orchestrator: Arc::downgrade(&lab.orchestrator),
+                session: call.session.clone(),
+                started,
+            }),
+            Some(NEVER),
+        )
+        .expect("valid name");
+    let agent = lab.join(&call.session, Some("hang-up")).await;
+
+    let begun = std::time::Instant::now();
+    let mut running = agent.tools.turn().start(vec![slow("bye")]);
+    soon(hanging_up.recv()).await.expect("the tool runs");
+    soon(running.results()).await;
+    for connection in [&agent.connection, &call.connection, &colleague.connection] {
+        soon(async {
+            while lab.orchestrator.connection_transport(connection).is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+    assert!(
+        begun.elapsed() < Duration::from_secs(3),
+        "nothing waited for a time limit: {:?}",
+        begun.elapsed()
+    );
+    let session = lab.orchestrator.session(&call.session).expect("kept");
+    assert_eq!(
+        session.read().expect("session lock").state,
+        rvoip_core::session::SessionState::Ended
+    );
 }
 
 #[tokio::test]
