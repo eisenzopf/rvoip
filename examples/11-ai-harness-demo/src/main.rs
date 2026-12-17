@@ -264,7 +264,7 @@ fn write_vcon(conversation: &[Line], recorded_ms: u64) {
             "audio/basic",
         )
         .build();
-    println!("vcon: {} with {} dialogs", vcon.uuid, vcon.dialog.len());
+    println!("vcon: {} dialogs", vcon.dialog.len());
 }
 
 /// Fail unless everything the example is meant to show took place.
