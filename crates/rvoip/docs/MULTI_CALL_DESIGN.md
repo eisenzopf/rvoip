@@ -1,6 +1,6 @@
 # `RvoipApp` multi-call design (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 and 2 are
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 4 and 5a are
 implemented.
 Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
 
@@ -134,6 +134,24 @@ pub enum CallDecision {
 call's own task under a timeout, so a slow lookup delays only its own caller.
 This is the seam #113 builds on. Assignment becomes optional, so an app with
 only an AI agent no longer has to invent an employee.
+
+Since step 5a (built as above, with these details):
+
+- `RvoipAppBuilder::router` replaces `assignment`. `IncomingCall` carries the
+  connection, the call's tenant and the `CallerInfo`; it holds no message text.
+- `RejectReason` is `Busy`, `Unavailable`, `Forbidden` or `NotFound` (SIP 486,
+  503, 403, 404), with fixed text.
+- `router_timeout` is 5 seconds. A router that runs out of time or panics, or
+  that assigns an employee the `EmployeePolicy` does not allow, turns the
+  caller away as `Unavailable`; the call is never taken unassigned by
+  accident. A fixed assignment is checked when the app is built. Core's
+  admission gate waits the router's time on top of its own 10 seconds.
+- With no router, admission does no extra work. `Call::assign` changes the
+  assignment later and emits `AssignmentChanged`.
+- The employee directory is a trait, `EmployeeDirectory`, with the step 4
+  directory as the default. The app reports every contact it learns and every
+  connection that ends to it; a directory with its own records may ignore
+  both. `connection_ended` runs on the dispatcher and must not block.
 
 ### 4. One task per call
 
@@ -313,7 +331,7 @@ opens an unused Conversation for them.
 | `ctx.reply(from, text)` | `call.send_text(text)`; `from` was ignored |
 | `ctx.escalate_to_voice()` | `call.connect_employee(name)` |
 | `app.escalate_assigned_voice()` | `app.call(&id)` then `connect_employee` |
-| `.assignment(..)` required | Optional |
+| `.assignment(policy)` required | `.router(policy)`, optional |
 | `BridgeEvidence` | `ConnectedLeg`, with the same IDs |
 
 ## Cost
@@ -347,7 +365,9 @@ Each step is one reviewable pull request.
 2. `on_call`, per-call tasks and the built-in `on_message` handler.
 3. Lossless lifecycle events and limits.
 4. `connect_employee`, `ConnectedLeg` and directory fixes.
-5. New events, `CallRouter`, `adopt`, and drain.
+5. New events, `CallRouter`, `adopt`, and drain, in three parts: 5a the
+   router, optional assignment and the directory; 5b the UCTP listener
+   (#113); 5c the new events, `adopt` and `calls_remaining`.
 6. Examples, migration guide and the concurrent-call tests in CI.
 
 ## To check before coding

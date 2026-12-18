@@ -796,7 +796,8 @@ customer and one employee, and starts a real UCTP listener.
 directory and a placeholder `UctpConfig`.
 
 **Gap:**
-- [ ] Pluggable routing, directory and assignment.
+- [x] Pluggable routing, directory and assignment: `CallRouter`, optional
+  assignment and `EmployeeDirectory`.
 - [ ] Real UCTP configuration and start-up.
 
 **Depends on:** `RvoipApp` multi-call runtime.

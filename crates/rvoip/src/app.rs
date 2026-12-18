@@ -10,9 +10,14 @@ mod call;
 mod leg;
 #[cfg(test)]
 mod multi_call_tests;
+mod routing;
 
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
 pub use leg::{ConnectedLeg, LegEndReason};
+pub use routing::{
+    AssignmentPolicy, CallDecision, CallRouter, EmployeeContact, EmployeeDirectory, IncomingCall,
+    RejectReason,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -810,10 +815,6 @@ impl EmployeePolicy {
     pub fn allows(&self, employee: &str) -> bool {
         self.employees.is_empty() || self.employees.contains(employee)
     }
-
-    fn first(&self) -> Option<String> {
-        self.employees.iter().next().cloned()
-    }
 }
 
 /// Customer admission policy.
@@ -855,26 +856,6 @@ impl Default for CustomerPolicy {
     }
 }
 
-/// Conversation assignment policy.
-#[derive(Clone, Debug)]
-pub enum AssignmentPolicy {
-    /// Always assign conversations to the named employee.
-    Fixed(String),
-}
-
-impl AssignmentPolicy {
-    /// Always assign conversations to `employee`.
-    pub fn fixed(employee: impl Into<String>) -> Self {
-        Self::Fixed(employee.into())
-    }
-
-    fn assigned_employee(&self) -> String {
-        match self {
-            Self::Fixed(employee) => employee.clone(),
-        }
-    }
-}
-
 /// Voice transport preference policy.
 #[derive(Clone, Debug)]
 pub struct VoiceRoutingPolicy {
@@ -890,6 +871,11 @@ impl VoiceRoutingPolicy {
         Self {
             transports: transports.into_iter().collect(),
         }
+    }
+
+    /// The transports to try, most preferred first.
+    pub fn transports(&self) -> &[Transport] {
+        &self.transports
     }
 }
 
@@ -926,8 +912,8 @@ pub enum AppEvent {
     ConversationStarted {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// Assigned employee user id.
-        assigned_employee: String,
+        /// The employee the router assigned the call to, if any.
+        assigned_employee: Option<String>,
     },
     /// A message arrived in a call's conversation.
     MessageReceived {
@@ -938,18 +924,19 @@ pub enum AppEvent {
         /// Message text.
         text: String,
     },
-    /// Conversation assignment changed.
+    /// A call was assigned to an employee, by the router or by
+    /// [`Call::assign`].
     AssignmentChanged {
         /// Conversation identifier.
         conversation_id: ConversationId,
         /// Assigned employee user id.
         assigned_employee: String,
     },
-    /// A customer asked to escalate to voice.
+    /// [`Call::connect_employee`] started to reach an employee.
     EscalationRequested {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// Assigned employee user id.
+        /// The employee being reached.
         assigned_employee: String,
     },
     /// A voice bridge was established.
@@ -959,11 +946,11 @@ pub enum AppEvent {
         /// The employee's leg.
         leg: ConnectedLeg,
     },
-    /// Voice escalation failed.
+    /// [`Call::connect_employee`] failed.
     CallFailed {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// Assigned employee user id.
+        /// The employee who was not reached.
         assigned_employee: String,
         /// Failure reason.
         reason: String,
@@ -1139,6 +1126,10 @@ const DEFAULT_HANGUP_GRACE: Duration = Duration::from_secs(5);
 /// How long an employee's phone rings before the app gives up.
 const DEFAULT_EMPLOYEE_RING_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a [`CallRouter`] may take to decide, unless
+/// [`RvoipAppBuilder::router_timeout`] says otherwise.
+const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Connections core may track for each call the app accepts: the caller, an
 /// employee, an AI agent, and one more that is joining or still leaving.
 const CONNECTIONS_PER_CALL: usize = 4;
@@ -1148,8 +1139,8 @@ const CONNECTIONS_PER_CALL: usize = 4;
 const SPARE_CONNECTIONS: usize = 256;
 
 /// How long a caller may wait in core's admission gate for the app to accept
-/// or refuse it. The app decides at once; this bounds a call whose
-/// Conversation cannot be opened.
+/// or refuse it, on top of the router's time. The app decides at once; this
+/// bounds a call whose Conversation cannot be opened.
 const ADMISSION_DECISION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The tenant of a call whose caller has no authenticated tenant, unless
@@ -1164,7 +1155,10 @@ pub struct RvoipAppBuilder {
     uctp: Option<UctpConfig>,
     employees: EmployeePolicy,
     customers: CustomerPolicy,
-    assignment: Option<AssignmentPolicy>,
+    router: Option<Arc<dyn CallRouter>>,
+    fixed_assignment: Option<String>,
+    router_timeout: Duration,
+    directory: Option<Arc<dyn EmployeeDirectory>>,
     voice_routing: VoiceRoutingPolicy,
     on_call: Option<CallHandler>,
     on_message: Option<MessageHandler>,
@@ -1214,9 +1208,36 @@ impl RvoipAppBuilder {
         self
     }
 
-    /// Configure assignment.
-    pub fn assignment(mut self, policy: AssignmentPolicy) -> Self {
-        self.assignment = Some(policy);
+    /// Decide for each caller whether the app takes the call and who it is
+    /// assigned to, for example with [`AssignmentPolicy::fixed`].
+    ///
+    /// Without a router every caller the limits allow is taken, and none is
+    /// assigned. See [`CallRouter`].
+    pub fn router<R: CallRouter + 'static>(mut self, router: R) -> Self {
+        // A fixed assignment is checked against the employee policy when the
+        // app is built; any other router's choices are checked per call.
+        self.fixed_assignment =
+            match (&router as &dyn std::any::Any).downcast_ref::<AssignmentPolicy>() {
+                Some(AssignmentPolicy::Fixed(employee)) => Some(employee.clone()),
+                None => None,
+            };
+        self.router = Some(Arc::new(router));
+        self
+    }
+
+    /// How long the router may take to decide for one caller (5 seconds by
+    /// default). A caller it has not decided for by then is turned away as
+    /// [`RejectReason::Unavailable`], never taken unassigned.
+    #[must_use]
+    pub const fn router_timeout(mut self, timeout: Duration) -> Self {
+        self.router_timeout = timeout;
+        self
+    }
+
+    /// Look employees up in `directory` instead of the built-in one. See
+    /// [`EmployeeDirectory`].
+    pub fn directory(mut self, directory: impl EmployeeDirectory + 'static) -> Self {
+        self.directory = Some(Arc::new(directory));
         self
     }
 
@@ -1392,15 +1413,12 @@ impl RvoipAppBuilder {
             ));
         }
 
-        let assignment = self
-            .assignment
-            .or_else(|| self.employees.first().map(AssignmentPolicy::fixed))
-            .ok_or_else(|| AppError::Policy("no employee assignment policy configured".into()))?;
-        let assigned_employee = assignment.assigned_employee();
-        if !self.employees.allows(&assigned_employee) {
-            return Err(AppError::Policy(format!(
-                "assigned employee `{assigned_employee}` is not allowed"
-            )));
+        if let Some(employee) = &self.fixed_assignment {
+            if !self.employees.allows(employee) {
+                return Err(AppError::Policy(format!(
+                    "assigned employee `{employee}` is not allowed"
+                )));
+            }
         }
 
         if self.max_calls == 0 {
@@ -1461,7 +1479,12 @@ impl RvoipAppBuilder {
             Some(AuthoritativeIngress {
                 admissions: orchestrator.install_inbound_admission_gate(
                     max_calls.saturating_add(SPARE_CONNECTIONS),
-                    ADMISSION_DECISION_TIMEOUT,
+                    // A router decides before the Conversation is opened.
+                    if self.router.is_some() {
+                        ADMISSION_DECISION_TIMEOUT.saturating_add(self.router_timeout)
+                    } else {
+                        ADMISSION_DECISION_TIMEOUT
+                    },
                 )?,
                 operational: orchestrator.install_operational_event_stream(
                     max_calls
@@ -1500,7 +1523,9 @@ impl RvoipAppBuilder {
         // Subscribe before any adapter starts a listener so an immediate
         // inbound call cannot race app admission-loop startup.
         let core_events = orchestrator.subscribe_events();
-        let directory = Arc::new(Directory::default());
+        let directory: Arc<dyn EmployeeDirectory> = self
+            .directory
+            .unwrap_or_else(|| Arc::new(Directory::default()));
         let mut addresses = RvoipAppAddresses::default();
         let mut sip_coordinator = None;
         let mut contact_resolver = None;
@@ -1666,7 +1691,10 @@ impl RvoipAppBuilder {
             orchestrator.register(adapter)?;
             if employee_voice {
                 for employee in &self.employees.employees {
-                    directory.add_sip_aor(employee, format!("sip:{employee}@{}", sip.domain));
+                    directory.contact_added(
+                        employee,
+                        EmployeeContact::SipAor(format!("sip:{employee}@{}", sip.domain)),
+                    );
                 }
             }
             addresses.sip = Some(sip_addr);
@@ -1723,7 +1751,8 @@ impl RvoipAppBuilder {
             contact_resolver,
             webrtc_adapter: webrtc_adapter.clone(),
             tenant_id: TenantId::from_string(tenant),
-            assigned_employee,
+            router: self.router,
+            router_timeout: self.router_timeout,
             employees: self.employees,
             customers: self.customers,
             calls: CallRegistry::default(),
@@ -1783,7 +1812,10 @@ impl Default for RvoipAppBuilder {
             uctp: None,
             employees: EmployeePolicy::default(),
             customers: CustomerPolicy::default(),
-            assignment: None,
+            router: None,
+            fixed_assignment: None,
+            router_timeout: DEFAULT_ROUTER_TIMEOUT,
+            directory: None,
             voice_routing: VoiceRoutingPolicy::default(),
             on_call: None,
             on_message: None,
@@ -1964,9 +1996,13 @@ impl RvoipApp {
                 "SIP employee reachability must come from REGISTER/contact resolution".into(),
             )),
             Transport::WebRtc | Transport::Uctp => {
-                self.state
-                    .directory
-                    .add_active_connection(&employee, transport, connection_id);
+                self.state.directory.contact_added(
+                    &employee,
+                    EmployeeContact::ActiveConnection {
+                        transport,
+                        connection_id,
+                    },
+                );
                 Ok(())
             }
         }
@@ -2010,18 +2046,9 @@ impl RoleCapabilities {
     }
 }
 
-#[derive(Clone, Debug)]
-enum DirectoryContact {
-    SipAor(String),
-    ActiveConnection {
-        transport: Transport,
-        connection_id: ConnectionId,
-    },
-}
-
 #[derive(Default)]
 struct Directory {
-    contacts: StdMutex<HashMap<String, Vec<DirectoryContact>>>,
+    contacts: StdMutex<HashMap<String, Vec<EmployeeContact>>>,
     /// Whose each active connection is, so that it can be removed when it
     /// ends.
     connections: DashMap<ConnectionId, String>,
@@ -2029,12 +2056,14 @@ struct Directory {
 
 impl Directory {
     fn add_sip_aor(&self, employee: &str, aor: String) {
-        self.contacts
-            .lock()
-            .expect("directory lock poisoned")
-            .entry(employee.to_string())
-            .or_default()
-            .push(DirectoryContact::SipAor(aor));
+        let mut contacts = self.contacts.lock().expect("directory lock poisoned");
+        let contacts = contacts.entry(employee.to_string()).or_default();
+        if !contacts
+            .iter()
+            .any(|contact| matches!(contact, EmployeeContact::SipAor(known) if *known == aor))
+        {
+            contacts.push(EmployeeContact::SipAor(aor));
+        }
     }
 
     fn add_active_connection(
@@ -2048,10 +2077,10 @@ impl Directory {
             .insert(connection_id.clone(), employee.to_string());
         let contacts = contacts.entry(employee.to_string()).or_default();
         contacts.retain(|contact| {
-            !matches!(contact, DirectoryContact::ActiveConnection { connection_id: known, .. }
+            !matches!(contact, EmployeeContact::ActiveConnection { connection_id: known, .. }
                 if *known == connection_id)
         });
-        contacts.push(DirectoryContact::ActiveConnection {
+        contacts.push(EmployeeContact::ActiveConnection {
             transport,
             connection_id,
         });
@@ -2070,7 +2099,7 @@ impl Directory {
             .get_mut(&employee)
         {
             contacts.retain(|contact| {
-                !matches!(contact, DirectoryContact::ActiveConnection { connection_id: known, .. }
+                !matches!(contact, EmployeeContact::ActiveConnection { connection_id: known, .. }
                     if known == connection_id)
             });
         }
@@ -2078,13 +2107,13 @@ impl Directory {
 
     /// The employee's contact on the first transport the policy prefers. Of
     /// several connections on one transport, the newest wins.
-    fn resolve(&self, employee: &str, policy: &VoiceRoutingPolicy) -> Option<DirectoryContact> {
+    fn find(&self, employee: &str, policy: &VoiceRoutingPolicy) -> Option<EmployeeContact> {
         let contacts = self.contacts.lock().expect("directory lock poisoned");
         let contacts = contacts.get(employee)?;
         for preferred in &policy.transports {
             if let Some(contact) = contacts.iter().rev().find(|contact| match contact {
-                DirectoryContact::SipAor(_) => preferred == &Transport::Sip,
-                DirectoryContact::ActiveConnection { transport, .. } => transport == preferred,
+                EmployeeContact::SipAor(_) => preferred == &Transport::Sip,
+                EmployeeContact::ActiveConnection { transport, .. } => transport == preferred,
             }) {
                 return Some(contact.clone());
             }
@@ -2093,15 +2122,43 @@ impl Directory {
     }
 }
 
+#[async_trait::async_trait]
+impl EmployeeDirectory for Directory {
+    async fn resolve(
+        &self,
+        employee: &str,
+        policy: &VoiceRoutingPolicy,
+    ) -> Option<EmployeeContact> {
+        self.find(employee, policy)
+    }
+
+    fn contact_added(&self, employee: &str, contact: EmployeeContact) {
+        match contact {
+            EmployeeContact::SipAor(aor) => self.add_sip_aor(employee, aor),
+            EmployeeContact::ActiveConnection {
+                transport,
+                connection_id,
+            } => self.add_active_connection(employee, transport, connection_id),
+        }
+    }
+
+    fn connection_ended(&self, connection_id: &ConnectionId) {
+        self.forget_connection(connection_id);
+    }
+}
+
 /// The parts every call shares. Anything that belongs to one caller lives in
 /// its [`Call`].
 struct AppState {
     orchestrator: Arc<Orchestrator>,
-    directory: Arc<Directory>,
+    directory: Arc<dyn EmployeeDirectory>,
     contact_resolver: Option<RegistrarContactResolver>,
     webrtc_adapter: Option<Arc<WebRtcAdapter>>,
     tenant_id: TenantId,
-    assigned_employee: String,
+    /// `None` takes every caller the limits allow, unassigned, and costs
+    /// nothing per call.
+    router: Option<Arc<dyn CallRouter>>,
+    router_timeout: Duration,
     employees: EmployeePolicy,
     customers: CustomerPolicy,
     calls: CallRegistry,
@@ -2147,8 +2204,8 @@ impl AppState {
         &self,
         employee: &str,
     ) -> AppResult<ResolvedVoiceContact> {
-        match self.directory.resolve(employee, &self.voice_routing) {
-            Some(DirectoryContact::SipAor(aor)) => {
+        match self.directory.resolve(employee, &self.voice_routing).await {
+            Some(EmployeeContact::SipAor(aor)) => {
                 let resolver = self
                     .contact_resolver
                     .as_ref()
@@ -2162,7 +2219,7 @@ impl AppState {
                     contact_uri: contact.uri,
                 })
             }
-            Some(DirectoryContact::ActiveConnection {
+            Some(EmployeeContact::ActiveConnection {
                 transport,
                 connection_id,
             }) => Ok(ResolvedVoiceContact::ActiveConnection {
@@ -2297,7 +2354,7 @@ fn dispatch_operational_event(state: &AppState, event: OperationalEvent) {
         },
         _ => return,
     };
-    state.directory.forget_connection(&event.connection_id);
+    state.directory.connection_ended(&event.connection_id);
     if let Some((_, leg)) = state.legs.remove(&event.connection_id) {
         leg.connection_ended(state, &event.connection_id, reason.clone());
     }
@@ -2605,7 +2662,7 @@ mod tests {
         let result = RvoipApp::builder()
             .customers(CustomerPolicy::sip_only())
             .employees(EmployeePolicy::named(["thelve-runtime"]))
-            .assignment(AssignmentPolicy::fixed("thelve-runtime"))
+            .router(AssignmentPolicy::fixed("thelve-runtime"))
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .ice(rvoip_sip::SipIcePolicy::Lite)
@@ -2768,7 +2825,7 @@ mod tests {
         let result = RvoipApp::builder()
             .customers(CustomerPolicy::sip_only())
             .employees(EmployeePolicy::named(["operator"]))
-            .assignment(AssignmentPolicy::fixed("operator"))
+            .router(AssignmentPolicy::fixed("operator"))
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .tls_advertised_addr("192.0.2.10:5061".parse().expect("TLS address"))
@@ -2952,16 +3009,16 @@ mod tests {
         directory.add_active_connection("alice", Transport::WebRtc, webrtc_conn.clone());
 
         let policy = VoiceRoutingPolicy::prefer([Transport::WebRtc, Transport::Sip]);
-        match directory.resolve("alice", &policy) {
-            Some(DirectoryContact::ActiveConnection { connection_id, .. }) => {
+        match directory.find("alice", &policy) {
+            Some(EmployeeContact::ActiveConnection { connection_id, .. }) => {
                 assert_eq!(connection_id, webrtc_conn);
             }
             other => panic!("expected WebRTC active connection, got {other:?}"),
         }
 
         let policy = VoiceRoutingPolicy::prefer([Transport::Sip, Transport::WebRtc]);
-        match directory.resolve("alice", &policy) {
-            Some(DirectoryContact::SipAor(aor)) => assert_eq!(aor, sip_conn),
+        match directory.find("alice", &policy) {
+            Some(EmployeeContact::SipAor(aor)) => assert_eq!(aor, sip_conn),
             other => panic!("expected SIP AOR, got {other:?}"),
         }
     }
@@ -2973,8 +3030,8 @@ mod tests {
         directory.add_active_connection("bob", Transport::WebRtc, old.clone());
         directory.add_active_connection("bob", Transport::WebRtc, new.clone());
         let policy = VoiceRoutingPolicy::prefer([Transport::WebRtc]);
-        let resolved = |directory: &Directory| match directory.resolve("bob", &policy) {
-            Some(DirectoryContact::ActiveConnection { connection_id, .. }) => Some(connection_id),
+        let resolved = |directory: &Directory| match directory.find("bob", &policy) {
+            Some(EmployeeContact::ActiveConnection { connection_id, .. }) => Some(connection_id),
             None => None,
             other => panic!("expected an active connection, got {other:?}"),
         };
@@ -2993,7 +3050,7 @@ mod tests {
         let result = RvoipApp::builder()
             .uctp(UctpConfig::bind("127.0.0.1:0"))
             .employees(EmployeePolicy::named(["alice"]))
-            .assignment(AssignmentPolicy::fixed("alice"))
+            .router(AssignmentPolicy::fixed("alice"))
             .build()
             .await;
 
@@ -3010,7 +3067,7 @@ mod tests {
             .customers(CustomerPolicy::sip_only())
             .sip(SipConfig::bind("0.0.0.0:5060").allow(Role::Customer, [Capability::Voice]))
             .employees(EmployeePolicy::named(["vapi-agent"]))
-            .assignment(AssignmentPolicy::fixed("vapi-agent"))
+            .router(AssignmentPolicy::fixed("vapi-agent"))
             .build()
             .await;
 
@@ -3037,7 +3094,7 @@ mod tests {
                     .allow(Role::Customer, [Capability::Voice]),
             )
             .employees(EmployeePolicy::named(["agent"]))
-            .assignment(AssignmentPolicy::fixed("agent"))
+            .router(AssignmentPolicy::fixed("agent"))
             .authoritative_ingress(config)
             .build()
             .await
@@ -3136,7 +3193,7 @@ mod tests {
                     .allow(Role::Customer, [Capability::Voice]),
             )
             .employees(EmployeePolicy::named(["agent"]))
-            .assignment(AssignmentPolicy::fixed("agent"))
+            .router(AssignmentPolicy::fixed("agent"))
             .build()
             .await
             .expect("build convenience app");
@@ -3223,7 +3280,7 @@ mod tests {
                     .registrar_users([("alice", test_password.as_str())]),
             )
             .employees(EmployeePolicy::named(["alice"]))
-            .assignment(AssignmentPolicy::fixed("alice"))
+            .router(AssignmentPolicy::fixed("alice"))
             .build()
             .await
             .expect("build SIP app");
@@ -3260,7 +3317,7 @@ mod tests {
                     .allow(Role::Customer, [Capability::Voice]),
             )
             .employees(EmployeePolicy::named(["agent"]))
-            .assignment(AssignmentPolicy::fixed("agent"))
+            .router(AssignmentPolicy::fixed("agent"))
             .authoritative_ingress(AuthoritativeIngressConfig::default())
             .build()
             .await
@@ -3321,7 +3378,7 @@ mod tests {
                     .allow(Role::Customer, [Capability::Voice]),
             )
             .employees(EmployeePolicy::named(["vapi-agent"]))
-            .assignment(AssignmentPolicy::fixed("vapi-agent"))
+            .router(AssignmentPolicy::fixed("vapi-agent"))
             .build()
             .await
             .expect("build SIP customer app");
@@ -3387,7 +3444,7 @@ mod tests {
             .customers(CustomerPolicy::webrtc_only())
             .webrtc(WebRtcConfig::ws("127.0.0.1:0").allow(Role::Customer, [Capability::Voice]))
             .employees(EmployeePolicy::named(["vapi-agent"]))
-            .assignment(AssignmentPolicy::fixed("vapi-agent"))
+            .router(AssignmentPolicy::fixed("vapi-agent"))
             .build()
             .await
             .expect("build WebRTC customer app");
