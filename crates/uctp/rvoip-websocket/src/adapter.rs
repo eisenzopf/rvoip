@@ -43,6 +43,12 @@ pub const ADAPTER_EVENT_CAP: usize = 256;
 
 /// Applications can intercept `conversation.create` so identity match
 /// can reuse a Conversation id before the adapter opens one.
+///
+/// Conversation operations are scoped to the peer that created them. A `cid`
+/// the hook returns in place of the requested one is the application's choice:
+/// the peer joins that Conversation even if the application opened it or
+/// another peer created it, without becoming its owner. Returning the
+/// requested `cid` unchanged, or `None`, leaves the usual rules in place.
 #[async_trait]
 pub trait ConversationCreateHook: Send + Sync {
     async fn resolve_cid(

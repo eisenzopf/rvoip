@@ -1,27 +1,28 @@
 //! A peer's `conversation.close` hangs up the Conversation's calls without
 //! stopping the event loop that serves the peer, and is answered in time.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use rvoip_auth_core::AuthenticatedPrincipal;
 use rvoip_core::adapter::{
     AdapterEvent, AdapterKind, ConnectionAdapter, ConnectionHandle, EndReason, OriginateRequest,
     RejectReason, SignatureHeaders, TransferTarget,
 };
 use rvoip_core::capability::{CapabilityDescriptor, NegotiatedCodecs};
 use rvoip_core::connection::{Connection, ConnectionState, Direction, Transport, TransportHandle};
-use rvoip_core::conversation::{ConversationPolicy, ConversationState};
+use rvoip_core::conversation::ConversationState;
 use rvoip_core::error::Result;
 use rvoip_core::identity::IdentityAssurance;
-use rvoip_core::ids::{ConnectionId, ConversationId, ParticipantId, SessionId, TenantId};
+use rvoip_core::ids::{ConnectionId, ConversationId, ParticipantId, SessionId};
 use rvoip_core::message::Message;
 use rvoip_core::session::{SessionMedium, SessionState};
 use rvoip_core::stream::MediaStream;
 use rvoip_core::{Config, Orchestrator};
-use rvoip_uctp::conversation_ops::consume_conversation_event;
+use rvoip_uctp::conversation_ops::{consume_conversation_event, ConversationRequester};
+use rvoip_uctp::payloads::conversation::ConversationPolicy as WirePolicy;
 use rvoip_uctp::state::{ConversationClosedReply, UctpSessionEvent, SIGNALING_SEND_TIMEOUT};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -124,21 +125,44 @@ impl ConnectionAdapter for Phone {
     }
 }
 
-/// A Conversation with two one-call Sessions.
+/// The peer that opens the Conversation and closes it.
+fn peer() -> AuthenticatedPrincipal {
+    let mut principal = AuthenticatedPrincipal::anonymous();
+    principal.subject = format!("peer-{}", ConnectionId::new());
+    principal.tenant = Some("tenant-a".into());
+    principal
+}
+
+fn as_peer(principal: &AuthenticatedPrincipal) -> ConversationRequester<'_> {
+    ConversationRequester::new(Some(principal))
+}
+
+/// A Conversation the peer opened, with two one-call Sessions.
 async fn conversation_with_calls(
     phone: &Arc<Phone>,
     config: Config,
+    principal: &AuthenticatedPrincipal,
 ) -> (Arc<Orchestrator>, ConversationId, Vec<SessionId>) {
     let core = Orchestrator::new(config);
     core.register(phone.clone()).expect("register");
-    let conversation = core
-        .open_conversation(
-            TenantId::new(),
-            ConversationPolicy::default(),
-            HashMap::new(),
-        )
-        .await
-        .expect("open");
+    let (reply, opened) = oneshot::channel();
+    let create = UctpSessionEvent::ConversationCreate {
+        env_id: "env_create".into(),
+        cid: None,
+        tenant_id: String::new(),
+        policy: WirePolicy::Persistent,
+        idle_close_secs: None,
+        metadata: serde_json::Value::Null,
+        initial_participants: Vec::new(),
+        reply,
+    };
+    assert!(
+        consume_conversation_event(Some(&core), as_peer(principal), create)
+            .await
+            .is_none()
+    );
+    let opened = opened.await.expect("answered").expect("opened");
+    let conversation = ConversationId::from_string(opened.cid);
     let mut sessions = Vec::new();
     for _ in 0..2 {
         let session = core
@@ -186,12 +210,16 @@ fn is_closed(core: &Orchestrator, conversation: &ConversationId) -> bool {
 #[tokio::test(start_paused = true)]
 async fn a_close_waiting_for_a_call_keeps_the_peers_events_flowing() {
     let phone = Phone::new(true);
-    let (core, conversation, sessions) = conversation_with_calls(&phone, Config::default()).await;
+    let principal = peer();
+    let (core, conversation, sessions) =
+        conversation_with_calls(&phone, Config::default(), &principal).await;
     let started = Instant::now();
     let (event, mut closed) = close(&conversation);
-    assert!(consume_conversation_event(Some(&core), event)
-        .await
-        .is_none());
+    assert!(
+        consume_conversation_event(Some(&core), as_peer(&principal), event)
+            .await
+            .is_none()
+    );
 
     // The next event is served while the calls are still being hung up.
     let (reply, listed) = oneshot::channel();
@@ -202,9 +230,11 @@ async fn a_close_waiting_for_a_call_keeps_the_peers_events_flowing() {
         limit: None,
         reply,
     };
-    assert!(consume_conversation_event(Some(&core), list)
-        .await
-        .is_none());
+    assert!(
+        consume_conversation_event(Some(&core), as_peer(&principal), list)
+            .await
+            .is_none()
+    );
     listed.await.expect("answered").expect("listed");
     assert!(closed.try_recv().is_err(), "not closed yet");
     assert!(!is_closed(&core, &conversation));
@@ -229,10 +259,12 @@ async fn a_close_waiting_for_a_call_keeps_the_peers_events_flowing() {
 async fn a_close_hangs_up_calls_and_honours_a_shorter_limit() {
     // Prompt calls: no waiting at all.
     let phone = Phone::new(false);
-    let (core, conversation, _) = conversation_with_calls(&phone, Config::default()).await;
+    let principal = peer();
+    let (core, conversation, _) =
+        conversation_with_calls(&phone, Config::default(), &principal).await;
     let started = Instant::now();
     let (event, closed) = close(&conversation);
-    consume_conversation_event(Some(&core), event).await;
+    consume_conversation_event(Some(&core), as_peer(&principal), event).await;
     closed.await.expect("answered").expect("closed");
     assert!(started.elapsed() < Duration::from_millis(100));
     assert_eq!(phone.ended.lock().unwrap().len(), 2);
@@ -240,15 +272,18 @@ async fn a_close_hangs_up_calls_and_honours_a_shorter_limit() {
 
     let phone = Phone::new(true);
     let config = Config::default().with_session_end_timeout(Duration::from_millis(500));
-    let (core, conversation, _) = conversation_with_calls(&phone, config).await;
+    let (core, conversation, _) = conversation_with_calls(&phone, config, &principal).await;
     let started = Instant::now();
     let (event, closed) = close(&conversation);
-    consume_conversation_event(Some(&core), event).await;
+    consume_conversation_event(Some(&core), as_peer(&principal), event).await;
     closed.await.expect("answered").expect("closed");
     assert!(started.elapsed() < Duration::from_secs(1));
 
-    // An unknown Conversation is still an error.
+    // An unknown Conversation is not found.
     let (event, closed) = close(&ConversationId::new());
-    consume_conversation_event(Some(&core), event).await;
-    assert!(closed.await.expect("answered").is_err());
+    consume_conversation_event(Some(&core), as_peer(&principal), event).await;
+    assert!(matches!(
+        closed.await.expect("answered"),
+        Err(rvoip_uctp::UctpError::NotFound(_))
+    ));
 }

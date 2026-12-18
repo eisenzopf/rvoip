@@ -639,6 +639,10 @@ Multicast to every Participant currently subscribed to the Conversation.
 
 > **Response.** The server replies with a stream of `conversation.opened` envelopes (one per matching Conversation), each carrying `in_reply_to` set to the `conversation.list` envelope's `id`, terminated by an `ack` whose payload includes `next_cursor` (string) when more results remain.
 
+#### Scope of conversation operations
+
+Conversation operations are scoped to the peer that created them. A Conversation opened by `conversation.create` belongs to the authenticated principal that sent it and carries that principal's tenant; a `tenant_id` naming another tenant is answered `error 403` (`auth`, `tenant-mismatch`). `conversation.list` returns only the peer's own Conversations. `conversation.close`, and a `conversation.create` naming an existing `cid`, act only on them; any other `cid` is answered `error 404` (`not-found`, `unknown-cid`), the same as a `cid` that does not exist. A server may widen the scope to every Conversation of the peer's tenant.
+
 ### 7.2 Session lifecycle
 
 ```

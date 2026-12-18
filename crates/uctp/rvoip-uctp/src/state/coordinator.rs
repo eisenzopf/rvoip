@@ -1809,6 +1809,16 @@ impl UctpCoordinator {
     ) -> Result<Option<T>> {
         match tokio::time::timeout(self.caps.signaling_send_timeout, response).await {
             Ok(Ok(Ok(value))) => Ok(Some(value)),
+            Ok(Ok(Err(UctpError::NotFound(reason)))) => {
+                self.emit_error_full(env_id, 404, "not-found", reason, None, None)
+                    .await?;
+                Ok(None)
+            }
+            Ok(Ok(Err(UctpError::Forbidden(reason)))) => {
+                self.emit_error_full(env_id, 403, "auth", reason, None, None)
+                    .await?;
+                Ok(None)
+            }
             Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {
                 self.emit_error_full(
                     env_id,

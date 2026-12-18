@@ -158,7 +158,7 @@ async fn conversation_create_then_invite_reuses_open_conversation() {
             connid: None,
             in_reply_to: None,
             payload: serde_json::to_value(ConversationCreate {
-                tenant_id: "ten_local".into(),
+                tenant_id: String::new(),
                 policy: ConversationPolicy::Persistent,
                 idle_close_secs: None,
                 metadata: serde_json::json!({}),
@@ -184,7 +184,7 @@ async fn conversation_create_then_invite_reuses_open_conversation() {
             UctpEnvelope::new(
                 MessageType::ConversationCreate,
                 serde_json::to_value(ConversationCreate {
-                    tenant_id: "ten_local".into(),
+                    tenant_id: String::new(),
                     policy: ConversationPolicy::Persistent,
                     idle_close_secs: None,
                     metadata: serde_json::json!({}),
@@ -343,7 +343,7 @@ async fn conversation_create_hook_assigns_cid_before_open() {
             connid: None,
             in_reply_to: None,
             payload: serde_json::to_value(ConversationCreate {
-                tenant_id: "ten_local".into(),
+                tenant_id: String::new(),
                 policy: ConversationPolicy::Persistent,
                 idle_close_secs: None,
                 metadata: serde_json::json!({}),
@@ -368,4 +368,63 @@ async fn conversation_create_hook_assigns_cid_before_open() {
         conversation.read().expect("lock").state,
         ConversationState::Open
     );
+}
+
+#[tokio::test]
+async fn conversation_create_hook_can_hand_the_peer_an_application_conversation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let server_addr = listener.local_addr().expect("local_addr");
+    let orchestrator = Orchestrator::new(Config::default());
+    let app_cid = orchestrator
+        .open_conversation(
+            rvoip_core::ids::TenantId::from_string("development".to_owned()),
+            rvoip_core::conversation::ConversationPolicy::Persistent,
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("open")
+        .to_string();
+    let _adapter = UctpWsAdapter::new(
+        UctpWsConfig::new(listener, bearer_stub())
+            .with_orchestrator(Arc::clone(&orchestrator))
+            .with_conversation_create_hook(Arc::new(ForceCid(app_cid.clone()))),
+    )
+    .await
+    .expect("adapter");
+
+    let url = Url::parse(&format!("ws://{server_addr}")).expect("url");
+    let client = UctpWsClient::connect(&url).await.expect("connect");
+    let mut inbound = client.take_inbound().expect("inbound");
+    auth_client(&client, &mut inbound).await;
+
+    let create = UctpEnvelope::new(
+        MessageType::ConversationCreate,
+        serde_json::to_value(ConversationCreate {
+            tenant_id: String::new(),
+            policy: ConversationPolicy::Persistent,
+            idle_close_secs: None,
+            metadata: serde_json::json!({}),
+            initial_participants: vec![],
+        })
+        .unwrap(),
+    );
+    client.send(create).await.expect("create");
+    let opened = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+        .await
+        .expect("opened timeout")
+        .expect("opened");
+    assert_eq!(opened.msg_type, MessageType::ConversationOpened);
+    assert_eq!(opened.cid.as_deref(), Some(app_cid.as_str()));
+
+    // Joining does not make it the peer's: closing it is still refused.
+    let close = UctpEnvelope::new(MessageType::ConversationClose, serde_json::json!({}))
+        .with_cid(app_cid.clone());
+    client.send(close).await.expect("close");
+    let refused = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+        .await
+        .expect("error timeout")
+        .expect("error");
+    assert_eq!(refused.msg_type, MessageType::Error);
+    assert_eq!(refused.payload["code"], 404);
+    assert_eq!(orchestrator.live_conversation_ids().len(), 1);
 }
