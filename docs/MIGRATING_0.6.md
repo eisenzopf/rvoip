@@ -843,6 +843,12 @@ config as a struct literal, add the field, or use
 within its budget, until every call has been released, and reports
 `completed: false` if any is left.
 
+`drain` no longer shuts core's connection handling down. The calls it leaves
+running keep working (messages, DTMF, employee legs) until they end, and are
+released. After `drain`, new adapters can still be registered; only
+`drain_for_shutdown` makes the runtime refuse new connection-side work. If you
+relied on `drain` for that, call `drain_for_shutdown`.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:

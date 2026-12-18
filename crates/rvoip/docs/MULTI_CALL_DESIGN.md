@@ -350,6 +350,14 @@ Since step 5c:
 - `DrainOutcome` gains `calls_remaining`. Since step 5c, `drain` reports the
   calls it leaves running, and `drain_for_shutdown` waits within its budget
   until every call has been released; `completed` is false otherwise.
+- `drain` used to call core's terminal `drain_connection_lifecycle_tasks`,
+  which stops core reading adapter events. The calls it meant to leave
+  running then lost their messages, DTMF and employee answers, and their
+  ends unless the adapter fell back to its lifecycle sink, so core never
+  released them. `drain` now only stops new calls and waits for the app's
+  own hang-ups. `drain_for_shutdown` ends the Sessions, waits for every call
+  to be released while core still reads adapter events, and drains core's
+  lifecycle tasks last.
 - Dropping the last `RvoipApp` stops the dispatcher and cancels its calls.
 
 ## Migration from 0.5

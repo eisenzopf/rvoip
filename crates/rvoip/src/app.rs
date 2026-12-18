@@ -2035,31 +2035,27 @@ impl RvoipApp {
         }
     }
 
-    /// Stop taking new work and wait, within a budget, for retained
-    /// connection lifecycle tasks to converge.
+    /// Stop taking new calls, for a rolling deploy. Calls already in
+    /// progress keep running in full: their messages, DTMF, employee legs,
+    /// AI attachments and transcriptions all go on, and they end and are
+    /// released as usual.
     ///
-    /// Terminal: adapter registration and new connection-side work are
-    /// rejected once this begins, and new callers are refused. The outcome
-    /// reports honestly whether the budget was enough rather than blocking
-    /// forever.
+    /// New callers are refused, and [`Self::adopt`] turns callers away. Waits,
+    /// within `budget`, only for the app's own background hang-ups;
+    /// [`DrainOutcome::calls_remaining`] says how many calls are still
+    /// running. Wait for [`Self::call_count`] to reach zero, or call
+    /// [`Self::drain_for_shutdown`] to end the rest.
     ///
-    /// Calls already in progress, and their AI attachments and
-    /// transcriptions, keep running, as a rolling deploy needs. Use
-    /// [`Self::drain_for_shutdown`] to tear them down too.
+    /// Core keeps working: this does not stop its adapter event handling,
+    /// which [`Self::drain_for_shutdown`] does last.
     pub async fn drain(&self, budget: Duration) -> DrainOutcome {
         self.state.draining.store(true, Ordering::Release);
-        let orchestrator = &self.state.orchestrator;
-        orchestrator.drain_prepared_outbound_connections().await;
-        let completed = tokio::time::timeout(budget, async {
-            orchestrator.drain_connection_lifecycle_tasks().await;
-            self.state.leg_cleanups.wait().await;
-        })
-        .await
-        .is_ok();
+        let completed = tokio::time::timeout(budget, self.state.leg_cleanups.wait())
+            .await
+            .is_ok();
         DrainOutcome {
             completed,
-            remaining_tasks: orchestrator.connection_lifecycle_task_count()
-                + self.state.leg_cleanups.running(),
+            remaining_tasks: self.state.leg_cleanups.running(),
             ai_teardowns_remaining: 0,
             sessions_ended: 0,
             sessions_forced: 0,
@@ -2069,17 +2065,21 @@ impl RvoipApp {
         }
     }
 
-    /// Like [`Self::drain`], but first tears down every call for a process
-    /// shutdown, through [`Orchestrator::drain_sessions`]: new Sessions are
-    /// refused, every live one is ended with its transport Connections under
-    /// a time bound, recordings stop, and AI attachments and transcriptions
-    /// are torn down through the bounded provider teardown, so every quota
-    /// slot returns. Session draining gets three quarters of the budget.
-    /// Then prepared outbound connections and connection lifecycle tasks
-    /// drain, as in [`Self::drain`], within the rest.
+    /// End every call and shut the runtime down, within `budget`.
     ///
-    /// Terminal for everything [`Self::drain`] stops, plus Sessions, AI
-    /// attachments and transcriptions.
+    /// New callers are refused, as with [`Self::drain`]. Then, through
+    /// [`Orchestrator::drain_sessions`], new Sessions are refused, every live
+    /// one is ended with its transport Connections under a time bound,
+    /// recordings stop, and AI attachments and transcriptions are torn down
+    /// through the bounded provider teardown, so every quota slot returns.
+    /// Session draining gets three quarters of the budget. The app then waits
+    /// for every call to be released, while core still handles the hang-ups
+    /// that ending the Sessions caused. Last, prepared outbound connections
+    /// and core's connection lifecycle tasks, including adapter event
+    /// handling, are drained, within the rest of the budget.
+    ///
+    /// Terminal: adapter registration and new connection-side work are
+    /// rejected afterwards.
     pub async fn drain_for_shutdown(&self, budget: Duration) -> DrainOutcome {
         self.state.draining.store(true, Ordering::Release);
         let orchestrator = &self.state.orchestrator;
@@ -2088,19 +2088,26 @@ impl RvoipApp {
             .drain_sessions(budget.saturating_mul(3) / 4)
             .await;
         let ai_teardowns_remaining = sessions.ai_teardowns_remaining;
-        orchestrator.drain_prepared_outbound_connections().await;
-        let lifecycle_completed = tokio::time::timeout_at(deadline, async {
-            orchestrator.drain_connection_lifecycle_tasks().await;
-            self.state.leg_cleanups.wait().await;
-            // Ending the Sessions ended every call; each is released by its
-            // own task.
+        // Ending the Sessions ended every call. Each is released by its own
+        // task, which needs core to see its connections end, so this comes
+        // before core stops handling adapter events.
+        let calls_released = tokio::time::timeout_at(deadline, async {
             self.state.calls.wait_empty().await;
+            self.state.leg_cleanups.wait().await;
         })
         .await
         .is_ok();
+        orchestrator.drain_prepared_outbound_connections().await;
+        let lifecycle_completed =
+            tokio::time::timeout_at(deadline, orchestrator.drain_connection_lifecycle_tasks())
+                .await
+                .is_ok();
         let calls_remaining = self.state.calls.len();
         DrainOutcome {
-            completed: lifecycle_completed && sessions.completed() && calls_remaining == 0,
+            completed: calls_released
+                && lifecycle_completed
+                && sessions.completed()
+                && calls_remaining == 0,
             calls_remaining,
             remaining_tasks: orchestrator.connection_lifecycle_task_count()
                 + self.state.leg_cleanups.running(),

@@ -81,13 +81,21 @@ impl TestAdapter {
         .await;
     }
 
+    /// The end goes through the event queue, behind everything sent
+    /// before it. Once core has stopped reading that queue, it goes through
+    /// the lifecycle sink, as the fail-closed contract requires.
     async fn hang_up(&self, id: &ConnectionId) {
         if self.live.lock().unwrap().remove(id) {
-            self.send(AdapterEvent::Ended {
+            let ended = AdapterEvent::Ended {
                 connection_id: id.clone(),
                 reason: EndReason::Normal,
-            })
-            .await;
+            };
+            if let Err(mpsc::error::SendError(ended)) = self.events.send(ended).await {
+                assert!(
+                    self.lifecycle.deliver_terminal(ended).await,
+                    "core takes the end"
+                );
+            }
         }
     }
 
@@ -2865,9 +2873,7 @@ async fn a_rejected_caller_is_reported_with_its_cause() {
     adapter.hang_up(&first).await;
     assert_nothing_held(&app, 1).await;
 
-    // As `drain` does first. (`drain` also stops core taking new
-    // connections, so they would never reach the app.)
-    app.state.draining.store(true, Ordering::Release);
+    app.drain(Duration::from_secs(5)).await;
     let late = adapter.call().await;
     assert_eq!(
         next_rejected(&mut events).await,
@@ -2904,10 +2910,36 @@ async fn drain_counts_the_calls_it_leaves_running() {
     let outcome = app.drain_for_shutdown(Duration::from_secs(10)).await;
     assert_eq!(outcome.calls_remaining, 0);
     assert!(outcome.completed, "{outcome:?}");
-    assert_eq!(app.call_count(), 0);
-    assert_eq!(app.state.call_slots.available_permits(), DEFAULT_MAX_CALLS);
-    // Core itself stops finishing connection work once `drain` has begun
-    // (it is terminal), so what core still holds is not checked here.
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+/// A rolling deploy: once drained, the app takes no new callers, and the
+/// calls it has keep working until they end, and are released in full.
+#[tokio::test]
+async fn a_drained_app_keeps_its_calls_working() {
+    let (app, adapter) = start(builder().on_message(|call, message| async move {
+        call.send_text(format!("echo {}", message.text)).await
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let current = adapter.call().await;
+    next_accepted(&mut events).await;
+
+    let outcome = app.drain(Duration::from_secs(5)).await;
+    assert!(outcome.completed);
+    assert_eq!(outcome.calls_remaining, 1);
+    let late = adapter.call().await;
+    eventually("the late caller is refused", || !adapter.is_live(&late)).await;
+
+    adapter.message(&current, "still here").await;
+    eventually("the call still answers", || {
+        adapter.sent_to(&current) == ["echo still here"]
+    })
+    .await;
+    let call = the_call(&app, &current);
+    adapter.hang_up(&current).await;
+    assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
 }
 
 /// An authoritative owner that forwards the operational stream to the app,
@@ -3000,9 +3032,7 @@ async fn adopt_turns_away_what_the_app_cannot_take() {
     ));
     eventually("the caller is turned away", || !adapter.is_live(&stranger)).await;
 
-    // As `drain` does first. (`drain` also stops core taking new
-    // connections, so they would never reach the app.)
-    app.state.draining.store(true, Ordering::Release);
+    app.drain(Duration::from_secs(5)).await;
     let late = adapter.call().await;
     assert!(matches!(
         app.adopt(next_admission(&mut admissions).await, CallSetup::new())
