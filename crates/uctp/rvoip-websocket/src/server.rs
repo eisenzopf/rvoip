@@ -492,6 +492,7 @@ async fn spawn_peer_session<S>(
             let orchestrator = orchestrator.clone();
             let conversation_create_hook = conversation_create_hook.clone();
             while let Some(event) = coord_events_rx.recv().await {
+                let mut app_chosen_cid = false;
                 let event = match (conversation_create_hook.as_ref(), event) {
                     (
                         Some(hook),
@@ -509,6 +510,9 @@ async fn spawn_peer_session<S>(
                         let resolved = hook
                             .resolve_cid(cid.clone(), tenant_id.clone(), metadata.clone())
                             .await;
+                        // A cid the hook picked itself is the application's
+                        // choice; one it passes through stays the peer's.
+                        app_chosen_cid = resolved.is_some() && resolved != cid;
                         rvoip_uctp::state::UctpSessionEvent::ConversationCreate {
                             env_id,
                             cid: resolved.or(cid),
@@ -522,8 +526,17 @@ async fn spawn_peer_session<S>(
                     }
                     (_, event) => event,
                 };
+                let principal = rvoip_uctp::conversation_ops::is_conversation_command(&event)
+                    .then(|| coord_for_translator.authenticated_principal())
+                    .flatten();
+                let mut requester =
+                    rvoip_uctp::conversation_ops::ConversationRequester::new(principal.as_ref());
+                if app_chosen_cid {
+                    requester = requester.with_app_chosen_cid();
+                }
                 let Some(event) = rvoip_uctp::conversation_ops::consume_conversation_event(
                     orchestrator.as_ref(),
+                    requester,
                     event,
                 )
                 .await

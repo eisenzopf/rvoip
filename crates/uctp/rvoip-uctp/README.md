@@ -80,6 +80,20 @@ any other event is returned for the adapter to map. Replies are the typed
 `ConversationOpenedReply`, `ConversationListReply`, and
 `ConversationClosedReply` in `state::events`.
 
+Conversation operations are scoped to the peer that created them. The adapter
+passes the peer's authenticated principal in a `ConversationRequester`.
+`conversation.create` stamps the Conversation with the principal's tenant
+(a different `tenant_id` is answered `403 auth tenant-mismatch`) and records
+the principal as its owner. `conversation.list` returns only the peer's own
+Conversations; `conversation.close`, and a `conversation.create` naming an
+existing `cid`, work only on them, and any other `cid` is answered
+`404 not-found unknown-cid`. `set_conversation_visibility` with
+`ConversationVisibility::Tenant` widens this to Conversations created by any
+principal of the same issuer and tenant. Conversations an application opens
+itself through the Orchestrator belong to no peer; a create hook that picks
+such a `cid` marks it with `ConversationRequester::with_app_chosen_cid` so the
+peer can join it.
+
 `conversation.close` hangs up the Conversation's calls, all at once and for at
 most 3 s (or `Config::session_end_timeout`, if that is shorter). It runs in its
 own task, so a call that is slow to hang up does not hold up the peer's other

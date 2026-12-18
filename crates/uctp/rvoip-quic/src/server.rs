@@ -595,8 +595,12 @@ async fn spawn_peer_session(
                 std::collections::HashMap::<WireConnectionKey, ConnectionId>::new();
 
             while let Some(event) = coord_events_rx.recv().await {
+                let principal = rvoip_uctp::conversation_ops::is_conversation_command(&event)
+                    .then(|| coord_for_translator.authenticated_principal())
+                    .flatten();
                 let Some(event) = rvoip_uctp::conversation_ops::consume_conversation_event(
                     conversation_orchestrator.as_ref(),
+                    rvoip_uctp::conversation_ops::ConversationRequester::new(principal.as_ref()),
                     event,
                 )
                 .await

@@ -8,6 +8,7 @@ use std::fmt;
 
 use rvoip_auth_core::BearerAuthError;
 
+#[non_exhaustive]
 pub enum UctpError {
     Decode(serde_json::Error),
 
@@ -36,6 +37,15 @@ pub enum UctpError {
     Closed,
 
     Transport(SubstrateError),
+
+    /// The resource named by the request is not one this peer can reach.
+    /// Sent to the peer as `error 404 not-found` with this reason.
+    NotFound(&'static str),
+
+    /// The request names something this peer may not use, such as a tenant
+    /// other than its own. Sent to the peer as `error 403 auth` with this
+    /// reason.
+    Forbidden(&'static str),
 }
 
 pub enum SubstrateError {
@@ -75,6 +85,8 @@ impl UctpError {
             Self::Timeout => "timeout",
             Self::Closed => "closed",
             Self::Transport(_) => "transport",
+            Self::NotFound(_) => "not-found",
+            Self::Forbidden(_) => "forbidden",
         }
     }
 }
