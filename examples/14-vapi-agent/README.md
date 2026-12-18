@@ -92,7 +92,7 @@ For microphone access, serve your browser client from `localhost` or HTTPS.
 
 ## What to look for
 
-The shared event handler receives `AppEvent::InboundCallAccepted` for either
+The shared event handler receives `AppEventKind::CallAccepted` for either
 transport and runs:
 
 ```rust

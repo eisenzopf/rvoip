@@ -114,6 +114,10 @@ pub enum AppError {
     #[error("the call has ended")]
     CallEnded,
 
+    /// [`RvoipApp::adopt`] turned the caller away, and told the caller so.
+    #[error("the caller was turned away: {0:?}")]
+    CallRefused(RejectCause),
+
     /// The configured WebRTC server did not expose a WS signaling address.
     #[error("WebRTC WS signaling address is unavailable")]
     MissingWebRtcWsAddress,
@@ -896,17 +900,41 @@ pub struct AppMessage {
     pub text: String,
 }
 
-/// High-level app event stream.
+/// Something that happened to a call, from [`RvoipApp::subscribe_events`].
+///
+/// The stream is for observing, not for running calls: a subscriber that
+/// falls behind misses events (its receiver reports how many). Per-call logic
+/// belongs in [`RvoipAppBuilder::on_call`].
 #[derive(Clone, Debug)]
-pub enum AppEvent {
-    /// An inbound customer call was accepted into a Conversation of its own.
-    /// [`RvoipApp::calls`] has its [`Call`].
-    InboundCallAccepted {
+#[non_exhaustive]
+pub struct AppEvent {
+    /// The call. A caller the app turned away has one too.
+    pub call_id: CallId,
+    /// When it happened.
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// What happened.
+    pub kind: AppEventKind,
+}
+
+/// What an [`AppEvent`] reports.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum AppEventKind {
+    /// A caller was accepted into a Conversation of its own.
+    /// [`RvoipApp::call`] has its [`Call`].
+    CallAccepted {
         /// Transport-independent connection identifier used by bridges and
         /// extensions such as `rvoip::vapi`.
         connection_id: ConnectionId,
         /// Transport that accepted the caller.
         transport: Transport,
+    },
+    /// The app turned a caller away. No Conversation was opened for it.
+    CallRejected {
+        /// The caller's connection.
+        connection_id: ConnectionId,
+        /// Why.
+        cause: RejectCause,
     },
     /// A conversation was created for a customer's call.
     ConversationStarted {
@@ -955,6 +983,66 @@ pub enum AppEvent {
         /// Failure reason.
         reason: String,
     },
+    /// An employee who was connected to the call left it. Follows the leg's
+    /// `CallEstablished`.
+    EmployeeLeft {
+        /// The employee.
+        employee: String,
+        /// Why the leg ended.
+        reason: LegEndReason,
+    },
+    /// The call is over and the app has let go of it: its slot is free and
+    /// [`RvoipApp::call`] no longer finds it.
+    CallEnded {
+        /// Why it ended.
+        reason: CallEndReason,
+        /// How long it lasted, from when the app opened it.
+        duration: Duration,
+    },
+}
+
+/// Why the app turned a caller away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RejectCause {
+    /// The app is draining. SIP `503`.
+    Draining,
+    /// The app already runs [`RvoipAppBuilder::max_calls`] calls. SIP `503`.
+    CallLimit,
+    /// The caller's tenant is over a core quota. SIP `503`.
+    TenantQuota,
+    /// Customers may not use this transport. SIP `403`, or `488` for a
+    /// transport the app cannot take calls on.
+    Transport,
+    /// The [`CallRouter`] turned the caller away.
+    Router(RejectReason),
+    /// The router did not decide in time, panicked, or assigned an employee
+    /// the app does not allow. SIP `503`.
+    RouterFailed,
+    /// The call's Conversation or Session could not be opened. SIP `500`.
+    Failed,
+}
+
+/// How [`RvoipApp::adopt`] sets up a call.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct CallSetup {
+    pub(crate) assign_to: Option<String>,
+}
+
+impl CallSetup {
+    /// A call with no assignment.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Assign the call to `employee`, who must be allowed by the app's
+    /// [`EmployeePolicy`].
+    #[must_use]
+    pub fn assign_to(mut self, employee: impl Into<String>) -> Self {
+        self.assign_to = Some(employee.into());
+        self
+    }
 }
 
 /// Resolved addresses for a running app.
@@ -1023,6 +1111,13 @@ pub struct AuthoritativeIngressConfig {
     pub admission_decision_timeout: Duration,
     /// Bounded capacity of the authoritative operational event stream.
     pub operational_capacity: usize,
+    /// Run core in bounded lifecycle mode, sized from
+    /// [`RvoipAppBuilder::max_calls`], so that the calls passed to
+    /// [`RvoipApp::adopt`] are released when they end. Core then keeps a
+    /// Conversation only until it is closed and released, so an owner that
+    /// opens its own Conversations must release them too. Off by default:
+    /// core keeps every Conversation, including those of adopted calls.
+    pub bounded_lifecycles: bool,
 }
 
 impl AuthoritativeIngressConfig {
@@ -1037,7 +1132,15 @@ impl AuthoritativeIngressConfig {
             admission_capacity,
             admission_decision_timeout,
             operational_capacity,
+            bounded_lifecycles: false,
         }
+    }
+
+    /// Turn on [`Self::bounded_lifecycles`].
+    #[must_use]
+    pub const fn with_bounded_lifecycles(mut self) -> Self {
+        self.bounded_lifecycles = true;
+        self
     }
 }
 
@@ -1047,6 +1150,7 @@ impl Default for AuthoritativeIngressConfig {
             admission_capacity: 64,
             admission_decision_timeout: Duration::from_secs(5),
             operational_capacity: 256,
+            bounded_lifecycles: false,
         }
     }
 }
@@ -1114,6 +1218,11 @@ pub struct DrainOutcome {
     /// [`RvoipApp::drain_for_shutdown`]; zero when every slot returned.
     /// Always zero from [`RvoipApp::drain`].
     pub tenants_in_use: usize,
+    /// Calls the app still held when the drain returned. [`RvoipApp::drain`]
+    /// leaves calls running, so this is how many there are;
+    /// [`RvoipApp::drain_for_shutdown`] waits for every call to end and be
+    /// released, within its budget.
+    pub calls_remaining: usize,
 }
 
 /// Concurrent calls an app accepts unless [`RvoipAppBuilder::max_calls`] says
@@ -1460,11 +1569,16 @@ impl RvoipAppBuilder {
                 .max(max_calls.saturating_add(SPARE_CONNECTIONS));
         }
         let orchestrator = Orchestrator::new(core_config);
-        if app_owns_calls {
+        let bounded = app_owns_calls
+            || self
+                .authoritative_ingress
+                .is_some_and(|config| config.bounded_lifecycles);
+        if bounded {
             // Without this core keeps every connection, Session and
             // Conversation it has ever seen. It must precede any adapter. An
             // authoritative owner opens its own Conversations, so whether to
-            // release them is its decision.
+            // release them is its decision
+            // (`AuthoritativeIngressConfig::bounded_lifecycles`).
             orchestrator.configure_bounded_connection_lifecycles(
                 max_calls
                     .saturating_mul(CONNECTIONS_PER_CALL)
@@ -1888,6 +2002,39 @@ impl RvoipApp {
         self.state.calls.len()
     }
 
+    /// Hand a caller from the authoritative admission gate to the app, which
+    /// runs its call like any other: its own Conversation and Session, the
+    /// `on_call` or `on_message` handler, cleanup, and a slot under
+    /// [`RvoipAppBuilder::max_calls`]. Returns the call once the caller is
+    /// accepted. The router is not asked; `setup` says who the call is
+    /// assigned to.
+    ///
+    /// Do not accept or reject the ticket yourself. The app turns the caller
+    /// away, and returns [`AppError::CallRefused`], when it is draining or
+    /// full, or when customers may not use the caller's transport. A setup
+    /// that names an employee the app does not allow turns the caller away
+    /// too, with [`AppError::Policy`].
+    ///
+    /// The app learns that an adopted call's connections ended only from the
+    /// operational stream, which the owner holds: pass every event to
+    /// [`Self::observe_operational_event`]. Set
+    /// [`AuthoritativeIngressConfig::bounded_lifecycles`] so that core
+    /// releases the call when it ends.
+    pub async fn adopt(&self, admission: InboundAdmission, setup: CallSetup) -> AppResult<Call> {
+        call::adopt(&self.state, admission, setup).await
+    }
+
+    /// Tell the app about one event from the authoritative operational
+    /// stream, so that it can end adopted calls and follow their employee
+    /// legs. Costs one map lookup for an event about another connection, and
+    /// never waits. Does nothing in convenience mode, where the app reads the
+    /// stream itself.
+    pub fn observe_operational_event(&self, event: &OperationalEvent) {
+        if self.state.ingress_mode == IngressMode::Authoritative {
+            dispatch_operational_event(&self.state, event);
+        }
+    }
+
     /// Stop taking new work and wait, within a budget, for retained
     /// connection lifecycle tasks to converge.
     ///
@@ -1918,6 +2065,7 @@ impl RvoipApp {
             sessions_forced: 0,
             recordings_remaining: 0,
             tenants_in_use: 0,
+            calls_remaining: self.state.calls.len(),
         }
     }
 
@@ -1944,11 +2092,16 @@ impl RvoipApp {
         let lifecycle_completed = tokio::time::timeout_at(deadline, async {
             orchestrator.drain_connection_lifecycle_tasks().await;
             self.state.leg_cleanups.wait().await;
+            // Ending the Sessions ended every call; each is released by its
+            // own task.
+            self.state.calls.wait_empty().await;
         })
         .await
         .is_ok();
+        let calls_remaining = self.state.calls.len();
         DrainOutcome {
-            completed: lifecycle_completed && sessions.completed(),
+            completed: lifecycle_completed && sessions.completed() && calls_remaining == 0,
+            calls_remaining,
             remaining_tasks: orchestrator.connection_lifecycle_task_count()
                 + self.state.leg_cleanups.running(),
             ai_teardowns_remaining,
@@ -2196,8 +2349,12 @@ impl AppState {
     }
 
     /// Publish to the observational stream. Having no subscriber is fine.
-    fn emit(&self, event: AppEvent) {
-        let _ = self.app_events.send(event);
+    fn emit(&self, call_id: CallId, kind: AppEventKind) {
+        let _ = self.app_events.send(AppEvent {
+            call_id,
+            at: chrono::Utc::now(),
+            kind,
+        });
     }
 
     async fn resolve_employee_voice_contact(
@@ -2307,7 +2464,7 @@ fn spawn_call_dispatcher(state: Arc<AppState>, ingress: AuthoritativeIngress) {
     });
     tokio::spawn(async move {
         while let Some(event) = operational.recv().await {
-            dispatch_operational_event(&state, event);
+            dispatch_operational_event(&state, &event);
         }
     });
 }
@@ -2327,7 +2484,7 @@ struct OperationalSeen {
 /// caller up, and an employee leg that it was answered or ended. Core waits for this loop when its queue
 /// is full, and holds every other connection's events meanwhile, so it only
 /// looks up a call and signals it.
-fn dispatch_operational_event(state: &AppState, event: OperationalEvent) {
+fn dispatch_operational_event(state: &AppState, event: &OperationalEvent) {
     #[cfg(test)]
     {
         let seen = &state.operational_seen;
@@ -2341,16 +2498,16 @@ fn dispatch_operational_event(state: &AppState, event: OperationalEvent) {
         seen.peak_delay_us
             .fetch_max(u64::try_from(delay).unwrap_or(0), Ordering::Relaxed);
     }
-    let reason = match event.kind {
+    let reason = match &event.kind {
         OperationalEventKind::Connected => {
             if let Some(leg) = state.legs.get(&event.connection_id) {
                 leg.connected();
             }
             return;
         }
-        OperationalEventKind::Ended { reason } => end_reason(reason),
+        OperationalEventKind::Ended { reason } => end_reason(*reason),
         OperationalEventKind::Failed { reason } => EndReason::Failed {
-            detail: failure_text(reason),
+            detail: failure_text(*reason),
         },
         _ => return,
     };
@@ -3406,9 +3563,13 @@ mod tests {
         let (connection_id, transport) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match app_events.recv().await {
-                    Ok(AppEvent::InboundCallAccepted {
-                        connection_id,
-                        transport,
+                    Ok(AppEvent {
+                        kind:
+                            AppEventKind::CallAccepted {
+                                connection_id,
+                                transport,
+                            },
+                        ..
                     }) => break (connection_id, transport),
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {
@@ -3475,9 +3636,13 @@ mod tests {
         let accepted_connection = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match app_events.recv().await {
-                    Ok(AppEvent::InboundCallAccepted {
-                        connection_id,
-                        transport: Transport::WebRtc,
+                    Ok(AppEvent {
+                        kind:
+                            AppEventKind::CallAccepted {
+                                connection_id,
+                                transport: Transport::WebRtc,
+                            },
+                        ..
                     }) => break connection_id,
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => {

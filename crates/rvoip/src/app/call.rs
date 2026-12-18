@@ -35,8 +35,8 @@ use uuid::Uuid;
 
 use super::routing::{self, CallDecision, IncomingCall};
 use super::{
-    AppError, AppEvent, AppMessage, AppResult, AppState, CallHandler, ConnectedLeg, LegEndReason,
-    MessageHandler, Transport,
+    AppError, AppEventKind, AppMessage, AppResult, AppState, CallHandler, CallSetup, ConnectedLeg,
+    LegEndReason, MessageHandler, RejectCause, Transport,
 };
 
 /// How long one leg may take to confirm its end before cleanup moves on.
@@ -207,6 +207,8 @@ pub struct Call {
 
 struct CallInner {
     id: CallId,
+    /// When the app opened the call.
+    opened: std::time::Instant,
     conversation_id: ConversationId,
     session_id: SessionId,
     connection_id: ConnectionId,
@@ -283,7 +285,7 @@ impl Call {
 
     /// Assign the call to `employee`, who must be allowed by the app's
     /// [`EmployeePolicy`](super::EmployeePolicy). Emits
-    /// [`AppEvent::AssignmentChanged`].
+    /// [`AppEventKind::AssignmentChanged`](super::AppEventKind::AssignmentChanged).
     ///
     /// This changes who the call belongs to, not who is on it: an employee
     /// already connected stays, and [`Self::connect_employee`] reaches the
@@ -301,10 +303,13 @@ impl Call {
             .assigned
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(employee.to_string());
-        app.emit(AppEvent::AssignmentChanged {
-            conversation_id: self.inner.conversation_id.clone(),
-            assigned_employee: employee.to_string(),
-        });
+        app.emit(
+            self.inner.id,
+            AppEventKind::AssignmentChanged {
+                conversation_id: self.inner.conversation_id.clone(),
+                assigned_employee: employee.to_string(),
+            },
+        );
         Ok(())
     }
 
@@ -317,7 +322,7 @@ impl Call {
     ///
     /// Unread messages wait in the call's stored history, so a slow reader
     /// misses none of them and delays no other call.
-    /// [`AppEvent::MessageReceived`] is emitted when a message is read here.
+    /// [`AppEventKind::MessageReceived`](super::AppEventKind::MessageReceived) is emitted when a message is read here.
     ///
     /// Leave this to the app when [`RvoipAppBuilder::on_message`] handles the
     /// messages: one that is read here does not reach the callback.
@@ -327,11 +332,14 @@ impl Call {
         let mut inbox = self.inner.inbox.lock().await;
         loop {
             if let Some(message) = inbox.ready.pop_front() {
-                self.inner.app.emit(AppEvent::MessageReceived {
-                    conversation_id: message.conversation_id.clone(),
-                    message_id: message.message_id.clone(),
-                    text: message.text.clone(),
-                });
+                self.inner.app.emit(
+                    self.inner.id,
+                    AppEventKind::MessageReceived {
+                        conversation_id: message.conversation_id.clone(),
+                        message_id: message.message_id.clone(),
+                        text: message.text.clone(),
+                    },
+                );
                 return Some(message);
             }
             if inbox.behind {
@@ -681,6 +689,8 @@ pub(super) struct CallRegistry {
     by_connection: DashMap<ConnectionId, Call>,
     by_conversation: DashMap<ConversationId, Call>,
     by_session: DashMap<SessionId, Call>,
+    /// Woken when the last call leaves.
+    emptied: Notify,
 }
 
 impl CallRegistry {
@@ -701,6 +711,22 @@ impl CallRegistry {
         self.by_session.remove(&inner.session_id);
         self.by_conversation.remove(&inner.conversation_id);
         self.by_connection.remove(&inner.connection_id);
+        if self.by_id.is_empty() {
+            self.emptied.notify_waiters();
+        }
+    }
+
+    /// Wait until no call is left.
+    pub(super) async fn wait_empty(&self) {
+        loop {
+            let emptied = self.emptied.notified();
+            tokio::pin!(emptied);
+            emptied.as_mut().enable();
+            if self.by_id.is_empty() {
+                return;
+            }
+            emptied.await;
+        }
     }
 
     pub(super) fn get(&self, id: &CallId) -> Option<Call> {
@@ -785,6 +811,18 @@ impl Drop for CallGuard {
         drop(self.slot.take());
         inner.app.calls.remove(&self.call);
         inner.state.send_replace(CallState::Ended);
+        let reason = inner
+            .end
+            .borrow()
+            .clone()
+            .unwrap_or(CallEndReason::SessionEnded);
+        inner.app.emit(
+            inner.id,
+            AppEventKind::CallEnded {
+                reason,
+                duration: inner.opened.elapsed(),
+            },
+        );
     }
 }
 
@@ -887,17 +925,24 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
 /// cannot delay the next one.
 pub(super) fn admit(app: &Arc<AppState>, admission: InboundAdmission) {
     let app = Arc::clone(app);
-    let slot = if app.is_draining() {
-        None
-    } else {
-        Arc::clone(&app.call_slots).try_acquire_owned().ok()
-    };
+    let call_id = CallId::new();
+    let slot = take_slot(&app);
     tokio::spawn(async move {
         match slot {
-            Some(slot) => run(app, admission, slot).await,
-            None => refuse(admission, unavailable()).await,
+            Ok(slot) => run(app, call_id, admission, slot).await,
+            Err(cause) => refuse(&app, call_id, admission, cause, unavailable()).await,
         }
     });
+}
+
+/// A slot for one more call, unless the app is draining or full.
+fn take_slot(app: &AppState) -> Result<OwnedSemaphorePermit, RejectCause> {
+    if app.is_draining() {
+        return Err(RejectCause::Draining);
+    }
+    Arc::clone(&app.call_slots)
+        .try_acquire_owned()
+        .map_err(|_| RejectCause::CallLimit)
 }
 
 fn unavailable() -> RejectReason {
@@ -906,40 +951,88 @@ fn unavailable() -> RejectReason {
     }
 }
 
-async fn run(app: Arc<AppState>, mut admission: InboundAdmission, slot: OwnedSemaphorePermit) {
-    let connection_id = admission.connection_id().clone();
-    let transport = match caller_transport(&app, admission.transport()) {
-        Ok(transport) => transport,
-        Err(reason) => return refuse(admission, reason).await,
-    };
+/// Who is calling, as far as the admission ticket says.
+fn incoming(
+    app: &AppState,
+    admission: &mut InboundAdmission,
+    transport: Transport,
+) -> IncomingCall {
     let principal = admission.authenticated_principal().ok();
     let context = admission
         .take_inbound_context()
         .ok()
         .flatten()
         .map(Arc::new);
-    let incoming = IncomingCall {
-        connection_id: connection_id.clone(),
-        tenant: call_tenant(&app, principal.as_ref()),
+    IncomingCall {
+        connection_id: admission.connection_id().clone(),
+        tenant: call_tenant(app, principal.as_ref()),
         caller: CallerInfo {
             transport,
             principal,
             context,
         },
+    }
+}
+
+async fn run(
+    app: Arc<AppState>,
+    call_id: CallId,
+    mut admission: InboundAdmission,
+    slot: OwnedSemaphorePermit,
+) {
+    let transport = match caller_transport(&app, admission.transport()) {
+        Ok(transport) => transport,
+        Err(reason) => {
+            return refuse(&app, call_id, admission, RejectCause::Transport, reason).await;
+        }
     };
+    let incoming = incoming(&app, &mut admission, transport);
     let assigned = match decide(&app, &incoming).await {
         Ok(assigned) => assigned,
-        Err(reason) => return refuse(admission, reason).await,
+        Err((cause, reason)) => return refuse(&app, call_id, admission, cause, reason).await,
     };
-    let call = match open(&app, incoming, assigned).await {
+    let Some((call, guard)) = take(&app, call_id, admission, slot, incoming, assigned).await else {
+        return;
+    };
+    serve(app, call, guard).await;
+}
+
+/// Open the call and accept the caller into it. `None` if the caller was
+/// turned away or could not be accepted; either way it is dealt with.
+async fn take(
+    app: &Arc<AppState>,
+    call_id: CallId,
+    admission: InboundAdmission,
+    slot: OwnedSemaphorePermit,
+    incoming: IncomingCall,
+    assigned: Option<String>,
+) -> Option<(Call, CallGuard)> {
+    let connection_id = incoming.connection_id.clone();
+    let call = match open(app, call_id, incoming, assigned).await {
         Ok(call) => call,
         Err(AppError::Core(RvoipError::AdmissionRejected(why))) => {
             tracing::info!(%connection_id, reason = why, "refused a caller over a tenant quota");
-            return refuse(admission, unavailable()).await;
+            refuse(
+                app,
+                call_id,
+                admission,
+                RejectCause::TenantQuota,
+                unavailable(),
+            )
+            .await;
+            return None;
         }
         Err(error) => {
             tracing::warn!(%connection_id, %error, "failed to open a call");
-            return refuse(admission, RejectReason::ServerError).await;
+            refuse(
+                app,
+                call_id,
+                admission,
+                RejectCause::Failed,
+                RejectReason::ServerError,
+            )
+            .await;
+            return None;
         }
     };
     // Registered before the caller is admitted, so no lifecycle event that
@@ -969,11 +1062,17 @@ async fn run(app: Arc<AppState>, mut admission: InboundAdmission, slot: OwnedSem
         // The caller may have cancelled or disconnected meanwhile.
         tracing::warn!(%connection_id, %error, "failed to accept a call");
         call.signal_end(CallEndReason::NotAccepted);
-        reject(&app, connection_id, RejectReason::ServerError).await;
-        return guard.clean_up(std::future::ready(())).await;
+        reject(app, connection_id, RejectReason::ServerError).await;
+        guard.clean_up(std::future::ready(())).await;
+        return None;
     }
     call.inner.state.send_replace(CallState::Active);
     announce(&call);
+    Some((call, guard))
+}
+
+/// Run the handler of an accepted call, then clean up.
+async fn serve(app: Arc<AppState>, call: Call, guard: CallGuard) {
     #[cfg(test)]
     assert!(
         !app.panic_after_accept
@@ -1012,23 +1111,67 @@ async fn run(app: Arc<AppState>, mut admission: InboundAdmission, slot: OwnedSem
     guard.clean_up(last_moments).await;
 }
 
+/// Take a caller the owner accepted in authoritative mode, and run its call
+/// like any other. Returns once the caller is accepted.
+pub(super) async fn adopt(
+    app: &Arc<AppState>,
+    mut admission: InboundAdmission,
+    setup: CallSetup,
+) -> AppResult<Call> {
+    let call_id = CallId::new();
+    let refused = |cause| AppError::CallRefused(cause);
+    let transport = match caller_transport(app, admission.transport()) {
+        Ok(transport) => transport,
+        Err(reason) => {
+            refuse(app, call_id, admission, RejectCause::Transport, reason).await;
+            return Err(refused(RejectCause::Transport));
+        }
+    };
+    if let Some(employee) = &setup.assign_to {
+        if !app.employees.allows(employee) {
+            refuse(app, call_id, admission, RejectCause::Failed, unavailable()).await;
+            return Err(AppError::Policy(format!(
+                "employee `{employee}` is not allowed"
+            )));
+        }
+    }
+    let slot = match take_slot(app) {
+        Ok(slot) => slot,
+        Err(cause) => {
+            refuse(app, call_id, admission, cause, unavailable()).await;
+            return Err(refused(cause));
+        }
+    };
+    let incoming = incoming(app, &mut admission, transport);
+    let Some((call, guard)) = take(app, call_id, admission, slot, incoming, setup.assign_to).await
+    else {
+        return Err(AppError::CallEnded);
+    };
+    tokio::spawn(serve(Arc::clone(app), call.clone(), guard));
+    Ok(call)
+}
+
 /// Ask the router, if there is one, whether to take the call and who it is
 /// assigned to. Without a router this does nothing.
-async fn decide(app: &AppState, incoming: &IncomingCall) -> Result<Option<String>, RejectReason> {
+async fn decide(
+    app: &AppState,
+    incoming: &IncomingCall,
+) -> Result<Option<String>, (RejectCause, RejectReason)> {
     let Some(router) = &app.router else {
         return Ok(None);
     };
     let connection_id = &incoming.connection_id;
+    let failed = (RejectCause::RouterFailed, unavailable());
     match tokio::time::timeout(
         app.router_timeout,
         routing::route(router.as_ref(), incoming),
     )
     .await
     {
-        Ok(CallDecision::Accept { assign_to: None }) => Ok(None),
-        Ok(CallDecision::Accept {
+        Ok(Some(CallDecision::Accept { assign_to: None })) => Ok(None),
+        Ok(Some(CallDecision::Accept {
             assign_to: Some(employee),
-        }) => {
+        })) => {
             if app.employees.allows(&employee) {
                 Ok(Some(employee))
             } else {
@@ -1037,13 +1180,16 @@ async fn decide(app: &AppState, incoming: &IncomingCall) -> Result<Option<String
                     "the call router assigned a call to an employee the app does not allow; \
                      turning the caller away"
                 );
-                Err(unavailable())
+                Err(failed)
             }
         }
-        Ok(CallDecision::Reject(reason)) => Err(reason.to_core()),
+        Ok(Some(CallDecision::Reject(reason))) => {
+            Err((RejectCause::Router(reason), reason.to_core()))
+        }
+        Ok(None) => Err(failed),
         Err(_) => {
             tracing::warn!(%connection_id, "the call router did not decide in time; turning the caller away");
-            Err(unavailable())
+            Err(failed)
         }
     }
 }
@@ -1074,6 +1220,7 @@ fn call_tenant(app: &AppState, principal: Option<&AuthenticatedPrincipal>) -> Te
 /// left behind.
 async fn open(
     app: &Arc<AppState>,
+    call_id: CallId,
     incoming: IncomingCall,
     assigned: Option<String>,
 ) -> AppResult<Call> {
@@ -1107,7 +1254,8 @@ async fn open(
     };
     Ok(Call {
         inner: Arc::new(CallInner {
-            id: CallId::new(),
+            id: call_id,
+            opened: std::time::Instant::now(),
             conversation_id,
             session_id,
             connection_id,
@@ -1128,26 +1276,48 @@ async fn open(
 fn announce(call: &Call) {
     let inner = &call.inner;
     let app = &inner.app;
-    app.emit(AppEvent::InboundCallAccepted {
-        connection_id: inner.connection_id.clone(),
-        transport: inner.caller.transport,
-    });
+    app.emit(
+        inner.id,
+        AppEventKind::CallAccepted {
+            connection_id: inner.connection_id.clone(),
+            transport: inner.caller.transport,
+        },
+    );
     let assigned = call.assigned_employee();
-    app.emit(AppEvent::ConversationStarted {
-        conversation_id: inner.conversation_id.clone(),
-        assigned_employee: assigned.clone(),
-    });
-    if let Some(assigned_employee) = assigned {
-        app.emit(AppEvent::AssignmentChanged {
+    app.emit(
+        inner.id,
+        AppEventKind::ConversationStarted {
             conversation_id: inner.conversation_id.clone(),
-            assigned_employee,
-        });
+            assigned_employee: assigned.clone(),
+        },
+    );
+    if let Some(assigned_employee) = assigned {
+        app.emit(
+            inner.id,
+            AppEventKind::AssignmentChanged {
+                conversation_id: inner.conversation_id.clone(),
+                assigned_employee,
+            },
+        );
     }
 }
 
 /// Turn away a caller that is still waiting in core's admission gate.
-async fn refuse(admission: InboundAdmission, reason: RejectReason) {
+async fn refuse(
+    app: &AppState,
+    call_id: CallId,
+    admission: InboundAdmission,
+    cause: RejectCause,
+    reason: RejectReason,
+) {
     let connection_id = admission.connection_id().clone();
+    app.emit(
+        call_id,
+        AppEventKind::CallRejected {
+            connection_id: connection_id.clone(),
+            cause,
+        },
+    );
     if let Err(error) = admission.reject(reason).await {
         // Normal when the caller has already gone.
         tracing::debug!(%connection_id, %error, "inbound caller was not refused");
@@ -1171,7 +1341,13 @@ async fn reject(app: &AppState, connection_id: ConnectionId, reason: RejectReaso
 /// Conversation, which is normal for a moment after the legs end, so this
 /// retries. Deleting after the release is what keeps a late message from
 /// bringing the history back.
+///
+/// Without bounded lifecycles (an authoritative owner that did not ask for
+/// them) core keeps every Conversation, and this keeps the history too.
 async fn release(app: &AppState, conversation_id: &ConversationId, limit: Duration) -> bool {
+    if !app.orchestrator.bounded_connection_lifecycles_enabled() {
+        return true;
+    }
     let deadline = tokio::time::Instant::now() + limit;
     let mut retry = RELEASE_RETRY_MIN;
     while let Err(error) = app

@@ -9,8 +9,8 @@ use chrono::Utc;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use rvoip::app::{
-    AppEvent, Capability, ConnectedLeg, CustomerPolicy, EmployeePolicy, HttpConfig, Role,
-    RvoipApp, SipConfig, Transport, VoiceRoutingPolicy, WebRtcConfig,
+    AppEvent, AppEventKind, Capability, ConnectedLeg, CustomerPolicy, EmployeePolicy, HttpConfig,
+    Role, RvoipApp, SipConfig, Transport, VoiceRoutingPolicy, WebRtcConfig,
 };
 use rvoip_core::capability::CodecInfo;
 use rvoip_core::ids::{ConnectionId, StreamId};
@@ -222,8 +222,14 @@ async fn wait_for_call_established(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
-            Ok(Ok(AppEvent::CallEstablished { leg, .. })) => return Ok(leg),
-            Ok(Ok(AppEvent::CallFailed { reason, .. })) => {
+            Ok(Ok(AppEvent {
+                kind: AppEventKind::CallEstablished { leg, .. },
+                ..
+            })) => return Ok(leg),
+            Ok(Ok(AppEvent {
+                kind: AppEventKind::CallFailed { reason, .. },
+                ..
+            })) => {
                 return Err(format!("voice escalation failed: {reason}").into());
             }
             Ok(Ok(_)) => {}

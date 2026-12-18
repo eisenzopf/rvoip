@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use rvoip::app::{
-    AppEvent, AssignmentPolicy, Capability, CustomerPolicy, EmployeePolicy, Role, RvoipApp,
-    SipConfig, WebRtcConfig,
+    AppEvent, AppEventKind, AssignmentPolicy, Capability, CustomerPolicy, EmployeePolicy, Role,
+    RvoipApp, SipConfig, WebRtcConfig,
 };
 use rvoip::core_traits::adapter::EndReason;
 use rvoip::vapi::{
@@ -180,7 +180,10 @@ async fn serve_calls(
             }
             event = events.recv() => {
                 match event {
-                    Ok(AppEvent::InboundCallAccepted { connection_id, transport }) => {
+                    Ok(AppEvent {
+                        kind: AppEventKind::CallAccepted { connection_id, transport },
+                        ..
+                    }) => {
                         info!(%connection_id, ?transport, ?audio_format, "caller accepted; attaching Vapi");
                         spawn_agent_call(
                             Arc::clone(&orchestrator),
