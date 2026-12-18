@@ -249,7 +249,7 @@ handler affects no other call, and the caller is hung up when it returns:
     call.send_text("Welcome. Say agent to talk to someone.").await?;
     while let Some(message) = call.next_message().await {
         if message.text == "agent" {
-            call.escalate_to_voice().await?;
+            call.connect_employee("alice").await?;
         }
     }
     Ok(()) // the caller has left

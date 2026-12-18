@@ -7,10 +7,12 @@
 //! signaling, message callbacks, assignment policy, and voice escalation.
 
 mod call;
+mod leg;
 #[cfg(test)]
 mod multi_call_tests;
 
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
+pub use leg::{ConnectedLeg, LegEndReason};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -28,12 +30,11 @@ use axum::{
     Router,
 };
 use call::CallRegistry;
-use rvoip_core::adapter::{ConnectionAdapter, EndReason, OriginateRequest};
-use rvoip_core::capability::CapabilityDescriptor;
+use dashmap::DashMap;
+use rvoip_core::adapter::{ConnectionAdapter, EndReason};
 use rvoip_core::config::Config as CoreConfig;
-use rvoip_core::connection::{Direction, Transport as CoreTransport};
 use rvoip_core::events::Event;
-use rvoip_core::ids::{BridgeId, ConnectionId, ConversationId, MessageId, TenantId};
+use rvoip_core::ids::{ConnectionId, ConversationId, MessageId, TenantId};
 use rvoip_core::inbound_admission::InboundAdmission;
 use rvoip_core::operational_events::{
     OperationalEndReason, OperationalEvent, OperationalEventKind, OperationalEventStreamHealth,
@@ -44,12 +45,12 @@ use rvoip_core_traits::identity::{
     AuthenticatedPrincipal, AuthenticationMethod, IdentityAssurance,
 };
 use rvoip_sip::server::contact_resolver::{
-    ContactRequest, ContactResolver, RegistrarContactResolver, ResolvedContact,
+    ContactRequest, ContactResolver, RegistrarContactResolver,
 };
 use rvoip_sip::{
     Config as LowSipConfig, IpNet, ProfiledSipAdapter, SipAdapter, SipEgressProfileRegistration,
-    SipInboundContextPolicy, SipListenerAuthPolicy, SipNatConfig, SipOriginateContext,
-    SipProfileRevision, SipTlsMode, UnifiedCoordinator,
+    SipInboundContextPolicy, SipListenerAuthPolicy, SipNatConfig, SipProfileRevision, SipTlsMode,
+    UnifiedCoordinator,
 };
 use rvoip_webrtc::{
     Nat1To1CandidateType, UdpPortRangeConfig, WebRtcAdapter, WebRtcConfig as LowWebRtcConfig,
@@ -74,6 +75,22 @@ pub enum AppError {
         addr: String,
         /// The parser error.
         source: std::net::AddrParseError,
+    },
+
+    /// The employee is on another call. Only an employee reached through an
+    /// existing WebRTC or UCTP connection is ever busy; a SIP phone answers
+    /// busy itself.
+    #[error("employee `{0}` is on another call")]
+    EmployeeBusy(String),
+
+    /// The employee was rung but never answered: no answer in time, declined,
+    /// or the call to them failed.
+    #[error("employee `{employee}` did not answer: {reason}")]
+    EmployeeUnavailable {
+        /// The employee's name.
+        employee: String,
+        /// Why, in fixed words that carry no caller data.
+        reason: String,
     },
 
     /// A requested transport is not available in the first app-layer runtime.
@@ -893,19 +910,6 @@ pub struct AppMessage {
     pub text: String,
 }
 
-/// Evidence for an established media bridge.
-#[derive(Clone, Debug)]
-pub struct BridgeEvidence {
-    /// Core bridge identifier.
-    pub bridge_id: BridgeId,
-    /// Customer-side connection.
-    pub customer_connection: ConnectionId,
-    /// Employee-side connection.
-    pub employee_connection: ConnectionId,
-    /// Contact URI or active connection used for the employee leg.
-    pub employee_route: String,
-}
-
 /// High-level app event stream.
 #[derive(Clone, Debug)]
 pub enum AppEvent {
@@ -952,8 +956,8 @@ pub enum AppEvent {
     CallEstablished {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// Bridge evidence.
-        evidence: BridgeEvidence,
+        /// The employee's leg.
+        leg: ConnectedLeg,
     },
     /// Voice escalation failed.
     CallFailed {
@@ -1132,6 +1136,8 @@ const DEFAULT_MAX_CALLS: usize = 1_000;
 /// How long a call's handler may go on after the call ends, unless
 /// [`RvoipAppBuilder::hangup_grace`] says otherwise.
 const DEFAULT_HANGUP_GRACE: Duration = Duration::from_secs(5);
+/// How long an employee's phone rings before the app gives up.
+const DEFAULT_EMPLOYEE_RING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connections core may track for each call the app accepts: the caller, an
 /// employee, an AI agent, and one more that is joining or still leaving.
@@ -1163,6 +1169,7 @@ pub struct RvoipAppBuilder {
     on_call: Option<CallHandler>,
     on_message: Option<MessageHandler>,
     hangup_grace: Duration,
+    employee_ring_timeout: Duration,
     authoritative_ingress: Option<AuthoritativeIngressConfig>,
     /// Cadence for the periodic media-quality heartbeat, when requested.
     media_quality_interval: Option<Duration>,
@@ -1345,6 +1352,14 @@ impl RvoipAppBuilder {
     #[must_use]
     pub const fn hangup_grace(mut self, grace: Duration) -> Self {
         self.hangup_grace = grace;
+        self
+    }
+
+    /// How long [`Call::connect_employee`] rings a SIP employee before it
+    /// gives up and stops the ringing (30 seconds by default).
+    #[must_use]
+    pub const fn employee_ring_timeout(mut self, timeout: Duration) -> Self {
+        self.employee_ring_timeout = timeout;
         self
     }
 
@@ -1709,6 +1724,7 @@ impl RvoipAppBuilder {
             webrtc_adapter: webrtc_adapter.clone(),
             tenant_id: TenantId::from_string(tenant),
             assigned_employee,
+            employees: self.employees,
             customers: self.customers,
             calls: CallRegistry::default(),
             call_slots: Arc::new(Semaphore::new(max_calls)),
@@ -1722,6 +1738,9 @@ impl RvoipAppBuilder {
             app_events: app_events.clone(),
             call_handler,
             hangup_grace: self.hangup_grace,
+            employee_ring_timeout: self.employee_ring_timeout,
+            legs: DashMap::new(),
+            leg_cleanups: Arc::default(),
             voice_routing: self.voice_routing,
             escalation_command,
             ingress_mode,
@@ -1769,6 +1788,7 @@ impl Default for RvoipAppBuilder {
             on_call: None,
             on_message: None,
             hangup_grace: DEFAULT_HANGUP_GRACE,
+            employee_ring_timeout: DEFAULT_EMPLOYEE_RING_TIMEOUT,
             authoritative_ingress: None,
             media_quality_interval: None,
             max_calls: DEFAULT_MAX_CALLS,
@@ -1851,13 +1871,16 @@ impl RvoipApp {
         self.state.draining.store(true, Ordering::Release);
         let orchestrator = &self.state.orchestrator;
         orchestrator.drain_prepared_outbound_connections().await;
-        let completed =
-            tokio::time::timeout(budget, orchestrator.drain_connection_lifecycle_tasks())
-                .await
-                .is_ok();
+        let completed = tokio::time::timeout(budget, async {
+            orchestrator.drain_connection_lifecycle_tasks().await;
+            self.state.leg_cleanups.wait().await;
+        })
+        .await
+        .is_ok();
         DrainOutcome {
             completed,
-            remaining_tasks: orchestrator.connection_lifecycle_task_count(),
+            remaining_tasks: orchestrator.connection_lifecycle_task_count()
+                + self.state.leg_cleanups.running(),
             ai_teardowns_remaining: 0,
             sessions_ended: 0,
             sessions_forced: 0,
@@ -1886,13 +1909,16 @@ impl RvoipApp {
             .await;
         let ai_teardowns_remaining = sessions.ai_teardowns_remaining;
         orchestrator.drain_prepared_outbound_connections().await;
-        let lifecycle_completed =
-            tokio::time::timeout_at(deadline, orchestrator.drain_connection_lifecycle_tasks())
-                .await
-                .is_ok();
+        let lifecycle_completed = tokio::time::timeout_at(deadline, async {
+            orchestrator.drain_connection_lifecycle_tasks().await;
+            self.state.leg_cleanups.wait().await;
+        })
+        .await
+        .is_ok();
         DrainOutcome {
             completed: lifecycle_completed && sessions.completed(),
-            remaining_tasks: orchestrator.connection_lifecycle_task_count(),
+            remaining_tasks: orchestrator.connection_lifecycle_task_count()
+                + self.state.leg_cleanups.running(),
             ai_teardowns_remaining,
             sessions_ended: sessions.sessions.len(),
             sessions_forced: sessions.sessions_forced.len(),
@@ -1996,6 +2022,9 @@ enum DirectoryContact {
 #[derive(Default)]
 struct Directory {
     contacts: StdMutex<HashMap<String, Vec<DirectoryContact>>>,
+    /// Whose each active connection is, so that it can be removed when it
+    /// ends.
+    connections: DashMap<ConnectionId, String>,
 }
 
 impl Directory {
@@ -2014,22 +2043,46 @@ impl Directory {
         transport: Transport,
         connection_id: ConnectionId,
     ) {
-        self.contacts
-            .lock()
-            .expect("directory lock poisoned")
-            .entry(employee.to_string())
-            .or_default()
-            .push(DirectoryContact::ActiveConnection {
-                transport,
-                connection_id,
-            });
+        let mut contacts = self.contacts.lock().expect("directory lock poisoned");
+        self.connections
+            .insert(connection_id.clone(), employee.to_string());
+        let contacts = contacts.entry(employee.to_string()).or_default();
+        contacts.retain(|contact| {
+            !matches!(contact, DirectoryContact::ActiveConnection { connection_id: known, .. }
+                if *known == connection_id)
+        });
+        contacts.push(DirectoryContact::ActiveConnection {
+            transport,
+            connection_id,
+        });
     }
 
+    /// Forget an employee connection that has ended. Costs one map lookup
+    /// for any other connection.
+    fn forget_connection(&self, connection_id: &ConnectionId) {
+        let Some((_, employee)) = self.connections.remove(connection_id) else {
+            return;
+        };
+        if let Some(contacts) = self
+            .contacts
+            .lock()
+            .expect("directory lock poisoned")
+            .get_mut(&employee)
+        {
+            contacts.retain(|contact| {
+                !matches!(contact, DirectoryContact::ActiveConnection { connection_id: known, .. }
+                    if known == connection_id)
+            });
+        }
+    }
+
+    /// The employee's contact on the first transport the policy prefers. Of
+    /// several connections on one transport, the newest wins.
     fn resolve(&self, employee: &str, policy: &VoiceRoutingPolicy) -> Option<DirectoryContact> {
         let contacts = self.contacts.lock().expect("directory lock poisoned");
         let contacts = contacts.get(employee)?;
         for preferred in &policy.transports {
-            if let Some(contact) = contacts.iter().find(|contact| match contact {
+            if let Some(contact) = contacts.iter().rev().find(|contact| match contact {
                 DirectoryContact::SipAor(_) => preferred == &Transport::Sip,
                 DirectoryContact::ActiveConnection { transport, .. } => transport == preferred,
             }) {
@@ -2049,6 +2102,7 @@ struct AppState {
     webrtc_adapter: Option<Arc<WebRtcAdapter>>,
     tenant_id: TenantId,
     assigned_employee: String,
+    employees: EmployeePolicy,
     customers: CustomerPolicy,
     calls: CallRegistry,
     /// One permit per call the app may still accept.
@@ -2066,6 +2120,11 @@ struct AppState {
     app_events: broadcast::Sender<AppEvent>,
     call_handler: CallHandler,
     hangup_grace: Duration,
+    employee_ring_timeout: Duration,
+    /// Employee legs that are ringing or connected, by the employee's
+    /// connection. An employee's existing connection is busy while it is here.
+    legs: DashMap<ConnectionId, Arc<leg::LegSignal>>,
+    leg_cleanups: Arc<leg::LegCleanups>,
     voice_routing: VoiceRoutingPolicy,
     escalation_command: String,
     ingress_mode: IngressMode,
@@ -2112,129 +2171,6 @@ impl AppState {
             }),
             None => Err(AppError::NoVoiceContact(employee.to_string())),
         }
-    }
-
-    /// Reach the assigned employee and bridge them to `call`. Every request
-    /// ends in exactly one `CallEstablished` or `CallFailed`.
-    async fn escalate(&self, call: &Call) -> AppResult<BridgeEvidence> {
-        self.emit(AppEvent::EscalationRequested {
-            conversation_id: call.conversation_id().clone(),
-            assigned_employee: self.assigned_employee.clone(),
-        });
-        match self.reach_employee(call).await {
-            Ok(evidence) => {
-                let _ = call
-                    .send_text("Voice bridge established with the assigned employee.")
-                    .await;
-                self.emit(AppEvent::CallEstablished {
-                    conversation_id: call.conversation_id().clone(),
-                    evidence: evidence.clone(),
-                });
-                Ok(evidence)
-            }
-            Err(error) => {
-                // Cleanup hangs up on an employee who is still ringing. What
-                // core then reports about that leg depends on how far it got;
-                // the reason is that the call is over.
-                let error = if call.is_over() {
-                    AppError::CallEnded
-                } else {
-                    error
-                };
-                self.emit(AppEvent::CallFailed {
-                    conversation_id: call.conversation_id().clone(),
-                    assigned_employee: self.assigned_employee.clone(),
-                    reason: error.to_string(),
-                });
-                Err(error)
-            }
-        }
-    }
-
-    async fn reach_employee(&self, call: &Call) -> AppResult<BridgeEvidence> {
-        let customer_connection = call.connection_id().clone();
-        match self
-            .directory
-            .resolve(&self.assigned_employee, &self.voice_routing)
-            .ok_or_else(|| AppError::NoVoiceContact(self.assigned_employee.clone()))?
-        {
-            DirectoryContact::SipAor(aor) => {
-                let contact = self
-                    .contact_resolver
-                    .as_ref()
-                    .ok_or_else(|| AppError::NoVoiceContact(self.assigned_employee.clone()))?
-                    .resolve_contact(&ContactRequest::Registered { aor })
-                    .await
-                    .map_err(|error| AppError::ContactResolution(error.to_string()))?;
-                self.originate_sip_and_bridge(call, contact).await
-            }
-            DirectoryContact::ActiveConnection {
-                transport,
-                connection_id,
-            } => {
-                let bridge_id = self
-                    .orchestrator
-                    .bridge_connections(customer_connection.clone(), connection_id.clone())
-                    .await?;
-                Ok(BridgeEvidence {
-                    bridge_id,
-                    customer_connection,
-                    employee_route: format!("{transport:?}:{connection_id}"),
-                    employee_connection: connection_id,
-                })
-            }
-        }
-    }
-
-    async fn originate_sip_and_bridge(
-        &self,
-        call: &Call,
-        contact: ResolvedContact,
-    ) -> AppResult<BridgeEvidence> {
-        let customer_connection = call.connection_id().clone();
-        let mut connected_events = self.orchestrator.subscribe_events();
-        let sip_context = if contact.registered_flow_routes.is_empty() {
-            SipOriginateContext::new()
-        } else {
-            SipOriginateContext::new()
-                .with_registered_flow_routes(contact.registered_flow_routes.clone())
-                .map_err(|_| AppError::Sip("registered SIP flow failed validation".into()))?
-        };
-        let handle = self
-            .orchestrator
-            .originate_connection(
-                OriginateRequest {
-                    session_id: call.session_id().clone(),
-                    participant_id: call.employee_participant().clone(),
-                    target: contact.uri.clone(),
-                    direction: Direction::Outbound,
-                    capabilities: CapabilityDescriptor::default(),
-                    transport: Some(CoreTransport::Sip),
-                    context: Default::default(),
-                }
-                .with_context(sip_context),
-            )
-            .await?;
-        let employee_connection = handle.connection.id.clone();
-        // Cleanup hangs up on the employee, who then never connects.
-        tokio::select! {
-            connected = wait_for_core_connection_connected(
-                &mut connected_events,
-                &employee_connection,
-                Duration::from_secs(10),
-            ) => connected?,
-            _ = call.ended() => return Err(AppError::CallEnded),
-        }
-        let bridge_id = self
-            .orchestrator
-            .bridge_connections(customer_connection.clone(), employee_connection.clone())
-            .await?;
-        Ok(BridgeEvidence {
-            bridge_id,
-            customer_connection,
-            employee_connection,
-            employee_route: contact.uri,
-        })
     }
 }
 
@@ -2331,7 +2267,7 @@ struct OperationalSeen {
 }
 
 /// Tell a call that its caller left, or that ending its Session hung the
-/// caller up. Core waits for this loop when its queue
+/// caller up, and an employee leg that it was answered or ended. Core waits for this loop when its queue
 /// is full, and holds every other connection's events meanwhile, so it only
 /// looks up a call and signals it.
 fn dispatch_operational_event(state: &AppState, event: OperationalEvent) {
@@ -2349,12 +2285,22 @@ fn dispatch_operational_event(state: &AppState, event: OperationalEvent) {
             .fetch_max(u64::try_from(delay).unwrap_or(0), Ordering::Relaxed);
     }
     let reason = match event.kind {
+        OperationalEventKind::Connected => {
+            if let Some(leg) = state.legs.get(&event.connection_id) {
+                leg.connected();
+            }
+            return;
+        }
         OperationalEventKind::Ended { reason } => end_reason(reason),
         OperationalEventKind::Failed { reason } => EndReason::Failed {
             detail: failure_text(reason),
         },
         _ => return,
     };
+    state.directory.forget_connection(&event.connection_id);
+    if let Some((_, leg)) = state.legs.remove(&event.connection_id) {
+        leg.connection_ended(state, &event.connection_id, reason.clone());
+    }
     if let Some(call) = state.calls.by_connection(&event.connection_id) {
         // Core stored every message that came before the end, so read them
         // all before the call ends.
@@ -2387,39 +2333,6 @@ fn failure_text(reason: OperationalFailureReason) -> String {
         OperationalFailureReason::CoreReported => "rvoip ended the connection".into(),
         _ => "the connection failed".into(),
     }
-}
-
-async fn wait_for_core_connection_connected(
-    events: &mut broadcast::Receiver<Event>,
-    connection_id: &ConnectionId,
-    timeout: Duration,
-) -> AppResult<()> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
-            Ok(Ok(Event::ConnectionConnected {
-                connection_id: id, ..
-            })) if &id == connection_id => return Ok(()),
-            Ok(Ok(Event::ConnectionFailed {
-                connection_id: id,
-                detail,
-                ..
-            })) if &id == connection_id => {
-                return Err(AppError::Policy(format!(
-                    "connection failed before bridge: {detail}"
-                )));
-            }
-            Ok(Ok(_)) => {}
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return Err(AppError::Policy("core event channel closed".into()));
-            }
-            Err(_) => {}
-        }
-    }
-    Err(AppError::Policy(format!(
-        "timed out waiting for {connection_id} to connect"
-    )))
 }
 
 #[derive(Clone)]
@@ -2926,6 +2839,7 @@ mod tests {
         assert!(debug.contains("allowed_initial_header_count: 2"));
     }
     use super::*;
+    use rvoip_core::connection::Transport as CoreTransport;
 
     #[test]
     fn role_capabilities_gate_transport_capability() {
@@ -3050,6 +2964,28 @@ mod tests {
             Some(DirectoryContact::SipAor(aor)) => assert_eq!(aor, sip_conn),
             other => panic!("expected SIP AOR, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn directory_prefers_the_newest_connection_and_forgets_ended_ones() {
+        let directory = Directory::default();
+        let (old, new) = (ConnectionId::new(), ConnectionId::new());
+        directory.add_active_connection("bob", Transport::WebRtc, old.clone());
+        directory.add_active_connection("bob", Transport::WebRtc, new.clone());
+        let policy = VoiceRoutingPolicy::prefer([Transport::WebRtc]);
+        let resolved = |directory: &Directory| match directory.resolve("bob", &policy) {
+            Some(DirectoryContact::ActiveConnection { connection_id, .. }) => Some(connection_id),
+            None => None,
+            other => panic!("expected an active connection, got {other:?}"),
+        };
+        assert_eq!(resolved(&directory), Some(new.clone()));
+
+        directory.forget_connection(&new);
+        assert_eq!(resolved(&directory), Some(old.clone()));
+        directory.forget_connection(&ConnectionId::new());
+        directory.forget_connection(&old);
+        assert_eq!(resolved(&directory), None);
+        assert!(directory.connections.is_empty());
     }
 
     #[tokio::test]

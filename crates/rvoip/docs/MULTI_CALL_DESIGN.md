@@ -199,7 +199,7 @@ but are not lost. This also fixes point 10. The loss is still reported, as
 `IngressHealth::observational_loss`, for subscribers of the app's own events;
 it no longer makes `admits_new_work` false.
 
-The employee-connected wait stays on the broadcast until step 4.
+Since step 4, the employee-connected wait reads the operational stream too.
 
 ### 6. Cleanup
 
@@ -242,15 +242,26 @@ registry entry come back, and core may keep that call's Conversation.
 ### 7. Employees
 
 `connect_employee` resolves the contact, rings it with a configurable timeout
-and bridges it.
+(`employee_ring_timeout`, 30 seconds by default) and bridges it.
 
-- If it fails, times out or is cancelled, the outbound leg is ended.
+- If it fails, times out or is cancelled, the outbound leg is ended. The leg is
+  prepared before it is activated, so the app knows its connection before core
+  can report on it. Core's operational stream says when it answers or ends; the
+  dispatcher only records that in the leg. A cancelled request hangs up in a
+  task bounded to 5 seconds, which a drain waits for.
+- A call has one employee at a time. Asking for the same one again returns the
+  same leg; another one is refused while the first is connected.
 - An employee on an active connection can be on one call at a time; a second
-  request returns `AppError::EmployeeBusy`. SIP employees are left to their
-  phone, which can answer busy itself.
-- A directory entry is removed when its connection ends.
-- `ConnectedLeg::ended()` resolves when the employee leaves. The caller stays
-  connected and the handler decides what happens next.
+  request returns `AppError::EmployeeBusy`. Ending the call or the leg only
+  unbridges that connection. SIP employees are left to their phone, which can
+  answer busy itself.
+- A directory entry is removed when its connection ends, and an employee's
+  newest connection is preferred.
+- `ConnectedLeg::ended()` resolves when the employee leaves, with
+  `EmployeeLeft`, `HungUp` or `CallEnded`. The caller stays connected and the
+  handler decides what happens next. The built-in handler ends a voice-only
+  call and keeps a chat open.
+- An employee who never answers gives `AppError::EmployeeUnavailable`.
 
 ### 8. Limits and tenants
 

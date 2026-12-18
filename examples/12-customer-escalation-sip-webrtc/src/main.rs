@@ -9,7 +9,7 @@ use chrono::Utc;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use rvoip::app::{
-    AppEvent, BridgeEvidence, Capability, CustomerPolicy, EmployeePolicy, HttpConfig, Role,
+    AppEvent, Capability, ConnectedLeg, CustomerPolicy, EmployeePolicy, HttpConfig, Role,
     RvoipApp, SipConfig, Transport, VoiceRoutingPolicy, WebRtcConfig,
 };
 use rvoip_core::capability::CodecInfo;
@@ -203,13 +203,13 @@ async fn run_auto_proof(gateway: &Gateway) -> Result<(), AnyError> {
 
     let mut app_events = gateway.app.subscribe_events();
     send_chat(&customer.chat, CALL_COMMAND).await?;
-    let evidence = wait_for_call_established(&mut app_events).await?;
+    let leg = wait_for_call_established(&mut app_events).await?;
     let alice_session = tokio::time::timeout(Duration::from_secs(5), alice_calls.recv())
         .await
         .map_err(|_| "timed out waiting for Alice inbound SIP call")?
         .ok_or("Alice call receiver closed")?;
 
-    run_media_proof(gateway, &alice, &alice_session, &customer, &evidence).await?;
+    run_media_proof(gateway, &alice, &alice_session, &customer, &leg).await?;
     println!(
         "[auto] PASS: chat, registration resolution, SIP INVITE, bridge, and media proof succeeded"
     );
@@ -218,11 +218,11 @@ async fn run_auto_proof(gateway: &Gateway) -> Result<(), AnyError> {
 
 async fn wait_for_call_established(
     events: &mut tokio::sync::broadcast::Receiver<AppEvent>,
-) -> Result<BridgeEvidence, AnyError> {
+) -> Result<ConnectedLeg, AnyError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
-            Ok(Ok(AppEvent::CallEstablished { evidence, .. })) => return Ok(evidence),
+            Ok(Ok(AppEvent::CallEstablished { leg, .. })) => return Ok(leg),
             Ok(Ok(AppEvent::CallFailed { reason, .. })) => {
                 return Err(format!("voice escalation failed: {reason}").into());
             }
@@ -379,12 +379,12 @@ async fn run_media_proof(
     alice: &Arc<UnifiedCoordinator>,
     alice_session: &rvoip_sip::SessionId,
     customer: &CustomerHarness,
-    evidence: &BridgeEvidence,
+    leg: &ConnectedLeg,
 ) -> Result<(), AnyError> {
     if let Some(adapter) = gateway.app.webrtc_adapter() {
         if let Some(answerer_peer) = adapter
             .routes()
-            .get(&evidence.customer_connection)
+            .get(leg.customer_connection())
             .map(|route| route.peer.clone())
         {
             let _ = RvoipPeerConnection::prime_remote_track(
