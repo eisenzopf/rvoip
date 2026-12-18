@@ -189,9 +189,10 @@ milliseconds were played, counted from the paced frames. The session can then
 correct its history. rvoip does not guess which words were heard.
 
 It is called once, after the reply stops and before the speech or keypress that
-cut it off is delivered. It is not called for a reply that finished, that was
-dropped before its first frame was sent, that failed, or that stopped because
-the attachment ended.
+cut it off is delivered. A reply the caller cut off before its first frame was
+sent, while it was being decided or synthesized, is reported with 0 ms. It is
+not called for a reply that finished, that failed, that stopped because the
+attachment ended, or for a `HangUp` goodbye.
 
 The time counts 20 ms frames handed to the Connection's audio stream. That is
 close to what the caller heard, not proof of it: frames on their way count, as
