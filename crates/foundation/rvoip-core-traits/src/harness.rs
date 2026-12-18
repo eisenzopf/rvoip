@@ -170,6 +170,23 @@ pub enum DialogAction {
     },
     /// End the attachment. The call itself goes on.
     End,
+    /// Say `say`, if any, to the end, then hang up this agent's call.
+    ///
+    /// The caller cannot cut the goodbye off: speech and keypresses that come
+    /// while it plays are dropped, and the session is not called again. The
+    /// attachment then ends as with [`Self::End`], and the agent's own
+    /// Connection is ended with [`EndReason::Normal`]; other Connections of
+    /// the Session stay up. If the Connection ends first, or the attachment is
+    /// stopped while the goodbye plays (detached or drained), nothing is hung
+    /// up.
+    ///
+    /// The goodbye may take at most the attachment's dialog timeout. If that
+    /// runs out the call is hung up anyway and the attachment ends as
+    /// [`AiTerminalOutcome::TimedOut`]; if speech synthesis fails it is hung
+    /// up as well and ends as [`AiTerminalFailure::Provider`].
+    ///
+    /// [`EndReason::Normal`]: crate::adapter::EndReason::Normal
+    HangUp { say: Option<Speech> },
 }
 
 impl fmt::Debug for DialogAction {
@@ -188,6 +205,11 @@ impl fmt::Debug for DialogAction {
                 .field("say_present", &say.is_some())
                 .finish(),
             Self::End => formatter.write_str("End"),
+            Self::HangUp { say } => formatter
+                .debug_struct("HangUp")
+                .field("say_present", &say.is_some())
+                .field("say_bytes", &say.as_ref().map_or(0, |say| say.text.len()))
+                .finish(),
         }
     }
 }
@@ -516,8 +538,8 @@ pub trait DialogSession: Send {
     ///   If that call returned [`DialogAction::Say`], the reply is not spoken.
     /// - An input made while a reply is being synthesized or played cuts the
     ///   reply off.
-    /// - [`DialogAction::End`] ends the attachment; waiting inputs are
-    ///   discarded.
+    /// - [`DialogAction::End`] and [`DialogAction::HangUp`] end the
+    ///   attachment; waiting inputs are discarded.
     /// - A bounded number of inputs can wait (64 keypresses in rvoip-core's
     ///   `attach_ai`). When that many wait, a further one is dropped, logged
     ///   as a warning without its content, and counted in
@@ -791,6 +813,12 @@ mod diagnostic_tests {
                 DialogAction::Say {
                     text: CANARY.into(),
                     voice: Some(CANARY.into()),
+                }
+            ),
+            format!(
+                "{:?}",
+                DialogAction::HangUp {
+                    say: Some(Speech::new(CANARY).with_voice(CANARY)),
                 }
             ),
             format!("{:?}", {

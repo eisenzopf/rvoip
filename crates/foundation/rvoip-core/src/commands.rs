@@ -243,7 +243,9 @@ pub struct AiAttachOptions {
     pub tts: Option<String>,
     pub dialog: Option<String>,
     /// How long opening the agent's dialog session, and each later call to
-    /// it, may take.
+    /// it, may take. A goodbye before
+    /// [`DialogAction::HangUp`](crate::harness::DialogAction::HangUp) has the
+    /// same limit.
     pub dialog_timeout: Duration,
     /// Whether the agent follows the caller's words before an utterance is
     /// final.
@@ -315,7 +317,9 @@ impl AiAttachOptions {
     /// End the attachment as
     /// [`AiTerminalOutcome::TimedOut`](crate::AiTerminalOutcome::TimedOut)
     /// when a call to its dialog session takes longer than `timeout`. Opening
-    /// the session has the same limit, and fails the attach. The default is
+    /// the session has the same limit, and fails the attach. A goodbye before
+    /// [`DialogAction::HangUp`](crate::harness::DialogAction::HangUp) may take
+    /// as long; then the call is hung up anyway. The default is
     /// [`Self::DEFAULT_DIALOG_TIMEOUT`].
     #[must_use]
     pub fn with_dialog_timeout(mut self, timeout: Duration) -> Self {
