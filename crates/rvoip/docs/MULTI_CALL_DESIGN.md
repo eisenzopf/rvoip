@@ -359,6 +359,11 @@ Since step 5c:
   to be released while core still reads adapter events, and drains core's
   lifecycle tasks last.
 - Dropping the last `RvoipApp` stops the dispatcher and cancels its calls.
+  Since step 5c: dropping it aborts the app's event loops and its static HTTP
+  server, which also stops reading core's admission gate, so core refuses new
+  callers. Every call ends as `CallEndReason::AppStopped` and its own task
+  cleans it up as usual; a call still being opened stops itself. Once the
+  last call is released nothing of the app is left. Drop never waits.
 
 ## Migration from 0.5
 

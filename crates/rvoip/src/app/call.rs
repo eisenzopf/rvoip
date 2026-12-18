@@ -114,6 +114,8 @@ pub enum CallEndReason {
     SessionEnded,
     /// The caller could not be accepted.
     NotAccepted,
+    /// The [`RvoipApp`](super::RvoipApp) was dropped.
+    AppStopped,
 }
 
 impl CallEndReason {
@@ -122,7 +124,9 @@ impl CallEndReason {
         match self {
             Self::EndedByApp(reason) => reason.clone(),
             // What went wrong is not news for the other legs.
-            Self::CallerLeft(_) | Self::HandlerFailed | Self::SessionEnded => EndReason::Normal,
+            Self::CallerLeft(_) | Self::HandlerFailed | Self::SessionEnded | Self::AppStopped => {
+                EndReason::Normal
+            }
             Self::NotAccepted => EndReason::Cancelled,
         }
     }
@@ -507,6 +511,11 @@ impl Call {
 
     pub(super) fn employee_participant(&self) -> &ParticipantId {
         &self.inner.employee_participant
+    }
+
+    /// End the call because the app is going away.
+    pub(super) fn stop(&self) {
+        self.signal_end(CallEndReason::AppStopped);
     }
 
     pub(super) fn signal_end(&self, reason: CallEndReason) {
@@ -1038,6 +1047,11 @@ async fn take(
     // Registered before the caller is admitted, so no lifecycle event that
     // follows can miss the call.
     app.calls.insert(&call);
+    // Dropping the app stops every registered call, so a call registered
+    // after that stops itself.
+    if app.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        call.stop();
+    }
     let guard = CallGuard {
         call: call.clone(),
         slot: Some(slot),

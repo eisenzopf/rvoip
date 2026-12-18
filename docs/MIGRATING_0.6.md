@@ -44,6 +44,7 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [`AppEvent` is a struct with a `kind`](#appevent-is-a-struct-with-a-kind)
   - [Handing calls to the app in authoritative mode](#handing-calls-to-the-app-in-authoritative-mode)
   - [`calls_remaining` in `DrainOutcome`](#calls_remaining-in-drainoutcome)
+  - [Dropping the app stops it](#dropping-the-app-stops-it)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -848,6 +849,13 @@ running keep working (messages, DTMF, employee legs) until they end, and are
 released. After `drain`, new adapters can still be registered; only
 `drain_for_shutdown` makes the runtime refuse new connection-side work. If you
 relied on `drain` for that, call `drain_for_shutdown`.
+
+### Dropping the app stops it
+
+Dropping an `RvoipApp` now ends its calls (`CallEndReason::AppStopped`), stops
+its event loops and its static HTTP server, and releases everything. Keep the
+app alive, for example in an `Arc`, for as long as it should take calls, and
+prefer `drain_for_shutdown` for an orderly stop.
 
 ## Upgrade checklist
 

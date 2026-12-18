@@ -3068,3 +3068,42 @@ async fn without_bounded_lifecycles_an_adopted_call_still_frees_its_slot() {
         .live_conversation_ids()
         .contains(call.conversation_id()));
 }
+
+/// Dropping the app ends its calls, which clean up as usual, and stops its
+/// event loops, so nothing of the app is left behind.
+#[tokio::test]
+async fn dropping_the_app_ends_its_calls_and_stops_its_loops() {
+    let (app, adapter) = start(builder()).await;
+    let mut events = app.subscribe_events();
+    let mut callers = Vec::new();
+    for _ in 0..3 {
+        callers.push(adapter.call().await);
+        next_accepted(&mut events).await;
+    }
+    let call = the_call(&app, &callers[0]);
+    let orchestrator = app.orchestrator();
+    let state = Arc::downgrade(&app.state);
+
+    drop(app);
+    assert!(matches!(call.ended().await, CallEndReason::AppStopped));
+    drop(call);
+    eventually("every caller is hung up", || {
+        callers.iter().all(|caller| !adapter.is_live(caller))
+    })
+    .await;
+    eventually("the app is gone", || state.upgrade().is_none()).await;
+    eventually("core releases the calls", || {
+        orchestrator.live_conversation_ids().is_empty()
+            && orchestrator.connection_id_budget_usage().0 == 0
+    })
+    .await;
+    // The last events, then the end of the stream.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ) {}
+    })
+    .await
+    .expect("the event stream closes");
+}

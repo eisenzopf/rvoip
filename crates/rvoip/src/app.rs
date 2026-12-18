@@ -1872,6 +1872,7 @@ impl RvoipAppBuilder {
             calls: CallRegistry::default(),
             call_slots: Arc::new(Semaphore::new(max_calls)),
             draining: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             #[cfg(test)]
             panic_after_accept: AtomicBool::new(false),
             #[cfg(test)]
@@ -1889,9 +1890,9 @@ impl RvoipAppBuilder {
             ingress_mode,
             observational_loss: AtomicBool::new(false),
         });
-        spawn_app_event_loop(Arc::clone(&state), core_events);
+        let mut loops = vec![spawn_app_event_loop(Arc::clone(&state), core_events)];
         if let Some(ingress) = app_ingress {
-            spawn_call_dispatcher(Arc::clone(&state), ingress);
+            loops.extend(spawn_call_dispatcher(Arc::clone(&state), ingress));
         }
 
         let mut http_task = None;
@@ -1911,7 +1912,8 @@ impl RvoipAppBuilder {
             authoritative_ingress: StdMutex::new(authoritative_ingress),
             _webrtc_server: webrtc_server,
             _sip_coordinator: sip_coordinator,
-            _http_task: http_task,
+            http_task,
+            loops,
             addresses,
         })
     }
@@ -1950,7 +1952,9 @@ pub struct RvoipApp {
     authoritative_ingress: StdMutex<Option<AuthoritativeIngress>>,
     _webrtc_server: Option<WebRtcServer>,
     _sip_coordinator: Option<Arc<UnifiedCoordinator>>,
-    _http_task: Option<tokio::task::JoinHandle<()>>,
+    http_task: Option<tokio::task::JoinHandle<()>>,
+    /// The app's event loops, stopped when the app is dropped.
+    loops: Vec<tokio::task::AbortHandle>,
     addresses: RvoipAppAddresses,
 }
 
@@ -2185,6 +2189,27 @@ impl RvoipApp {
     }
 }
 
+impl Drop for RvoipApp {
+    /// Stop the app: its event loops end, core refuses new callers because
+    /// nobody reads its admission gate, and every call ends as
+    /// [`CallEndReason::AppStopped`] and is cleaned up by its own task, which
+    /// hangs up its legs and releases it. Returns at once.
+    fn drop(&mut self) {
+        let state = &self.state;
+        state.draining.store(true, Ordering::Release);
+        state.stopped.store(true, Ordering::SeqCst);
+        for task in &self.loops {
+            task.abort();
+        }
+        if let Some(task) = &self.http_task {
+            task.abort();
+        }
+        for call in state.calls.all() {
+            call.stop();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct RoleCapabilities {
     allowed: HashMap<Role, HashSet<Capability>>,
@@ -2325,6 +2350,8 @@ struct AppState {
     /// One permit per call the app may still accept.
     call_slots: Arc<Semaphore>,
     draining: AtomicBool,
+    /// The app was dropped: a call that is still being opened ends at once.
+    stopped: AtomicBool,
     /// Makes a call's task panic once its caller is accepted.
     #[cfg(test)]
     panic_after_accept: AtomicBool,
@@ -2395,12 +2422,16 @@ impl AppState {
     }
 }
 
-fn spawn_app_event_loop(state: Arc<AppState>, core_events: broadcast::Receiver<Event>) {
+fn spawn_app_event_loop(
+    state: Arc<AppState>,
+    core_events: broadcast::Receiver<Event>,
+) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         if let Err(error) = run_app_event_loop(state, core_events).await {
             tracing::warn!(error = %error, "rvoip app event loop stopped");
         }
-    });
+    })
+    .abort_handle()
 }
 
 /// Read core's observational broadcast: messages, and Sessions that were ended
@@ -2458,22 +2489,26 @@ async fn run_app_event_loop(
     Ok(())
 }
 
-fn spawn_call_dispatcher(state: Arc<AppState>, ingress: AuthoritativeIngress) {
+fn spawn_call_dispatcher(
+    state: Arc<AppState>,
+    ingress: AuthoritativeIngress,
+) -> [tokio::task::AbortHandle; 2] {
     let AuthoritativeIngress {
         mut admissions,
         mut operational,
     } = ingress;
     let admitting = Arc::clone(&state);
-    tokio::spawn(async move {
+    let admit = tokio::spawn(async move {
         while let Some(admission) = admissions.recv().await {
             call::admit(&admitting, admission);
         }
     });
-    tokio::spawn(async move {
+    let dispatch = tokio::spawn(async move {
         while let Some(event) = operational.recv().await {
             dispatch_operational_event(&state, &event);
         }
     });
+    [admit.abort_handle(), dispatch.abort_handle()]
 }
 
 /// Counts kept by the operational event loop in tests.
