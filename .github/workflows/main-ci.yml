@@ -144,7 +144,7 @@ jobs:
         with:
           toolchain: 1.95.0
           components: clippy
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: main-shard-${{ matrix.id }}
       - name: Install system dependencies
@@ -176,7 +176,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: main-doctest
       - name: Install system dependencies
@@ -218,7 +218,7 @@ jobs:
           components: clippy
 
       - name: Restore SIP lane cache
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: main-sip-${{ matrix.id }}
 
@@ -294,10 +294,10 @@ jobs:
           toolchain: nightly
       - name: Install cargo-fuzz for release fuzz validation
         if: matrix.gate == 'release-tooling'
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-fuzz@0.13.2
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: main-specialty-${{ matrix.gate }}
       - name: Install common native dependencies
