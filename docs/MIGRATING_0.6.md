@@ -245,8 +245,8 @@ fn command(connection_id: ConnectionId, correlation_id: String) -> Command {
 
 ### Wildcard arm for `DialogAction`
 
-`DialogAction` is now `#[non_exhaustive]` and gained `CallTools`. Returning an
-action needs no change. Code that matches one, such as a test of your agent,
+`DialogAction` is now `#[non_exhaustive]` and gained `CallTools` and `HangUp`.
+Returning an action needs no change. Code that matches one, such as a test of your agent,
 needs a wildcard arm.
 
 ```rust
@@ -484,6 +484,9 @@ None of these is needed to upgrade:
 - `AiAttachOptions::with_partial_results(true)` hands the caller's words to
   `DialogSession::on_partial` before the sentence is final. It can add provider
   cost.
+- `DialogAction::HangUp { say: Some(Speech::new("Goodbye.")) }` says a last
+  sentence the caller cannot cut off, then hangs up the agent's call.
+  `DialogAction::End` still only takes the agent off the call.
 - [Example 11](../examples/11-ai-harness-demo/) is an agent that uses sessions,
   tools, interruptions and keypresses, and runs without accounts or keys.
 

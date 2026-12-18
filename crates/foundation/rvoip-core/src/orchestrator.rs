@@ -2739,6 +2739,27 @@ struct AiReplyPlayer<'a> {
     stop: &'a tokio_util::sync::CancellationToken,
 }
 
+/// How a goodbye played by [`AiReplyPlayer::play_goodbye`] ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GoodbyeEnd {
+    /// Played to the end, or there was nothing to play it on.
+    Played,
+    /// Speech synthesis or its audio failed.
+    Failed,
+    /// It ran out of time.
+    TimedOut,
+    /// The attachment was stopped while it played.
+    Stopped,
+}
+
+/// Whether a reply can be cut off.
+enum ReplyKind {
+    /// The caller can interrupt it.
+    Reply,
+    /// Plays to the end unless the attachment stops, until `deadline`.
+    Goodbye { deadline: tokio::time::Instant },
+}
+
 impl AiReplyPlayer<'_> {
     /// Synthesize and play one reply. Returns when it has finished, was cut
     /// off or dropped, failed, or the attachment ends.
@@ -2755,17 +2776,70 @@ impl AiReplyPlayer<'_> {
         if input.has_waiting() {
             return;
         }
+        self.speak(text, voice, ReplyKind::Reply, input, speech, dialog)
+            .await;
+    }
+
+    /// Play a goodbye nobody can cut off, within `limit`.
+    async fn play_goodbye(
+        &self,
+        text: String,
+        voice: Option<String>,
+        limit: Duration,
+        input: &mut crate::ai_input::AiInputQueue,
+        speech: &mut crate::ai_speech::AiSpeech<'_>,
+        dialog: &mut OpenDialogSession,
+    ) -> GoodbyeEnd {
+        let deadline = tokio::time::Instant::now() + limit;
+        self.speak(
+            text,
+            voice,
+            ReplyKind::Goodbye { deadline },
+            input,
+            speech,
+            dialog,
+        )
+        .await
+    }
+
+    async fn speak(
+        &self,
+        text: String,
+        voice: Option<String>,
+        kind: ReplyKind,
+        input: &mut crate::ai_input::AiInputQueue,
+        speech: &mut crate::ai_speech::AiSpeech<'_>,
+        dialog: &mut OpenDialogSession,
+    ) -> GoodbyeEnd {
+        let (interruptible, deadline) = match kind {
+            ReplyKind::Reply => (true, None),
+            ReplyKind::Goodbye { deadline } => (false, Some(deadline)),
+        };
+        // Never fires for a reply.
+        let out_of_time = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(out_of_time);
         // Resolve the destination first so synthesis targets its negotiated
         // codec.
-        let destination = self.orchestrator.ai_audio_stream(self.connection_id).await;
+        let destination = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return GoodbyeEnd::Stopped,
+            _ = &mut out_of_time => return GoodbyeEnd::TimedOut,
+            destination = self.orchestrator.ai_audio_stream(self.connection_id) => destination,
+        };
         let reply = text.clone();
         // Speech drops a reply that is not playing yet, as a keypress does.
         // Biased, so a reply the caller already spoke over is not requested.
         let synthesized = tokio::select! {
             biased;
-            _ = self.stop.cancelled() => return,
-            _ = input.arrived(), if input.is_enabled() => return,
-            _ = speech.arrived() => return,
+            _ = self.stop.cancelled() => return GoodbyeEnd::Stopped,
+            _ = input.arrived(), if interruptible && input.is_enabled() => return GoodbyeEnd::Stopped,
+            _ = speech.arrived(), if interruptible => return GoodbyeEnd::Stopped,
+            _ = &mut out_of_time => return GoodbyeEnd::TimedOut,
             synthesized = self.tts.synthesize(crate::harness::TtsRequest {
                 voice,
                 text,
@@ -2775,13 +2849,14 @@ impl AiReplyPlayer<'_> {
         };
         let playback = match synthesized {
             Ok(p) => p,
-            Err(_) => return,
+            Err(_) => return GoodbyeEnd::Failed,
         };
         let mut playback = TtsPlaybackCancelGuard::new(playback);
         let mut playback_completed = false;
         let mut barge_in = false;
         let mut key_pressed = false;
         let mut frames_sent = 0u64;
+        let mut ended = GoodbyeEnd::Played;
         'playback: {
             let Some(audio) = destination else {
                 break 'playback;
@@ -2794,6 +2869,7 @@ impl AiReplyPlayer<'_> {
                 audio.id(),
                 audio.codec(),
             ) else {
+                ended = GoodbyeEnd::Failed;
                 break 'playback;
             };
             let mut pacer = crate::playback::FramePacer::default();
@@ -2802,14 +2878,21 @@ impl AiReplyPlayer<'_> {
                 // the caller answered at that moment.
                 let frame = tokio::select! {
                     biased;
-                    _ = self.stop.cancelled() => break 'playback,
+                    _ = self.stop.cancelled() => {
+                        ended = GoodbyeEnd::Stopped;
+                        break 'playback;
+                    }
                     frame = frames.next_frame(playback.playback()) => frame,
-                    _ = input.arrived(), if input.is_enabled() => {
+                    _ = input.arrived(), if interruptible && input.is_enabled() => {
                         key_pressed = true;
                         break 'playback;
                     }
-                    _ = speech.arrived() => {
+                    _ = speech.arrived(), if interruptible => {
                         barge_in = true;
+                        break 'playback;
+                    }
+                    _ = &mut out_of_time => {
+                        ended = GoodbyeEnd::TimedOut;
                         break 'playback;
                     }
                 };
@@ -2817,19 +2900,37 @@ impl AiReplyPlayer<'_> {
                     Ok(Some(frame)) => frame,
                     Ok(None) => {
                         playback_completed = true;
+                        // A goodbye ends when its last frame has been heard,
+                        // not when it was sent.
+                        if !interruptible && frames_sent > 0 {
+                            tokio::select! {
+                                _ = self.stop.cancelled() => ended = GoodbyeEnd::Stopped,
+                                _ = tokio::time::sleep_until(pacer.next_release()) => {}
+                            }
+                        }
                         break 'playback;
                     }
-                    Err(_) => break 'playback,
+                    Err(_) => {
+                        ended = GoodbyeEnd::Failed;
+                        break 'playback;
+                    }
                 };
                 let release = pacer.next_release();
                 let sent = tokio::select! {
-                    _ = self.stop.cancelled() => break 'playback,
-                    _ = input.arrived(), if input.is_enabled() => {
+                    _ = self.stop.cancelled() => {
+                        ended = GoodbyeEnd::Stopped;
+                        break 'playback;
+                    }
+                    _ = input.arrived(), if interruptible && input.is_enabled() => {
                         key_pressed = true;
                         break 'playback;
                     }
-                    _ = speech.arrived() => {
+                    _ = speech.arrived(), if interruptible => {
                         barge_in = true;
+                        break 'playback;
+                    }
+                    _ = &mut out_of_time => {
+                        ended = GoodbyeEnd::TimedOut;
                         break 'playback;
                     }
                     sent = async {
@@ -2870,6 +2971,7 @@ impl AiReplyPlayer<'_> {
                 at: Utc::now(),
             });
         }
+        ended
     }
 }
 
@@ -6880,6 +6982,26 @@ impl Orchestrator {
                 }
             });
         }
+    }
+
+    /// End an AI attachment's Connection after its agent said goodbye
+    /// ([`crate::harness::DialogAction::HangUp`]). On a tracked task, because
+    /// ending the Connection tears the attachment down and waits for it; a
+    /// drain of AI attachments waits for it too. It holds the orchestrator
+    /// only while it runs, and for at most [`Config::session_end_timeout`].
+    fn hang_up_after_goodbye(self: &Arc<Self>, connection_id: ConnectionId) {
+        let orchestrator = Arc::downgrade(self);
+        let limit = self.config.session_end_timeout;
+        self.ai_teardown_tasks.spawn(async move {
+            let Some(orchestrator) = orchestrator.upgrade() else {
+                return;
+            };
+            let _ = tokio::time::timeout(
+                limit,
+                orchestrator.end_connection(connection_id, EndReason::Normal),
+            )
+            .await;
+        });
     }
 
     /// The outcome of an AI attachment whose media route ended first.
@@ -14845,11 +14967,12 @@ impl Orchestrator {
                     }
                 }
             };
+            // Returns whether the agent asked to hang up its call.
             let dialog_loop = async {
                 tokio::select! {
                     biased;
-                    _ = stop.cancelled() => return,
-                    announced = wait_announced => if announced.is_err() { return },
+                    _ = stop.cancelled() => return false,
+                    announced = wait_announced => if announced.is_err() { return false },
                 }
                 let mut speech = crate::ai_speech::AiSpeech::new(&*stream);
                 let player = AiReplyPlayer {
@@ -14863,6 +14986,7 @@ impl Orchestrator {
                 let mut tool_results = None;
                 // Since the caller's last input.
                 let mut tool_rounds = 0;
+                let mut hang_up = false;
                 loop {
                     let next = if std::mem::take(&mut starting) {
                         AiDialogStep::Start
@@ -14956,6 +15080,40 @@ impl Orchestrator {
                     match action {
                         crate::harness::DialogAction::Listen => continue,
                         crate::harness::DialogAction::End => break,
+                        crate::harness::DialogAction::HangUp { say } => {
+                            let ended = match say {
+                                Some(say) => {
+                                    player
+                                        .play_goodbye(
+                                            say.text,
+                                            say.voice,
+                                            dialog_timeout,
+                                            &mut input,
+                                            &mut speech,
+                                            &mut dialog,
+                                        )
+                                        .await
+                                }
+                                None => GoodbyeEnd::Played,
+                            };
+                            // Stopped first: the call is ending already, or
+                            // the application took the agent off it.
+                            if ended != GoodbyeEnd::Stopped && !stop.is_cancelled() {
+                                match ended {
+                                    GoodbyeEnd::TimedOut => {
+                                        status.end_with(AiTerminalOutcome::TimedOut);
+                                    }
+                                    GoodbyeEnd::Failed => {
+                                        status.end_with(AiTerminalOutcome::Failed(
+                                            AiTerminalFailure::Provider,
+                                        ));
+                                    }
+                                    GoodbyeEnd::Played | GoodbyeEnd::Stopped => {}
+                                }
+                                hang_up = true;
+                            }
+                            break;
+                        }
                         crate::harness::DialogAction::Say { text, voice } => {
                             player
                                 .play(text, voice, &mut input, &mut speech, &mut dialog)
@@ -15021,6 +15179,7 @@ impl Orchestrator {
                         _ => continue,
                     }
                 }
+                hang_up
             };
             // Boxed so that both loops can be dropped before the session is
             // closed: a call still in progress borrows it.
@@ -15028,11 +15187,18 @@ impl Orchestrator {
             let mut dialog_loop = Box::pin(dialog_loop);
             let mut push_done = false;
             let mut dialog_done = false;
+            let mut hang_up = false;
             tokio::select! {
                 _ = &mut push_loop => push_done = true,
-                _ = &mut dialog_loop => dialog_done = true,
+                hung_up = &mut dialog_loop => {
+                    dialog_done = true;
+                    hang_up = hung_up;
+                }
             }
             let outcome = status.end_with(AiTerminalOutcome::Ended);
+            if hang_up {
+                me.hang_up_after_goodbye(connection_id.clone());
+            }
             // Whichever way the first loop ended, stop the other one
             // cooperatively so an in-flight TTS playback is cancelled through
             // the provider rather than only by the drop guard.

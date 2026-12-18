@@ -129,7 +129,13 @@ CallTools {
 ```
 
 rvoip runs the calls and passes all the results to `on_tool_results`. That can
-return `Say`, `Listen`, `End` or more tools. `say` plays while the tools run.
+return `Say`, `Listen`, `End`, `HangUp` or more tools. `say` plays while the
+tools run.
+
+`HangUp { say }` ends the call the agent is on. `say` plays to the end first,
+however the caller interrupts, within the dialog timeout; then the agent's own
+Connection is ended and the attachment ends. `End` only takes the agent off the
+call.
 The results are delivered once every call has ended and `say` has finished or
 was cut off, so calls to the session never overlap.
 
