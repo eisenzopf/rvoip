@@ -5,7 +5,7 @@ breaking: true
 `RvoipApp` no longer loses a hangup when it falls behind. When the app runs the
 calls, it now takes each caller from core's inbound admission gate and learns
 that a caller left from core's operational event stream, both of which are
-lossless. Authoritative mode is unchanged. What changes:
+lossless. Authoritative mode is unchanged. What changes, and how to migrate:
 
 - Every adapter registered on an app that runs its own calls must support
   core's fail-closed inbound admission, which means `lifecycle_capabilities()`
