@@ -81,13 +81,21 @@ impl TestAdapter {
         .await;
     }
 
+    /// The end goes through the event queue, behind everything sent
+    /// before it. Once core has stopped reading that queue, it goes through
+    /// the lifecycle sink, as the fail-closed contract requires.
     async fn hang_up(&self, id: &ConnectionId) {
         if self.live.lock().unwrap().remove(id) {
-            self.send(AdapterEvent::Ended {
+            let ended = AdapterEvent::Ended {
                 connection_id: id.clone(),
                 reason: EndReason::Normal,
-            })
-            .await;
+            };
+            if let Err(mpsc::error::SendError(ended)) = self.events.send(ended).await {
+                assert!(
+                    self.lifecycle.deliver_terminal(ended).await,
+                    "core takes the end"
+                );
+            }
         }
     }
 
@@ -210,7 +218,10 @@ async fn next_accepted(events: &mut broadcast::Receiver<AppEvent>) -> Connection
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match events.recv().await {
-                Ok(AppEvent::InboundCallAccepted { connection_id, .. }) => return connection_id,
+                Ok(AppEvent {
+                    kind: AppEventKind::CallAccepted { connection_id, .. },
+                    ..
+                }) => return connection_id,
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => panic!("app event stream closed"),
             }
@@ -666,6 +677,8 @@ async fn shutdown_ends_every_call() {
     }
     let outcome = app.drain_for_shutdown(Duration::from_secs(10)).await;
     assert_eq!(outcome.sessions_ended, 10);
+    assert_eq!(outcome.calls_remaining, 0);
+    assert_eq!(app.call_count(), 0);
     assert!(callers.iter().all(|caller| !adapter.is_live(caller)));
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
 }
@@ -1069,6 +1082,28 @@ async fn the_caller_stays_when_the_employee_hangs_up() {
     assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
     assert!(app.state.legs.is_empty());
+
+    // Each connected leg reported its end once, after it was established.
+    let mut established = 0;
+    let mut left = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.call_id != *call.id() {
+            continue;
+        }
+        match event.kind {
+            AppEventKind::CallEstablished { .. } => established += 1,
+            AppEventKind::EmployeeLeft { employee, reason } => {
+                assert_eq!(employee, "alice");
+                assert_eq!(left.len() + 1, established, "established first");
+                left.push(reason);
+            }
+            _ => {}
+        }
+    }
+    assert!(matches!(
+        left.as_slice(),
+        [LegEndReason::EmployeeLeft(_), LegEndReason::HungUp]
+    ));
     answer.abort();
     let _ = caller.shutdown_gracefully(None).await;
     let _ = alice.shutdown_gracefully(None).await;
@@ -1139,7 +1174,7 @@ async fn the_built_in_handler_ends_a_voice_call_when_the_employee_leaves() {
     caller_writes(&app, &call, "CALL_ASSIGNED_EMPLOYEE").await;
     assert!(matches!(
         escalation_outcome(&mut events).await,
-        AppEvent::CallEstablished { .. }
+        AppEventKind::CallEstablished { .. }
     ));
     let alice_leg = alice_calls.recv().await.expect("alice answered");
     alice.bye(&alice_leg).send().await.expect("alice BYE");
@@ -1895,15 +1930,17 @@ async fn chat_app(password: &str) -> RvoipApp {
 }
 
 /// The outcome of the escalation that the app was asked for.
-async fn escalation_outcome(events: &mut broadcast::Receiver<AppEvent>) -> AppEvent {
+async fn escalation_outcome(events: &mut broadcast::Receiver<AppEvent>) -> AppEventKind {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut requested = false;
         loop {
-            match events.recv().await {
-                Ok(AppEvent::EscalationRequested { .. }) => requested = true,
-                Ok(event @ (AppEvent::CallEstablished { .. } | AppEvent::CallFailed { .. })) => {
+            match events.recv().await.map(|event| event.kind) {
+                Ok(AppEventKind::EscalationRequested { .. }) => requested = true,
+                Ok(
+                    kind @ (AppEventKind::CallEstablished { .. } | AppEventKind::CallFailed { .. }),
+                ) => {
                     assert!(requested, "an outcome follows its request");
-                    break event;
+                    break kind;
                 }
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => panic!("app event stream closed"),
@@ -1929,7 +1966,7 @@ async fn chat_and_the_escalation_command_work_over_a_real_data_channel() {
     caller.say("CALL_ALICE").await;
     assert!(matches!(
         escalation_outcome(&mut events).await,
-        AppEvent::CallFailed { .. }
+        AppEventKind::CallFailed { .. }
     ));
     let reply = caller.hear().await;
     assert!(
@@ -1959,7 +1996,7 @@ async fn a_chat_caller_is_bridged_to_a_sip_employee_on_command() {
 
     caller.say("CALL_ALICE").await;
     match escalation_outcome(&mut events).await {
-        AppEvent::CallEstablished { leg, .. } => {
+        AppEventKind::CallEstablished { leg, .. } => {
             assert_eq!(leg.customer_connection(), &caller.connection);
         }
         other => panic!("escalation failed: {other:?}"),
@@ -1997,7 +2034,7 @@ async fn an_employee_who_declines_is_reported_as_a_failed_escalation() {
     caller.say("CALL_ALICE").await;
     assert!(matches!(
         escalation_outcome(&mut events).await,
-        AppEvent::CallFailed { .. }
+        AppEventKind::CallFailed { .. }
     ));
     assert!(caller
         .hear()
@@ -2057,7 +2094,7 @@ async fn a_ringing_employee_is_released_when_the_caller_leaves() {
 
     caller.bye(&leg).send().await.expect("caller BYE");
     let failed = escalation_outcome(&mut events).await;
-    assert!(matches!(failed, AppEvent::CallFailed { .. }));
+    assert!(matches!(failed, AppEventKind::CallFailed { .. }));
     let outcome = outcome.lock().unwrap().take();
     assert!(
         matches!(outcome, Some(Err(AppError::CallEnded))),
@@ -2508,11 +2545,11 @@ async fn the_router_decides_who_is_taken_and_who_they_are_assigned_to() {
     let mut changed = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         while started.len() < 2 || changed.is_empty() {
-            match events.recv().await.expect("app events") {
-                AppEvent::ConversationStarted {
+            match events.recv().await.expect("app events").kind {
+                AppEventKind::ConversationStarted {
                     assigned_employee, ..
                 } => started.push(assigned_employee),
-                AppEvent::AssignmentChanged {
+                AppEventKind::AssignmentChanged {
                     assigned_employee, ..
                 } => changed.push(assigned_employee),
                 _ => {}
@@ -2603,10 +2640,10 @@ async fn an_unassigned_call_can_be_assigned_later() {
     assert_eq!(call.assigned_employee().as_deref(), Some("agent"));
     let changed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(AppEvent::AssignmentChanged {
+            if let Ok(AppEventKind::AssignmentChanged {
                 conversation_id,
                 assigned_employee,
-            }) = events.recv().await
+            }) = events.recv().await.map(|event| event.kind)
             {
                 return (conversation_id, assigned_employee);
             }
@@ -2718,4 +2755,355 @@ async fn a_custom_directory_is_asked_and_told() {
     })
     .await;
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+// ---------------------------------------------------------------------------
+// Events, drains and calls adopted from an authoritative owner.
+// ---------------------------------------------------------------------------
+
+/// The events for one call, oldest first, until it ends.
+async fn events_until_ended(
+    events: &mut broadcast::Receiver<AppEvent>,
+    call_id: CallId,
+) -> Vec<AppEvent> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut seen = Vec::new();
+        loop {
+            let event = events.recv().await.expect("app events");
+            if event.call_id != call_id {
+                continue;
+            }
+            let ended = matches!(event.kind, AppEventKind::CallEnded { .. });
+            seen.push(event);
+            if ended {
+                return seen;
+            }
+        }
+    })
+    .await
+    .expect("the call ends")
+}
+
+#[tokio::test]
+async fn every_event_names_its_call_and_the_last_is_call_ended() {
+    let (app, adapter) = start(builder()).await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    let call_id = *call.id();
+    let mut events = app.subscribe_events();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    adapter.hang_up(&caller).await;
+
+    let seen = events_until_ended(&mut events, call_id).await;
+    let last = seen.last().expect("an event");
+    match &last.kind {
+        AppEventKind::CallEnded { reason, duration } => {
+            assert!(matches!(reason, CallEndReason::CallerLeft(_)), "{reason:?}");
+            assert!(*duration >= Duration::from_millis(50));
+        }
+        other => panic!("not CallEnded: {other:?}"),
+    }
+    // By then the app has let go of the call.
+    assert!(app.call(&call_id).is_none());
+    assert!(seen.windows(2).all(|pair| pair[0].at <= pair[1].at));
+}
+
+#[tokio::test]
+async fn the_first_events_of_a_call_say_it_was_accepted_and_assigned() {
+    let (app, adapter) = start(builder()).await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    let mut kinds = Vec::new();
+    let call_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("app events");
+            let done = matches!(event.kind, AppEventKind::AssignmentChanged { .. });
+            kinds.push(event.kind);
+            if done {
+                return event.call_id;
+            }
+        }
+    })
+    .await
+    .expect("the call is announced");
+    assert!(matches!(
+        kinds.as_slice(),
+        [
+            AppEventKind::CallAccepted { connection_id, transport: Transport::Sip },
+            AppEventKind::ConversationStarted { assigned_employee: Some(_), .. },
+            AppEventKind::AssignmentChanged { .. },
+        ] if *connection_id == caller
+    ));
+    assert_eq!(the_call(&app, &caller).id(), &call_id);
+    adapter.hang_up(&caller).await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+/// The next `CallRejected`: its connection and cause.
+async fn next_rejected(events: &mut broadcast::Receiver<AppEvent>) -> (ConnectionId, RejectCause) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let AppEventKind::CallRejected {
+                connection_id,
+                cause,
+            } = events.recv().await.expect("app events").kind
+            {
+                return (connection_id, cause);
+            }
+        }
+    })
+    .await
+    .expect("a caller is rejected")
+}
+
+#[tokio::test]
+async fn a_rejected_caller_is_reported_with_its_cause() {
+    let (app, adapter) = start(builder().max_calls(1)).await;
+    let mut events = app.subscribe_events();
+    let first = adapter.call().await;
+    next_accepted(&mut events).await;
+
+    let over = adapter.call().await;
+    assert_eq!(
+        next_rejected(&mut events).await,
+        (over, RejectCause::CallLimit)
+    );
+    adapter.hang_up(&first).await;
+    assert_nothing_held(&app, 1).await;
+
+    app.drain(Duration::from_secs(5)).await;
+    let late = adapter.call().await;
+    assert_eq!(
+        next_rejected(&mut events).await,
+        (late, RejectCause::Draining)
+    );
+
+    let (app, adapter) = start(
+        RvoipApp::builder()
+            .customers(CustomerPolicy::webrtc_only())
+            .employees(EmployeePolicy::named(["agent"])),
+    )
+    .await;
+    let mut events = app.subscribe_events();
+    let sip = adapter.call().await;
+    assert_eq!(
+        next_rejected(&mut events).await,
+        (sip, RejectCause::Transport)
+    );
+}
+
+#[tokio::test]
+async fn drain_counts_the_calls_it_leaves_running() {
+    let (app, adapter) = start(builder()).await;
+    let mut events = app.subscribe_events();
+    for _ in 0..3 {
+        adapter.call().await;
+        next_accepted(&mut events).await;
+    }
+    let outcome = app.drain(Duration::from_secs(5)).await;
+    assert_eq!(outcome.calls_remaining, 3);
+    assert_eq!(app.call_count(), 3);
+
+    // Then the rest of a rolling deploy: end what is left.
+    let outcome = app.drain_for_shutdown(Duration::from_secs(10)).await;
+    assert_eq!(outcome.calls_remaining, 0);
+    assert!(outcome.completed, "{outcome:?}");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+/// A rolling deploy: once drained, the app takes no new callers, and the
+/// calls it has keep working until they end, and are released in full.
+#[tokio::test]
+async fn a_drained_app_keeps_its_calls_working() {
+    let (app, adapter) = start(builder().on_message(|call, message| async move {
+        call.send_text(format!("echo {}", message.text)).await
+    }))
+    .await;
+    let mut events = app.subscribe_events();
+    let current = adapter.call().await;
+    next_accepted(&mut events).await;
+
+    let outcome = app.drain(Duration::from_secs(5)).await;
+    assert!(outcome.completed);
+    assert_eq!(outcome.calls_remaining, 1);
+    let late = adapter.call().await;
+    eventually("the late caller is refused", || !adapter.is_live(&late)).await;
+
+    adapter.message(&current, "still here").await;
+    eventually("the call still answers", || {
+        adapter.sent_to(&current) == ["echo still here"]
+    })
+    .await;
+    let call = the_call(&app, &current);
+    adapter.hang_up(&current).await;
+    assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+/// An authoritative owner that forwards the operational stream to the app,
+/// and hands over its admissions.
+async fn owner(
+    config: AuthoritativeIngressConfig,
+) -> (
+    Arc<RvoipApp>,
+    Arc<TestAdapter>,
+    mpsc::Receiver<InboundAdmission>,
+) {
+    let (app, adapter) = start(builder().authoritative_ingress(config)).await;
+    let app = Arc::new(app);
+    let AuthoritativeIngress {
+        admissions,
+        mut operational,
+    } = app
+        .take_authoritative_ingress()
+        .expect("authoritative receivers");
+    let observer = Arc::clone(&app);
+    tokio::spawn(async move {
+        while let Some(event) = operational.recv().await {
+            observer.observe_operational_event(&event);
+        }
+    });
+    (app, adapter, admissions)
+}
+
+async fn next_admission(admissions: &mut mpsc::Receiver<InboundAdmission>) -> InboundAdmission {
+    tokio::time::timeout(Duration::from_secs(10), admissions.recv())
+        .await
+        .expect("an admission")
+        .expect("the gate is open")
+}
+
+#[tokio::test]
+async fn an_adopted_call_runs_and_is_released_like_any_other() {
+    let (app, adapter, mut admissions) =
+        owner(AuthoritativeIngressConfig::default().with_bounded_lifecycles()).await;
+    let mut events = app.subscribe_events();
+
+    let caller = adapter.call().await;
+    let call = app
+        .adopt(
+            next_admission(&mut admissions).await,
+            CallSetup::new().assign_to("agent"),
+        )
+        .await
+        .expect("adopt");
+    assert_eq!(call.state(), CallState::Active);
+    assert_eq!(call.connection_id(), &caller);
+    assert_eq!(call.assigned_employee().as_deref(), Some("agent"));
+    assert_eq!(app.call_count(), 1);
+    assert_eq!(
+        adapter.accepted.lock().unwrap().as_slice(),
+        [caller.clone()]
+    );
+
+    // The built-in handler answers it.
+    adapter.message(&caller, "CALL_ASSIGNED_EMPLOYEE").await;
+    eventually("the handler answers", || {
+        !adapter.sent_to(&caller).is_empty()
+    })
+    .await;
+
+    // The owner's forwarded stream ends it.
+    adapter.hang_up(&caller).await;
+    assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+    let seen = events_until_ended(&mut events, *call.id()).await;
+    assert!(matches!(
+        seen.last().map(|event| &event.kind),
+        Some(AppEventKind::CallEnded { .. })
+    ));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn adopt_turns_away_what_the_app_cannot_take() {
+    let (app, adapter, mut admissions) =
+        owner(AuthoritativeIngressConfig::default().with_bounded_lifecycles()).await;
+
+    let stranger = adapter.call().await;
+    assert!(matches!(
+        app.adopt(
+            next_admission(&mut admissions).await,
+            CallSetup::new().assign_to("mallory"),
+        )
+        .await,
+        Err(AppError::Policy(_))
+    ));
+    eventually("the caller is turned away", || !adapter.is_live(&stranger)).await;
+
+    app.drain(Duration::from_secs(5)).await;
+    let late = adapter.call().await;
+    assert!(matches!(
+        app.adopt(next_admission(&mut admissions).await, CallSetup::new())
+            .await,
+        Err(AppError::CallRefused(RejectCause::Draining))
+    ));
+    eventually("the late caller is turned away", || !adapter.is_live(&late)).await;
+    assert_eq!(
+        [refusal(&adapter, &stranger), refusal(&adapter, &late)],
+        [Some(503), Some(503)]
+    );
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn without_bounded_lifecycles_an_adopted_call_still_frees_its_slot() {
+    let (app, adapter, mut admissions) = owner(AuthoritativeIngressConfig::default()).await;
+    let caller = adapter.call().await;
+    let call = app
+        .adopt(next_admission(&mut admissions).await, CallSetup::new())
+        .await
+        .expect("adopt");
+    adapter.hang_up(&caller).await;
+    call.ended().await;
+    eventually("the call leaves", || app.call_count() == 0).await;
+    eventually("its slot is free", || {
+        app.state.call_slots.available_permits() == DEFAULT_MAX_CALLS
+    })
+    .await;
+    // Core keeps the history; releasing it is the owner's choice.
+    assert!(app
+        .orchestrator()
+        .live_conversation_ids()
+        .contains(call.conversation_id()));
+}
+
+/// Dropping the app ends its calls, which clean up as usual, and stops its
+/// event loops, so nothing of the app is left behind.
+#[tokio::test]
+async fn dropping_the_app_ends_its_calls_and_stops_its_loops() {
+    let (app, adapter) = start(builder()).await;
+    let mut events = app.subscribe_events();
+    let mut callers = Vec::new();
+    for _ in 0..3 {
+        callers.push(adapter.call().await);
+        next_accepted(&mut events).await;
+    }
+    let call = the_call(&app, &callers[0]);
+    let orchestrator = app.orchestrator();
+    let state = Arc::downgrade(&app.state);
+
+    drop(app);
+    assert!(matches!(call.ended().await, CallEndReason::AppStopped));
+    drop(call);
+    eventually("every caller is hung up", || {
+        callers.iter().all(|caller| !adapter.is_live(caller))
+    })
+    .await;
+    eventually("the app is gone", || state.upgrade().is_none()).await;
+    eventually("core releases the calls", || {
+        orchestrator.live_conversation_ids().is_empty()
+            && orchestrator.connection_id_budget_usage().0 == 0
+    })
+    .await;
+    // The last events, then the end of the stream.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !matches!(
+            events.recv().await,
+            Err(broadcast::error::RecvError::Closed)
+        ) {}
+    })
+    .await
+    .expect("the event stream closes");
 }

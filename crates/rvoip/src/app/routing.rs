@@ -116,19 +116,19 @@ impl RejectReason {
     }
 }
 
-/// Run `router` for `call`, turning a panic into
-/// [`RejectReason::Unavailable`]. The caller bounds the time.
-pub(super) async fn route(router: &dyn CallRouter, call: &IncomingCall) -> CallDecision {
+/// Run `router` for `call`. `None` if it panicked. The caller bounds the
+/// time.
+pub(super) async fn route(router: &dyn CallRouter, call: &IncomingCall) -> Option<CallDecision> {
     let mut routing = pin!(router.route(call));
     std::future::poll_fn(|context| {
         match catch_unwind(AssertUnwindSafe(|| routing.as_mut().poll(context))) {
-            Ok(poll) => poll,
+            Ok(poll) => poll.map(Some),
             Err(_) => {
                 tracing::error!(
                     connection_id = %call.connection_id,
                     "call router panicked; turning the caller away"
                 );
-                Poll::Ready(CallDecision::Reject(RejectReason::Unavailable))
+                Poll::Ready(None)
             }
         }
     })

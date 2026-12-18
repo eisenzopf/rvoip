@@ -1,7 +1,7 @@
 # `RvoipApp` multi-call design (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 4 and 5a are
-implemented.
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 4, 5a and 5c
+are implemented.
 Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
 
 ## Summary
@@ -307,6 +307,18 @@ The kinds are today's events plus `CallEnded { reason, duration }`,
 stream stays observational and may drop events if a subscriber is slow; the docs
 will say so. Per-call logic belongs in `on_call`.
 
+Since step 5c:
+
+- `InboundCallAccepted` is renamed `CallAccepted`; the other kinds keep their
+  names and fields.
+- `CallRejected { connection_id, cause }` carries a `RejectCause`: `Draining`,
+  `CallLimit`, `TenantQuota`, `Transport`, `Router(RejectReason)`,
+  `RouterFailed` or `Failed`.
+- `EmployeeLeft { employee, reason: LegEndReason }` is emitted once for each
+  leg that was connected, after its `CallEstablished`, whatever ended it.
+- `CallEnded` is emitted after the call has left the registry and returned its
+  slot. `duration` runs from when the app opened the call.
+
 ### 10. Authoritative mode
 
 The owner keeps full control of admission. A new `app.adopt(admission, setup)`
@@ -314,12 +326,44 @@ lets it hand an accepted caller to the app, which then runs the call like any
 other. Owners that do not use it keep their current flow, and the app no longer
 opens an unused Conversation for them.
 
+Since step 5c:
+
+- `adopt(admission, CallSetup)` returns the `Call` once the caller is accepted.
+  The router is not asked; `CallSetup::assign_to` sets the assignment. The
+  call takes a slot under `max_calls`, and the customer transport policy
+  applies. Draining, a full app or a forbidden transport turn the caller away
+  and return `AppError::CallRefused(cause)`.
+- The owner holds the operational stream, so it passes each event to
+  `RvoipApp::observe_operational_event`, which costs one map lookup and never
+  waits. Without that, an adopted call ends only when its handler returns or
+  the app ends it. Interposing on the stream instead would add a channel hop
+  to every event for owners that never adopt.
+- §6's open question: `AuthoritativeIngressConfig::bounded_lifecycles` (off by
+  default) runs core in bounded mode, sized from `max_calls`, and adopted
+  calls are then released like the app's own. Off, core keeps every
+  Conversation, as it does for the owner's own, and the app skips the release.
+
 ### 11. Shutdown
 
 - `drain` stops new calls and leaves current ones running.
 - `drain_for_shutdown` ends every call through the cleanup above.
-- `DrainOutcome` gains `calls_remaining`.
+- `DrainOutcome` gains `calls_remaining`. Since step 5c, `drain` reports the
+  calls it leaves running, and `drain_for_shutdown` waits within its budget
+  until every call has been released; `completed` is false otherwise.
+- `drain` used to call core's terminal `drain_connection_lifecycle_tasks`,
+  which stops core reading adapter events. The calls it meant to leave
+  running then lost their messages, DTMF and employee answers, and their
+  ends unless the adapter fell back to its lifecycle sink, so core never
+  released them. `drain` now only stops new calls and waits for the app's
+  own hang-ups. `drain_for_shutdown` ends the Sessions, waits for every call
+  to be released while core still reads adapter events, and drains core's
+  lifecycle tasks last.
 - Dropping the last `RvoipApp` stops the dispatcher and cancels its calls.
+  Since step 5c: dropping it aborts the app's event loops and its static HTTP
+  server, which also stops reading core's admission gate, so core refuses new
+  callers. Every call ends as `CallEndReason::AppStopped` and its own task
+  cleans it up as usual; a call still being opened stops itself. Once the
+  last call is released nothing of the app is left. Drop never waits.
 
 ## Migration from 0.5
 

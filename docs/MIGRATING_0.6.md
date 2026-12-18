@@ -40,6 +40,11 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [Assignment is optional](#assignment-is-optional)
   - [Your own router](#your-own-router)
   - [Your own employee directory](#your-own-employee-directory)
+- [App events, adopting calls and drains](#app-events-adopting-calls-and-drains)
+  - [`AppEvent` is a struct with a `kind`](#appevent-is-a-struct-with-a-kind)
+  - [Handing calls to the app in authoritative mode](#handing-calls-to-the-app-in-authoritative-mode)
+  - [`calls_remaining` in `DrainOutcome`](#calls_remaining-in-drainoutcome)
+  - [Dropping the app stops it](#dropping-the-app-stops-it)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -758,6 +763,100 @@ employee, and each `register_employee_connection`) and each connection that
 ends (`connection_ended`, which must return at once). A directory that keeps its
 own records may ignore both.
 
+## App events, adopting calls and drains
+
+This section is for applications that read `RvoipApp::subscribe_events`, use
+authoritative ingress, or drain an app.
+
+### `AppEvent` is a struct with a `kind`
+
+Every event names its call and when it happened. Match on `kind`, with a
+wildcard arm:
+
+```rust,ignore
+// Before
+match event {
+    AppEvent::InboundCallAccepted { connection_id, .. } => { /* .. */ }
+    _ => {}
+}
+
+// After
+match event.kind {
+    AppEventKind::CallAccepted { connection_id, .. } => { /* event.call_id */ }
+    _ => {}
+}
+```
+
+- `InboundCallAccepted` is renamed `CallAccepted`. The other kinds keep their
+  names and fields.
+- New kinds: `CallRejected { connection_id, cause }` for a caller the app
+  turned away (it has a `call_id` too), `EmployeeLeft { employee, reason }`
+  when a connected employee's leg ends, and `CallEnded { reason, duration }`
+  once the app has let go of the call.
+- The stream is for observing. A slow subscriber misses events; run per-call
+  logic in `on_call`.
+
+### Handing calls to the app in authoritative mode
+
+An owner that reads the admission gate itself can now give a caller to the app,
+which runs the call like its own:
+
+```rust,ignore
+let app = Arc::new(
+    RvoipApp::builder()
+        .authoritative_ingress(AuthoritativeIngressConfig::default().with_bounded_lifecycles())
+        // ..
+        .build()
+        .await?,
+);
+let ingress = app.take_authoritative_ingress().expect("receivers");
+
+// Pass every operational event on, so adopted calls see their connections end.
+let observer = Arc::clone(&app);
+let mut operational = ingress.operational;
+tokio::spawn(async move {
+    while let Some(event) = operational.recv().await {
+        observer.observe_operational_event(&event);
+        // .. and handle it yourself as before
+    }
+});
+
+let mut admissions = ingress.admissions;
+while let Some(admission) = admissions.recv().await {
+    let call = app.adopt(admission, CallSetup::new().assign_to("alice")).await?;
+}
+```
+
+Do not accept or reject an adopted ticket yourself. `adopt` returns
+`AppError::CallRefused(cause)` when the app is draining or full, or when the
+caller's transport is not allowed for customers, and it has then turned the
+caller away.
+
+`AuthoritativeIngressConfig::bounded_lifecycles` is new and off by default.
+Turn it on so that adopted calls are released when they end. Core then also
+expects your own Conversations to be closed and released. If you build the
+config as a struct literal, add the field, or use
+`AuthoritativeIngressConfig::new(..)` and `with_bounded_lifecycles()`.
+
+### `calls_remaining` in `DrainOutcome`
+
+`drain` reports how many calls it left running. `drain_for_shutdown` now waits,
+within its budget, until every call has been released, and reports
+`completed: false` if any is left.
+
+`drain` no longer shuts core's connection handling down. The calls it leaves
+running keep working (messages, DTMF, employee legs) until they end, and are
+released. After `drain`, new adapters can still be registered; only
+`drain_for_shutdown` makes the runtime refuse new connection-side work. If you
+relied on `drain` for that, call `drain_for_shutdown`.
+
+### Dropping the app stops it
+
+Dropping an `RvoipApp` now ends its calls (`CallEndReason::AppStopped`), stops
+its event loops and its static HTTP server, and releases everything. Keep the
+app alive, for example in an `Arc`, for as long as it should take calls, and
+prefer `drain_for_shutdown` for an orderly stop.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:
@@ -779,6 +878,9 @@ rg 'escalate_to_voice|BridgeEvidence|CallEstablished' --type rust
 
 # Routing and assignment
 rg '\.assignment\(|assigned_employee|ConversationStarted|AssignmentPolicy::' --type rust
+
+# App events, adopting calls and drains
+rg 'AppEvent::|InboundCallAccepted|AuthoritativeIngressConfig \{' --type rust
 ```
 
 Then build and test with the features you ship, and with `--all-features` if you

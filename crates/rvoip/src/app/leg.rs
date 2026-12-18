@@ -8,8 +8,8 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
 use dashmap::mapref::entry::Entry;
@@ -22,8 +22,8 @@ use rvoip_sip::server::contact_resolver::{ContactRequest, ContactResolver, Resol
 use rvoip_sip::SipOriginateContext;
 use tokio::sync::{watch, Notify};
 
-use super::call::Call;
-use super::{AppError, AppEvent, AppResult, AppState, EmployeeContact, Transport};
+use super::call::{Call, CallId};
+use super::{AppError, AppEventKind, AppResult, AppState, EmployeeContact, Transport};
 
 /// How long hanging up one leg may take before the app moves on.
 pub(super) const LEG_END_TIMEOUT: Duration = Duration::from_secs(5);
@@ -119,7 +119,7 @@ impl ConnectedLeg {
     ///
     /// Hanging up a leg that has ended succeeds.
     pub async fn hang_up(&self) -> AppResult<()> {
-        if !self.inner.signal.end(LegEndReason::HungUp) {
+        if !self.inner.signal.end(&self.inner.app, LegEndReason::HungUp) {
             return Ok(());
         }
         self.release().await;
@@ -149,7 +149,11 @@ impl ConnectedLeg {
 
     /// End the leg because its call ended.
     pub(super) async fn end_with_call(&self) {
-        if self.inner.signal.end(LegEndReason::CallEnded) {
+        if self
+            .inner
+            .signal
+            .end(&self.inner.app, LegEndReason::CallEnded)
+        {
             self.release().await;
         }
     }
@@ -161,6 +165,11 @@ pub(super) struct LegSignal {
     /// The call's Session, for a leg rung in it.
     session_id: Option<SessionId>,
     state: watch::Sender<LegState>,
+    /// The call and employee, once the leg is connected to the call. Its end
+    /// is reported from then on.
+    established: OnceLock<(CallId, String)>,
+    /// `EmployeeLeft` has been emitted.
+    left_reported: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +184,8 @@ impl LegSignal {
         Arc::new(Self {
             session_id,
             state: watch::Sender::new(state),
+            established: OnceLock::new(),
+            left_reported: AtomicBool::new(false),
         })
     }
 
@@ -192,15 +203,45 @@ impl LegSignal {
 
     /// Record why the leg ended. The first reason wins; returns whether this
     /// one did.
-    pub(super) fn end(&self, reason: LegEndReason) -> bool {
-        self.state.send_if_modified(|state| {
+    pub(super) fn end(&self, app: &AppState, reason: LegEndReason) -> bool {
+        let ended = self.state.send_if_modified(|state| {
             if matches!(state, LegState::Ended(_)) {
                 false
             } else {
                 *state = LegState::Ended(reason);
                 true
             }
-        })
+        });
+        if ended {
+            self.report_left(app);
+        }
+        ended
+    }
+
+    /// The leg is connected to `call_id`: report its end from now on, and
+    /// at once if it has already ended.
+    fn established(&self, app: &AppState, call_id: CallId, employee: &str) {
+        let _ = self.established.set((call_id, employee.to_string()));
+        self.report_left(app);
+    }
+
+    /// Emit `EmployeeLeft` once, for a leg that was connected and has ended.
+    fn report_left(&self, app: &AppState) {
+        let Some((call_id, employee)) = self.established.get() else {
+            return;
+        };
+        let Some(reason) = self.end_reason() else {
+            return;
+        };
+        if !self.left_reported.swap(true, Ordering::AcqRel) {
+            app.emit(
+                *call_id,
+                AppEventKind::EmployeeLeft {
+                    employee: employee.clone(),
+                    reason,
+                },
+            );
+        }
     }
 
     /// Record that the employee's connection ended. A connection the call's
@@ -220,11 +261,14 @@ impl LegSignal {
                     .contains(connection_id)
             })
         });
-        self.end(if hung_up_with_call {
-            LegEndReason::CallEnded
-        } else {
-            LegEndReason::EmployeeLeft(reason)
-        });
+        self.end(
+            app,
+            if hung_up_with_call {
+                LegEndReason::CallEnded
+            } else {
+                LegEndReason::EmployeeLeft(reason)
+            },
+        );
     }
 
     fn end_reason(&self) -> Option<LegEndReason> {
@@ -334,7 +378,7 @@ struct Ringing {
 impl Ringing {
     async fn hang_up(mut self, reason: LegEndReason) {
         self.armed = false;
-        self.signal.end(reason);
+        self.signal.end(&self.app, reason);
         self.app.legs.remove(&self.connection_id);
         end_bounded(&self.app, &self.connection_id).await;
     }
@@ -350,7 +394,7 @@ impl Drop for Ringing {
         if !self.armed {
             return;
         }
-        self.signal.end(LegEndReason::HungUp);
+        self.signal.end(&self.app, LegEndReason::HungUp);
         self.app.legs.remove(&self.connection_id);
         let app = Arc::clone(&self.app);
         let connection_id = self.connection_id.clone();
@@ -368,16 +412,23 @@ impl AppState {
         call: &Call,
         employee: &str,
     ) -> AppResult<ConnectedLeg> {
-        self.emit(AppEvent::EscalationRequested {
-            conversation_id: call.conversation_id().clone(),
-            assigned_employee: employee.to_string(),
-        });
+        self.emit(
+            *call.id(),
+            AppEventKind::EscalationRequested {
+                conversation_id: call.conversation_id().clone(),
+                assigned_employee: employee.to_string(),
+            },
+        );
         match self.reach_employee(call, employee).await {
             Ok(leg) => {
-                self.emit(AppEvent::CallEstablished {
-                    conversation_id: call.conversation_id().clone(),
-                    leg: leg.clone(),
-                });
+                self.emit(
+                    *call.id(),
+                    AppEventKind::CallEstablished {
+                        conversation_id: call.conversation_id().clone(),
+                        leg: leg.clone(),
+                    },
+                );
+                leg.inner.signal.established(self, *call.id(), employee);
                 Ok(leg)
             }
             Err(error) => {
@@ -389,11 +440,14 @@ impl AppState {
                 } else {
                     error
                 };
-                self.emit(AppEvent::CallFailed {
-                    conversation_id: call.conversation_id().clone(),
-                    assigned_employee: employee.to_string(),
-                    reason: error.to_string(),
-                });
+                self.emit(
+                    *call.id(),
+                    AppEventKind::CallFailed {
+                        conversation_id: call.conversation_id().clone(),
+                        assigned_employee: employee.to_string(),
+                        reason: error.to_string(),
+                    },
+                );
                 Err(error)
             }
         }
@@ -461,7 +515,7 @@ impl AppState {
             Ok(bridge_id) => bridge_id,
             Err(error) => {
                 self.legs.remove(&connection_id);
-                signal.end(LegEndReason::HungUp);
+                signal.end(self, LegEndReason::HungUp);
                 return Err(error.into());
             }
         };
