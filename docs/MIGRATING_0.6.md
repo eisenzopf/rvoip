@@ -26,6 +26,11 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [In-process agents](#in-process-agents)
   - [Test reference provider](#test-reference-provider)
   - [Worth adopting](#worth-adopting)
+- [Ending a Session](#ending-a-session)
+  - [`end_session` hangs up the calls](#end_session-hangs-up-the-calls)
+  - [Keeping the calls up](#keeping-the-calls-up)
+  - [Who ended the call](#who-ended-the-call)
+  - [Two callers, and a caller that stops waiting](#two-callers-and-a-caller-that-stops-waiting)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -482,6 +487,135 @@ None of these is needed to upgrade:
 - [Example 11](../examples/11-ai-harness-demo/) is an agent that uses sessions,
   tools, interruptions and keypresses, and runs without accounts or keys.
 
+## Ending a Session
+
+This section is for applications that call `Orchestrator::end_session`, or
+`close_conversation` with `force = true`, or that build a `Session` value.
+
+### `end_session` hangs up the calls
+
+In 0.5 `end_session` ended the Session and left its calls up, so applications
+hung up each call themselves. Now it hangs up every call of the Session at once
+(a SIP call gets its BYE, or CANCEL while it still rings) and then ends the
+Session. Each call may take up to `Config::session_end_timeout`, 5 seconds by
+default; a call that does not answer in time is reported as `TimedOut`, and the
+Session ends anyway. A forced `close_conversation` does the same for each of its
+Sessions. `end_session` now returns a `SessionShutdownReport`.
+
+```rust,ignore
+// Before
+for leg in legs {
+    orchestrator.end_connection(leg, EndReason::Normal).await?;
+}
+orchestrator.end_session(session_id, EndReason::Normal).await?;
+```
+
+```rust
+// After
+use rvoip_core::adapter::EndReason;
+use rvoip_core::error::Result;
+use rvoip_core::ids::SessionId;
+use rvoip_core::Orchestrator;
+
+async fn hang_up(orchestrator: &Orchestrator, session_id: SessionId) -> Result<()> {
+    let report = orchestrator
+        .end_session(session_id, EndReason::Normal)
+        .await?;
+    if !report.all_connections_ended() {
+        // Calls that did not answer in time; each still reports its own
+        // `ConnectionEnded` once its adapter gives it up.
+        let late = report.timed_out().count();
+        eprintln!("{late} calls were slow to hang up");
+    }
+    Ok(())
+}
+```
+
+The old loop still works and costs nothing more: a call that `end_connection`
+already ended is neither asked nor waited for again. A call your application
+gave up on (it stopped waiting for `end_connection`) is asked again without
+waiting. To choose the limit for one Session, use `end_session_bounded`; to
+change it everywhere, use `Config::with_session_end_timeout`.
+
+Code that matched the old result needs `Ok(_)` instead of `Ok(())`.
+
+Two things do not change. A call in another Session that was bridged to one of
+these stays up, unbridged. A recording of the whole Session keeps running until
+`stop_recording` or a drain.
+
+### Keeping the calls up
+
+To end a Session and keep its calls, for example to move them to another
+Session, call `end_session_keep_connections`. It behaves as `end_session` did in
+0.5.
+
+```rust
+use rvoip_core::adapter::EndReason;
+use rvoip_core::commands::InboundAction;
+use rvoip_core::error::Result;
+use rvoip_core::ids::{ConnectionId, ParticipantId, SessionId};
+use rvoip_core::Orchestrator;
+
+async fn move_call(
+    orchestrator: &Orchestrator,
+    from: SessionId,
+    to: SessionId,
+    call: ConnectionId,
+) -> Result<()> {
+    orchestrator
+        .end_session_keep_connections(from, EndReason::Normal)
+        .await?;
+    orchestrator
+        .route_inbound_connection(
+            call,
+            InboundAction::Accept {
+                session_id: to,
+                participant_id: ParticipantId::new(),
+            },
+        )
+        .await
+}
+```
+
+### Who ended the call
+
+`Session` has a new field, `hung_up`: the calls that ending the Session hung up.
+Code that builds a `Session` value needs it (`HashSet::new()`). It is filled
+before the first call is asked to end, so when a `ConnectionEnded` arrives,
+however late, it tells your hang-up from the far end's.
+
+```rust
+use rvoip_core::ids::{ConnectionId, SessionId};
+use rvoip_core::Orchestrator;
+
+fn we_hung_up(orchestrator: &Orchestrator, session: &SessionId, call: &ConnectionId) -> bool {
+    orchestrator.session(session).is_some_and(|session| {
+        session
+            .read()
+            .map(|session| session.hung_up.contains(call))
+            .unwrap_or(false)
+    })
+}
+```
+
+A call the far end ended first, or that `end_connection` ended, is not listed.
+
+`RvoipApp` reads it for you: a call whose Session is ended with `end_session`
+ends with `CallEndReason::SessionEnded`, not `CallerLeft`, even though its
+caller was hung up.
+
+### Two callers, and a caller that stops waiting
+
+When a second caller ends a Session that is already being ended, it now waits
+for the first, for at most its own limit, instead of ending the Session while
+calls are still being hung up. The first caller's reason is kept. When it
+returns, the Session has ended.
+
+If the caller stops waiting (its future is dropped, for example by a timeout),
+the Session ends at once and the calls are still hung up, within the same limit.
+An agent's tool can therefore end its own Session. `drain_sessions` waits for
+such hang-ups within its budget.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:
@@ -493,6 +627,10 @@ rg 'attach_ai\(|AttachAi \{' --type rust
 rg 'DialogAction::' --type rust
 rg 'AiTerminalOutcome|"ended"' --type rust
 rg 'AiAttached \{|AiToolIntent \{' --type rust
+
+# Ending a Session
+rg 'end_session\(|close_conversation\(' --type rust
+rg 'Session \{' --type rust
 ```
 
 Then build and test with the features you ship, and with `--all-features` if you

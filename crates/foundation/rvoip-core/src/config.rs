@@ -172,6 +172,15 @@ pub struct Config {
     /// expires (`Event::SessionGraceExpired`, then the usual finalization
     /// and `Event::SessionEnded`). A zero duration behaves like `None`.
     pub session_grace_period: Option<Duration>,
+    /// How long ending a Session waits for each of its Connections to hang
+    /// up, in [`Orchestrator::end_session`](crate::Orchestrator::end_session)
+    /// and a forced
+    /// [`Orchestrator::close_conversation`](crate::Orchestrator::close_conversation).
+    ///
+    /// All Connections are hung up at once, so this also bounds the whole
+    /// wait. A Connection that does not answer in time is reported as timed
+    /// out and the Session ends anyway. Default 5 s.
+    pub session_end_timeout: Duration,
 }
 
 impl Config {
@@ -198,6 +207,12 @@ impl Config {
         self.session_grace_period = Some(grace);
         self
     }
+
+    /// Set [`Self::session_end_timeout`].
+    pub fn with_session_end_timeout(mut self, timeout: Duration) -> Self {
+        self.session_end_timeout = timeout;
+        self
+    }
 }
 
 impl Default for Config {
@@ -218,6 +233,7 @@ impl Default for Config {
             lane_inline_graph_delivery: false,
             conversation_store_mirroring: false,
             session_grace_period: None,
+            session_end_timeout: Duration::from_secs(5),
         }
     }
 }

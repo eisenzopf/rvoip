@@ -6,8 +6,10 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
+use rvoip_core::adapter::EndReason;
 use rvoip_core::conversation::{ConversationPolicy as CorePolicy, ConversationState};
 use rvoip_core::ids::{ConversationId, TenantId};
 use rvoip_core::participant::ParticipantKind;
@@ -21,8 +23,16 @@ use crate::state::events::{
     ConversationClosedReply, ConversationListReply, ConversationOpenedReply, UctpSessionEvent,
 };
 
+/// How long a peer's `conversation.close` waits for each call to hang up. Less
+/// than [`SIGNALING_SEND_TIMEOUT`](crate::state::SIGNALING_SEND_TIMEOUT), after
+/// which the peer gets an error instead of the reply.
+const CLOSE_HANG_UP_LIMIT: Duration = Duration::from_secs(3);
+
 /// If `event` is a conversation command, fulfill it against `orchestrator`
 /// and return `None`. Otherwise return the event for the adapter to map.
+///
+/// `conversation.close` is fulfilled in its own task, because it hangs up the
+/// Conversation's calls; the others are answered before this returns.
 pub async fn consume_conversation_event(
     orchestrator: Option<&Arc<Orchestrator>>,
     event: UctpSessionEvent,
@@ -68,8 +78,17 @@ pub async fn consume_conversation_event(
             reply,
             ..
         } => {
-            let _ = reply
-                .send(fulfill_conversation_close(orchestrator, cid, reason_code, reason).await);
+            // Closing hangs up the Conversation's calls, which can take a
+            // while. Run it aside so the peer's other events keep flowing.
+            // The peer's signaling waits for this reply before its next
+            // command, so it has one close running at a time.
+            let orchestrator = orchestrator.cloned();
+            tokio::spawn(async move {
+                let closed =
+                    fulfill_conversation_close(orchestrator.as_ref(), cid, reason_code, reason)
+                        .await;
+                let _ = reply.send(closed);
+            });
             None
         }
         other => Some(other),
@@ -170,6 +189,7 @@ async fn fulfill_conversation_close(
     let orch = orchestrator.ok_or(UctpError::Closed)?;
     let cid = cid.ok_or(UctpError::MissingField("cid"))?;
     let id = ConversationId::from_string(cid.clone());
+    hang_up_sessions(orch, &id).await;
     orch.close_conversation(id, true)
         .await
         .map_err(|_| UctpError::Closed)?;
@@ -179,6 +199,30 @@ async fn fulfill_conversation_close(
         reason: reason.unwrap_or_else(|| "explicit-close".into()),
         closed_at: Utc::now(),
     })
+}
+
+/// End the Conversation's live Sessions, all at once, quickly enough for the
+/// close to be answered before the peer is told it timed out.
+async fn hang_up_sessions(orch: &Arc<Orchestrator>, id: &ConversationId) {
+    let sessions: Vec<_> = match orch.conversation(id) {
+        Some(handle) => match handle.read() {
+            Ok(conversation) => conversation.sessions.iter().cloned().collect(),
+            Err(_) => return,
+        },
+        None => return,
+    };
+    let limit = orch.config.session_end_timeout.min(CLOSE_HANG_UP_LIMIT);
+    let mut ending = tokio::task::JoinSet::new();
+    for session_id in sessions {
+        let orch = Arc::clone(orch);
+        ending.spawn(async move {
+            // Already ended, or not there: nothing to hang up.
+            let _ = orch
+                .end_session_bounded(session_id, EndReason::Normal, limit)
+                .await;
+        });
+    }
+    while ending.join_next().await.is_some() {}
 }
 
 fn snapshot_opened(

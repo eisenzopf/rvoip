@@ -761,18 +761,18 @@ async fn bounded_shutdown_reports_hung_adapter_and_refuses_joins_meanwhile() {
 }
 
 #[tokio::test]
-async fn plain_end_session_still_leaves_connections_to_the_caller() {
+async fn end_session_keep_connections_leaves_connections_to_the_caller() {
     let (orch, adapter, inbound_tx, sid) = session_with_stub().await;
     accept_inbound(&orch, &inbound_tx, &sid)
         .await
         .expect("accept");
-    orch.end_session(sid.clone(), EndReason::Normal)
+    orch.end_session_keep_connections(sid.clone(), EndReason::Normal)
         .await
-        .expect("end_session");
+        .expect("end_session_keep_connections");
     assert_eq!(
         adapter.end_calls.load(Ordering::SeqCst),
         0,
-        "end_session does not end transport Connections"
+        "end_session_keep_connections does not end transport Connections"
     );
     assert_eq!(
         orch.session(&sid).unwrap().read().unwrap().state,
@@ -802,7 +802,8 @@ async fn bounded_shutdown_on_an_ending_session_finalizes_it() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // A second shutdown does not wait on the first or error: it finalizes.
+    // A second shutdown waits for the first only as long as its own limit,
+    // then finalizes.
     let second = orch
         .end_session_bounded(sid.clone(), EndReason::Normal, Duration::from_millis(10))
         .await

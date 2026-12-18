@@ -81,6 +81,10 @@
 //! [`Orchestrator::send_message_to_conversation`] +
 //! [`Orchestrator::list_messages`] + [`Orchestrator::mark_message_read`].
 //!
+//! Ending a Session, or closing its Conversation with `force`, hangs up its
+//! calls within [`Config::session_end_timeout`](config::Config::session_end_timeout).
+//! [`Orchestrator::end_session_keep_connections`] leaves them up.
+//!
 //! ## vCon, recording, transcription, AI harness
 //!
 //! With the `vcon` feature enabled, every Session gets a

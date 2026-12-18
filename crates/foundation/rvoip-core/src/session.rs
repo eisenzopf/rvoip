@@ -48,7 +48,21 @@ pub struct Session {
     pub negotiated_capabilities: CapabilityIntersection,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// Why the Session ended. Set as soon as an explicit end begins, so it is
+    /// already present while the Session is [`SessionState::Ending`].
     pub end_reason: Option<EndReason>,
+    /// The Connections that ending this Session hung up: those still up when
+    /// [`Orchestrator::end_session`](crate::orchestrator::Orchestrator::end_session)
+    /// (or a bounded end, a forced Conversation close or a drain) began.
+    ///
+    /// A Connection that had already left, hung up by the far end or by
+    /// `end_connection`, is never listed. The list is filled before the first
+    /// Connection is asked to end and then kept, so whoever handles a
+    /// `ConnectionEnded` event, however late, can tell which side ended the
+    /// call. Empty when the Session ended because its last Connection left,
+    /// or through
+    /// [`Orchestrator::end_session_keep_connections`](crate::orchestrator::Orchestrator::end_session_keep_connections).
+    pub hung_up: HashSet<ConnectionId>,
 }
 
 impl fmt::Debug for Session {
@@ -62,20 +76,24 @@ impl fmt::Debug for Session {
             .field("started_at", &self.started_at)
             .field("ended_at", &self.ended_at)
             .field("end_reason_present", &self.end_reason.is_some())
+            .field("hung_up_count", &self.hung_up.len())
             .finish()
     }
 }
 
-/// How one Connection ended during
-/// [`Orchestrator::end_session_bounded`](crate::orchestrator::Orchestrator::end_session_bounded).
+/// How one Connection ended while its Session was being ended; see
+/// [`Orchestrator::end_session`](crate::orchestrator::Orchestrator::end_session).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ConnectionShutdownOutcome {
     /// The adapter accepted the end request within the time bound, or the
     /// Connection had already gone away.
     Ended,
-    /// The adapter did not answer within the per-Connection time bound. The
-    /// end request was abandoned; the Session was finalized anyway.
+    /// The adapter did not confirm within the per-Connection time bound, or
+    /// an earlier `end_connection` for it was given up on. The Session was
+    /// finalized anyway. The request may still have reached the far end (a
+    /// SIP peer that never answers the BYE, for example); `ConnectionEnded`
+    /// follows when the adapter gives the Connection up.
     TimedOut,
     /// The adapter refused the end request.
     Failed {
@@ -85,18 +103,21 @@ pub enum ConnectionShutdownOutcome {
 }
 
 /// The outcome of
+/// [`Orchestrator::end_session`](crate::orchestrator::Orchestrator::end_session)
+/// and
 /// [`Orchestrator::end_session_bounded`](crate::orchestrator::Orchestrator::end_session_bounded).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SessionShutdownReport {
     /// The Session that was shut down.
     pub session_id: SessionId,
-    /// One entry per Connection that was a member when shutdown began, in
-    /// no particular order.
+    /// One entry per Connection that was a member when the end began, in no
+    /// particular order. Empty when the Session had already ended or another
+    /// caller was already ending it.
     pub connections: Vec<(ConnectionId, ConnectionShutdownOutcome)>,
     /// `true` when this call finalized the Session (emitted `SessionEnded`).
-    /// `false` when the Session had already ended, or a concurrent
-    /// `end_session` finalized it while the Connections were ending.
+    /// `false` when the Session had already ended, or another caller
+    /// finalized it. Either way the Session has ended.
     pub finalized: bool,
 }
 

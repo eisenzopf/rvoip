@@ -587,7 +587,7 @@ async fn ending_a_call_hangs_up_and_is_final() {
     assert_eq!(stored_messages(&app, call.conversation_id()).await, 0);
 }
 
-/// Ending a core Session leaves its connections up, so the app has to hang up.
+/// Ending a core Session hangs up its calls, and the app reports SessionEnded.
 #[tokio::test]
 async fn ending_the_session_directly_ends_the_call() {
     let (app, adapter) = start(builder()).await;

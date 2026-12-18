@@ -305,11 +305,14 @@ async fn e2e_quic_session_lifecycle_emits_vcon_and_rvoip_vcon_doc_roundtrips() {
         assert!(s.participants.contains(&bot));
     }
 
-    // === 8. End the Session — triggers SessionEnded + VconReady. ===
-    orchestrator
+    // === 8. End the Session — hangs up the QUIC leg and triggers
+    // SessionEnded + VconReady. ===
+    let report = orchestrator
         .end_session(sid.clone(), EndReason::Normal)
         .await
         .expect("end_session");
+    assert_eq!(report.connections.len(), 1);
+    assert!(report.all_connections_ended(), "{report:?}");
 
     let mut saw_session_ended = false;
     let mut vcon_handle: Option<rvoip_core::store::VconHandle> = None;
