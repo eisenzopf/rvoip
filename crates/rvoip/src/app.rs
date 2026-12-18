@@ -35,7 +35,10 @@ use rvoip_core::connection::{Direction, Transport as CoreTransport};
 use rvoip_core::events::Event;
 use rvoip_core::ids::{BridgeId, ConnectionId, ConversationId, MessageId, TenantId};
 use rvoip_core::inbound_admission::InboundAdmission;
-use rvoip_core::operational_events::{OperationalEvent, OperationalEventStreamHealth};
+use rvoip_core::operational_events::{
+    OperationalEndReason, OperationalEvent, OperationalEventKind, OperationalEventStreamHealth,
+    OperationalFailureReason,
+};
 use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core_traits::identity::{
     AuthenticatedPrincipal, AuthenticationMethod, IdentityAssurance,
@@ -1002,9 +1005,11 @@ type CallHandler = Arc<dyn Fn(Call) -> BoxedHandlerFuture + Send + Sync + 'stati
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum IngressMode {
-    /// The historical path: the app admits inbound connections itself using
-    /// its assignment policy, and reads lifecycle from the observational
-    /// broadcast. Convenient, and lossy under lag by construction.
+    /// The app runs the calls. It takes each inbound connection from core's
+    /// admission gate and learns that a connection ended from core's
+    /// operational event stream; neither loses events. Text messages come
+    /// from core's broadcast, which can fall behind, so after a gap each call
+    /// reads its stored messages again.
     Convenience,
     /// The owning application is the single correctness consumer: it decides
     /// every inbound admission through the gate and reads lifecycle from the
@@ -1074,11 +1079,19 @@ pub struct AuthoritativeIngress {
 pub struct IngressHealth {
     /// Which delivery contract this app was built with.
     pub mode: IngressMode,
-    /// Core's view of the authoritative stream.
+    /// Core's view of its operational event stream. In both modes the
+    /// stream is installed, so this is `Healthy` until it is lost.
     pub operational_stream: OperationalEventStreamHealth,
-    /// False once a correctness boundary has been lost. A readiness probe
-    /// should fail on this rather than keep taking calls.
+    /// False once a correctness boundary has been lost: the operational event
+    /// stream is degraded and core refuses new calls. A readiness probe should
+    /// fail on this rather than keep taking calls.
     pub admits_new_work: bool,
+    /// True once core's observational broadcast has dropped events for this
+    /// app. Sticky. Calls are not affected, because lifecycle comes from the
+    /// operational stream and messages are read again from their history, but
+    /// a subscriber of [`RvoipApp::subscribe_events`] may have missed events
+    /// derived from the broadcast.
+    pub observational_loss: bool,
 }
 
 /// Result of a bounded drain.
@@ -1128,6 +1141,15 @@ const CONNECTIONS_PER_CALL: usize = 4;
 /// be told so.
 const SPARE_CONNECTIONS: usize = 256;
 
+/// How long a caller may wait in core's admission gate for the app to accept
+/// or refuse it. The app decides at once; this bounds a call whose
+/// Conversation cannot be opened.
+const ADMISSION_DECISION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The tenant of a call whose caller has no authenticated tenant, unless
+/// [`RvoipAppBuilder::tenant`] says otherwise.
+const DEFAULT_TENANT: &str = "default";
+
 /// Builder for [`RvoipApp`].
 pub struct RvoipAppBuilder {
     http: Option<HttpConfig>,
@@ -1145,6 +1167,7 @@ pub struct RvoipAppBuilder {
     /// Cadence for the periodic media-quality heartbeat, when requested.
     media_quality_interval: Option<Duration>,
     max_calls: usize,
+    tenant: Option<String>,
 }
 
 impl RvoipAppBuilder {
@@ -1239,11 +1262,35 @@ impl RvoipAppBuilder {
     ///
     /// A caller beyond the limit is refused: with `503 Service Unavailable`
     /// on SIP, and with the equivalent elsewhere. A slot is free again once a
-    /// call's connections have ended and its handler is done. In authoritative mode the owner decides
-    /// what to admit and this limit does not apply.
+    /// call's connections have ended and its handler is done. In authoritative
+    /// mode the owner decides what to admit and this limit does not apply.
+    ///
+    /// The limit also sizes core. Core's admission gate holds up to `limit`
+    /// plus 256 undecided callers, its operational event queue four events
+    /// per call plus 256, and its count of simultaneous call setups
+    /// (`max_concurrent_setups`) is raised to at least `limit` plus 256, never
+    /// lowered. That count also bounds core's per-connection tasks (four per
+    /// setup), one of which watches each connection's media. So a larger
+    /// limit also lets more calls be set up at the same moment.
     #[must_use]
     pub const fn max_calls(mut self, limit: usize) -> Self {
         self.max_calls = limit;
+        self
+    }
+
+    /// The tenant of a call whose caller has no authenticated tenant
+    /// (`"default"` unless set here).
+    ///
+    /// A call belongs to the tenant of its caller's authenticated principal
+    /// when it has one, for example a trusted SIP trunk's
+    /// [`SipConfig::tenant`], and to this tenant otherwise. Core's tenant
+    /// quotas then apply to it: set them with
+    /// [`Orchestrator::set_tenant_quotas`] on [`RvoipApp::orchestrator`]. A
+    /// tenant without quotas is unlimited, apart from [`Self::max_calls`]. A
+    /// caller over a quota is refused like one over the call limit.
+    #[must_use]
+    pub fn tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.tenant = Some(tenant.into());
         self
     }
 
@@ -1344,6 +1391,12 @@ impl RvoipAppBuilder {
         if self.max_calls == 0 {
             return Err(AppError::Policy("max_calls must be at least 1".into()));
         }
+        let tenant = self.tenant.unwrap_or_else(|| DEFAULT_TENANT.into());
+        if tenant.trim().is_empty() {
+            return Err(AppError::Policy(
+                "the app's tenant must not be blank".into(),
+            ));
+        }
         let call_handler = match (self.on_call, self.on_message) {
             (Some(_), Some(_)) => {
                 return Err(AppError::Policy(
@@ -1363,6 +1416,15 @@ impl RvoipAppBuilder {
             // would stay behind in core's in-memory store, which nothing can
             // read or empty.
             core_config.capture_session_vcon = false;
+            // With the operational stream installed, core watches the media
+            // of every connection that has a media graph with one retained
+            // task. Its task budget is four per setup, so this keeps room for
+            // all four connections of every call, and as much again for the
+            // callers beyond the limit and work that is finishing. It also
+            // allows as many calls to be set up at once. Only ever raised.
+            core_config.max_concurrent_setups = core_config
+                .max_concurrent_setups
+                .max(max_calls.saturating_add(SPARE_CONNECTIONS));
         }
         let orchestrator = Orchestrator::new(core_config);
         if app_owns_calls {
@@ -1377,9 +1439,24 @@ impl RvoipAppBuilder {
             )?;
         }
         // Both correctness primitives reject installation once an adapter is
-        // registered, so they are installed here — before any listener can
-        // exist — which is the composition the convenience path could not
-        // offer and the reason this builder option exists.
+        // registered, so they are installed here, before any listener can
+        // exist. When the app runs the calls it reads them itself; otherwise
+        // the owner takes them.
+        let app_ingress = if app_owns_calls {
+            Some(AuthoritativeIngress {
+                admissions: orchestrator.install_inbound_admission_gate(
+                    max_calls.saturating_add(SPARE_CONNECTIONS),
+                    ADMISSION_DECISION_TIMEOUT,
+                )?,
+                operational: orchestrator.install_operational_event_stream(
+                    max_calls
+                        .saturating_mul(CONNECTIONS_PER_CALL)
+                        .saturating_add(SPARE_CONNECTIONS),
+                )?,
+            })
+        } else {
+            None
+        };
         let authoritative_ingress = match self.authoritative_ingress {
             Some(config) => {
                 let admissions = orchestrator.install_inbound_admission_gate(
@@ -1630,7 +1707,7 @@ impl RvoipAppBuilder {
             directory,
             contact_resolver,
             webrtc_adapter: webrtc_adapter.clone(),
-            tenant_id: TenantId::new(),
+            tenant_id: TenantId::from_string(tenant),
             assigned_employee,
             customers: self.customers,
             calls: CallRegistry::default(),
@@ -1640,6 +1717,8 @@ impl RvoipAppBuilder {
             panic_after_accept: AtomicBool::new(false),
             #[cfg(test)]
             hold_events: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            operational_seen: Default::default(),
             app_events: app_events.clone(),
             call_handler,
             hangup_grace: self.hangup_grace,
@@ -1649,6 +1728,9 @@ impl RvoipAppBuilder {
             observational_loss: AtomicBool::new(false),
         });
         spawn_app_event_loop(Arc::clone(&state), core_events);
+        if let Some(ingress) = app_ingress {
+            spawn_call_dispatcher(Arc::clone(&state), ingress);
+        }
 
         let mut http_task = None;
         if let Some(http) = self.http {
@@ -1690,6 +1772,7 @@ impl Default for RvoipAppBuilder {
             authoritative_ingress: None,
             media_quality_interval: None,
             max_calls: DEFAULT_MAX_CALLS,
+            tenant: None,
         }
     }
 }
@@ -1729,12 +1812,11 @@ impl RvoipApp {
     /// call was seen exactly once.
     pub fn ingress_health(&self) -> IngressHealth {
         let operational_stream = self.state.orchestrator.operational_event_stream_health();
-        let stream_ok = !matches!(operational_stream, OperationalEventStreamHealth::Degraded);
-        let observational_ok = !self.state.observational_loss.load(Ordering::Relaxed);
         IngressHealth {
             mode: self.state.ingress_mode,
             operational_stream,
-            admits_new_work: stream_ok && observational_ok,
+            admits_new_work: !matches!(operational_stream, OperationalEventStreamHealth::Degraded),
+            observational_loss: self.state.observational_loss.load(Ordering::Relaxed),
         }
     }
 
@@ -1978,15 +2060,17 @@ struct AppState {
     /// Stops the event loop while a test holds it.
     #[cfg(test)]
     hold_events: tokio::sync::Mutex<()>,
+    /// What the operational event loop has handled, for measurements.
+    #[cfg(test)]
+    operational_seen: OperationalSeen,
     app_events: broadcast::Sender<AppEvent>,
     call_handler: CallHandler,
     hangup_grace: Duration,
     voice_routing: VoiceRoutingPolicy,
     escalation_command: String,
     ingress_mode: IngressMode,
-    /// Sticky: the observational stream dropped events this app was relying
-    /// on. Reported through [`RvoipApp::ingress_health`] so a readiness probe
-    /// can fail instead of the runtime quietly serving from a gap.
+    /// Sticky: core's observational broadcast dropped events for this app.
+    /// Reported through [`RvoipApp::ingress_health`].
     observational_loss: AtomicBool,
 }
 
@@ -2162,8 +2246,10 @@ fn spawn_app_event_loop(state: Arc<AppState>, core_events: broadcast::Receiver<E
     });
 }
 
-/// Read core's events and signal the calls they concern. Every call depends on
-/// this loop, so it must never wait for one of them or for application code.
+/// Read core's observational broadcast: messages, and Sessions that were ended
+/// directly. Lifecycle comes from [`spawn_call_dispatcher`], which loses nothing;
+/// this broadcast can fall behind, and then every call reads its stored
+/// messages again. It never waits for a call or for application code.
 async fn run_app_event_loop(
     state: Arc<AppState>,
     mut events: broadcast::Receiver<Event>,
@@ -2173,35 +2259,6 @@ async fn run_app_event_loop(
         #[cfg(test)]
         drop(state.hold_events.lock().await);
         match event {
-            // In authoritative mode the owning application already decided
-            // this connection through the admission gate — the normalized
-            // event only follows its accept — so the app must not admit it
-            // a second time on the owner's behalf.
-            Ok(Event::ConnectionInbound { connection_id, .. })
-                if state.ingress_mode == IngressMode::Convenience =>
-            {
-                call::admit(&state, connection_id);
-            }
-            Ok(Event::ConnectionEnded {
-                connection_id,
-                reason,
-                ..
-            }) => {
-                if let Some(call) = state.calls.by_connection(&connection_id) {
-                    call.signal_end(call.end_reason_for(&connection_id, reason));
-                }
-            }
-            Ok(Event::ConnectionFailed {
-                connection_id,
-                detail,
-                ..
-            }) => {
-                if let Some(call) = state.calls.by_connection(&connection_id) {
-                    call.signal_end(
-                        call.end_reason_for(&connection_id, EndReason::Failed { detail }),
-                    );
-                }
-            }
             // Core also ends a Session when its last connection leaves. That
             // connection's own event says why, so leave those to it. An
             // explicit end hangs the caller up too, and its event reports
@@ -2223,23 +2280,18 @@ async fn run_app_event_loop(
             }
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                // A warning is not a contract. Record the loss so
-                // `ingress_health` stops claiming this runtime saw
-                // everything; in authoritative mode admission itself is
-                // unaffected because it rides the gate, not this bus.
                 state.observational_loss.store(true, Ordering::Relaxed);
-                tracing::error!(
+                tracing::warn!(
                     skipped,
                     mode = ?state.ingress_mode,
-                    "rvoip app event receiver lagged; ingress reported degraded"
+                    "rvoip app fell behind core's event broadcast; calls read their messages again"
                 );
-                // The lost events may have included a hangup or a message.
+                // The lost events may have included a message, or the end of
+                // a call's Session.
                 for call in state.calls.all() {
                     call.signal_message();
-                    if !call.caller_is_connected() {
-                        call.signal_end(
-                            call.end_reason_for(call.connection_id(), EndReason::Normal),
-                        );
+                    if call.session_is_over() && call.caller_is_connected() {
+                        call.signal_end(CallEndReason::SessionEnded);
                     }
                 }
             }
@@ -2247,6 +2299,94 @@ async fn run_app_event_loop(
         }
     }
     Ok(())
+}
+
+fn spawn_call_dispatcher(state: Arc<AppState>, ingress: AuthoritativeIngress) {
+    let AuthoritativeIngress {
+        mut admissions,
+        mut operational,
+    } = ingress;
+    let admitting = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Some(admission) = admissions.recv().await {
+            call::admit(&admitting, admission);
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(event) = operational.recv().await {
+            dispatch_operational_event(&state, event);
+        }
+    });
+}
+
+/// Counts kept by the operational event loop in tests.
+#[cfg(test)]
+#[derive(Default)]
+struct OperationalSeen {
+    events: std::sync::atomic::AtomicUsize,
+    media_activity: std::sync::atomic::AtomicUsize,
+    /// The longest time between core creating an event and this loop
+    /// reading it, in microseconds.
+    peak_delay_us: std::sync::atomic::AtomicU64,
+}
+
+/// Tell a call that its caller left, or that ending its Session hung the
+/// caller up. Core waits for this loop when its queue
+/// is full, and holds every other connection's events meanwhile, so it only
+/// looks up a call and signals it.
+fn dispatch_operational_event(state: &AppState, event: OperationalEvent) {
+    #[cfg(test)]
+    {
+        let seen = &state.operational_seen;
+        seen.events.fetch_add(1, Ordering::Relaxed);
+        if matches!(event.kind, OperationalEventKind::MediaActivity { .. }) {
+            seen.media_activity.fetch_add(1, Ordering::Relaxed);
+        }
+        let delay = (chrono::Utc::now() - event.at)
+            .num_microseconds()
+            .unwrap_or(i64::MAX);
+        seen.peak_delay_us
+            .fetch_max(u64::try_from(delay).unwrap_or(0), Ordering::Relaxed);
+    }
+    let reason = match event.kind {
+        OperationalEventKind::Ended { reason } => end_reason(reason),
+        OperationalEventKind::Failed { reason } => EndReason::Failed {
+            detail: failure_text(reason),
+        },
+        _ => return,
+    };
+    if let Some(call) = state.calls.by_connection(&event.connection_id) {
+        // Core stored every message that came before the end, so read them
+        // all before the call ends.
+        call.signal_message();
+        call.signal_end(call.end_reason_for(&event.connection_id, reason));
+    }
+}
+
+fn end_reason(reason: OperationalEndReason) -> EndReason {
+    match reason {
+        OperationalEndReason::Cancelled => EndReason::Cancelled,
+        OperationalEndReason::Failed => EndReason::Failed {
+            detail: "the connection failed".into(),
+        },
+        OperationalEndReason::Timeout => EndReason::Timeout,
+        OperationalEndReason::BridgeTorn => EndReason::BridgeTorn,
+        _ => EndReason::Normal,
+    }
+}
+
+/// A fixed description of a failure. What the peer or the adapter said is not
+/// passed on, so it cannot carry caller data.
+fn failure_text(reason: OperationalFailureReason) -> String {
+    match reason {
+        OperationalFailureReason::SipResponse {
+            status_code: 603,
+            network_blocked: true,
+        } => "SIP 603 Network Blocked".into(),
+        OperationalFailureReason::SipResponse { status_code, .. } => format!("SIP {status_code}"),
+        OperationalFailureReason::CoreReported => "rvoip ended the connection".into(),
+        _ => "the connection failed".into(),
+    }
 }
 
 async fn wait_for_core_connection_connected(
@@ -3051,7 +3191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn convenience_mode_keeps_the_legacy_contract() {
+    async fn convenience_mode_reads_the_lossless_streams_itself() {
         let app = RvoipApp::builder()
             .customers(CustomerPolicy::sip_only())
             .sip(
@@ -3068,11 +3208,13 @@ mod tests {
         assert!(app.take_authoritative_ingress().is_none());
         let health = app.ingress_health();
         assert_eq!(health.mode, IngressMode::Convenience);
+        // The app installed core's gate and stream and keeps both to itself.
         assert_eq!(
             health.operational_stream,
-            OperationalEventStreamHealth::NotInstalled
+            OperationalEventStreamHealth::Healthy
         );
         assert!(health.admits_new_work);
+        assert!(!health.observational_loss);
     }
 
     #[tokio::test]

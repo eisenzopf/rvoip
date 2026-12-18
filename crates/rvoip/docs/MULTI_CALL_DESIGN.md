@@ -162,17 +162,44 @@ customer escalation example almost unchanged. Setting both is an error.
 
 ### 5. Reliable lifecycle events
 
-A lost "connection ended" event must not leak a call. The app will use core's
-existing lossless path in both modes: the inbound admission gate and the
-operational event stream.
+A lost "connection ended" event must not leak a call. When the app runs the
+calls, it uses core's existing lossless path: the inbound admission gate and the
+operational event stream. In authoritative mode both already go to the owner,
+which takes the calls itself, so that mode is unchanged.
 
-Both are backpressured, so the dispatcher must stay fast. It only looks up a
-call and signals it.
+Every adapter the app registers must therefore support core's fail-closed
+inbound admission (`AdapterLifecycleCapabilities::FAIL_CLOSED_INBOUND`). The
+SIP and WebRTC adapters do. Core's registration error names what is missing.
 
-Text messages still arrive on the lossy broadcast. If the dispatcher falls
-behind, it signals every live call, and each reads its stored messages, page by
-page, from the last one it handled. Messages may then arrive late but are not
-lost. This also fixes point 10.
+Two dedicated tasks read them. One takes each caller from the gate and starts
+its call task; the gate holds the call limit plus 256 undecided callers, so a
+burst beyond that is refused by core, and a caller beyond the limit gets `503`
+from the app. The other reads the operational stream. Core waits for it when the
+stream is full, and meanwhile holds every connection's events, so it only looks
+up a call and signals it, and ignores everything but `Ended` and `Failed`. The
+stream holds four events per call plus 256. A connection that ending the
+call's Session hung up ends the call as `SessionEnded` (core lists it in
+`Session::hung_up` first); any other end is `CallerLeft`. A failure is
+described by fixed text built from core's classification (for example
+`SIP 486`), never by what the peer sent.
+
+The operational stream also carries media activity: one event per second for
+each connection with a media graph. Core watches each such connection with one
+retained task, from a budget of four tasks per concurrent setup. The app raises
+`max_concurrent_setups` to at least the call limit plus 256, never lowers it, so
+on one CPU 1,000 bridged calls (2,000 watched connections) fit in a budget of
+5,024 tasks. Raising it also allows that many calls to be set up at once.
+
+Text messages and Sessions ended directly still arrive on the lossy broadcast.
+A connection's end also wakes the call's reader, because core stores every
+message that came before it. If the broadcast falls behind, the app signals
+every live call, each reads its stored messages, page by page, from the last one
+it handled, and a call whose Session is over ends. Messages may then arrive late
+but are not lost. This also fixes point 10. The loss is still reported, as
+`IngressHealth::observational_loss`, for subscribers of the app's own events;
+it no longer makes `admits_new_work` false.
+
+The employee-connected wait stays on the broadcast until step 4.
 
 ### 6. Cleanup
 
@@ -230,8 +257,10 @@ and bridges it.
 - `max_calls(n)` caps concurrent calls. Over the limit, SIP callers get
   `503 Service Unavailable`; other transports get their equivalent.
 - A call's tenant comes from the caller's authenticated principal when it has
-  one, otherwise from the app's configured tenant. Today it is a random ID per
-  process, so tenant quotas cannot be used. Existing core quotas then apply.
+  one, otherwise from the app's configured tenant (`RvoipAppBuilder::tenant`,
+  `"default"` unless set). Existing core quotas then apply: a tenant without
+  quotas is limited only by `max_calls`, and a caller over a quota gets `503`
+  like one over the limit.
 
 ### 9. Events
 
@@ -321,7 +350,13 @@ Each step is one reviewable pull request.
   is gone. Releasing a Conversation alone never deletes earlier messages.
   Neither check adds work to a path that does not store messages.
 - **Event volume.** The operational stream also carries media activity and
-  quality. Measure the dispatcher with 1,000 calls before relying on it.
+  quality. Measured in step 3 with 1,000 bridged SIP calls, audio on every
+  leg and callers, employees and app in one process
+  (`a_thousand_bridged_calls_on_the_operational_stream`): about 2,000
+  media-activity events a second, at most 3,001 core lifecycle tasks, and the
+  stream stayed healthy. On 16 CPUs the app read each event within 108 ms; on
+  one CPU, which the test itself saturates, within 0.7 to 1.0 seconds, against
+  a queue that holds about two seconds of these events.
 
 ## Decisions (accepted 2026-12-16)
 

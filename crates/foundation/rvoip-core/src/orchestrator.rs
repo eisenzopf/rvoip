@@ -3018,6 +3018,10 @@ impl Drop for TtsPlaybackCancelGuard {
     }
 }
 
+/// Why [`Orchestrator::register`] refuses an adapter once the inbound
+/// admission gate is installed. It names what the adapter has to declare.
+pub const FAIL_CLOSED_INBOUND_REQUIRED: &str = "adapter does not support fail-closed inbound admission: its lifecycle_capabilities() must declare AdapterLifecycleCapabilities::FAIL_CLOSED_INBOUND (authoritative_liveness, atomic_inbound_handoff and terminal_fallback)";
+
 impl Orchestrator {
     pub fn new(config: Config) -> Arc<Self> {
         let setup_capacity = config.max_concurrent_setups;
@@ -3326,9 +3330,7 @@ impl Orchestrator {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&transport);
-            return Err(RvoipError::InvalidState(
-                "adapter does not support fail-closed inbound admission",
-            ));
+            return Err(RvoipError::InvalidState(FAIL_CLOSED_INBOUND_REQUIRED));
         }
         if let Err(error) = adapter.install_lifecycle_sink(Arc::new(OrchestratorLifecycleSink {
             orchestrator: Arc::downgrade(self),

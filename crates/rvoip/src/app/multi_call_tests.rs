@@ -4,7 +4,8 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 use rvoip_core::adapter::{
-    AdapterEvent, AdapterKind, ConnectionHandle, EndReason, RejectReason, SignatureHeaders,
+    AdapterEvent, AdapterKind, AdapterLifecycleCapabilities, AdapterLifecycleSink,
+    AdapterLifecycleSinkSlot, ConnectionHandle, EndReason, RejectReason, SignatureHeaders,
     TransferTarget,
 };
 use rvoip_core::capability::NegotiatedCodecs;
@@ -16,12 +17,16 @@ use rvoip_core::store::MessageFilter;
 use rvoip_core::stream::MediaStream;
 
 /// A SIP-shaped adapter driven by the test. It ends a connection the way the
-/// real ones do: `end` returns, and `Ended` follows as an event.
+/// real ones do: `end` returns, and `Ended` follows as an event. Like every
+/// adapter the app registers, it meets core's fail-closed inbound contract:
+/// its liveness is authoritative and it never drops a terminal event.
 struct TestAdapter {
+    lifecycle: AdapterLifecycleSinkSlot,
     events: mpsc::Sender<AdapterEvent>,
     inbound: StdMutex<Option<mpsc::Receiver<AdapterEvent>>>,
     live: StdMutex<HashSet<ConnectionId>>,
     rejected: StdMutex<Vec<(ConnectionId, RejectReason)>>,
+    accepted: StdMutex<Vec<ConnectionId>>,
     sent: StdMutex<Vec<(ConnectionId, String)>>,
     refuse_accept: AtomicBool,
 }
@@ -30,10 +35,12 @@ impl TestAdapter {
     fn new() -> Arc<Self> {
         let (events, inbound) = mpsc::channel(64);
         Arc::new(Self {
+            lifecycle: AdapterLifecycleSinkSlot::default(),
             events,
             inbound: StdMutex::new(Some(inbound)),
             live: StdMutex::default(),
             rejected: StdMutex::default(),
+            accepted: StdMutex::default(),
             sent: StdMutex::default(),
             refuse_accept: AtomicBool::new(false),
         })
@@ -108,16 +115,25 @@ impl ConnectionAdapter for TestAdapter {
     fn kind(&self) -> AdapterKind {
         AdapterKind::Interop
     }
+    fn lifecycle_capabilities(&self) -> AdapterLifecycleCapabilities {
+        AdapterLifecycleCapabilities::FAIL_CLOSED_INBOUND
+    }
+    fn install_lifecycle_sink(&self, sink: Arc<dyn AdapterLifecycleSink>) -> CoreResult<()> {
+        self.lifecycle
+            .install(sink)
+            .map_err(|_| RvoipError::InvalidState("test lifecycle sink already installed"))
+    }
     fn is_connection_live(&self, id: &ConnectionId) -> bool {
         self.is_live(id)
     }
     async fn originate(&self, _: OriginateRequest) -> CoreResult<ConnectionHandle> {
         Err(RvoipError::NotImplemented("originate"))
     }
-    async fn accept(&self, _: ConnectionId) -> CoreResult<()> {
+    async fn accept(&self, id: ConnectionId) -> CoreResult<()> {
         if self.refuse_accept.load(Ordering::SeqCst) {
             return Err(RvoipError::InvalidState("test refuses to accept"));
         }
+        self.accepted.lock().unwrap().push(id);
         Ok(())
     }
     async fn reject(&self, id: ConnectionId, reason: RejectReason) -> CoreResult<()> {
@@ -703,7 +719,211 @@ async fn lost_events_do_not_leak_a_call_or_lose_a_message() {
     })
     .await;
     eventually("only the other call is left", || app.call_count() == 1).await;
-    assert!(!app.ingress_health().admits_new_work);
+    // Calls lost nothing, so the app still takes new ones. The gap is reported
+    // for whoever reads the app's own events.
+    let health = app.ingress_health();
+    assert!(health.admits_new_work);
+    assert!(health.observational_loss);
+}
+
+// --- core's admission gate and operational events ---
+
+/// More callers at once than core's event broadcast holds (1,024) and than
+/// the gate admits. Each one is answered or refused; none is left ringing.
+#[tokio::test]
+async fn a_burst_larger_than_the_broadcast_is_answered_or_refused() {
+    const CALLERS: usize = 1_400;
+    let (app, adapter) = start(builder()).await;
+    let mut callers = Vec::with_capacity(CALLERS);
+    for _ in 0..CALLERS {
+        callers.push(adapter.call().await);
+    }
+    let decided =
+        || adapter.accepted.lock().unwrap().len() + adapter.rejected.lock().unwrap().len();
+    eventually("every caller is answered or refused", || {
+        decided() == CALLERS
+    })
+    .await;
+
+    let accepted: HashSet<ConnectionId> =
+        adapter.accepted.lock().unwrap().iter().cloned().collect();
+    let refused: HashSet<ConnectionId> = adapter
+        .rejected
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(accepted.len() + refused.len(), CALLERS, "one decision each");
+    assert!(callers
+        .iter()
+        .all(|caller| accepted.contains(caller) != refused.contains(caller)));
+    assert!(accepted.len() <= DEFAULT_MAX_CALLS);
+    assert!(refused.len() >= CALLERS - DEFAULT_MAX_CALLS);
+    assert!(refused.iter().all(|caller| !adapter.is_live(caller)));
+    eventually("every answered caller has a call", || {
+        app.call_count() == accepted.len()
+    })
+    .await;
+
+    for caller in &accepted {
+        adapter.hang_up(caller).await;
+    }
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert_eq!(
+        app.orchestrator().operational_event_stream_health(),
+        OperationalEventStreamHealth::Healthy
+    );
+}
+
+/// The gate needs nothing from the caller: an ordinary SIP call with plain
+/// RTP, the way carriers send them, still connects.
+#[tokio::test]
+async fn a_plain_rtp_sip_call_still_connects() {
+    let app = builder()
+        .sip(sip_customers())
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let addr =
+        resolve_udp_bind_addr("127.0.0.1:0".parse().expect("loopback")).expect("allocate SIP port");
+    let mut config = LowSipConfig::on("carrier", addr.ip(), addr.port());
+    config.offer_srtp = false;
+    let carrier = UnifiedCoordinator::new(config)
+        .await
+        .expect("start SIP endpoint");
+
+    let leg = invite(&carrier, addr, gateway).await;
+    let connection = next_accepted(&mut events).await;
+    answered(&carrier, &leg).await;
+    let call = the_call(&app, &connection);
+    assert_eq!(call.state(), CallState::Active);
+    assert_eq!(call.caller().transport(), Transport::Sip);
+
+    carrier.bye(&leg).send().await.expect("BYE");
+    assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let _ = carrier.shutdown_gracefully(None).await;
+}
+
+/// A thousand calls whose handlers never finish and never read. Hangups still
+/// reach every call at once: core's operational events never wait for a
+/// handler.
+#[tokio::test]
+async fn stuck_handlers_never_hold_up_hangups() {
+    const CALLS: usize = 1_000;
+    let (app, adapter) = start(
+        builder()
+            .hangup_grace(Duration::from_millis(200))
+            .on_call(|_| async { std::future::pending::<AppResult<()>>().await }),
+    )
+    .await;
+    let mut callers = Vec::with_capacity(CALLS);
+    for _ in 0..CALLS {
+        callers.push(adapter.call().await);
+    }
+    eventually("every call is up", || app.call_count() == CALLS).await;
+    let calls: Vec<Call> = app.calls();
+    for caller in &callers {
+        for n in 0..3 {
+            adapter.message(caller, &format!("unread {n}")).await;
+        }
+    }
+
+    let started = tokio::time::Instant::now();
+    for caller in &callers {
+        adapter.hang_up(caller).await;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for call in &calls {
+            assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+        }
+    })
+    .await
+    .expect("every call learns of its hangup");
+    let signalled = started.elapsed();
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let seen = &app.state.operational_seen;
+    eprintln!(
+        "stuck handlers: {CALLS} hangups signalled in {signalled:?}, {} operational events, \
+         peak delay {} us",
+        seen.events.load(Ordering::Relaxed),
+        seen.peak_delay_us.load(Ordering::Relaxed),
+    );
+    assert_eq!(
+        app.orchestrator().operational_event_stream_health(),
+        OperationalEventStreamHealth::Healthy
+    );
+}
+
+// --- tenants ---
+
+#[tokio::test]
+async fn a_blank_tenant_is_refused() {
+    assert!(matches!(
+        builder().tenant("  ").build().await,
+        Err(AppError::Policy(_))
+    ));
+}
+
+/// Calls belong to the app's tenant. A tenant without quotas is limited only
+/// by the call limit.
+#[tokio::test]
+async fn a_tenant_without_quotas_is_unlimited() {
+    const CALLS: usize = 300;
+    let (app, adapter) = start(builder().tenant("acme")).await;
+    let mut callers = Vec::with_capacity(CALLS);
+    for _ in 0..CALLS {
+        callers.push(adapter.call().await);
+    }
+    eventually("every caller is accepted", || app.call_count() == CALLS).await;
+    assert!(adapter.rejected.lock().unwrap().is_empty());
+    let acme = TenantId::from_string("acme");
+    for call in app.calls() {
+        let conversation = app
+            .orchestrator()
+            .conversation(call.conversation_id())
+            .expect("the call's conversation");
+        assert_eq!(conversation.read().unwrap().tenant_id, acme);
+    }
+    for caller in &callers {
+        adapter.hang_up(caller).await;
+    }
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn a_caller_over_the_tenant_quota_is_refused_with_503() {
+    let (app, adapter) = start(builder().tenant("acme")).await;
+    app.orchestrator()
+        .set_tenant_quotas(
+            TenantId::from_string("acme"),
+            rvoip_core::config::TenantQuotas::default().with_max_concurrent_sessions(1),
+        )
+        .expect("set quotas");
+    let mut events = app.subscribe_events();
+    let first = adapter.call().await;
+    assert_eq!(next_accepted(&mut events).await, first);
+
+    let refused = adapter.call().await;
+    eventually("the second caller is refused", || {
+        !adapter.is_live(&refused)
+    })
+    .await;
+    assert!(matches!(
+        adapter.rejected.lock().unwrap().as_slice(),
+        [(id, RejectReason::ServiceUnavailable { .. })] if *id == refused
+    ));
+    assert_eq!(app.call_count(), 1);
+
+    adapter.hang_up(&first).await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let third = adapter.call().await;
+    assert_eq!(next_accepted(&mut events).await, third);
+    adapter.hang_up(&third).await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
 }
 
 // --- the application's handler ---
@@ -1570,4 +1790,205 @@ async fn a_webrtc_caller_reaches_a_vapi_agent_only_with_opus() {
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
     agent.abort();
     let _ = caller.peer.close().await;
+}
+
+// --- measurement ---
+
+/// A thousand SIP callers, each bridged to an employee, with audio on every
+/// leg. Prints how many operational events core produced, how late the app
+/// read them and how many lifecycle tasks core held. Run it on one CPU to
+/// check the default sizing:
+///
+/// `taskset -c 0 cargo test -p rvoip --features app --lib -- --ignored \
+///  a_thousand_bridged_calls_on_the_operational_stream --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "measurement: 1,000 bridged SIP calls, needs a raised open-file limit"]
+async fn a_thousand_bridged_calls_on_the_operational_stream() {
+    const CALLS: usize = 1_000;
+    const STEADY: Duration = Duration::from_secs(15);
+    let password = registrar_password();
+    let app = RvoipApp::builder()
+        .customers(CustomerPolicy::sip_only())
+        .sip(
+            sip_customers()
+                .allow(Role::Employee, [Capability::Voice])
+                .registrar_users([("alice", password.as_str())]),
+        )
+        .employees(EmployeePolicy::named(["alice"]))
+        .assignment(AssignmentPolicy::fixed("alice"))
+        .max_calls(CALLS)
+        .build()
+        .await
+        .expect("build SIP app");
+    let core = app.orchestrator();
+    let gateway = app.addresses().sip.expect("SIP listener");
+
+    // Alice answers every call and remembers it, so audio can be sent on it.
+    let (alice, _) = sip_endpoint("alice").await;
+    let registration = alice
+        .register(format!("sip:{gateway}"), "alice", &password)
+        .with_from_uri("sip:alice@test.local")
+        .with_expires(300)
+        .send()
+        .await
+        .expect("send REGISTER");
+    eventually_async(|| async { alice.is_registered(&registration).await.unwrap_or(false) }).await;
+    let alice_legs = Arc::new(StdMutex::new(Vec::new()));
+    let answering = Arc::clone(&alice);
+    let legs = Arc::clone(&alice_legs);
+    let answer = tokio::spawn(async move {
+        while let Some(call) = answering.get_incoming_call().await {
+            let answering = Arc::clone(&answering);
+            let legs = Arc::clone(&legs);
+            tokio::spawn(async move {
+                if answering.accept_call(&call.session_id).await.is_ok() {
+                    legs.lock().unwrap().push(call.session_id);
+                }
+            });
+        }
+    });
+
+    let (caller, caller_addr) = sip_endpoint("caller").await;
+    let setup = tokio::time::Instant::now();
+    // Fifty calls being set up at a time, as a carrier trunk would send them.
+    let dialing_slots = Arc::new(Semaphore::new(50));
+    let mut dialing = tokio::task::JoinSet::new();
+    for _ in 0..CALLS {
+        let caller = Arc::clone(&caller);
+        let slots = Arc::clone(&dialing_slots);
+        dialing.spawn(async move {
+            let _slot = slots.acquire_owned().await.expect("dialing slot");
+            let leg = invite(&caller, caller_addr, gateway).await;
+            caller
+                .session(&leg)
+                .wait_for_answered(Some(Duration::from_secs(60)))
+                .await
+                .map(|_| leg)
+                .map_err(|error| error.to_string())
+        });
+    }
+    let (caller_legs, unanswered): (Vec<_>, Vec<_>) = dialing
+        .join_all()
+        .await
+        .into_iter()
+        .partition(Result::is_ok);
+    let caller_legs: Vec<_> = caller_legs.into_iter().filter_map(Result::ok).collect();
+    let unanswered: Vec<String> = unanswered.into_iter().filter_map(Result::err).collect();
+    assert!(
+        unanswered.is_empty(),
+        "{} calls unanswered after {:?}, {} up in the app; first: {:?}",
+        unanswered.len(),
+        setup.elapsed(),
+        app.call_count(),
+        unanswered.first()
+    );
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while app.call_count() < CALLS {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("every call is up");
+    let mut bridging = tokio::task::JoinSet::new();
+    for call in app.calls() {
+        let slots = Arc::clone(&dialing_slots);
+        bridging.spawn(async move {
+            let _slot = slots.acquire_owned().await.expect("dialing slot");
+            call.escalate_to_voice().await.map(|_| ())
+        });
+    }
+    let bridged = bridging
+        .join_all()
+        .await
+        .into_iter()
+        .filter(Result::is_ok)
+        .count();
+    let setup_took = setup.elapsed();
+    assert_eq!(bridged, CALLS, "every call reaches alice");
+
+    // 20 ms of silence on every leg, every 100 ms: enough for core to see
+    // media on every connection each second.
+    let pumping = Arc::new(AtomicBool::new(true));
+    let mut pumps = Vec::new();
+    for (endpoint, legs) in [
+        (Arc::clone(&caller), caller_legs.clone()),
+        (Arc::clone(&alice), alice_legs.lock().unwrap().clone()),
+    ] {
+        let pumping = Arc::clone(&pumping);
+        pumps.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            let mut timestamp = 0_u32;
+            while pumping.load(Ordering::Relaxed) {
+                tick.tick().await;
+                for leg in &legs {
+                    let frame = rvoip_sip::AudioFrame::new(vec![0_i16; 160], 8_000, 1, timestamp);
+                    let _ = endpoint.send_audio(leg, frame).await;
+                }
+                timestamp = timestamp.wrapping_add(160);
+            }
+        }));
+    }
+
+    let seen = &app.state.operational_seen;
+    let before = seen.media_activity.load(Ordering::Relaxed);
+    seen.peak_delay_us.store(0, Ordering::Relaxed);
+    let mut peak_tasks = 0;
+    let steady = tokio::time::Instant::now();
+    while steady.elapsed() < STEADY {
+        peak_tasks = peak_tasks.max(core.connection_lifecycle_task_count());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let activity = seen.media_activity.load(Ordering::Relaxed) - before;
+    let peak_delay_us = seen.peak_delay_us.load(Ordering::Relaxed);
+    pumping.store(false, Ordering::Relaxed);
+    for pump in pumps {
+        let _ = pump.await;
+    }
+    assert_eq!(app.call_count(), CALLS);
+    assert_eq!(
+        core.operational_event_stream_health(),
+        OperationalEventStreamHealth::Healthy
+    );
+
+    let teardown = tokio::time::Instant::now();
+    let mut hanging_up = tokio::task::JoinSet::new();
+    for leg in caller_legs {
+        let caller = Arc::clone(&caller);
+        hanging_up.spawn(async move { caller.bye(&leg).send().await.is_ok() });
+    }
+    hanging_up.join_all().await;
+    assert_nothing_held(&app, CALLS).await;
+    let teardown_took = teardown.elapsed();
+
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let setups = (256 * cpus).max(CALLS + SPARE_CONNECTIONS);
+    eprintln!(
+        "MEASURE cpus={cpus} calls={CALLS} setup={setup_took:?} \
+         media_activity_per_s={:.0} peak_operational_delay_ms={:.1} \
+         peak_lifecycle_tasks={peak_tasks} lifecycle_task_capacity={} \
+         operational_capacity={} teardown={teardown_took:?}",
+        activity as f64 / STEADY.as_secs_f64(),
+        peak_delay_us as f64 / 1_000.0,
+        (setups * 4).max(64),
+        CALLS * CONNECTIONS_PER_CALL + SPARE_CONNECTIONS,
+    );
+    assert!(peak_tasks < (setups * 4).max(64));
+
+    answer.abort();
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+async fn eventually_async<F, Fut>(mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("condition holds in time");
 }
