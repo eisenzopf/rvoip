@@ -639,8 +639,9 @@ async fn a_greeting_plays_first_and_speech_interrupts_it() {
     );
 }
 
-/// The caller was first: the greeting is dropped, and what they said or
-/// pressed is handled once `start` returns.
+/// The caller was first: the greeting is dropped, reported as cut off with
+/// nothing played, and what they said or pressed is handled once `start`
+/// returns.
 #[tokio::test]
 async fn input_during_start_replaces_the_greeting() {
     for pressed in [false, true] {
@@ -669,6 +670,16 @@ async fn input_during_start_replaces_the_greeting() {
         wait_until("the caller's input", || agent.called(next) == 1).await;
         tokio::time::sleep(SETTLE).await;
         assert!(!fixture.spoken().contains(&"welcome".to_string()));
+        assert_eq!(
+            agent.calls.lock().unwrap()[..3],
+            [Method::Start, Method::Interrupted, next],
+            "pressed: {pressed}"
+        );
+        assert_eq!(
+            *agent.interrupted.lock().unwrap(),
+            [InterruptedReply::new("welcome", 0)],
+            "pressed: {pressed}"
+        );
         assert!(!agent.overlapped.load(Ordering::SeqCst));
     }
 }
@@ -1060,8 +1071,8 @@ async fn the_played_time_of_a_reply_cut_off_midway_matches_what_was_sent() {
 }
 
 #[tokio::test]
-async fn a_reply_that_finished_or_never_started_playing_is_not_reported() {
-    for (frames, ends) in [(3, true), (0, true), (0, false)] {
+async fn a_reply_that_finished_is_not_reported() {
+    for (frames, ends) in [(3, true), (0, true)] {
         for pressed in [false, true] {
             let what = format!("{frames} frames, ends: {ends}, pressed: {pressed}");
             let agent = Agent::new(Script {
@@ -1094,6 +1105,38 @@ async fn a_reply_that_finished_or_never_started_playing_is_not_reported() {
                 assert_eq!(fixture.voice.cancelled.load(Ordering::SeqCst), 0, "{what}");
             }
         }
+    }
+}
+
+/// A reply whose synthesis began but which sent no audio before the caller
+/// cut it off: the caller heard none of it.
+#[tokio::test]
+async fn a_reply_cut_off_before_its_first_frame_is_reported_with_0_ms() {
+    for pressed in [false, true] {
+        let agent = Agent::new(Script {
+            greeting: Some("welcome"),
+            ..Script::default()
+        });
+        let fixture = Fixture::new(Arc::new(Opens(agent.clone()))).await;
+        fixture.voice.frames.store(0, Ordering::SeqCst);
+        let _outbound = fixture.call.stream.take_outbound().expect("outbound audio");
+        fixture.attach(options()).await.unwrap();
+        wait_until("synthesis", || fixture.spoken().len() == 1).await;
+        tokio::time::sleep(SETTLE).await;
+
+        let next = cut_off(&fixture, pressed).await;
+        wait_until("the caller's input", || agent.called(next) == 1).await;
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(
+            agent.calls.lock().unwrap()[..3],
+            [Method::Start, Method::Interrupted, next],
+            "pressed: {pressed}"
+        );
+        assert_eq!(
+            *agent.interrupted.lock().unwrap(),
+            [InterruptedReply::new("welcome", 0)],
+            "pressed: {pressed}"
+        );
     }
 }
 

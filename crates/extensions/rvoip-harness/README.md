@@ -72,7 +72,8 @@ see `dialog_fn`.
 When the caller cuts off a reply, by speaking or pressing a key,
 `reply_interrupted` gives the session the reply's text and how many milliseconds
 of it were sent, so that its history need not claim the whole reply was heard.
-The time is close to what the caller heard, not a measurement of it.
+A reply cut off before any of it was sent is reported with 0 milliseconds. The
+time is close to what the caller heard, not a measurement of it.
 
 `AiAttachOptions::with_partial_results(true)` asks the ASR provider for partial
 results, which let the caller interrupt sooner and reach the session through

@@ -389,7 +389,8 @@ pub struct InterruptedReply {
     /// The whole reply, as [`DialogAction::Say`] gave it.
     pub text: String,
     /// How many milliseconds of the reply's audio were sent toward the caller,
-    /// counted in 20 ms frames.
+    /// counted in 20 ms frames. 0 when the reply was dropped before any of it
+    /// was sent.
     ///
     /// This is close to what the caller heard, not a measurement of it. Frames
     /// still on their way are counted, the network may lose some, and a last
@@ -569,15 +570,18 @@ pub trait DialogSession: Send {
         Ok(DialogAction::Listen)
     }
 
-    /// The caller cut off a reply that had started playing, by speaking or by
-    /// pressing a key. What was said while tools run counts as a reply. Called
-    /// once for that reply, before the input that cut it off is delivered, so
-    /// that the session can correct its history.
+    /// The caller cut off a reply, by speaking or by pressing a key, while it
+    /// played or before any of it was sent. A reply dropped that early is
+    /// reported with [`InterruptedReply::played_ms`] 0: the caller heard none
+    /// of it. What was said while tools run counts as a reply. Called once for
+    /// that reply, before the input that cut it off is delivered, so that the
+    /// session can correct its history.
     ///
-    /// Not called for a reply that played to its end, that was dropped before
-    /// any of it was sent, that failed, or that stopped because the attachment
-    /// ended. A reply whose audio was all sent can still be reported when its
-    /// TTS provider had not signalled the end yet.
+    /// Not called for a reply that played to its end, that failed, that
+    /// stopped because the attachment ended, or for the goodbye of
+    /// [`DialogAction::HangUp`], which cannot be cut off. A reply whose audio
+    /// was all sent can still be reported when its TTS provider had not
+    /// signalled the end yet.
     ///
     /// Not async, and it must not block: the caller is waiting.
     fn reply_interrupted(&mut self, _reply: InterruptedReply) {}

@@ -6,8 +6,9 @@ AI dialog sessions learn what the caller did not hear, and can follow speech
 before it is final:
 
 - `DialogSession::reply_interrupted` receives the text of a reply the caller cut
-  off and how many milliseconds of its audio were sent. It is called once, and
-  not for a reply that finished.
+  off and how many milliseconds of its audio were sent: 0 when the caller cut it
+  off before any of it was sent. It is called once, and not for a reply that
+  finished.
 - `AiAttachOptions::with_partial_results(true)` asks the ASR provider for partial
   results and passes them to `DialogSession::on_partial`. It is off by default.
   A slow handler sees the latest partial result next, not a backlog.

@@ -2774,10 +2774,18 @@ impl AiReplyPlayer<'_> {
         // The caller pressed a key while this reply was being decided; it
         // would be cut off at once.
         if input.has_waiting() {
+            Self::dropped(dialog, text);
             return;
         }
         self.speak(text, voice, ReplyKind::Reply, input, speech, dialog)
             .await;
+    }
+
+    /// Tell the session the caller cut `text` off before any of it was sent.
+    fn dropped(dialog: &mut OpenDialogSession, text: String) {
+        dialog
+            .session()
+            .reply_interrupted(crate::harness::InterruptedReply::new(text, 0));
     }
 
     /// Play a goodbye nobody can cut off, within `limit`.
@@ -2837,8 +2845,14 @@ impl AiReplyPlayer<'_> {
         let synthesized = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return GoodbyeEnd::Stopped,
-            _ = input.arrived(), if interruptible && input.is_enabled() => return GoodbyeEnd::Stopped,
-            _ = speech.arrived(), if interruptible => return GoodbyeEnd::Stopped,
+            _ = input.arrived(), if interruptible && input.is_enabled() => {
+                Self::dropped(dialog, reply);
+                return GoodbyeEnd::Stopped;
+            }
+            _ = speech.arrived(), if interruptible => {
+                Self::dropped(dialog, reply);
+                return GoodbyeEnd::Stopped;
+            }
             _ = &mut out_of_time => return GoodbyeEnd::TimedOut,
             synthesized = self.tts.synthesize(crate::harness::TtsRequest {
                 voice,
@@ -2945,8 +2959,9 @@ impl AiReplyPlayer<'_> {
             }
         }
         // Before the provider is cancelled, which can take until the
-        // attachment itself is stopped.
-        if (barge_in || key_pressed) && frames_sent > 0 {
+        // attachment itself is stopped. Also when no frame was sent yet: the
+        // session must not think the caller heard it.
+        if barge_in || key_pressed {
             let frame_ms = crate::playback::FRAME_PERIOD.as_millis() as u64;
             dialog
                 .session()
