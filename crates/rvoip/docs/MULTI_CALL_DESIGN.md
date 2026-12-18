@@ -179,8 +179,10 @@ lost. This also fixes point 10.
 When a call ends, its task does the following once, in this order:
 
 1. Stop accepting new work for the call.
-2. `end_session_bounded`, which ends the caller and employee legs within a time
-   limit and closes AI, recording and transcription work.
+2. `end_session_bounded`, which hangs up the caller and employee legs within a
+   time limit and closes AI, recording and transcription work. If the Session
+   had already ended with its connections kept, the legs still up are ended one
+   by one.
 3. `close_conversation`, `release_closed_conversation`, and delete the
    Conversation's messages from the in-memory store.
 4. Remove the call from the registry, return its slot and emit `CallEnded`.

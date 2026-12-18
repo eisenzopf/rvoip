@@ -103,7 +103,9 @@ pub enum CallEndReason {
     EndedByApp(EndReason),
     /// The call's handler returned an error or panicked.
     HandlerFailed,
-    /// The call's core Session was ended directly, for example by a drain.
+    /// The call's core Session was ended directly, for example by a drain or
+    /// `Orchestrator::end_session`. This holds when that end hung up the
+    /// caller too; a caller who hung up first is [`Self::CallerLeft`].
     SessionEnded,
     /// The caller could not be accepted.
     NotAccepted,
@@ -456,6 +458,37 @@ impl Call {
     }
 
     /// Whether core still tracks the caller's connection.
+    /// Why `connection_id` ended: [`CallEndReason::SessionEnded`] when ending
+    /// the call's Session hung it up, otherwise `caller_left`.
+    ///
+    /// Core lists the connections an explicit end hung up in
+    /// `Session::hung_up` before it starts any of them, so this is reliable
+    /// however late the event is handled. A caller who hung up before the end
+    /// began is never listed.
+    pub(super) fn end_reason_for(
+        &self,
+        connection_id: &ConnectionId,
+        caller_left: EndReason,
+    ) -> CallEndReason {
+        let hung_up = self
+            .inner
+            .app
+            .orchestrator
+            .session(&self.inner.session_id)
+            .is_some_and(|session| {
+                session
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .hung_up
+                    .contains(connection_id)
+            });
+        if hung_up {
+            CallEndReason::SessionEnded
+        } else {
+            CallEndReason::CallerLeft(caller_left)
+        }
+    }
+
     pub(super) fn caller_is_connected(&self) -> bool {
         self.inner
             .app
@@ -517,8 +550,8 @@ impl Call {
             }
         };
         if !ended_legs {
-            // The Session was already over. Ending a Session directly leaves
-            // its connections up, so hang up on whoever is still there.
+            // The Session was already over. `end_session_keep_connections`
+            // leaves its connections up, so hang up on whoever is still there.
             self.end_remaining_legs(reason).await;
         }
         if let Err(error) = orchestrator

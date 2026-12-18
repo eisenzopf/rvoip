@@ -600,6 +600,10 @@ fn we_hung_up(orchestrator: &Orchestrator, session: &SessionId, call: &Connectio
 
 A call the far end ended first, or that `end_connection` ended, is not listed.
 
+`RvoipApp` reads it for you: a call whose Session is ended with `end_session`
+ends with `CallEndReason::SessionEnded`, not `CallerLeft`, even though its
+caller was hung up.
+
 ### Two callers, and a caller that stops waiting
 
 When a second caller ends a Session that is already being ended, it now waits

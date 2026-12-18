@@ -2188,7 +2188,7 @@ async fn run_app_event_loop(
                 ..
             }) => {
                 if let Some(call) = state.calls.by_connection(&connection_id) {
-                    call.signal_end(CallEndReason::CallerLeft(reason));
+                    call.signal_end(call.end_reason_for(&connection_id, reason));
                 }
             }
             Ok(Event::ConnectionFailed {
@@ -2197,11 +2197,16 @@ async fn run_app_event_loop(
                 ..
             }) => {
                 if let Some(call) = state.calls.by_connection(&connection_id) {
-                    call.signal_end(CallEndReason::CallerLeft(EndReason::Failed { detail }));
+                    call.signal_end(
+                        call.end_reason_for(&connection_id, EndReason::Failed { detail }),
+                    );
                 }
             }
             // Core also ends a Session when its last connection leaves. That
-            // connection's own event says why, so leave those to it.
+            // connection's own event says why, so leave those to it. An
+            // explicit end hangs the caller up too, and its event reports
+            // `SessionEnded`; this covers a Session ended with its
+            // connections kept.
             Ok(Event::SessionEnded { session_id, .. }) => {
                 if let Some(call) = state.calls.by_session(&session_id) {
                     if call.caller_is_connected() {
@@ -2232,7 +2237,9 @@ async fn run_app_event_loop(
                 for call in state.calls.all() {
                     call.signal_message();
                     if !call.caller_is_connected() {
-                        call.signal_end(CallEndReason::CallerLeft(EndReason::Normal));
+                        call.signal_end(
+                            call.end_reason_for(call.connection_id(), EndReason::Normal),
+                        );
                     }
                 }
             }

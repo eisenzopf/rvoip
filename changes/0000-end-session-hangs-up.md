@@ -31,3 +31,6 @@ to one of these stays up.
 
 A UCTP peer's `conversation.close` hangs up the conversation's calls too. It no
 longer holds up that peer's other events while it does.
+
+In `RvoipApp`, a call whose Session is ended directly ends with
+`CallEndReason::SessionEnded`, as before, although its caller is now hung up.
