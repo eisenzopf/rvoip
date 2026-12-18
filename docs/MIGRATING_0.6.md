@@ -31,6 +31,10 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [Keeping the calls up](#keeping-the-calls-up)
   - [Who ended the call](#who-ended-the-call)
   - [Two callers, and a caller that stops waiting](#two-callers-and-a-caller-that-stops-waiting)
+- [Employees on a call](#employees-on-a-call)
+  - [`connect_employee` replaces `escalate_to_voice`](#connect_employee-replaces-escalate_to_voice)
+  - [When the employee leaves](#when-the-employee-leaves)
+  - [Ringing, busy employees and errors](#ringing-busy-employees-and-errors)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -616,6 +620,66 @@ the Session ends at once and the calls are still hung up, within the same limit.
 An agent's tool can therefore end its own Session. `drain_sessions` waits for
 such hang-ups within its budget.
 
+## Employees on a call
+
+This section is for applications that connect callers to employees with
+`rvoip::app`.
+
+### `connect_employee` replaces `escalate_to_voice`
+
+`Call::escalate_to_voice()` always reached the assigned employee and returned a
+`BridgeEvidence`. `Call::connect_employee(name)` takes the employee's name and
+returns a `ConnectedLeg`, which carries the same IDs through methods.
+
+```rust,ignore
+// Before
+let bridge = call.escalate_to_voice().await?;
+println!("{}", bridge.employee_connection);
+
+// After
+let leg = call.connect_employee("alice").await?;
+println!("{}", leg.employee_connection());
+```
+
+`AppEvent::CallEstablished` carries `leg: ConnectedLeg` instead of
+`evidence: BridgeEvidence`. `connect_employee` no longer texts the caller;
+the built-in handler (no `on_call`) still does.
+
+A call has one employee at a time. Asking for the same employee again returns
+the same leg; asking for another while one is connected returns
+`AppError::Policy`.
+
+### When the employee leaves
+
+The caller stays on the call. `leg.ended()` says why the leg ended:
+`LegEndReason::EmployeeLeft`, `HungUp` (your code called `leg.hang_up()`), or
+`CallEnded`. Your handler decides what happens next, for example:
+
+```rust,ignore
+let leg = call.connect_employee("alice").await?;
+tokio::select! {
+    reason = leg.ended() => { /* offer another employee, or end the call */ }
+    _ = call.ended() => {}
+}
+```
+
+The built-in handler ends a SIP (voice-only) call when the employee leaves, and
+tells a WebRTC chat caller that the employee has left.
+
+### Ringing, busy employees and errors
+
+- A SIP employee now rings for 30 seconds before the app gives up; it was 10.
+  Set `RvoipAppBuilder::employee_ring_timeout` to change it. The ringing stops
+  when the employee does not answer, the caller leaves, or the
+  `connect_employee` future is dropped.
+- An employee who does not answer, declines or cannot be called gives
+  `AppError::EmployeeUnavailable` instead of `AppError::Policy`.
+- An employee reached through a WebRTC or UCTP connection
+  (`register_employee_connection`) is on one call at a time; a second call
+  gets `AppError::EmployeeBusy`. That connection leaves the directory when it
+  ends, and the newest connection of an employee is preferred.
+- Match `AppError` with a wildcard arm; it gained two variants.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:
@@ -631,6 +695,9 @@ rg 'AiAttached \{|AiToolIntent \{' --type rust
 # Ending a Session
 rg 'end_session\(|close_conversation\(' --type rust
 rg 'Session \{' --type rust
+
+# Employees on a call
+rg 'escalate_to_voice|BridgeEvidence|CallEstablished' --type rust
 ```
 
 Then build and test with the features you ship, and with `--all-features` if you

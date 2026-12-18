@@ -3,13 +3,16 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+use rvoip_core::adapter::OriginateRequest;
 use rvoip_core::adapter::{
     AdapterEvent, AdapterKind, AdapterLifecycleCapabilities, AdapterLifecycleSink,
     AdapterLifecycleSinkSlot, ConnectionHandle, EndReason, RejectReason, SignatureHeaders,
     TransferTarget,
 };
-use rvoip_core::capability::NegotiatedCodecs;
-use rvoip_core::connection::{Connection, ConnectionState, TransportHandle};
+use rvoip_core::capability::{CapabilityDescriptor, NegotiatedCodecs};
+use rvoip_core::connection::{
+    Connection, ConnectionState, Direction, Transport as CoreTransport, TransportHandle,
+};
 use rvoip_core::error::{Result as CoreResult, RvoipError};
 use rvoip_core::ids::{ParticipantId, SessionId};
 use rvoip_core::message::Message;
@@ -596,7 +599,7 @@ async fn ending_a_call_hangs_up_and_is_final() {
         Err(AppError::CallEnded)
     ));
     assert!(matches!(
-        call.escalate_to_voice().await,
+        call.connect_employee("agent").await,
         Err(AppError::CallEnded)
     ));
     assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
@@ -856,6 +859,381 @@ async fn stuck_handlers_never_hold_up_hangups() {
         app.orchestrator().operational_event_stream_health(),
         OperationalEventStreamHealth::Healthy
     );
+}
+
+// --- employees ---
+
+/// An app whose SIP callers can be connected to alice, a registered SIP
+/// employee. Bob is an employee too, but has no phone.
+fn alice_builder(password: &str) -> RvoipAppBuilder {
+    RvoipApp::builder()
+        .customers(CustomerPolicy::sip_only())
+        .sip(
+            sip_customers()
+                .allow(Role::Employee, [Capability::Voice])
+                .registrar_users([("alice", password)]),
+        )
+        .employees(EmployeePolicy::named(["alice", "bob"]))
+        .assignment(AssignmentPolicy::fixed("alice"))
+}
+
+/// Alice, registered, answering every call and reporting each one.
+async fn answering_alice(
+    gateway: SocketAddr,
+    password: &str,
+) -> (
+    Arc<UnifiedCoordinator>,
+    tokio::task::JoinHandle<()>,
+    mpsc::UnboundedReceiver<rvoip_sip::SessionId>,
+) {
+    let (alice, answer) = employee(gateway, password, false).await;
+    // Replace the helper's answering loop with one that reports the calls.
+    answer.abort();
+    let _ = answer.await;
+    let (answered_tx, answered_rx) = mpsc::unbounded_channel();
+    let answering = Arc::clone(&alice);
+    let answer = tokio::spawn(async move {
+        while let Some(call) = answering.get_incoming_call().await {
+            if answering.accept_call(&call.session_id).await.is_ok() {
+                let _ = answered_tx.send(call.session_id);
+            }
+        }
+    });
+    (alice, answer, answered_rx)
+}
+
+/// A SIP caller, accepted and answered, and their call.
+async fn sip_caller(
+    app: &RvoipApp,
+    events: &mut broadcast::Receiver<AppEvent>,
+) -> (Arc<UnifiedCoordinator>, rvoip_sip::SessionId, Call) {
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (caller, caller_addr) = sip_endpoint("caller").await;
+    let leg = invite(&caller, caller_addr, gateway).await;
+    let connection = next_accepted(events).await;
+    answered(&caller, &leg).await;
+    let call = the_call(app, &connection);
+    (caller, leg, call)
+}
+
+/// Wait for alice's phone to ring, and watch it.
+async fn alice_rings(alice: &Arc<UnifiedCoordinator>) -> rvoip_sip::EventReceiver {
+    let ringing = tokio::time::timeout(Duration::from_secs(10), alice.get_incoming_call())
+        .await
+        .expect("alice's phone rings")
+        .expect("incoming call");
+    alice
+        .session(&ringing.session_id)
+        .events()
+        .await
+        .expect("watch alice's phone")
+}
+
+async fn ringing_stops(phone: &mut rvoip_sip::EventReceiver) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match phone.next().await.expect("alice's phone events") {
+                rvoip_sip::Event::CallCancelled { .. } => break,
+                rvoip_sip::Event::CallAnswered { .. } => panic!("nobody answered"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("alice's phone gets a CANCEL");
+}
+
+#[tokio::test]
+async fn an_employee_who_never_answers_stops_ringing() {
+    let password = registrar_password();
+    let app = alice_builder(&password)
+        .employee_ring_timeout(Duration::from_secs(1))
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer) = employee(gateway, &password, true).await;
+    // She is at her phone, and lets it ring.
+    answer.abort();
+    let _ = answer.await;
+    let (caller, leg, call) = sip_caller(&app, &mut events).await;
+
+    let connecting = tokio::spawn({
+        let call = call.clone();
+        async move { call.connect_employee("alice").await }
+    });
+    let mut phone = alice_rings(&alice).await;
+    let outcome = connecting.await.expect("connect task");
+    assert!(
+        matches!(&outcome, Err(AppError::EmployeeUnavailable { employee, reason })
+            if employee == "alice" && reason.contains("no answer")),
+        "{outcome:?}"
+    );
+    ringing_stops(&mut phone).await;
+    assert_eq!(call.state(), CallState::Active);
+    eventually("the leg is forgotten", || app.state.legs.is_empty()).await;
+
+    caller.bye(&leg).send().await.expect("caller BYE");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+#[tokio::test]
+async fn giving_up_on_connect_employee_stops_the_ringing() {
+    let password = registrar_password();
+    let app = alice_builder(&password)
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer) = employee(gateway, &password, true).await;
+    answer.abort();
+    let _ = answer.await;
+    let (caller, leg, call) = sip_caller(&app, &mut events).await;
+
+    let connecting = tokio::spawn({
+        let call = call.clone();
+        async move { call.connect_employee("alice").await }
+    });
+    let mut phone = alice_rings(&alice).await;
+    connecting.abort();
+    let _ = connecting.await;
+    ringing_stops(&mut phone).await;
+    eventually("the hang-up is done", || {
+        app.state.leg_cleanups.running() == 0 && app.state.legs.is_empty()
+    })
+    .await;
+    assert_eq!(call.state(), CallState::Active);
+    let drained = app.drain(Duration::from_secs(10)).await;
+    assert!(drained.completed);
+
+    caller.bye(&leg).send().await.expect("caller BYE");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+/// The caller stays when the employee leaves, and the handler decides. The
+/// answer is read from core's lossless stream, so a stalled broadcast does
+/// not delay it.
+#[tokio::test]
+async fn the_caller_stays_when_the_employee_hangs_up() {
+    let password = registrar_password();
+    let app = alice_builder(&password)
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer, mut alice_calls) = answering_alice(gateway, &password).await;
+    let (caller, leg, call) = sip_caller(&app, &mut events).await;
+
+    let held = app.state.hold_events.lock().await;
+    let first = tokio::time::timeout(Duration::from_secs(15), call.connect_employee("alice"))
+        .await
+        .expect("connecting does not wait for the broadcast")
+        .expect("reach alice");
+    drop(held);
+    assert_eq!(first.employee(), "alice");
+    assert!(matches!(
+        call.connect_employee("bob").await,
+        Err(AppError::Policy(_))
+    ));
+    assert!(matches!(
+        call.connect_employee("carol").await,
+        Err(AppError::Policy(_))
+    ));
+
+    let alice_leg = alice_calls.recv().await.expect("alice answered");
+    alice.bye(&alice_leg).send().await.expect("alice BYE");
+    assert!(matches!(first.ended().await, LegEndReason::EmployeeLeft(_)));
+    assert_eq!(call.state(), CallState::Active);
+    assert!(app
+        .orchestrator()
+        .connection_transport(call.connection_id())
+        .is_ok());
+
+    let second = call
+        .connect_employee("alice")
+        .await
+        .expect("reach alice again");
+    assert_ne!(second.employee_connection(), first.employee_connection());
+    second.hang_up().await.expect("hang up alice");
+    assert!(matches!(second.ended().await, LegEndReason::HungUp));
+    assert_eq!(call.state(), CallState::Active);
+
+    caller.bye(&leg).send().await.expect("caller BYE");
+    assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert!(app.state.legs.is_empty());
+    answer.abort();
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+#[tokio::test]
+async fn ending_the_session_ends_the_employee_leg_with_the_call() {
+    let password = registrar_password();
+    let app = alice_builder(&password)
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer, _alice_calls) = answering_alice(gateway, &password).await;
+    let (caller, _leg, call) = sip_caller(&app, &mut events).await;
+
+    let leg = call.connect_employee("alice").await.expect("reach alice");
+    app.orchestrator()
+        .end_session(call.session_id().clone(), EndReason::Normal)
+        .await
+        .expect("end session");
+    assert!(matches!(call.ended().await, CallEndReason::SessionEnded));
+    assert!(matches!(leg.ended().await, LegEndReason::CallEnded));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert!(app.state.legs.is_empty());
+    answer.abort();
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+/// Store `text` as if the caller had written it, and wake the call's reader.
+async fn caller_writes(app: &RvoipApp, call: &Call, text: &str) {
+    let message = Message {
+        id: rvoip_core::ids::MessageId::new(),
+        conversation_id: call.conversation_id().clone(),
+        origin: rvoip_core::message::MessageOrigin::Connection(call.connection_id().clone()),
+        from_participant: ParticipantId::new(),
+        to: rvoip_core::message::MessageRecipients::Participants(vec![]),
+        direction: Direction::Inbound,
+        content_type: rvoip_core::message::ContentType::Text,
+        body: bytes::Bytes::from(text.to_string()),
+        attachments: vec![],
+        in_reply_to: None,
+        timestamp: chrono::Utc::now(),
+    };
+    app.orchestrator()
+        .send_message_to_conversation(call.conversation_id().clone(), message)
+        .await
+        .expect("store the caller's message");
+    call.signal_message();
+}
+
+/// With the built-in handler, a voice caller has nobody left once the
+/// employee hangs up, so the call ends.
+#[tokio::test]
+async fn the_built_in_handler_ends_a_voice_call_when_the_employee_leaves() {
+    let password = registrar_password();
+    let app = alice_builder(&password)
+        .build()
+        .await
+        .expect("build SIP app");
+    let mut events = app.subscribe_events();
+    let gateway = app.addresses().sip.expect("SIP listener");
+    let (alice, answer, mut alice_calls) = answering_alice(gateway, &password).await;
+    let (caller, _leg, call) = sip_caller(&app, &mut events).await;
+
+    caller_writes(&app, &call, "CALL_ASSIGNED_EMPLOYEE").await;
+    assert!(matches!(
+        escalation_outcome(&mut events).await,
+        AppEvent::CallEstablished { .. }
+    ));
+    let alice_leg = alice_calls.recv().await.expect("alice answered");
+    alice.bye(&alice_leg).send().await.expect("alice BYE");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), call.ended())
+            .await
+            .expect("the call ends"),
+        CallEndReason::EndedByApp(_)
+    ));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    answer.abort();
+    let _ = caller.shutdown_gracefully(None).await;
+    let _ = alice.shutdown_gracefully(None).await;
+}
+
+/// Bob works from a browser. While he is on one call he is busy for the next,
+/// and once he disconnects he can no longer be reached there. Bridging two
+/// browsers decodes their Opus, so this needs the `opus` feature.
+#[cfg(feature = "opus")]
+#[tokio::test]
+async fn an_employee_on_a_connection_is_on_one_call_at_a_time() {
+    let password = registrar_password();
+    let app = RvoipApp::builder()
+        .customers(CustomerPolicy::webrtc_only())
+        .webrtc(
+            WebRtcConfig::ws("127.0.0.1:0")
+                .allow(Role::Customer, [Capability::Text, Capability::Voice]),
+        )
+        .sip(
+            SipConfig::bind("127.0.0.1:0")
+                .domain("test.local")
+                .allow(Role::Employee, [Capability::Voice])
+                .registrar_users([("alice", password.as_str())]),
+        )
+        .employees(EmployeePolicy::named(["alice", "bob"]))
+        .assignment(AssignmentPolicy::fixed("alice"))
+        .voice_routing(VoiceRoutingPolicy::prefer([Transport::WebRtc]))
+        .build()
+        .await
+        .expect("build chat app");
+    let first = ChatCaller::connect(&app).await;
+    let second = ChatCaller::connect(&app).await;
+    let bob = ChatCaller::connect(&app).await;
+    app.register_employee_connection("bob", Transport::WebRtc, bob.connection.clone())
+        .await
+        .expect("bob is at his desk");
+    let first_call = the_call(&app, &first.connection);
+    let second_call = the_call(&app, &second.connection);
+
+    let leg = first_call
+        .connect_employee("bob")
+        .await
+        .expect("bridge bob");
+    assert_eq!(leg.employee_connection(), &bob.connection);
+    assert!(matches!(
+        second_call.connect_employee("bob").await,
+        Err(AppError::EmployeeBusy(name)) if name == "bob"
+    ));
+
+    first_call
+        .end(EndReason::Normal)
+        .await
+        .expect("end the first call");
+    assert!(matches!(leg.ended().await, LegEndReason::CallEnded));
+    // Bob was only unbridged.
+    assert!(app
+        .orchestrator()
+        .connection_transport(&bob.connection)
+        .is_ok());
+    let again = second_call
+        .connect_employee("bob")
+        .await
+        .expect("bob is free again");
+
+    let _ = bob.peer.close().await;
+    assert!(matches!(again.ended().await, LegEndReason::EmployeeLeft(_)));
+    assert_eq!(second_call.state(), CallState::Active);
+    eventually("bob leaves the directory", || {
+        app.state.directory.connections.is_empty()
+    })
+    .await;
+    assert!(matches!(
+        second_call.connect_employee("bob").await,
+        Err(AppError::NoVoiceContact(_))
+    ));
+
+    second_call
+        .end(EndReason::Normal)
+        .await
+        .expect("end the second call");
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+    assert!(app.state.legs.is_empty());
+    let _ = first.peer.close().await;
+    let _ = second.peer.close().await;
 }
 
 // --- tenants ---
@@ -1342,26 +1720,28 @@ async fn a_sip_employee_leg_belongs_to_its_call_and_ends_with_it() {
         let connection = next_accepted(&mut events).await;
         answered(&caller, &leg).await;
         let call = the_call(&app, &connection);
-        let bridge = call.escalate_to_voice().await.expect("reach alice");
-        assert_eq!(bridge.customer_connection, connection);
+        let bridge = call.connect_employee("alice").await.expect("reach alice");
+        assert_eq!(bridge.customer_connection(), &connection);
+        assert_eq!(bridge.employee(), "alice");
         let core = app.orchestrator();
         assert_eq!(
-            core.session_of(&bridge.employee_connection).as_ref(),
+            core.session_of(bridge.employee_connection()).as_ref(),
             Some(call.session_id())
         );
         assert_eq!(
-            call.escalate_to_voice()
+            call.connect_employee("alice")
                 .await
                 .expect("ask again")
-                .employee_connection,
-            bridge.employee_connection
+                .employee_connection(),
+            bridge.employee_connection()
         );
 
         caller.bye(&leg).send().await.expect("caller BYE");
         assert!(matches!(call.ended().await, CallEndReason::CallerLeft(_)));
+        assert!(matches!(bridge.ended().await, LegEndReason::CallEnded));
         assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
         assert!(core
-            .connection_transport(&bridge.employee_connection)
+            .connection_transport(bridge.employee_connection())
             .is_err());
     }
 
@@ -1574,17 +1954,25 @@ async fn a_chat_caller_is_bridged_to_a_sip_employee_on_command() {
     let app = chat_app(&password).await;
     let mut events = app.subscribe_events();
     let gateway = app.addresses().sip.expect("SIP listener");
-    let (alice, answer) = employee(gateway, &password, true).await;
+    let (alice, answer, mut alice_calls) = answering_alice(gateway, &password).await;
     let caller = ChatCaller::connect(&app).await;
 
     caller.say("CALL_ALICE").await;
     match escalation_outcome(&mut events).await {
-        AppEvent::CallEstablished { evidence, .. } => {
-            assert_eq!(evidence.customer_connection, caller.connection);
+        AppEvent::CallEstablished { leg, .. } => {
+            assert_eq!(leg.customer_connection(), &caller.connection);
         }
         other => panic!("escalation failed: {other:?}"),
     }
     assert!(caller.hear().await.starts_with("Voice bridge established"));
+    let alice_leg = alice_calls.recv().await.expect("alice answered");
+    alice.bye(&alice_leg).send().await.expect("alice BYE");
+    // A chat caller can still write, so the call goes on.
+    assert_eq!(caller.hear().await, "The employee has left the call.");
+    assert_eq!(
+        the_call(&app, &caller.connection).state(),
+        CallState::Active
+    );
 
     the_call(&app, &caller.connection)
         .end(EndReason::Normal)
@@ -1640,7 +2028,7 @@ async fn a_ringing_employee_is_released_when_the_caller_leaves() {
         .on_call(move |call| {
             let outcome = Arc::clone(&handler_outcome);
             async move {
-                let reached = call.escalate_to_voice().await;
+                let reached = call.connect_employee("alice").await;
                 *outcome.lock().unwrap() = Some(reached.map(|_| ()));
                 Ok(())
             }
@@ -1894,7 +2282,7 @@ async fn a_thousand_bridged_calls_on_the_operational_stream() {
         let slots = Arc::clone(&dialing_slots);
         bridging.spawn(async move {
             let _slot = slots.acquire_owned().await.expect("dialing slot");
-            call.escalate_to_voice().await.map(|_| ())
+            call.connect_employee("alice").await.map(|_| ())
         });
     }
     let bridged = bridging

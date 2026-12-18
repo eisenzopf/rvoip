@@ -34,7 +34,7 @@ use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use uuid::Uuid;
 
 use super::{
-    AppError, AppEvent, AppMessage, AppResult, AppState, BridgeEvidence, CallHandler,
+    AppError, AppEvent, AppMessage, AppResult, AppState, CallHandler, ConnectedLeg, LegEndReason,
     MessageHandler, Transport,
 };
 
@@ -221,7 +221,9 @@ struct CallInner {
     /// messages arrive, so whoever sets it never waits.
     new_message: Notify,
     inbox: Mutex<Inbox>,
-    bridge: Mutex<Option<BridgeEvidence>>,
+    /// The employee on the call, if any. Held while one is being connected,
+    /// so two requests cannot ring two employees.
+    leg: Mutex<Option<ConnectedLeg>>,
 }
 
 impl fmt::Debug for Call {
@@ -378,19 +380,43 @@ impl Call {
         Ok(())
     }
 
-    /// Connect the caller to the assigned employee by voice.
+    /// Connect the caller to `employee` by voice, and return the employee's
+    /// leg.
     ///
-    /// A call has at most one such bridge: while it exists, asking again
-    /// returns the same evidence.
-    pub async fn escalate_to_voice(&self) -> AppResult<BridgeEvidence> {
+    /// A SIP employee is rung, for up to
+    /// [`RvoipAppBuilder::employee_ring_timeout`]. An employee already
+    /// connected over WebRTC or UCTP is bridged at once, and is on one call
+    /// at a time: while they are on another, this returns
+    /// [`AppError::EmployeeBusy`]. If the employee does not answer, declines,
+    /// or the caller leaves meanwhile, the employee's phone stops ringing and
+    /// this returns an error. So does dropping the future.
+    ///
+    /// A call has one employee at a time. Asking for the same employee again
+    /// returns the same leg; asking for another while one is connected
+    /// returns [`AppError::Policy`]. Once the leg has ended, another can be
+    /// connected. The caller stays on the call when the employee leaves.
+    ///
+    /// [`RvoipAppBuilder::employee_ring_timeout`]: super::RvoipAppBuilder::employee_ring_timeout
+    pub async fn connect_employee(&self, employee: &str) -> AppResult<ConnectedLeg> {
         self.ensure_live()?;
-        let mut bridge = self.inner.bridge.lock().await;
-        if let Some(existing) = bridge.as_ref() {
-            return Ok(existing.clone());
+        let app = &self.inner.app;
+        if !app.employees.allows(employee) {
+            return Err(AppError::Policy(format!("`{employee}` is not an employee")));
         }
-        let evidence = self.inner.app.escalate(self).await?;
-        *bridge = Some(evidence.clone());
-        Ok(evidence)
+        let mut current = self.inner.leg.lock().await;
+        self.ensure_live()?;
+        if let Some(leg) = current.as_ref().filter(|leg| !leg.is_ended()) {
+            if leg.employee() == employee {
+                return Ok(leg.clone());
+            }
+            return Err(AppError::Policy(format!(
+                "the call is already connected to `{}`",
+                leg.employee()
+            )));
+        }
+        let leg = app.connect_employee(self, employee).await?;
+        *current = Some(leg.clone());
+        Ok(leg)
     }
 
     /// Wait until the call is over.
@@ -544,6 +570,11 @@ impl Call {
     /// End every leg and close the call's Session and Conversation.
     async fn close(&self) {
         self.inner.state.send_replace(CallState::Ending);
+        // Waits for a request that is still connecting an employee; the call
+        // is over, so that request gives up.
+        if let Some(leg) = self.inner.leg.lock().await.take() {
+            leg.end_with_call().await;
+        }
         let orchestrator = &self.inner.app.orchestrator;
         let reason = self
             .inner
@@ -747,18 +778,51 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
     Arc::new(move |call| {
         let on_message = on_message.clone();
         Box::pin(async move {
-            while let Some(message) = call.next_message().await {
+            let mut employee: Option<ConnectedLeg> = None;
+            loop {
+                let message = match employee.clone() {
+                    Some(leg) => tokio::select! {
+                        message = call.next_message() => message,
+                        reason = leg.ended() => {
+                            employee = None;
+                            if matches!(reason, LegEndReason::CallEnded) {
+                                continue;
+                            }
+                            // A voice caller has nobody left to talk to. A
+                            // chat caller can still write.
+                            if call.caller().transport() == Transport::Sip {
+                                return Ok(());
+                            }
+                            let _ = call.send_text("The employee has left the call.").await;
+                            continue;
+                        }
+                    },
+                    None => call.next_message().await,
+                };
+                let Some(message) = message else {
+                    break;
+                };
                 let app = &call.inner.app;
                 if message
                     .text
                     .trim()
                     .eq_ignore_ascii_case(&app.escalation_command)
                 {
-                    if let Err(error) = call.escalate_to_voice().await {
-                        let employee = &app.assigned_employee;
-                        let _ = call
-                            .send_text(format!("Voice escalation failed for {employee}: {error}"))
-                            .await;
+                    let assigned = &app.assigned_employee;
+                    match call.connect_employee(assigned).await {
+                        Ok(leg) => {
+                            employee = Some(leg);
+                            let _ = call
+                                .send_text("Voice bridge established with the assigned employee.")
+                                .await;
+                        }
+                        Err(error) => {
+                            let _ = call
+                                .send_text(format!(
+                                    "Voice escalation failed for {assigned}: {error}"
+                                ))
+                                .await;
+                        }
                     }
                     continue;
                 }
@@ -974,7 +1038,7 @@ async fn open(
             end: watch::Sender::new(None),
             new_message: Notify::new(),
             inbox: Mutex::default(),
-            bridge: Mutex::new(None),
+            leg: Mutex::new(None),
         }),
     })
 }
