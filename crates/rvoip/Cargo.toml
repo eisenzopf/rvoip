@@ -61,6 +61,7 @@ rvoip-webex-byova  = { workspace = true, optional = true }
 rvoip-client       = { workspace = true, optional = true }
 
 tokio              = { workspace = true, optional = true }
+async-trait        = { workspace = true, optional = true }
 axum               = { workspace = true, optional = true }
 bytes              = { workspace = true, optional = true }
 chrono             = { workspace = true, optional = true }
@@ -119,6 +120,7 @@ app = [
     # time out before an application can bridge them.
     "rvoip-websocket/media-webrtc",
     "dep:tokio",
+    "dep:async-trait",
     "dep:axum",
     "dep:bytes",
     "dep:chrono",

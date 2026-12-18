@@ -35,6 +35,11 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [`connect_employee` replaces `escalate_to_voice`](#connect_employee-replaces-escalate_to_voice)
   - [When the employee leaves](#when-the-employee-leaves)
   - [Ringing, busy employees and errors](#ringing-busy-employees-and-errors)
+- [Routing and assignment](#routing-and-assignment)
+  - [`router` replaces `assignment`](#router-replaces-assignment)
+  - [Assignment is optional](#assignment-is-optional)
+  - [Your own router](#your-own-router)
+  - [Your own employee directory](#your-own-employee-directory)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -683,6 +688,76 @@ tells a WebRTC chat caller that the employee has left.
   ends, and the newest connection of an employee is preferred.
 - Match `AppError` with a wildcard arm; it gained two variants.
 
+## Routing and assignment
+
+This section is for applications that build an `RvoipApp`.
+
+### `router` replaces `assignment`
+
+`AssignmentPolicy` is now the built-in `CallRouter`. Pass it to `router`:
+
+```rust,ignore
+// Before
+RvoipApp::builder().assignment(AssignmentPolicy::fixed("alice"))
+
+// After
+RvoipApp::builder().router(AssignmentPolicy::fixed("alice"))
+```
+
+`AssignmentPolicy` is `#[non_exhaustive]`; add a wildcard arm if you match it.
+
+### Assignment is optional
+
+An app without a router takes every caller its limits allow and assigns none.
+In 0.5 the app picked one of the named employees when no assignment was set;
+add `.router(AssignmentPolicy::fixed(name))` to keep that.
+
+- `Call::assigned_employee()` returns `Option<String>` instead of `&str`.
+- `AppEvent::ConversationStarted` has `assigned_employee: Option<String>`, and
+  `AssignmentChanged` is emitted only for a call with an assignment.
+- `Call::assign(employee)` assigns a call later, to an employee the
+  `EmployeePolicy` allows, and emits `AssignmentChanged`.
+- The built-in handler answers the escalation command with "No employee is
+  available." on a call with no assignment.
+
+### Your own router
+
+A router decides for each caller whether the app takes the call and who it is
+assigned to:
+
+```rust,ignore
+struct ByDialedNumber;
+
+#[async_trait]
+impl CallRouter for ByDialedNumber {
+    async fn route(&self, call: &IncomingCall) -> CallDecision {
+        match call.caller().dialed_number() {
+            Some("100") => CallDecision::assign_to("alice"),
+            Some(_) => CallDecision::accept(),
+            None => CallDecision::Reject(RejectReason::NotFound),
+        }
+    }
+}
+
+RvoipApp::builder().router(ByDialedNumber)
+```
+
+`RejectReason` is `Busy`, `Unavailable`, `Forbidden` or `NotFound`: SIP 486,
+503, 403 and 404. The router runs in the caller's own task. It has
+`router_timeout` (5 seconds by default) to decide; a router that runs out of
+time, panics, or assigns an employee the app does not allow turns the caller
+away with 503.
+
+### Your own employee directory
+
+`RvoipAppBuilder::directory` replaces the built-in directory with your
+`EmployeeDirectory`. The app asks it with `resolve(employee, policy)` when it
+connects an employee, where `policy.transports()` lists the preferred order. It
+tells it each contact it learns (`contact_added`: the SIP address of each named
+employee, and each `register_employee_connection`) and each connection that
+ends (`connection_ended`, which must return at once). A directory that keeps its
+own records may ignore both.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:
@@ -701,6 +776,9 @@ rg 'Session \{' --type rust
 
 # Employees on a call
 rg 'escalate_to_voice|BridgeEvidence|CallEstablished' --type rust
+
+# Routing and assignment
+rg '\.assignment\(|assigned_employee|ConversationStarted|AssignmentPolicy::' --type rust
 ```
 
 Then build and test with the features you ship, and with `--all-features` if you

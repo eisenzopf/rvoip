@@ -114,7 +114,7 @@ async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
         // RvoipApp currently models an assigned service target even when an
         // extension such as Vapi owns the agent leg.
         .employees(EmployeePolicy::named(["vapi-agent"]))
-        .assignment(AssignmentPolicy::fixed("vapi-agent"));
+        .router(AssignmentPolicy::fixed("vapi-agent"));
 
     let app = match args.transport {
         InboundTransport::Sip => {

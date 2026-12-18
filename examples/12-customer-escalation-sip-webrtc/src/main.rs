@@ -146,7 +146,7 @@ async fn build_call_center_app(args: &Args) -> Result<RvoipApp, AnyError> {
         )
         .employees(EmployeePolicy::named([ALICE_USER]))
         .customers(CustomerPolicy::webrtc_only())
-        .assignment(rvoip::app::AssignmentPolicy::fixed(ALICE_USER))
+        .router(rvoip::app::AssignmentPolicy::fixed(ALICE_USER))
         .voice_routing(VoiceRoutingPolicy::prefer([
             Transport::Sip,
             Transport::WebRtc,

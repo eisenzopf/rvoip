@@ -194,7 +194,7 @@ fn builder() -> RvoipAppBuilder {
     RvoipApp::builder()
         .customers(CustomerPolicy::sip_only())
         .employees(EmployeePolicy::named(["agent"]))
-        .assignment(AssignmentPolicy::fixed("agent"))
+        .router(AssignmentPolicy::fixed("agent"))
 }
 
 async fn start(builder: RvoipAppBuilder) -> (RvoipApp, Arc<TestAdapter>) {
@@ -874,7 +874,7 @@ fn alice_builder(password: &str) -> RvoipAppBuilder {
                 .registrar_users([("alice", password)]),
         )
         .employees(EmployeePolicy::named(["alice", "bob"]))
-        .assignment(AssignmentPolicy::fixed("alice"))
+        .router(AssignmentPolicy::fixed("alice"))
 }
 
 /// Alice, registered, answering every call and reporting each one.
@@ -1175,7 +1175,7 @@ async fn an_employee_on_a_connection_is_on_one_call_at_a_time() {
                 .registrar_users([("alice", password.as_str())]),
         )
         .employees(EmployeePolicy::named(["alice", "bob"]))
-        .assignment(AssignmentPolicy::fixed("alice"))
+        .router(AssignmentPolicy::fixed("alice"))
         .voice_routing(VoiceRoutingPolicy::prefer([Transport::WebRtc]))
         .build()
         .await
@@ -1217,10 +1217,10 @@ async fn an_employee_on_a_connection_is_on_one_call_at_a_time() {
     let _ = bob.peer.close().await;
     assert!(matches!(again.ended().await, LegEndReason::EmployeeLeft(_)));
     assert_eq!(second_call.state(), CallState::Active);
-    eventually("bob leaves the directory", || {
-        app.state.directory.connections.is_empty()
-    })
-    .await;
+    // Bob's connection leaves the directory. (His SIP address stays, which
+    // this app's routing policy does not use.)
+    let policy = &app.state.voice_routing;
+    eventually_async(|| async { app.state.directory.resolve("bob", policy).await.is_none() }).await;
     assert!(matches!(
         second_call.connect_employee("bob").await,
         Err(AppError::NoVoiceContact(_))
@@ -1705,7 +1705,7 @@ async fn a_sip_employee_leg_belongs_to_its_call_and_ends_with_it() {
                 .registrar_users([("alice", password.as_str())]),
         )
         .employees(EmployeePolicy::named(["alice"]))
-        .assignment(AssignmentPolicy::fixed("alice"))
+        .router(AssignmentPolicy::fixed("alice"))
         .build()
         .await
         .expect("build SIP app");
@@ -1885,7 +1885,7 @@ async fn chat_app(password: &str) -> RvoipApp {
                 .registrar_users([("alice", password)]),
         )
         .employees(EmployeePolicy::named(["alice"]))
-        .assignment(AssignmentPolicy::fixed("alice"))
+        .router(AssignmentPolicy::fixed("alice"))
         .on_message(|call, message| async move {
             call.send_text(format!("echo {}", message.text)).await
         })
@@ -2203,7 +2203,7 @@ async fn a_thousand_bridged_calls_on_the_operational_stream() {
                 .registrar_users([("alice", password.as_str())]),
         )
         .employees(EmployeePolicy::named(["alice"]))
-        .assignment(AssignmentPolicy::fixed("alice"))
+        .router(AssignmentPolicy::fixed("alice"))
         .max_calls(CALLS)
         .build()
         .await
@@ -2379,4 +2379,343 @@ where
     })
     .await
     .expect("condition holds in time");
+}
+
+// ---------------------------------------------------------------------------
+// Routing, assignment and the employee directory.
+// ---------------------------------------------------------------------------
+
+/// What the scripted router does with the next caller.
+enum Plan {
+    Decide(CallDecision),
+    Hang,
+    Panic,
+}
+
+/// A router that follows a script, one step per caller, in the order the
+/// callers reach it.
+struct ScriptedRouter {
+    plan: StdMutex<std::collections::VecDeque<Plan>>,
+    asked: AtomicUsize,
+}
+
+impl ScriptedRouter {
+    fn new(plan: impl IntoIterator<Item = Plan>) -> Arc<Self> {
+        Arc::new(Self {
+            plan: StdMutex::new(plan.into_iter().collect()),
+            asked: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl CallRouter for Arc<ScriptedRouter> {
+    async fn route(&self, call: &IncomingCall) -> CallDecision {
+        assert_eq!(call.caller().transport(), Transport::Sip);
+        assert_eq!(call.tenant(), &TenantId::from_string(DEFAULT_TENANT));
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let plan = self
+            .plan
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a planned step");
+        match plan {
+            Plan::Decide(decision) => decision,
+            Plan::Hang => std::future::pending().await,
+            Plan::Panic => panic!("requested by the test"),
+        }
+    }
+}
+
+/// The SIP status a refusal maps to, for the reasons the app uses.
+fn status(reason: &RejectReason) -> u16 {
+    match reason {
+        RejectReason::Busy => 486,
+        RejectReason::NotFound => 404,
+        RejectReason::Forbidden => 403,
+        RejectReason::ServiceUnavailable {
+            retry_after_secs: None,
+        } => 503,
+        _ => 0,
+    }
+}
+
+fn refusal(adapter: &TestAdapter, caller: &ConnectionId) -> Option<u16> {
+    adapter
+        .rejected
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id == caller)
+        .map(|(_, reason)| status(reason))
+}
+
+/// Start a caller and wait until the app has taken it or turned it away.
+/// Returns the refusal's SIP status, if it was refused.
+async fn decided(app: &RvoipApp, adapter: &TestAdapter) -> (ConnectionId, Option<u16>) {
+    let caller = adapter.call().await;
+    eventually("the router's decision is applied", || {
+        !adapter.is_live(&caller)
+            || app
+                .calls()
+                .iter()
+                .any(|call| call.connection_id() == &caller)
+    })
+    .await;
+    let rejected = refusal(adapter, &caller);
+    (caller, rejected)
+}
+
+#[tokio::test]
+async fn the_router_decides_who_is_taken_and_who_they_are_assigned_to() {
+    let router = ScriptedRouter::new([
+        Plan::Decide(CallDecision::assign_to("agent")),
+        Plan::Decide(CallDecision::accept()),
+        Plan::Decide(CallDecision::Reject(super::RejectReason::Busy)),
+        Plan::Decide(CallDecision::Reject(super::RejectReason::Unavailable)),
+        Plan::Decide(CallDecision::Reject(super::RejectReason::Forbidden)),
+        Plan::Decide(CallDecision::Reject(super::RejectReason::NotFound)),
+        // Not an employee the app allows.
+        Plan::Decide(CallDecision::assign_to("mallory")),
+    ]);
+    let (app, adapter) = start(
+        RvoipApp::builder()
+            .customers(CustomerPolicy::sip_only())
+            .employees(EmployeePolicy::named(["agent"]))
+            .router(Arc::clone(&router)),
+    )
+    .await;
+    let mut events = app.subscribe_events();
+
+    let (assigned, rejected) = decided(&app, &adapter).await;
+    assert_eq!(rejected, None);
+    let call = the_call(&app, &assigned);
+    assert_eq!(call.assigned_employee().as_deref(), Some("agent"));
+    let (unassigned, rejected) = decided(&app, &adapter).await;
+    assert_eq!(rejected, None);
+    assert_eq!(the_call(&app, &unassigned).assigned_employee(), None);
+
+    for expected in [486, 503, 403, 404, 503] {
+        let (_, rejected) = decided(&app, &adapter).await;
+        assert_eq!(rejected, Some(expected));
+    }
+    assert_eq!(router.asked.load(Ordering::SeqCst), 7);
+    assert_eq!(app.call_count(), 2);
+
+    // Each call announces its start, and its assignment when it has one.
+    let mut started = Vec::new();
+    let mut changed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while started.len() < 2 || changed.is_empty() {
+            match events.recv().await.expect("app events") {
+                AppEvent::ConversationStarted {
+                    assigned_employee, ..
+                } => started.push(assigned_employee),
+                AppEvent::AssignmentChanged {
+                    assigned_employee, ..
+                } => changed.push(assigned_employee),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("both calls are announced");
+    started.sort();
+    assert_eq!(started, [None, Some("agent".to_string())]);
+    assert_eq!(changed, ["agent"]);
+
+    adapter.hang_up(&assigned).await;
+    adapter.hang_up(&unassigned).await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn a_slow_or_panicking_router_turns_only_its_caller_away() {
+    let router = ScriptedRouter::new([
+        Plan::Hang,
+        Plan::Decide(CallDecision::accept()),
+        Plan::Panic,
+        Plan::Decide(CallDecision::accept()),
+    ]);
+    let (app, adapter) = start(
+        RvoipApp::builder()
+            .customers(CustomerPolicy::sip_only())
+            .max_calls(2)
+            .router_timeout(Duration::from_secs(2))
+            .router(Arc::clone(&router)),
+    )
+    .await;
+    let unavailable = Some(503);
+
+    // The first caller's router never answers. The next caller is taken
+    // while it waits.
+    let stuck = adapter.call().await;
+    eventually("the router is asked", || {
+        router.asked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let (taken, rejected) = decided(&app, &adapter).await;
+    assert_eq!(rejected, None);
+    assert!(adapter.is_live(&stuck), "still waiting for the router");
+    eventually("the stuck caller is turned away", || {
+        !adapter.is_live(&stuck)
+    })
+    .await;
+    assert_eq!(refusal(&adapter, &stuck), unavailable);
+
+    let (_, rejected) = decided(&app, &adapter).await;
+    assert_eq!(rejected, unavailable, "a panicking router");
+
+    // Neither returned caller kept a slot: with a limit of two and one call
+    // up, one more is still taken.
+    let (last, rejected) = decided(&app, &adapter).await;
+    assert_eq!(rejected, None);
+    adapter.hang_up(&taken).await;
+    adapter.hang_up(&last).await;
+    assert_nothing_held(&app, 2).await;
+}
+
+#[tokio::test]
+async fn an_unassigned_call_can_be_assigned_later() {
+    let (app, adapter) = start(
+        RvoipApp::builder()
+            .customers(CustomerPolicy::sip_only())
+            .employees(EmployeePolicy::named(["agent"])),
+    )
+    .await;
+    let mut events = app.subscribe_events();
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    assert_eq!(call.assigned_employee(), None);
+
+    adapter.message(&caller, "CALL_ASSIGNED_EMPLOYEE").await;
+    eventually("the caller hears nobody is assigned", || {
+        adapter.sent_to(&caller) == ["No employee is available."]
+    })
+    .await;
+    assert_eq!(call.state(), CallState::Active);
+
+    assert!(matches!(call.assign("mallory"), Err(AppError::Policy(_))));
+    assert_eq!(call.assigned_employee(), None);
+    call.assign("agent").expect("assign");
+    assert_eq!(call.assigned_employee().as_deref(), Some("agent"));
+    let changed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(AppEvent::AssignmentChanged {
+                conversation_id,
+                assigned_employee,
+            }) = events.recv().await
+            {
+                return (conversation_id, assigned_employee);
+            }
+        }
+    })
+    .await
+    .expect("AssignmentChanged");
+    assert_eq!(&changed.0, call.conversation_id());
+    assert_eq!(changed.1, "agent");
+
+    // Now the command tries the assigned employee, who has no contact.
+    adapter.message(&caller, "CALL_ASSIGNED_EMPLOYEE").await;
+    eventually("the caller hears the escalation failed", || {
+        adapter.sent_to(&caller).len() == 2
+    })
+    .await;
+    assert!(adapter.sent_to(&caller)[1].starts_with("Voice escalation failed for agent"));
+
+    adapter.hang_up(&caller).await;
+    call.ended().await;
+    assert!(matches!(call.assign("agent"), Err(AppError::CallEnded)));
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
+}
+
+#[tokio::test]
+async fn a_fixed_assignment_must_name_an_allowed_employee() {
+    let refused = RvoipApp::builder()
+        .customers(CustomerPolicy::sip_only())
+        .employees(EmployeePolicy::named(["agent"]))
+        .router(AssignmentPolicy::fixed("mallory"))
+        .build()
+        .await;
+    assert!(matches!(refused, Err(AppError::Policy(_))));
+}
+
+/// A directory that keeps nothing and records what the app tells it.
+#[derive(Default)]
+struct RecordingDirectory {
+    asked: StdMutex<Vec<(String, Vec<Transport>)>>,
+    added: StdMutex<Vec<(String, EmployeeContact)>>,
+    ended: StdMutex<Vec<ConnectionId>>,
+}
+
+#[async_trait::async_trait]
+impl EmployeeDirectory for Arc<RecordingDirectory> {
+    async fn resolve(
+        &self,
+        employee: &str,
+        policy: &VoiceRoutingPolicy,
+    ) -> Option<EmployeeContact> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((employee.to_string(), policy.transports().to_vec()));
+        None
+    }
+
+    fn contact_added(&self, employee: &str, contact: EmployeeContact) {
+        self.added
+            .lock()
+            .unwrap()
+            .push((employee.to_string(), contact));
+    }
+
+    fn connection_ended(&self, connection_id: &ConnectionId) {
+        self.ended.lock().unwrap().push(connection_id.clone());
+    }
+}
+
+#[tokio::test]
+async fn a_custom_directory_is_asked_and_told() {
+    let directory = Arc::new(RecordingDirectory::default());
+    let (app, adapter) = start(builder().directory(Arc::clone(&directory))).await;
+    let mut events = app.subscribe_events();
+
+    let employee_connection = ConnectionId::new();
+    app.register_employee_connection("agent", Transport::WebRtc, employee_connection.clone())
+        .await
+        .expect("register");
+    assert_eq!(
+        *directory.added.lock().unwrap(),
+        [(
+            "agent".to_string(),
+            EmployeeContact::ActiveConnection {
+                transport: Transport::WebRtc,
+                connection_id: employee_connection,
+            }
+        )]
+    );
+
+    let caller = adapter.call().await;
+    next_accepted(&mut events).await;
+    let call = the_call(&app, &caller);
+    assert!(matches!(
+        call.connect_employee("agent").await,
+        Err(AppError::NoVoiceContact(_))
+    ));
+    assert_eq!(
+        *directory.asked.lock().unwrap(),
+        [(
+            "agent".to_string(),
+            VoiceRoutingPolicy::default().transports().to_vec()
+        )]
+    );
+
+    adapter.hang_up(&caller).await;
+    eventually("the directory hears the caller left", || {
+        directory.ended.lock().unwrap().contains(&caller)
+    })
+    .await;
+    assert_nothing_held(&app, DEFAULT_MAX_CALLS).await;
 }

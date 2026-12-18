@@ -5,7 +5,7 @@
 //! releases everything the call held in core. The app's event loops only
 //! signal a call; they never wait for one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -33,6 +33,7 @@ use rvoip_core_traits::identity::AuthenticatedPrincipal;
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use uuid::Uuid;
 
+use super::routing::{self, CallDecision, IncomingCall};
 use super::{
     AppError, AppEvent, AppMessage, AppResult, AppState, CallHandler, ConnectedLeg, LegEndReason,
     MessageHandler, Transport,
@@ -224,6 +225,8 @@ struct CallInner {
     /// The employee on the call, if any. Held while one is being connected,
     /// so two requests cannot ring two employees.
     leg: Mutex<Option<ConnectedLeg>>,
+    /// The employee the call is assigned to, if any.
+    assigned: std::sync::Mutex<Option<String>>,
 }
 
 impl fmt::Debug for Call {
@@ -268,9 +271,41 @@ impl Call {
         *self.inner.state.borrow()
     }
 
-    /// The employee this call is assigned to.
-    pub fn assigned_employee(&self) -> &str {
-        &self.inner.app.assigned_employee
+    /// The employee this call is assigned to, if any: the router's choice,
+    /// or the last [`Self::assign`].
+    pub fn assigned_employee(&self) -> Option<String> {
+        self.inner
+            .assigned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Assign the call to `employee`, who must be allowed by the app's
+    /// [`EmployeePolicy`](super::EmployeePolicy). Emits
+    /// [`AppEvent::AssignmentChanged`].
+    ///
+    /// This changes who the call belongs to, not who is on it: an employee
+    /// already connected stays, and [`Self::connect_employee`] reaches the
+    /// employee it is given.
+    pub fn assign(&self, employee: &str) -> AppResult<()> {
+        self.ensure_live()?;
+        let app = &self.inner.app;
+        if !app.employees.allows(employee) {
+            return Err(AppError::Policy(format!(
+                "employee `{employee}` is not allowed"
+            )));
+        }
+        *self
+            .inner
+            .assigned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(employee.to_string());
+        app.emit(AppEvent::AssignmentChanged {
+            conversation_id: self.inner.conversation_id.clone(),
+            assigned_employee: employee.to_string(),
+        });
+        Ok(())
     }
 
     /// The caller's next message, oldest first. Waits until there is one.
@@ -808,8 +843,11 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
                     .trim()
                     .eq_ignore_ascii_case(&app.escalation_command)
                 {
-                    let assigned = &app.assigned_employee;
-                    match call.connect_employee(assigned).await {
+                    let Some(assigned) = call.assigned_employee() else {
+                        let _ = call.send_text("No employee is available.").await;
+                        continue;
+                    };
+                    match call.connect_employee(&assigned).await {
                         Ok(leg) => {
                             employee = Some(leg);
                             let _ = call
@@ -880,7 +918,20 @@ async fn run(app: Arc<AppState>, mut admission: InboundAdmission, slot: OwnedSem
         .ok()
         .flatten()
         .map(Arc::new);
-    let call = match open(&app, connection_id.clone(), transport, principal, context).await {
+    let incoming = IncomingCall {
+        connection_id: connection_id.clone(),
+        tenant: call_tenant(&app, principal.as_ref()),
+        caller: CallerInfo {
+            transport,
+            principal,
+            context,
+        },
+    };
+    let assigned = match decide(&app, &incoming).await {
+        Ok(assigned) => assigned,
+        Err(reason) => return refuse(admission, reason).await,
+    };
+    let call = match open(&app, incoming, assigned).await {
         Ok(call) => call,
         Err(AppError::Core(RvoipError::AdmissionRejected(why))) => {
             tracing::info!(%connection_id, reason = why, "refused a caller over a tenant quota");
@@ -961,6 +1012,42 @@ async fn run(app: Arc<AppState>, mut admission: InboundAdmission, slot: OwnedSem
     guard.clean_up(last_moments).await;
 }
 
+/// Ask the router, if there is one, whether to take the call and who it is
+/// assigned to. Without a router this does nothing.
+async fn decide(app: &AppState, incoming: &IncomingCall) -> Result<Option<String>, RejectReason> {
+    let Some(router) = &app.router else {
+        return Ok(None);
+    };
+    let connection_id = &incoming.connection_id;
+    match tokio::time::timeout(
+        app.router_timeout,
+        routing::route(router.as_ref(), incoming),
+    )
+    .await
+    {
+        Ok(CallDecision::Accept { assign_to: None }) => Ok(None),
+        Ok(CallDecision::Accept {
+            assign_to: Some(employee),
+        }) => {
+            if app.employees.allows(&employee) {
+                Ok(Some(employee))
+            } else {
+                tracing::warn!(
+                    %connection_id,
+                    "the call router assigned a call to an employee the app does not allow; \
+                     turning the caller away"
+                );
+                Err(unavailable())
+            }
+        }
+        Ok(CallDecision::Reject(reason)) => Err(reason.to_core()),
+        Err(_) => {
+            tracing::warn!(%connection_id, "the call router did not decide in time; turning the caller away");
+            Err(unavailable())
+        }
+    }
+}
+
 /// Decide whether a caller may use the transport it arrived on.
 fn caller_transport(app: &AppState, transport: CoreTransport) -> Result<Transport, RejectReason> {
     let transport = match transport {
@@ -987,25 +1074,23 @@ fn call_tenant(app: &AppState, principal: Option<&AuthenticatedPrincipal>) -> Te
 /// left behind.
 async fn open(
     app: &Arc<AppState>,
-    connection_id: ConnectionId,
-    transport: Transport,
-    principal: Option<AuthenticatedPrincipal>,
-    context: Option<Arc<InboundConnectionContext>>,
+    incoming: IncomingCall,
+    assigned: Option<String>,
 ) -> AppResult<Call> {
+    let IncomingCall {
+        connection_id,
+        tenant,
+        caller,
+    } = incoming;
     let orchestrator = &app.orchestrator;
+    let mut metadata = HashMap::from([("app_layer".to_string(), "rvoip::app".to_string())]);
+    // The assignment the call started with; `Call::assign` changes the call,
+    // not this record.
+    if let Some(employee) = &assigned {
+        metadata.insert("assigned_employee".to_string(), employee.clone());
+    }
     let conversation_id = orchestrator
-        .open_conversation(
-            call_tenant(app, principal.as_ref()),
-            ConversationPolicy::default(),
-            [
-                (
-                    "assigned_employee".to_string(),
-                    app.assigned_employee.clone(),
-                ),
-                ("app_layer".to_string(), "rvoip::app".to_string()),
-            ]
-            .into(),
-        )
+        .open_conversation(tenant, ConversationPolicy::default(), metadata)
         .await?;
     let session_id = match orchestrator
         .start_session(conversation_id.clone(), SessionMedium::Mixed, vec![])
@@ -1026,11 +1111,7 @@ async fn open(
             conversation_id,
             session_id,
             connection_id,
-            caller: CallerInfo {
-                transport,
-                principal,
-                context,
-            },
+            caller,
             customer_participant: ParticipantId::new(),
             employee_participant: ParticipantId::new(),
             app: Arc::clone(app),
@@ -1039,6 +1120,7 @@ async fn open(
             new_message: Notify::new(),
             inbox: Mutex::default(),
             leg: Mutex::new(None),
+            assigned: std::sync::Mutex::new(assigned),
         }),
     })
 }
@@ -1050,14 +1132,17 @@ fn announce(call: &Call) {
         connection_id: inner.connection_id.clone(),
         transport: inner.caller.transport,
     });
+    let assigned = call.assigned_employee();
     app.emit(AppEvent::ConversationStarted {
         conversation_id: inner.conversation_id.clone(),
-        assigned_employee: app.assigned_employee.clone(),
+        assigned_employee: assigned.clone(),
     });
-    app.emit(AppEvent::AssignmentChanged {
-        conversation_id: inner.conversation_id.clone(),
-        assigned_employee: app.assigned_employee.clone(),
-    });
+    if let Some(assigned_employee) = assigned {
+        app.emit(AppEvent::AssignmentChanged {
+            conversation_id: inner.conversation_id.clone(),
+            assigned_employee,
+        });
+    }
 }
 
 /// Turn away a caller that is still waiting in core's admission gate.

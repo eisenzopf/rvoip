@@ -23,7 +23,7 @@ use rvoip_sip::SipOriginateContext;
 use tokio::sync::{watch, Notify};
 
 use super::call::Call;
-use super::{AppError, AppEvent, AppResult, AppState, DirectoryContact, Transport};
+use super::{AppError, AppEvent, AppResult, AppState, EmployeeContact, Transport};
 
 /// How long hanging up one leg may take before the app moves on.
 pub(super) const LEG_END_TIMEOUT: Duration = Duration::from_secs(5);
@@ -407,9 +407,10 @@ impl AppState {
         match self
             .directory
             .resolve(employee, &self.voice_routing)
+            .await
             .ok_or_else(|| AppError::NoVoiceContact(employee.to_string()))?
         {
-            DirectoryContact::SipAor(aor) => {
+            EmployeeContact::SipAor(aor) => {
                 let contact = self
                     .contact_resolver
                     .as_ref()
@@ -419,7 +420,7 @@ impl AppState {
                     .map_err(|error| AppError::ContactResolution(error.to_string()))?;
                 self.ring_sip_and_bridge(call, employee, contact).await
             }
-            DirectoryContact::ActiveConnection {
+            EmployeeContact::ActiveConnection {
                 transport,
                 connection_id,
             } => {
@@ -441,7 +442,7 @@ impl AppState {
             .connection_transport(&connection_id)
             .is_err()
         {
-            self.directory.forget_connection(&connection_id);
+            self.directory.connection_ended(&connection_id);
             return Err(AppError::NoVoiceContact(employee.to_string()));
         }
         let signal = LegSignal::new(None, LegState::Connected);

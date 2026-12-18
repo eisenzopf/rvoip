@@ -272,7 +272,7 @@ let app = RvoipApp::builder()
     )
     .employees(EmployeePolicy::named(["alice"]))
     .customers(CustomerPolicy::webrtc_only())
-    .assignment(AssignmentPolicy::fixed("alice"))
+    .router(AssignmentPolicy::fixed("alice"))
     .on_message(|call, msg| async move {
         call.send_text(format!("Alice received: {}", msg.text)).await
     })
