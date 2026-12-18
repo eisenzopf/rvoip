@@ -4233,6 +4233,280 @@ async fn publish_operational_test_connection(
     connection_id
 }
 
+/// A caller accepted into a Session, with the Session's Conversation.
+async fn accepted_caller(
+    orchestrator: &Arc<Orchestrator>,
+    adapter: &StubAdapter,
+    sender: &StubEventSender,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+) -> (ConnectionId, rvoip_core::ids::ConversationId) {
+    let connection = fake_inbound_connection();
+    let connection_id = connection.id.clone();
+    adapter.mark_live(connection_id.clone());
+    sender
+        .send(AdapterEvent::InboundConnection { connection })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !matches!(events.recv().await, Ok(Event::ConnectionInbound { .. })) {}
+    })
+    .await
+    .expect("inbound event");
+    let session_id = start_voice_session(orchestrator).await;
+    orchestrator
+        .route_inbound_connection(
+            connection_id.clone(),
+            InboundAction::Accept {
+                session_id: session_id.clone(),
+                participant_id: ParticipantId::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let conversation_id = orchestrator
+        .session(&session_id)
+        .unwrap()
+        .read()
+        .unwrap()
+        .conversation_id
+        .clone();
+    (connection_id, conversation_id)
+}
+
+/// What a caller can leave in the adapter's queue right before it hangs up.
+async fn queue_last_words(sender: &StubEventSender, connection_id: &ConnectionId) {
+    sender
+        .send(AdapterEvent::Message {
+            connection_id: connection_id.clone(),
+            text: "plain".into(),
+        })
+        .await
+        .unwrap();
+    sender
+        .send(AdapterEvent::DataMessage {
+            connection_id: connection_id.clone(),
+            message: DataMessage::reliable("rvoip-messages", "text/plain", "framed"),
+        })
+        .await
+        .unwrap();
+    sender
+        .send(AdapterEvent::TransferStatus {
+            connection_id: connection_id.clone(),
+            attempt_id: None,
+            status: TransferStatus::Completed {
+                status_code: 200,
+                reason: "OK".into(),
+            },
+        })
+        .await
+        .unwrap();
+}
+
+/// The names of `connection_id`'s events, up to and including the one that
+/// says `until`, or until the stream stays quiet.
+async fn names_until(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    connection_id: &ConnectionId,
+    until: &str,
+) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+    {
+        names.push(match event {
+            Event::MessageReceived { .. } => "message",
+            Event::DataMessageReceived {
+                connection_id: id, ..
+            } if &id == connection_id => "data",
+            Event::ConnectionTransferStatus {
+                connection_id: id, ..
+            } if &id == connection_id => "transfer",
+            Event::ConnectionEnded {
+                connection_id: id, ..
+            } if &id == connection_id => "ended",
+            Event::ConnectionInbound {
+                connection_id: id, ..
+            } if &id == connection_id => "inbound",
+            _ => continue,
+        });
+        if names.last() == Some(&until) {
+            break;
+        }
+    }
+    names
+}
+
+async fn exercise_what_was_queued_before_a_hangup_arrives_before_it(bounded: bool) {
+    let orchestrator = Orchestrator::new(Config::default());
+    if bounded {
+        orchestrator
+            .configure_bounded_connection_lifecycles(8)
+            .unwrap();
+    }
+    let mut operational = orchestrator.install_operational_event_stream(16).unwrap();
+    let (adapter, sender, _) = StubAdapter::new();
+    orchestrator.register(adapter.clone()).unwrap();
+    let mut events = orchestrator.subscribe_events();
+    let (connection_id, conversation_id) =
+        accepted_caller(&orchestrator, &adapter, &sender, &mut events).await;
+
+    // The order every adapter uses: the route goes first.
+    adapter.mark_ended(&connection_id);
+    queue_last_words(&sender, &connection_id).await;
+    sender
+        .send(AdapterEvent::Ended {
+            connection_id: connection_id.clone(),
+            reason: EndReason::Normal,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        names_until(&mut events, &connection_id, "ended").await,
+        ["message", "data", "message", "transfer", "ended"]
+    );
+    let stored = orchestrator
+        .list_messages(conversation_id, Default::default(), None)
+        .await
+        .unwrap();
+    let bodies: Vec<_> = stored.messages.iter().map(|m| m.body.as_ref()).collect();
+    assert_eq!(bodies, [b"plain".as_slice(), b"framed".as_slice()]);
+    let mut kinds = Vec::new();
+    while let Ok(event) = operational.try_recv() {
+        kinds.push(event.kind);
+    }
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                OperationalEventKind::DataMessage { .. },
+                OperationalEventKind::TransferStatus { .. },
+                OperationalEventKind::Ended { .. }
+            ]
+        ),
+        "{kinds:?}"
+    );
+}
+
+#[tokio::test]
+async fn what_was_queued_before_a_hangup_arrives_before_it() {
+    exercise_what_was_queued_before_a_hangup_arrives_before_it(false).await;
+}
+
+#[tokio::test]
+async fn bounded_what_was_queued_before_a_hangup_arrives_before_it() {
+    exercise_what_was_queued_before_a_hangup_arrives_before_it(true).await;
+}
+
+/// The adapter's route no longer decides for these, so core has to refuse
+/// them for a connection that is over, also if an adapter uses its ID again.
+async fn exercise_messages_for_a_retired_or_reused_connection_are_refused(
+    bounded: bool,
+    adapter_says_live: bool,
+) {
+    let orchestrator = Orchestrator::new(Config::default());
+    if bounded {
+        orchestrator
+            .configure_bounded_connection_lifecycles(8)
+            .unwrap();
+    }
+    let mut operational = orchestrator.install_operational_event_stream(16).unwrap();
+    let (adapter, sender, counts) = StubAdapter::new();
+    orchestrator.register(adapter.clone()).unwrap();
+    let mut events = orchestrator.subscribe_events();
+    let (connection_id, conversation_id) =
+        accepted_caller(&orchestrator, &adapter, &sender, &mut events).await;
+    adapter.mark_ended(&connection_id);
+    sender
+        .send(AdapterEvent::Ended {
+            connection_id: connection_id.clone(),
+            reason: EndReason::Normal,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        names_until(&mut events, &connection_id, "ended").await,
+        ["ended"]
+    );
+    while operational.try_recv().is_ok() {}
+
+    if adapter_says_live {
+        adapter.mark_live(connection_id.clone());
+    }
+    queue_last_words(&sender, &connection_id).await;
+    // The same name without the identity that core issued.
+    queue_last_words(&sender, &ConnectionId::from_string(connection_id.as_str())).await;
+    // Announcing the old ID again does not bring the connection back.
+    if adapter_says_live {
+        let mut reused = fake_inbound_connection();
+        reused.id = connection_id.clone();
+        sender
+            .send(AdapterEvent::InboundConnection { connection: reused })
+            .await
+            .unwrap();
+        wait_for_count(&counts.reject, 1).await;
+        adapter.mark_live(connection_id.clone());
+        queue_last_words(&sender, &connection_id).await;
+    }
+
+    assert!(names_until(&mut events, &connection_id, "never")
+        .await
+        .is_empty());
+    assert!(operational.try_recv().is_err());
+    assert!(orchestrator.connection_transport(&connection_id).is_err());
+    assert!(orchestrator
+        .list_messages(conversation_id, Default::default(), None)
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+}
+
+#[tokio::test]
+async fn messages_for_a_retired_connection_are_refused() {
+    for bounded in [false, true] {
+        exercise_messages_for_a_retired_or_reused_connection_are_refused(bounded, false).await;
+    }
+}
+
+#[tokio::test]
+async fn messages_for_a_reused_connection_id_are_refused() {
+    for bounded in [false, true] {
+        exercise_messages_for_a_retired_or_reused_connection_are_refused(bounded, true).await;
+    }
+}
+
+/// Before admission nothing changed: a caller who wrote and left is reported
+/// as gone, not rejected for writing too early.
+#[tokio::test]
+async fn a_message_from_a_caller_who_left_before_admission_is_still_ignored() {
+    let orchestrator = Orchestrator::new(Config::default());
+    let mut admissions = orchestrator
+        .install_inbound_admission_gate(1, Duration::from_secs(5))
+        .unwrap();
+    let (adapter, sender, counts) = StubAdapter::new();
+    orchestrator.register(adapter.clone()).unwrap();
+    let (connection, principal) = prepare_atomic_inbound(&adapter, "tenant", "token");
+    let connection_id = connection.id.clone();
+    announce_atomic_inbound(&sender, connection, principal).await;
+    let admission = admissions.recv().await.unwrap();
+
+    adapter.mark_ended(&connection_id);
+    queue_last_words(&sender, &connection_id).await;
+    sender
+        .send(AdapterEvent::Ended {
+            connection_id: connection_id.clone(),
+            reason: EndReason::Normal,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        wait_for_admission_termination(admission.termination_receiver()).await,
+        InboundAdmissionTermination::RemoteEnded
+    );
+    assert_eq!(counts.reject.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn operational_stream_installation_is_single_use_and_pre_registration() {
     let orchestrator = Orchestrator::new(Config::default());

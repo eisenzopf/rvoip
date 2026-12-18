@@ -4864,6 +4864,16 @@ impl Orchestrator {
             .is_some_and(|adapter| adapter.is_connection_live(conn))
     }
 
+    /// Whether core has announced this Connection and not yet retired it.
+    fn connection_is_published(&self, conn: &ConnectionId) -> bool {
+        self.connections.get(conn).is_some_and(|entry| {
+            matches!(
+                entry.inbound_publication,
+                InboundPublicationState::Published
+            )
+        })
+    }
+
     fn connection_owned_by_other_transport(
         &self,
         connection_id: &ConnectionId,
@@ -11224,7 +11234,22 @@ impl Orchestrator {
             _ => None,
         };
         if let Some(connection_id) = scoped_connection_id {
-            if !self.adapter_connection_is_live(transport, connection_id) {
+            // An adapter forgets its route before it queues the terminal event,
+            // so a message that arrived just before the hangup is handled when
+            // the route is already gone. It is still ahead of that terminal in
+            // the adapter's queue, and core retires the connection only when it
+            // gets there. Core's own record therefore decides for these events;
+            // `decide_operational_adapter_event` below refuses them once the
+            // connection is retired.
+            let belongs_before_terminal = matches!(
+                &event,
+                AdapterEvent::Message { .. }
+                    | AdapterEvent::DataMessage { .. }
+                    | AdapterEvent::TransferStatus { .. }
+            );
+            if !self.adapter_connection_is_live(transport, connection_id)
+                && !(belongs_before_terminal && self.connection_is_published(connection_id))
+            {
                 debug!(
                     ?transport,
                     ?connection_id,
