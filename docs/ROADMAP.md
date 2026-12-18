@@ -778,7 +778,7 @@ call ends. The application handles a call in `on_call`, in that call's own task.
 - [x] Per-call state and ownership.
 - [x] Per-call cleanup and the call limit.
 - [x] `on_call`, and message handlers that cannot delay other calls.
-- [ ] Lossless lifecycle events.
+- [x] Lossless lifecycle events, tenants and quotas.
 - [ ] Employee legs: `connect_employee`, timeouts and directory fixes.
 - [ ] Call routing, `adopt`, new events and shutdown.
 - [ ] Tests with many concurrent calls.

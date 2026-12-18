@@ -435,9 +435,10 @@ device under test and testbed, not a carrier capacity figure.
   `auth::listener::tests::rate_limited_listener_rejects_with_bounded_retry_after_without_challenge`)
   inside `core.rvoip-sip`; no dedicated release gate.
 - Authoritative application ingress (`RvoipAppBuilder::authoritative_ingress`,
-  `ingress_health`, `drain(budget)`; `crates/rvoip/src/app.rs`): a lagged
-  operational receiver flips `admits_new_work` to false so a readiness probe
-  can fail.
+  `ingress_health`, `drain(budget)`; `crates/rvoip/src/app.rs`): a lost
+  operational stream flips `admits_new_work` to false so a readiness probe
+  can fail. A lagged observational broadcast sets `observational_loss`
+  instead; calls the app runs read their messages again and lose nothing.
 - Per-tenant session quota exists but is not yet linearizable across the
   Initiating state (issue #111 in [ISSUE_TRIAGE_0_3_11.md](ISSUE_TRIAGE_0_3_11.md)).
 - Inbound OPTIONS is answered 200 before application policy can return 503

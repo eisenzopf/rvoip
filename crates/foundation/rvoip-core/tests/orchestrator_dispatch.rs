@@ -25,7 +25,7 @@ use rvoip_core::operational_events::{
     OperationalEventKind, OperationalEventStreamHealth, OperationalFailureReason,
     OperationalTransferOutcome, OperationalTransferTarget,
 };
-use rvoip_core::orchestrator::Orchestrator;
+use rvoip_core::orchestrator::{Orchestrator, FAIL_CLOSED_INBOUND_REQUIRED};
 use rvoip_core::stream::{MediaStream, QualitySnapshot};
 use rvoip_core::{DataMessage, InboundAdmissionTermination};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4114,10 +4114,9 @@ async fn admission_gate_rejects_adapters_without_fail_closed_lifecycle_capabilit
     let (incompatible, _, _) = StubAdapter::new_for_with_capability(Transport::Sip, false);
     assert!(matches!(
         gated.register(incompatible),
-        Err(RvoipError::InvalidState(
-            "adapter does not support fail-closed inbound admission"
-        ))
+        Err(RvoipError::InvalidState(why)) if why == FAIL_CLOSED_INBOUND_REQUIRED
     ));
+    assert!(FAIL_CLOSED_INBOUND_REQUIRED.contains("FAIL_CLOSED_INBOUND"));
 
     let compatibility_mode = Orchestrator::new(Config::default());
     let (legacy, _, _) = StubAdapter::new_for_with_capability(Transport::Sip, false);
