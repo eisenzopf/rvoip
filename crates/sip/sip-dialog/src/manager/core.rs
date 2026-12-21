@@ -8790,6 +8790,15 @@ mod outbound_flow_handler_tests {
 
     #[tokio::test]
     async fn duplicate_selected_invite_success_is_reacked_without_parallel_answer_event() {
+        check_selected_invite_success(false).await;
+    }
+
+    #[tokio::test]
+    async fn ringing_invite_survives_plan_expiry_until_late_success() {
+        check_selected_invite_success(true).await;
+    }
+
+    async fn check_selected_invite_success(expire_while_ringing: bool) {
         use crate::manager::transaction_integration::CandidateWirePlan;
 
         let (manager, mut session_events) = make_manager().await;
@@ -8832,6 +8841,44 @@ mod outbound_flow_handler_tests {
             .await
             .expect("request lookup")
             .expect("request retained");
+        if expire_while_ringing {
+            let ringing = SimpleResponseBuilder::response_from_request(
+                &sent_request,
+                rvoip_sip_core::StatusCode::Ringing,
+                None,
+            )
+            .to("Bob", "sip:bob@example.com", Some("bob-selected"))
+            .build();
+            manager
+                .process_global_transaction_event(TransactionEvent::ProvisionalResponse {
+                    transaction_id: transaction_id.clone(),
+                    response: ringing,
+                })
+                .await;
+            let plan_id = manager
+                .invite_failover_attempts
+                .get(&transaction_id)
+                .unwrap()
+                .plan_id;
+            let plan = manager
+                .invite_failover_plans
+                .get(&plan_id)
+                .unwrap()
+                .value()
+                .clone();
+            {
+                let mut plan = plan.lock().await;
+                manager.schedule_invite_failover_plan_expiry(
+                    &mut plan,
+                    Instant::now() - Duration::from_millis(1),
+                );
+            }
+            manager.prune_invite_failover_state().await;
+            assert!(manager
+                .invite_failover_attempts
+                .contains_key(&transaction_id));
+            assert!(manager.transaction_to_dialog.contains_key(&transaction_id));
+        }
         let response = SimpleResponseBuilder::response_from_request(
             &sent_request,
             rvoip_sip_core::StatusCode::Ok,
@@ -8889,6 +8936,18 @@ mod outbound_flow_handler_tests {
             manager.get_dialog_state(&dialog_id).expect("dialog state"),
             DialogState::Confirmed
         );
+        // A final response must still allow ordinary retention cleanup.
+        {
+            let mut plan = accepted_plan.lock().await;
+            manager.schedule_invite_failover_plan_expiry(
+                &mut plan,
+                Instant::now() - Duration::from_millis(1),
+            );
+        }
+        manager.prune_invite_failover_state().await;
+        assert!(!manager
+            .invite_failover_plans
+            .contains_key(&accepted_plan_id));
     }
 
     async fn assert_selected_success_retries_until_delivery_commit(
