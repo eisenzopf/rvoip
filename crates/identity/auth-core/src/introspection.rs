@@ -360,6 +360,7 @@ impl BearerValidator for OAuth2IntrospectionValidator {
                 expires_at,
                 method: AuthenticationMethod::OAuth2Introspection,
                 assurance,
+                trusted_network: None,
             },
             token_id,
             issued_at,

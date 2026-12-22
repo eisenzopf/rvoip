@@ -1628,6 +1628,7 @@ mod diagnostic_safety_tests {
             expires_at: Some(Utc::now() + chrono::Duration::minutes(5)),
             method: AuthenticationMethod::Jwt,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         };
         let register = crate::api::incoming::IncomingRegister::synthetic(
             TRANSACTION.into(),

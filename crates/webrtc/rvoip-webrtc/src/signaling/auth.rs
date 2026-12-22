@@ -536,6 +536,7 @@ mod tests {
                 expires_at: None,
                 method: rvoip_auth_core::AuthenticationMethod::Jwt,
                 assurance,
+                trusted_network: None,
             })
         }
     }

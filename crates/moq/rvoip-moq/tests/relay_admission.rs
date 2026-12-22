@@ -136,6 +136,7 @@ fn principal(
         expires_at,
         method: AuthenticationMethod::Jwt,
         assurance: IdentityAssurance::Anonymous,
+        trusted_network: None,
     }
 }
 

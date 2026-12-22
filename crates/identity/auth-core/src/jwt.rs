@@ -327,6 +327,7 @@ impl BearerValidator for JwtValidator {
                 expires_at,
                 method: AuthenticationMethod::Jwt,
                 assurance,
+                trusted_network: None,
             },
             token_id,
             issued_at,

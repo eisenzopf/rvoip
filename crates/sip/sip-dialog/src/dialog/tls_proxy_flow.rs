@@ -286,6 +286,7 @@ mod tests {
             method: AuthenticationMethod::ApiKey,
             assurance: IdentityAssurance::Anonymous,
             expires_at: None,
+            trusted_network: None,
         }
     }
 

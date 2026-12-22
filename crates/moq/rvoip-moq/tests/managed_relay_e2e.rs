@@ -226,6 +226,7 @@ fn subscriber_admission(substrate: MoqRelayAdmissionSubstrate) -> Arc<RvoipMoqRe
         expires_at: Some(Utc::now() + chrono::Duration::minutes(5)),
         method: AuthenticationMethod::Jwt,
         assurance: IdentityAssurance::Anonymous,
+        trusted_network: None,
     };
     let validator: Arc<dyn BearerValidator> = Arc::new(TestBearerValidator { principal });
     let replay = Arc::new(BoundedMemoryMoqReplayStore::new(32).unwrap());

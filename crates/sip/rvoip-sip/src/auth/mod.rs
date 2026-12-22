@@ -703,6 +703,7 @@ mod auth_container_diagnostic_tests {
             expires_at: Some(chrono::Utc::now()),
             method: AuthenticationMethod::SipDigest,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         };
         let decision = SipPrincipalAuthDecision::Authorized {
             identity: malicious_identity(),
@@ -3499,6 +3500,7 @@ fn principal_from_sip_auth_identity(identity: &AuthIdentity) -> Option<Authentic
         assurance: IdentityAssurance::Identified {
             credential_kind: CredentialKind::SipDigest,
         },
+        trusted_network: None,
     })
 }
 
@@ -4512,6 +4514,7 @@ mod tests {
                 expires_at: None,
                 method: AuthenticationMethod::Bearer,
                 assurance: IdentityAssurance::Anonymous,
+                trusted_network: None,
             })
         }
     }

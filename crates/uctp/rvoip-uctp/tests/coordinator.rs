@@ -98,6 +98,7 @@ impl BearerValidator for StablePrincipalValidator {
             expires_at: None,
             method: AuthenticationMethod::Bearer,
             assurance,
+            trusted_network: None,
         })
     }
 }

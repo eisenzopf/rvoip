@@ -5678,6 +5678,7 @@ mod inbound_hardening_tests {
             assurance: IdentityAssurance::Identified {
                 credential_kind: CredentialKind::Oidc,
             },
+            trusted_network: None,
         }
     }
 

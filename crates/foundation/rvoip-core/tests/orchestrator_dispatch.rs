@@ -506,6 +506,7 @@ fn authenticated_principal(tenant: &str) -> AuthenticatedPrincipal {
         assurance: IdentityAssurance::Identified {
             credential_kind: CredentialKind::Oidc,
         },
+        trusted_network: None,
     }
 }
 

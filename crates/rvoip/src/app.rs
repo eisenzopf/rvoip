@@ -2652,11 +2652,9 @@ async fn serve_customer_html(State(state): State<StaticState>) -> impl IntoRespo
 
 /// The identity a call arriving from a trusted trunk is admitted with.
 ///
-/// Trust here derives from network location, not from a presented credential.
-/// `AuthenticationMethod` has no variant for that, so `ApiKey` is used as the
-/// closest available sense — an out-of-band arrangement rather than a
-/// challenge-response — matching how rvoip's own listener tests construct a
-/// trusted-CIDR principal. The scope is the minimum needed to attach a call.
+/// Trust here derives from network location, not from a presented credential,
+/// so the method is `TrustedNetwork`; the listener records the matching range
+/// in `trusted_network`. The scope is the minimum needed to attach a call.
 #[cfg(feature = "sip")]
 fn trusted_trunk_principal(subject: &str, tenant: &str) -> AuthenticatedPrincipal {
     AuthenticatedPrincipal {
@@ -2665,8 +2663,9 @@ fn trusted_trunk_principal(subject: &str, tenant: &str) -> AuthenticatedPrincipa
         scopes: vec!["call:attach".to_owned()],
         issuer: Some("rvoip-app-trusted-trunk".to_owned()),
         expires_at: None,
-        method: AuthenticationMethod::ApiKey,
+        method: AuthenticationMethod::TrustedNetwork,
         assurance: IdentityAssurance::Anonymous,
+        trusted_network: None,
     }
 }
 
@@ -3561,6 +3560,11 @@ mod tests {
             .authenticated_principal()
             .expect("trunk-matched INVITE carries a principal");
         assert_eq!(principal.subject, "trunk-under-test");
+        assert_eq!(principal.method, AuthenticationMethod::TrustedNetwork);
+        assert_eq!(
+            principal.trusted_network,
+            Some("127.0.0.0/8".parse().expect("CIDR"))
+        );
         ticket.accept().await.expect("accept the admitted call");
 
         let _ = caller.bye(&call_id).send().await;

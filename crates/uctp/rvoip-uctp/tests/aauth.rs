@@ -65,6 +65,7 @@ impl BearerValidator for StaticSubject {
             expires_at: Some(Utc::now() + chrono::Duration::minutes(5)),
             method: AuthenticationMethod::Bearer,
             assurance,
+            trusted_network: None,
         })
     }
 }
@@ -105,6 +106,7 @@ impl ActorTokenValidator for StaticActor {
                 user_id: claims.identity,
                 scopes,
             },
+            trusted_network: None,
         })
     }
 }

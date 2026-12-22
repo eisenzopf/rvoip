@@ -559,6 +559,7 @@ impl BearerValidator for JwksJwtValidator {
                 expires_at,
                 method: AuthenticationMethod::Oidc,
                 assurance,
+                trusted_network: None,
             },
             token_id,
             issued_at,

@@ -841,6 +841,7 @@ mod tests {
             assurance: IdentityAssurance::Identified {
                 credential_kind: CredentialKind::SipDigest,
             },
+            trusted_network: None,
         }
     }
 

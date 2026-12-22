@@ -368,9 +368,14 @@ impl SipListenerAuthPolicy {
     /// Trust a source network as the explicitly supplied principal.
     ///
     /// Source IP is only a selector for configured identity; it is never
-    /// promoted into a principal automatically.
-    pub fn with_trusted_cidr(mut self, cidr: IpNet, principal: AuthenticatedPrincipal) -> Self {
+    /// promoted into a principal automatically. The returned principal's
+    /// method is normalized to `trusted-network` and its
+    /// [`trusted_network`](AuthenticatedPrincipal::trusted_network) is set to
+    /// `cidr`; its assurance is kept as supplied.
+    pub fn with_trusted_cidr(mut self, cidr: IpNet, mut principal: AuthenticatedPrincipal) -> Self {
         self.enabled = true;
+        principal.method = AuthenticationMethod::TrustedNetwork;
+        principal.trusted_network = Some(cidr);
         self.trusted_sources.push((cidr, principal));
         self
     }
@@ -998,6 +1003,7 @@ mod tests {
             assurance: IdentityAssurance::Identified {
                 credential_kind: CredentialKind::SipDigest,
             },
+            trusted_network: None,
         }
     }
 
@@ -1243,11 +1249,16 @@ mod tests {
                 &context("192.0.2.42:5060", TransportType::Udp),
             )
             .await;
-        assert!(matches!(
-            accepted,
-            SipRequestAuthorization::Authorized { principal }
-                if principal.ownership_key() == expected.ownership_key()
-        ));
+        let SipRequestAuthorization::Authorized { principal } = accepted else {
+            panic!("a source in the trusted range is admitted");
+        };
+        assert_eq!(principal.ownership_key(), expected.ownership_key());
+        assert_eq!(principal.method, AuthenticationMethod::TrustedNetwork);
+        assert_eq!(
+            principal.trusted_network,
+            Some(IpNet::from_str("192.0.2.0/24").unwrap())
+        );
+        assert_eq!(principal.assurance.kind(), expected.assurance.kind());
 
         let rejected = policy
             .authorize(
@@ -1474,6 +1485,7 @@ mod tests {
                 user_id: IdentityId::from_string("bearer-user"),
                 scopes: vec!["sip:call".to_string(), "calls:transfer".to_string()],
             },
+            trusted_network: None,
         };
         let service = SipAuthService::new().with_bearer_validator(
             "listener",

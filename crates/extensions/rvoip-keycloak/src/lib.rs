@@ -431,6 +431,7 @@ mod tests {
                     user_id: identity,
                     scopes: vec!["calls:read".into()],
                 },
+                trusted_network: None,
             })
         }
     }

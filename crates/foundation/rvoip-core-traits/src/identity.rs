@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
+/// Address range type carried by [`AuthenticatedPrincipal::trusted_network`].
+pub use ipnet::IpNet;
+
 /// Opaque JWK placeholder. Real shape lives in `rvoip-identity`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Jwk(pub serde_json::Value);
@@ -147,6 +150,7 @@ impl IdentityAssurance {
 /// authentication implementation crate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum AuthenticationMethod {
     Anonymous,
     Bearer,
@@ -158,6 +162,10 @@ pub enum AuthenticationMethod {
     MutualTls,
     AAuth,
     ApiKey,
+    /// Admitted because the request came from a configured address range,
+    /// with no credential presented. The range is in
+    /// [`AuthenticatedPrincipal::trusted_network`].
+    TrustedNetwork,
 }
 
 impl AuthenticationMethod {
@@ -173,6 +181,7 @@ impl AuthenticationMethod {
             Self::MutualTls => "mutual-tls",
             Self::AAuth => "aauth",
             Self::ApiKey => "api-key",
+            Self::TrustedNetwork => "trusted-network",
         }
     }
 }
@@ -222,6 +231,11 @@ pub struct AuthenticatedPrincipal {
     pub expires_at: Option<DateTime<Utc>>,
     pub method: AuthenticationMethod,
     pub assurance: IdentityAssurance,
+    /// The configured address range the request came from, when the
+    /// principal was admitted by network location
+    /// ([`AuthenticationMethod::TrustedNetwork`]). `None` for every other
+    /// method. Not part of [`Self::ownership_key`].
+    pub trusted_network: Option<IpNet>,
 }
 
 impl fmt::Debug for AuthenticatedPrincipal {
@@ -235,6 +249,7 @@ impl fmt::Debug for AuthenticatedPrincipal {
             .field("expires_at_present", &self.expires_at.is_some())
             .field("method", &self.method)
             .field("assurance_kind", &self.assurance.kind())
+            .field("trusted_network_present", &self.trusted_network.is_some())
             .finish()
     }
 }
@@ -291,6 +306,7 @@ impl AuthenticatedPrincipal {
             expires_at: None,
             method: AuthenticationMethod::Anonymous,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         }
     }
 
@@ -408,6 +424,7 @@ impl AuthenticatedPrincipal {
             expires_at,
             method,
             assurance,
+            trusted_network: None,
         }
     }
 }
@@ -583,6 +600,7 @@ mod tests {
             expires_at: Some(expires_at),
             method: AuthenticationMethod::Jwt,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         }
     }
 
@@ -740,6 +758,38 @@ mod tests {
     }
 
     #[test]
+    fn trusted_network_method_and_range() {
+        let method = AuthenticationMethod::TrustedNetwork;
+        assert_eq!(method.as_str(), "trusted-network");
+        assert_eq!(method.to_string(), "trusted-network");
+        assert_eq!(
+            serde_json::to_value(method).unwrap(),
+            serde_json::json!("trusted-network")
+        );
+        assert_eq!(
+            serde_json::from_value::<AuthenticationMethod>(serde_json::json!("trusted-network"))
+                .unwrap(),
+            method
+        );
+
+        let mut principal = principal("issuer", "tenant", Utc::now());
+        let owner = principal.ownership_key();
+        principal.method = method;
+        principal.trusted_network = Some("198.51.100.0/24".parse().unwrap());
+        assert_eq!(
+            principal.ownership_key(),
+            owner,
+            "the range is not identity"
+        );
+        let rendered = format!("{principal:?}");
+        assert!(rendered.contains("trusted_network_present: true"));
+        assert!(!rendered.contains("198.51.100"), "{rendered}");
+        assert!(AuthenticatedPrincipal::anonymous()
+            .trusted_network
+            .is_none());
+    }
+
+    #[test]
     fn principal_and_assurance_debug_are_metadata_only() {
         const SUBJECT: &str = "principal-subject-secret-canary";
         const TENANT: &str = "principal-tenant-secret-canary";
@@ -758,6 +808,7 @@ mod tests {
                 algorithm: "sha-256".into(),
                 value: FINGERPRINT.into(),
             },
+            trusted_network: None,
         };
 
         let ownership = principal.ownership_key();

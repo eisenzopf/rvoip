@@ -50,6 +50,7 @@ impl BearerValidator for StablePrincipalValidator {
                 user_id: identity,
                 scopes,
             },
+            trusted_network: None,
         })
     }
 }

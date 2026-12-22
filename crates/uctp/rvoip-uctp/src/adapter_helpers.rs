@@ -316,6 +316,7 @@ mod tests {
             expires_at: None,
             method: AuthenticationMethod::Bearer,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         }
     }
 

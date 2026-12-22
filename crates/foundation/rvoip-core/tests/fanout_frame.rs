@@ -519,6 +519,7 @@ async fn authenticated_adapter_event_emits_connection_authenticated_event() {
         expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
         method: AuthenticationMethod::Jwt,
         assurance: IdentityAssurance::Anonymous,
+        trusted_network: None,
     };
 
     // Authentication is projected only for a tracked, publicly visible
