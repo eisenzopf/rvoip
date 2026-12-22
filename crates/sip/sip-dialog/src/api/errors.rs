@@ -131,6 +131,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// - System resource issues
 /// - Programming errors
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum ApiError {
     /// Configuration error
     ///

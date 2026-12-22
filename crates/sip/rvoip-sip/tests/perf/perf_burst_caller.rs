@@ -1694,6 +1694,9 @@ fn percentile_u64(mut values: Vec<u64>, quantile: f64) -> u64 {
 }
 
 fn looks_like_overload(err: &rvoip_sip::SessionError) -> bool {
+    if let Some(rejection) = err.call_rejection() {
+        return rejection.status == 503;
+    }
     // SessionError deliberately redacts string payloads in Display/Debug.
     // The performance harness may inspect the still-typed, in-process detail
     // to classify a 503, while its persisted failure trace remains redacted.
@@ -1749,8 +1752,8 @@ mod tests {
 
     #[test]
     fn overload_classifier_uses_typed_detail_without_unredacting_reports() {
-        let error = rvoip_sip::SessionError::Other(
-            "call failed before answer: 503 Service Unavailable".to_string(),
+        let error = rvoip_sip::SessionError::DialogError(
+            "transaction failed: 503 Service Unavailable".to_string(),
         );
 
         assert!(looks_like_overload(&error));

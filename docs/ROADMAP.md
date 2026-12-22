@@ -922,13 +922,15 @@ reason and method for failed calls, out-of-dialog requests and in-dialog BYE,
 REFER, INFO, UPDATE and NOTIFY. (#601, #633)
 
 **Gap:**
-- [ ] Typed rejection variants on `SessionError`, for example a call rejected
+- [x] Typed rejection variants on `SessionError`, for example a call rejected
       with its status, instead of redacted `Other` text read through
-      `call_rejection()`.
+      `call_rejection()`. 0.6 adds `SessionError::CallRejected { rejection }`;
+      a call that ended or was cancelled before the wait finished is still
+      `Other`.
 - [x] Typed dispatch reasons for every request, not only REGISTER, carried
       from sip-dialog without parsing message text.
-- [ ] Mark `SessionError` and sip-dialog's `ApiError` `#[non_exhaustive]` so
-      later outcomes can be added without a breaking release.
+- [x] Mark `SessionError` and sip-dialog's `ApiError` `#[non_exhaustive]` so
+      later outcomes can be added without a breaking release (0.6).
 
 **Depends on:** nothing.
 

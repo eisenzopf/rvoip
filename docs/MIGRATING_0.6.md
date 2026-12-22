@@ -13,6 +13,9 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
 ## Contents
 
 - [Update the dependency](#update-the-dependency)
+- [SIP errors](#sip-errors)
+  - [Rejected calls are `CallRejected`](#rejected-calls-are-callrejected)
+  - [Wildcard arms for `SessionError` and `ApiError`](#wildcard-arms-for-sessionerror-and-apierror)
 - [AI agents](#ai-agents)
   - [One `DialogSession` per call replaces `DialogManager`](#one-dialogsession-per-call-replaces-dialogmanager)
   - [Agents without state](#agents-without-state)
@@ -69,6 +72,51 @@ rvoip-harness = "0.5.11"
 # After
 rvoip-core = "0.6.0"
 rvoip-harness = "0.6.0"
+```
+
+## SIP errors
+
+This section is for applications that use `rvoip-sip` or `rvoip-sip-dialog`
+directly.
+
+### Rejected calls are `CallRejected`
+
+A call the far end rejects with a final response from 300 to 699 now comes
+back from a call wait as `SessionError::CallRejected { rejection }`, instead of
+an `Other` error with redacted text. That covers `Endpoint::call_and_wait`, the
+`SessionHandle` waits (`wait_for_answered`, `wait_for_progress`,
+`wait_for_negotiated_media`, `wait_for_media_security`) and the `StreamPeer`
+waits (`wait_for_answered`, `wait_for_progress`).
+
+```rust,ignore
+// Before
+if let Some(rejection) = error.call_rejection() { /* rejection.status */ }
+
+// After: either still works
+match &error {
+    SessionError::CallRejected { rejection, .. } => { /* rejection.status */ }
+    _ => {}
+}
+```
+
+- Its text is the code and its standard phrase, such as
+  `call rejected: 486 Busy Here`. The phrase the far end sent is never shown;
+  the `CallFailedDetailed` event still reports the full response.
+- Other final codes, and a call that ended or was cancelled before the wait
+  finished, are still `Other`. `call_rejection()` returns `None` for them.
+- If you matched the old `Other` text, match the variant instead.
+
+### Wildcard arms for `SessionError` and `ApiError`
+
+`rvoip_sip::SessionError` and `rvoip_sip_dialog::api::ApiError` are
+`#[non_exhaustive]`, so later releases can add outcomes. Add a wildcard arm to
+any `match` that lists every variant:
+
+```rust,ignore
+match error {
+    SessionError::Timeout(_) => { /* .. */ }
+    _ => { /* everything else */ }
+}
 ```
 
 ## AI agents
@@ -1027,6 +1075,9 @@ through `contact_added` and `connection_ended`.
 Search your code for what needs attention:
 
 ```sh
+# SIP errors
+rg 'call_rejection|SessionError::|ApiError::' --type rust
+
 # AI agents
 rg 'DialogManager|register_dialog_manager|ReferenceDialogManager' --type rust
 rg 'attach_ai\(|AttachAi \{' --type rust
