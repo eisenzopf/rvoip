@@ -276,17 +276,17 @@ struct FailingRecordingSink;
 
 #[async_trait::async_trait]
 impl RecordingSink for FailingRecordingSink {
+    fn try_write_now(&self, frame: MediaFrame) -> rvoip_core::harness::RecordingWrite {
+        // Every frame goes through `write`.
+        rvoip_core::harness::RecordingWrite::Pending(frame)
+    }
+
     async fn write(&self, _frame: MediaFrame) -> RvResult<()> {
         Err(RvoipError::InvalidState("synthetic recording failure"))
     }
 
     async fn close(&self) -> RvResult<RecordingArtifact> {
-        Ok(RecordingArtifact {
-            url: "memory:rec/failed".into(),
-            bytes_written: 0,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        Ok(RecordingArtifact::new("memory:rec/failed"))
     }
 }
 
@@ -1009,6 +1009,11 @@ struct CloseFailingRecordingSink;
 
 #[async_trait::async_trait]
 impl RecordingSink for CloseFailingRecordingSink {
+    fn try_write_now(&self, frame: MediaFrame) -> rvoip_core::harness::RecordingWrite {
+        // Every frame goes through `write`.
+        rvoip_core::harness::RecordingWrite::Pending(frame)
+    }
+
     async fn write(&self, _frame: MediaFrame) -> RvResult<()> {
         Ok(())
     }
@@ -1080,12 +1085,7 @@ impl RecordingSink for FastPathFailingRecordingSink {
     }
 
     async fn close(&self) -> RvResult<RecordingArtifact> {
-        Ok(RecordingArtifact {
-            url: "memory:rec/fast-path-failed".into(),
-            bytes_written: 0,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        Ok(RecordingArtifact::new("memory:rec/fast-path-failed"))
     }
 }
 

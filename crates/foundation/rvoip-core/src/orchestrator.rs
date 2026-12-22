@@ -2119,6 +2119,8 @@ pub(crate) struct RecordingHandle {
     /// Counts this recording among the live Session observers while it is
     /// Session-scoped, or among the Connection observers otherwise.
     pub _observer: ObserverCount,
+    /// The Session vCon this recording will belong to, fixed at start.
+    pub vcon_ref: Option<crate::vcon::VconRef>,
 }
 pub(crate) struct TranscriptionHandle {
     pub media: MediaTapHandle,
@@ -6475,6 +6477,7 @@ impl Orchestrator {
         drop(handle._permit.take());
         let mut media = std::mem::take(&mut handle.media);
         let sink = Arc::clone(&handle.sink);
+        let vcon_ref = handle.vcon_ref.take();
         drop(handle);
         self.emit(Event::RecordingStopped {
             recording_id: recording_id.clone(),
@@ -6503,7 +6506,7 @@ impl Orchestrator {
             let event = Event::RecordingComplete {
                 recording_id,
                 sink: artifact.url,
-                vcon_ref: None,
+                vcon_ref,
                 at: Utc::now(),
             };
             let _ = Self::emit_to_channels(&events, cross_crate_publisher.as_deref(), event);
@@ -9026,6 +9029,7 @@ impl Orchestrator {
                 (self.session_vcons.remove(&session_id), tenant_id)
             {
                 let snap = builder.snapshot();
+                let vcon_uuid = snap.uuid;
                 match crate::vcon::encode_snapshot(&snap) {
                     Ok(bytes) => {
                         let store = Arc::clone(&self.config.vcon_store);
@@ -9042,6 +9046,7 @@ impl Orchestrator {
                                     let ev = Event::VconReady {
                                         session_id: sid_clone.clone(),
                                         handle: handle.clone(),
+                                        uuid: vcon_uuid,
                                         at: Utc::now(),
                                     };
                                     let _ = Self::emit_to_channels(
@@ -9060,6 +9065,7 @@ impl Orchestrator {
                                                 session_id: sid_clone.clone(),
                                                 connection_ids,
                                                 handle: handle.clone(),
+                                                uuid: vcon_uuid,
                                                 at: Utc::now(),
                                             },
                                         );
@@ -9130,6 +9136,23 @@ impl Orchestrator {
             session_id,
             at: now,
         });
+    }
+
+    /// The reference a recording in `session_id` carries to that Session's
+    /// vCon. `None` without a Session or a vCon builder for it.
+    fn session_vcon_ref(&self, session_id: Option<&SessionId>) -> Option<crate::vcon::VconRef> {
+        #[cfg(feature = "vcon")]
+        {
+            let builder = self.session_vcons.get(session_id?)?;
+            Some(crate::vcon::VconRef::Local {
+                uuid: builder.uuid(),
+            })
+        }
+        #[cfg(not(feature = "vcon"))]
+        {
+            let _ = session_id;
+            None
+        }
     }
 
     /// P3 — read access to a Session's vCon builder. Returns None if
@@ -13917,6 +13940,7 @@ impl Orchestrator {
         }
         let lifecycle_guards = self.lock_connection_lifecycles(&lifecycle_tickets)?;
         let tapped = covered.iter().cloned().collect::<Vec<_>>();
+        let vcon_ref = self.session_vcon_ref(recording_session.as_ref());
         // V2.B — the permit (if any) is stored in the handle and drops
         // alongside it on stop_recording or terminal route cleanup.
         let _ = tenant_id;
@@ -13936,6 +13960,7 @@ impl Orchestrator {
                 } else {
                     &self.connection_observers
                 }),
+                vcon_ref,
             },
         );
         if let Some(session_id) = recording_session {
@@ -14099,7 +14124,7 @@ impl Orchestrator {
         self.emit(Event::RecordingComplete {
             recording_id,
             sink: artifact.url.clone(),
-            vcon_ref: None,
+            vcon_ref: handle.vcon_ref.take(),
             at: Utc::now(),
         });
         Ok(artifact)

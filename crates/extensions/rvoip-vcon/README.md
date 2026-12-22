@@ -5,7 +5,8 @@
 vCon (Virtualized Conversation) document model, builder, signer, validator, and
 store, pinned to `draft-ietf-vcon-vcon-core` working-group commit `2342aba`.
 Core Session finalization exposes persisted documents through `VconReady`.
-`RecordingComplete.vcon_ref` wiring remains outside the current release scope.
+`RecordingComplete.vcon_ref` names, by uuid, the Session vCon a recording will
+belong to; that vCon is written when the Session ends and may never be.
 
 Part of the [**rvoip**](https://github.com/eisenzopf/rvoip) workspace (the "rvoip 3"
 unified real-time-communications stack). Published so the

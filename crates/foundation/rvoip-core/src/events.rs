@@ -445,12 +445,22 @@ pub enum Event {
     RecordingComplete {
         recording_id: RecordingId,
         sink: String,
-        /// Reserved for future recording-level linkage.
+        /// The vCon this recording will belong to:
+        /// `VconRef::Local { uuid }` with the uuid of its Session's vCon,
+        /// fixed when the recording started.
         ///
-        /// This is always `None` for now; session-level vCons are announced
-        /// separately through [`Self::VconReady`], and
-        /// [`Self::RecordingVconLinked`] links each recording to its
-        /// Session's vCon once that vCon is ready.
+        /// It is a reference, not a finished vCon. The vCon is written when
+        /// the Session ends, so it may not exist yet, and it may never exist:
+        /// if the vCon store write fails (announced by [`Self::VconFailed`])
+        /// or the process stops before the Session ends, no vCon with this
+        /// uuid is ever stored. [`Self::VconReady`] and
+        /// [`Self::RecordingVconLinked`] carry the same uuid once it is
+        /// stored; a store can also look it up with
+        /// [`VconStore::get_by_uuid`](crate::store::VconStore::get_by_uuid).
+        ///
+        /// `None` when the `vcon` feature is off, when
+        /// `Config::capture_session_vcon` is off, or when the recording was
+        /// not part of a Session.
         vcon_ref: Option<VconRef>,
         at: DateTime<Utc>,
     },
@@ -470,9 +480,14 @@ pub enum Event {
     },
 
     // --- vCon ---
+    /// A Session's vCon was stored.
+    #[non_exhaustive]
     VconReady {
         session_id: SessionId,
         handle: VconHandle,
+        /// The stored vCon's uuid, as carried by its recordings'
+        /// [`Self::RecordingComplete`] `vcon_ref`.
+        uuid: uuid::Uuid,
         at: DateTime<Utc>,
     },
     /// A recording started under a Session belongs to that Session's
@@ -481,11 +496,14 @@ pub enum Event {
     /// Connections the recording tapped. Use it to correlate a
     /// [`Self::RecordingComplete`] with the vCon without keeping a
     /// Recording-to-Session index.
+    #[non_exhaustive]
     RecordingVconLinked {
         recording_id: RecordingId,
         session_id: SessionId,
         connection_ids: Vec<ConnectionId>,
         handle: VconHandle,
+        /// The vCon's uuid, the same as in [`Self::VconReady`].
+        uuid: uuid::Uuid,
         at: DateTime<Utc>,
     },
     /// Who a recording heard, and through which Connection, for one
@@ -1281,11 +1299,15 @@ impl Event {
             RecordingComplete {
                 recording_id,
                 sink,
-                vcon_ref: _,
+                vcon_ref,
                 ..
             } => RvoipCoreCrossCrateEvent::RecordingComplete {
                 recording_id: recording_id.to_string(),
                 sink: sink.clone(),
+                vcon_uuid: match vcon_ref {
+                    Some(VconRef::Local { uuid }) => Some(uuid.to_string()),
+                    _ => None,
+                },
             },
             RecordingFailed {
                 recording_id,
@@ -1310,17 +1332,22 @@ impl Event {
                 reason: reason.as_str().to_string(),
             },
             VconReady {
-                session_id, handle, ..
+                session_id,
+                handle,
+                uuid,
+                ..
             } => RvoipCoreCrossCrateEvent::VconReady {
                 session_id: session_id.to_string(),
                 handle_url: handle.url.clone(),
                 content_hash: handle.content_hash.clone(),
+                vcon_uuid: uuid.to_string(),
             },
             RecordingVconLinked {
                 recording_id,
                 session_id,
                 connection_ids,
                 handle,
+                uuid,
                 ..
             } => RvoipCoreCrossCrateEvent::RecordingVconLinked {
                 recording_id: recording_id.to_string(),
@@ -1328,6 +1355,7 @@ impl Event {
                 connection_ids: connection_ids.iter().map(ToString::to_string).collect(),
                 handle_url: handle.url.clone(),
                 content_hash: handle.content_hash.clone(),
+                vcon_uuid: uuid.to_string(),
             },
             RecordingParticipantProvenance {
                 recording_id,

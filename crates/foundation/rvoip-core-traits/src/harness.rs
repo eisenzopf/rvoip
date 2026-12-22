@@ -650,12 +650,46 @@ where
 
 // --- RecordingSink -----------------------------------------------------
 
+/// What a [`RecordingSink`] produced, returned by [`RecordingSink::close`].
+///
+/// Build one with [`Self::new`] and the `with_*` methods; new fields can then
+/// be added without breaking sinks.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct RecordingArtifact {
+    /// Where the recording was written.
     pub url: String,
     pub bytes_written: u64,
     pub duration_ms: u64,
+    /// Content hash of the stored bytes, or empty when the sink has none.
     pub content_hash: String,
+}
+
+impl RecordingArtifact {
+    /// An artifact at `url` with nothing counted yet.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            bytes_written: 0,
+            duration_ms: 0,
+            content_hash: String::new(),
+        }
+    }
+
+    pub fn with_bytes_written(mut self, bytes_written: u64) -> Self {
+        self.bytes_written = bytes_written;
+        self
+    }
+
+    pub fn with_duration_ms(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = duration_ms;
+        self
+    }
+
+    pub fn with_content_hash(mut self, content_hash: impl Into<String>) -> Self {
+        self.content_hash = content_hash.into();
+        self
+    }
 }
 
 impl fmt::Debug for RecordingArtifact {
@@ -694,31 +728,34 @@ impl RecordingWrite {
     }
 }
 
+/// Where a recording's frames go.
+///
+/// Every frame is first offered to [`Self::try_write_now`], which takes it
+/// without waiting. Only a frame it hands back as
+/// [`RecordingWrite::Pending`] goes through the slower [`Self::write`].
 #[async_trait]
 pub trait RecordingSink: Send + Sync {
-    async fn write(&self, frame: MediaFrame) -> Result<()>;
-    async fn close(&self) -> Result<RecordingArtifact>;
-
-    /// Take `frame` without waiting, when the sink can. This is a fast path
-    /// for the per-frame recorder: a sink that answers here saves the boxed
-    /// future [`Self::write`] costs on every frame.
-    ///
-    /// The default returns [`RecordingWrite::Pending`], so every frame goes
-    /// through [`Self::write`] exactly as before.
+    /// Take `frame` without waiting. This is the per-frame path: answering
+    /// here saves the boxed future [`Self::write`] costs on every frame.
     ///
     /// An implementation must never block: no file or network I/O, no
     /// waiting on a contended lock. Accept the frame into memory you already
     /// own (a buffer, or a bounded channel drained by your writer) and return
-    /// `Pending(frame)` when that is full. Frames taken here and frames
-    /// written through [`Self::write`] must land in the order they were
-    /// offered.
+    /// `Pending(frame)` when that is full. A sink that can only write by
+    /// waiting returns `Pending(frame)` every time. Frames taken here and
+    /// frames written through [`Self::write`] must land in the order they
+    /// were offered.
     ///
     /// The Orchestrator offers one connection's frames in order and awaits
     /// [`Self::write`] for a `Pending` frame before it offers the next one,
     /// so no later frame overtakes a pending one.
-    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
-        RecordingWrite::Pending(frame)
-    }
+    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite;
+
+    /// Write a frame [`Self::try_write_now`] handed back, waiting as long as
+    /// the sink needs.
+    async fn write(&self, frame: MediaFrame) -> Result<()>;
+
+    async fn close(&self) -> Result<RecordingArtifact>;
 }
 
 /// Opens one sink per recording.

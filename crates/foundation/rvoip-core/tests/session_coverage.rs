@@ -304,12 +304,7 @@ impl RecordingSink for TaggedSink {
         RecordingWrite::Done(Ok(()))
     }
     async fn close(&self) -> RvResult<RecordingArtifact> {
-        Ok(RecordingArtifact {
-            url: "memory:rec/tagged".into(),
-            bytes_written: 0,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        Ok(RecordingArtifact::new("memory:rec/tagged"))
     }
 }
 
@@ -613,6 +608,11 @@ struct StallingSink {
 
 #[async_trait::async_trait]
 impl RecordingSink for StallingSink {
+    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
+        // Every frame goes through `write`.
+        RecordingWrite::Pending(frame)
+    }
+
     async fn write(&self, frame: MediaFrame) -> RvResult<()> {
         if frame.payload[0] == 9 {
             self.stalled.store(true, Ordering::SeqCst);
@@ -621,12 +621,7 @@ impl RecordingSink for StallingSink {
         Ok(())
     }
     async fn close(&self) -> RvResult<RecordingArtifact> {
-        Ok(RecordingArtifact {
-            url: "memory:rec/stalling".into(),
-            bytes_written: 0,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        Ok(RecordingArtifact::new("memory:rec/stalling"))
     }
 }
 

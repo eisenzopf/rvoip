@@ -31,6 +31,10 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [Keeping the calls up](#keeping-the-calls-up)
   - [Who ended the call](#who-ended-the-call)
   - [Two callers, and a caller that stops waiting](#two-callers-and-a-caller-that-stops-waiting)
+- [Recordings and vCons](#recordings-and-vcons)
+  - [`try_write_now` is required](#try_write_now-is-required)
+  - [Building a `RecordingArtifact`](#building-a-recordingartifact)
+  - [`RecordingComplete.vcon_ref` names the Session vCon](#recordingcompletevcon_ref-names-the-session-vcon)
 - [Employees on a call](#employees-on-a-call)
   - [`connect_employee` replaces `escalate_to_voice`](#connect_employee-replaces-escalate_to_voice)
   - [When the employee leaves](#when-the-employee-leaves)
@@ -637,6 +641,76 @@ the Session ends at once and the calls are still hung up, within the same limit.
 An agent's tool can therefore end its own Session. `drain_sessions` waits for
 such hang-ups within its budget.
 
+## Recordings and vCons
+
+This section is for applications with their own `RecordingSink` or
+`VconStore`, or that read the recording and vCon events.
+
+### `try_write_now` is required
+
+Every frame is offered to `try_write_now` first, and only a frame it hands back
+goes through `write`. A sink that can only write by waiting hands every frame
+back, which is what the old default did:
+
+```rust,ignore
+#[async_trait]
+impl RecordingSink for FileSink {
+    fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
+        RecordingWrite::Pending(frame)
+    }
+    async fn write(&self, frame: MediaFrame) -> Result<()> { /* .. */ }
+    async fn close(&self) -> Result<RecordingArtifact> { /* .. */ }
+}
+```
+
+A sink that can take a frame into memory it already owns, such as a buffer or
+a bounded channel to its writer, returns `RecordingWrite::Done(..)` and saves
+a boxed future per frame. It must never block there.
+
+### Building a `RecordingArtifact`
+
+`RecordingArtifact` is `#[non_exhaustive]`. Build it instead of writing a
+struct literal:
+
+```rust,ignore
+// Before
+Ok(RecordingArtifact { url, bytes_written, duration_ms: 0, content_hash: String::new() })
+
+// After
+Ok(RecordingArtifact::new(url).with_bytes_written(bytes_written))
+```
+
+`with_duration_ms` and `with_content_hash` set the other fields.
+`VecRecordingSink` now reports a duration: 20 ms per frame on its busiest
+stream.
+
+### `RecordingComplete.vcon_ref` names the Session vCon
+
+A recording that is part of a Session completes with
+`vcon_ref: Some(VconRef::Local { uuid })`, the uuid of the vCon its Session
+will write when it ends. `VconReady` and `RecordingVconLinked` carry the same
+`uuid` once that vCon is stored, and `VconStore::get_by_uuid` finds it:
+
+```rust,ignore
+if let Event::RecordingComplete { vcon_ref: Some(VconRef::Local { uuid }), .. } = event {
+    // Later, after the Session's VconReady:
+    let handle = store.get_by_uuid(&uuid).await?;
+}
+```
+
+Treat it as a reference, not a document:
+
+- It is `None` when the `vcon` feature or `Config::capture_session_vcon` is
+  off, and for a recording outside a Session.
+- The vCon may never be stored. If the store write fails you get `VconFailed`
+  instead of `VconReady`; if the process stops before the Session ends, there
+  is no event at all. `get_by_uuid` then keeps answering `None`.
+
+`VconReady` and `RecordingVconLinked` are `#[non_exhaustive]`; match them with
+`..`. The cross-crate events gain `vcon_uuid`. A `VconStore` of your own builds
+unchanged: `get_by_uuid` defaults to finding nothing, so override it if your
+store can look vCons up by uuid.
+
 ## Employees on a call
 
 This section is for applications that connect callers to employees with
@@ -940,6 +1014,9 @@ rg 'AiAttached \{|AiToolIntent \{' --type rust
 # Ending a Session
 rg 'end_session\(|close_conversation\(' --type rust
 rg 'Session \{' --type rust
+
+# Recordings and vCons
+rg 'impl RecordingSink|RecordingArtifact \{|VconReady \{|RecordingVconLinked \{' --type rust
 
 # Employees on a call
 rg 'escalate_to_voice|BridgeEvidence|CallEstablished' --type rust

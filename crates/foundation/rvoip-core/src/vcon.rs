@@ -14,11 +14,9 @@ use uuid::Uuid;
 
 /// Opaque reference to a vCon document.
 ///
-/// `RecordingComplete.vcon_ref` is not wired yet and remains `None`;
-/// finalized documents are announced separately through `VconReady`, and
-/// `RecordingVconLinked` links each recording to its Session's vCon.
-/// These variants preserve the planned reference shape without claiming
-/// that recording completion owns Session-level vCon finalization.
+/// `RecordingComplete.vcon_ref` is `Local { uuid }` with the uuid of the
+/// recording's Session vCon. That vCon is stored when the Session ends, and
+/// may never be (see `Event::RecordingComplete`).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum VconRef {
@@ -234,6 +232,11 @@ pub struct DefaultVconBuilder {
 impl DefaultVconBuilder {
     pub fn new() -> Self {
         Self::with_identity(new_v8_uuid(), Utc::now())
+    }
+
+    /// The document uuid, fixed when the builder was created.
+    pub fn uuid(&self) -> Uuid {
+        self.inner.lock().expect("vcon builder lock poisoned").uuid
     }
 
     /// Create a builder with a caller-supplied document UUID.

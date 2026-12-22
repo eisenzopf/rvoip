@@ -280,6 +280,22 @@ mod core_bridge {
                 })
                 .collect())
         }
+
+        async fn get_by_uuid(&self, uuid: &Uuid) -> CoreResult<Option<VconHandle>> {
+            let row = sqlx::query(
+                "SELECT handle_url, content_hash
+                 FROM rvoip_vcons
+                 WHERE uuid = $1 AND handle_url IS NOT NULL",
+            )
+            .bind(uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(to_core_error)?;
+            Ok(row.map(|row| VconHandle {
+                url: row.get("handle_url"),
+                content_hash: row.get("content_hash"),
+            }))
+        }
     }
 
     fn to_core_error(err: sqlx::Error) -> RvoipError {
@@ -419,6 +435,16 @@ mod tests {
                     .len(),
                 1
             );
+            let by_uuid = CoreVconStore::get_by_uuid(&store, &core_vcon.uuid)
+                .await
+                .expect("core bridge get_by_uuid")
+                .expect("stored vCon found by uuid");
+            assert_eq!(by_uuid.url, handle.url);
+            assert_eq!(by_uuid.content_hash, handle.content_hash);
+            assert!(CoreVconStore::get_by_uuid(&store, &Uuid::new_v4())
+                .await
+                .expect("core bridge get_by_uuid")
+                .is_none());
         }
     }
 }
