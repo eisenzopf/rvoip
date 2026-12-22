@@ -45,6 +45,10 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [Handing calls to the app in authoritative mode](#handing-calls-to-the-app-in-authoritative-mode)
   - [`calls_remaining` in `DrainOutcome`](#calls_remaining-in-drainoutcome)
   - [Dropping the app stops it](#dropping-the-app-stops-it)
+- [A UCTP listener in the app](#a-uctp-listener-in-the-app)
+  - [`UctpConfig::websocket` replaces `UctpConfig::bind`](#uctpconfigwebsocket-replaces-uctpconfigbind)
+  - [TLS off loopback](#tls-off-loopback)
+  - [Employees over UCTP](#employees-over-uctp)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -857,6 +861,70 @@ its event loops and its static HTTP server, and releases everything. Keep the
 app alive, for example in an `Arc`, for as long as it should take calls, and
 prefer `drain_for_shutdown` for an orderly stop.
 
+## A UCTP listener in the app
+
+This section is for applications that pass a `UctpConfig` to `RvoipApp`.
+
+### `UctpConfig::websocket` replaces `UctpConfig::bind`
+
+In 0.5 `UctpConfig::bind` was a placeholder: `build()` failed with
+`AppError::UnsupportedTransport`. The app now starts a real UCTP listener over
+WebSocket. Every peer authenticates with a bearer token, which your
+`BearerValidator` checks:
+
+```rust,ignore
+// Before
+RvoipApp::builder().uctp(UctpConfig::bind("127.0.0.1:9443"))
+
+// After
+RvoipApp::builder()
+    .uctp(UctpConfig::websocket("127.0.0.1:9443", validator))
+    .customers(CustomerPolicy::only([Transport::WebRtc, Transport::Uctp]))
+```
+
+The listener's address is `RvoipAppAddresses::uctp`. A UCTP customer is a caller
+like any other, so `CustomerPolicy` must allow `Transport::Uctp`; the default
+allows only WebRTC. `AppError::UnsupportedTransport` is gone, and the new
+`AppError::Uctp` reports a listener that failed to start. Code that builds
+`RvoipAppAddresses` with a struct literal needs the `uctp` field, or
+`..Default::default()`.
+
+### TLS off loopback
+
+`build()` refuses a listener that is not on a loopback address unless it has
+TLS. Pass a `rustls::ServerConfig` with `UctpConfig::tls` to serve `wss://`. If
+TLS ends in front of the app, for example at a load balancer, say so with
+`UctpConfig::allow_plaintext()`.
+
+### Employees over UCTP
+
+Every UCTP peer is a customer unless `RvoipAppBuilder::uctp_role` says
+otherwise:
+
+```rust,ignore
+RvoipApp::builder()
+    .uctp_role(|principal| {
+        if principal.scopes.iter().any(|scope| scope == "agent") {
+            Role::Employee
+        } else {
+            Role::Customer
+        }
+    })
+    .employees(EmployeePolicy::named(["alice"]))
+```
+
+An employee is known by its principal's subject, which `EmployeePolicy` must
+allow. When it invites a Session it is added to the directory, so
+`Call::connect_employee` can bridge it into a call, and it leaves the
+directory when it disconnects. It never becomes a call and takes no call
+slot. A peer the app does not allow as an employee, or one the hook panics
+on, is turned away with `RejectCause::Employee`; match `RejectCause` with a
+wildcard arm. A custom `EmployeeDirectory` hears about these connections
+through `contact_added` and `connection_ended`.
+
+`drain` closes the listener's port and leaves connected peers alone;
+`drain_for_shutdown` and dropping the app disconnect every peer.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:
@@ -881,6 +949,9 @@ rg '\.assignment\(|assigned_employee|ConversationStarted|AssignmentPolicy::' --t
 
 # App events, adopting calls and drains
 rg 'AppEvent::|InboundCallAccepted|AuthoritativeIngressConfig \{' --type rust
+
+# A UCTP listener in the app
+rg 'UctpConfig::bind|UnsupportedTransport|RvoipAppAddresses \{' --type rust
 ```
 
 Then build and test with the features you ship, and with `--all-features` if you

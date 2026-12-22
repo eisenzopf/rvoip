@@ -27,6 +27,7 @@ use rvoip_core::ids::{
 };
 use rvoip_core::inbound_admission::InboundAdmission;
 use rvoip_core::message::{ContentType, Message, MessageOrigin, MessageRecipients};
+use rvoip_core::orchestrator::Orchestrator;
 use rvoip_core::session::{SessionMedium, SessionState};
 use rvoip_core::store::{MessageFilter, PageCursor};
 use rvoip_core_traits::identity::AuthenticatedPrincipal;
@@ -34,6 +35,7 @@ use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use uuid::Uuid;
 
 use super::routing::{self, CallDecision, IncomingCall};
+use super::uctp::Seat;
 use super::{
     AppError, AppEventKind, AppMessage, AppResult, AppState, CallHandler, CallSetup, ConnectedLeg,
     LegEndReason, MessageHandler, RejectCause, Transport,
@@ -45,7 +47,7 @@ const LEG_END_TIMEOUT: Duration = Duration::from_secs(5);
 const RELEASE_WITH_SLOT: Duration = Duration::from_secs(5);
 /// How long cleanup keeps trying after that. A peer that never answers a SIP
 /// BYE holds its connection for the 32 second transaction timeout.
-const RELEASE_LIMIT: Duration = Duration::from_secs(300);
+pub(super) const RELEASE_LIMIT: Duration = Duration::from_secs(300);
 const RELEASE_RETRY_MIN: Duration = Duration::from_millis(5);
 const RELEASE_RETRY_MAX: Duration = Duration::from_secs(2);
 /// How long to wait before reading messages again after the store failed.
@@ -935,6 +937,24 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
 pub(super) fn admit(app: &Arc<AppState>, admission: InboundAdmission) {
     let app = Arc::clone(app);
     let call_id = CallId::new();
+    if let Some(uctp) = &app.uctp {
+        if admission.transport() == CoreTransport::WebSocket {
+            match uctp.role_of(&admission) {
+                Seat::Customer => {}
+                Seat::Employee(employee) => {
+                    tokio::spawn(super::uctp::seat(app, call_id, admission, employee));
+                    return;
+                }
+                Seat::Refused => {
+                    tokio::spawn(async move {
+                        let cause = RejectCause::Employee;
+                        refuse(&app, call_id, admission, cause, RejectReason::Forbidden).await;
+                    });
+                    return;
+                }
+            }
+        }
+    }
     let slot = take_slot(&app);
     tokio::spawn(async move {
         match slot {
@@ -954,7 +974,7 @@ fn take_slot(app: &AppState) -> Result<OwnedSemaphorePermit, RejectCause> {
         .map_err(|_| RejectCause::CallLimit)
 }
 
-fn unavailable() -> RejectReason {
+pub(super) fn unavailable() -> RejectReason {
     RejectReason::ServiceUnavailable {
         retry_after_secs: None,
     }
@@ -1213,6 +1233,7 @@ fn caller_transport(app: &AppState, transport: CoreTransport) -> Result<Transpor
     let transport = match transport {
         CoreTransport::Sip => Transport::Sip,
         CoreTransport::WebRtc => Transport::WebRtc,
+        CoreTransport::WebSocket if app.uctp.is_some() => Transport::Uctp,
         _ => return Err(RejectReason::NotAcceptable),
     };
     if !app.customers.allows(transport) {
@@ -1223,7 +1244,7 @@ fn caller_transport(app: &AppState, transport: CoreTransport) -> Result<Transpor
 
 /// The tenant a call belongs to: its caller's authenticated tenant, or the
 /// app's.
-fn call_tenant(app: &AppState, principal: Option<&AuthenticatedPrincipal>) -> TenantId {
+pub(super) fn call_tenant(app: &AppState, principal: Option<&AuthenticatedPrincipal>) -> TenantId {
     principal
         .and_then(|principal| principal.tenant.as_deref())
         .filter(|tenant| !tenant.trim().is_empty())
@@ -1317,7 +1338,7 @@ fn announce(call: &Call) {
 }
 
 /// Turn away a caller that is still waiting in core's admission gate.
-async fn refuse(
+pub(super) async fn refuse(
     app: &AppState,
     call_id: CallId,
     admission: InboundAdmission,
@@ -1338,7 +1359,7 @@ async fn refuse(
     }
 }
 
-async fn reject(app: &AppState, connection_id: ConnectionId, reason: RejectReason) {
+pub(super) async fn reject(app: &AppState, connection_id: ConnectionId, reason: RejectReason) {
     if let Err(error) = app
         .orchestrator
         .route_inbound_connection(connection_id.clone(), InboundAction::Reject { reason })
@@ -1359,15 +1380,21 @@ async fn reject(app: &AppState, connection_id: ConnectionId, reason: RejectReaso
 /// Without bounded lifecycles (an authoritative owner that did not ask for
 /// them) core keeps every Conversation, and this keeps the history too.
 async fn release(app: &AppState, conversation_id: &ConversationId, limit: Duration) -> bool {
-    if !app.orchestrator.bounded_connection_lifecycles_enabled() {
+    release_from(&app.orchestrator, conversation_id, limit).await
+}
+
+/// [`release`], for work that holds only the orchestrator.
+pub(super) async fn release_from(
+    orchestrator: &Orchestrator,
+    conversation_id: &ConversationId,
+    limit: Duration,
+) -> bool {
+    if !orchestrator.bounded_connection_lifecycles_enabled() {
         return true;
     }
     let deadline = tokio::time::Instant::now() + limit;
     let mut retry = RELEASE_RETRY_MIN;
-    while let Err(error) = app
-        .orchestrator
-        .release_closed_conversation(conversation_id)
-    {
+    while let Err(error) = orchestrator.release_closed_conversation(conversation_id) {
         if tokio::time::Instant::now() >= deadline {
             tracing::debug!(%conversation_id, %error, "call history is still in use");
             return false;
@@ -1375,8 +1402,7 @@ async fn release(app: &AppState, conversation_id: &ConversationId, limit: Durati
         tokio::time::sleep(retry).await;
         retry = (retry * 2).min(RELEASE_RETRY_MAX);
     }
-    if let Err(error) = app
-        .orchestrator
+    if let Err(error) = orchestrator
         .delete_conversation_messages(conversation_id)
         .await
     {

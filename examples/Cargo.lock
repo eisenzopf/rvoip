@@ -3898,6 +3898,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
+ "rustls",
  "rvoip-auth-core",
  "rvoip-core",
  "rvoip-core-traits",
@@ -4695,6 +4696,7 @@ dependencies = [
  "futures",
  "metrics",
  "parking_lot 0.13.0",
+ "rustls",
  "rvoip-auth-core",
  "rvoip-core",
  "rvoip-uctp",
@@ -4703,10 +4705,12 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

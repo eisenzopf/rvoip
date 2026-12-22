@@ -44,6 +44,8 @@ rvoip-uctp         = { workspace = true, optional = true }
 rvoip-quic         = { workspace = true, optional = true }
 rvoip-webtransport = { workspace = true, optional = true }
 rvoip-websocket    = { workspace = true, optional = true }
+# The UCTP listener's TLS configuration type — `app` feature.
+rustls             = { workspace = true, optional = true }
 
 # voip-3 conversation-model extensions — reachable only via the `voip-3` feature.
 rvoip-vcon         = { workspace = true, optional = true }
@@ -119,6 +121,9 @@ app = [
     # legs are admitted but `connection.offer` never receives SDP, so callers
     # time out before an application can bridge them.
     "rvoip-websocket/media-webrtc",
+    # The app's UCTP listener serves `wss://` off loopback.
+    "rvoip-websocket/wss",
+    "dep:rustls",
     "dep:tokio",
     "dep:async-trait",
     "dep:axum",
@@ -208,6 +213,9 @@ anyhow             = { workspace = true }
 axum               = { workspace = true, features = ["ws"] }
 async-trait        = { workspace = true }
 serial_test        = { workspace = true }
+# The app's UCTP tests speak the protocol's JSON envelopes to a real listener.
+serde_json         = { workspace = true }
+url                = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Parses this crate's own manifest so the bundle contract tests can check
