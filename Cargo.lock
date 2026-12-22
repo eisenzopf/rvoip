@@ -7596,6 +7596,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "criterion",
  "ipnet",
  "serde",
  "serde_json",

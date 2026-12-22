@@ -34,7 +34,8 @@ be added later without breaking anyone waits.
 5. **Small breaking changes, made together** so users migrate once: typed SIP
    failures (#368), `AiAttached` fields (#98), a `Cancelled` AI outcome (#82),
    trusted-network authentication (#118), a vCon reference on
-   `RecordingComplete` (#87), and cheaper ID, SIP host and recording-sink types.
+   `RecordingComplete` (#87), ID types with a private field, and cheaper SIP
+   host and recording-sink types.
 
 AI attachment modes (#97) and UCTP journal subscriptions (#267) join only if
 they are ready in time. The types they need become extendable in 0.6, where

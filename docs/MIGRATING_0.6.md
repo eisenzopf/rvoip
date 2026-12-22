@@ -44,6 +44,7 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [Assignment is optional](#assignment-is-optional)
   - [Your own router](#your-own-router)
   - [Your own employee directory](#your-own-employee-directory)
+- [Identifier types](#identifier-types)
 - [App events, adopting calls and drains](#app-events-adopting-calls-and-drains)
   - [`AppEvent` is a struct with a `kind`](#appevent-is-a-struct-with-a-kind)
   - [Handing calls to the app in authoritative mode](#handing-calls-to-the-app-in-authoritative-mode)
@@ -841,6 +842,28 @@ employee, and each `register_employee_connection`) and each connection that
 ends (`connection_ended`, which must return at once). A directory that keeps its
 own records may ignore both.
 
+## Identifier types
+
+This section is for code that reads or builds the ID types in
+`rvoip_core::ids` (also `rvoip_core_traits::ids`), such as `SessionId`,
+`TenantId`, `ParticipantId` or `MessageId`.
+
+Their field is private, as `ConnectionId`'s and `ConversationId`'s already
+was. Read the text with `as_str()` and build an ID with `from_string`:
+
+```rust,ignore
+// Before
+let text: &str = &session_id.0;
+let id = SessionId(text.to_string());
+
+// After
+let text: &str = session_id.as_str();
+let id = SessionId::from_string(text);
+```
+
+The text, `Display`, the redacted `Debug`, equality, ordering, hashing and the
+serde form are the same as in 0.5.
+
 ## App events, adopting calls and drains
 
 This section is for applications that read `RvoipApp::subscribe_events`, use
@@ -1023,6 +1046,9 @@ rg 'escalate_to_voice|BridgeEvidence|CallEstablished' --type rust
 
 # Routing and assignment
 rg '\.assignment\(|assigned_employee|ConversationStarted|AssignmentPolicy::' --type rust
+
+# Identifier types
+rg '\b(SessionId|AiSessionId|StreamId|MessageId|ParticipantId|IdentityId|DeviceId|BridgeId|MediaRouteId|TenantId|RecordingId|ListenerId|AttachmentId|AiAttachmentId|PlaybackId|TranscriptionId|TransferAttemptId)\(' --type rust
 
 # App events, adopting calls and drains
 rg 'AppEvent::|InboundCallAccepted|AuthoritativeIngressConfig \{' --type rust

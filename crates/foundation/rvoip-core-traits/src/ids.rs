@@ -12,13 +12,14 @@ use uuid::Uuid;
 macro_rules! id_type {
     ($name:ident, $prefix:expr) => {
         #[derive(Clone, Eq, Hash, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-        pub struct $name(pub String);
+        pub struct $name(String);
 
         impl $name {
             pub fn new() -> Self {
                 Self(format!("{}_{}", $prefix, Uuid::new_v4().simple()))
             }
 
+            /// An ID with this text.
             pub fn from_string(s: impl Into<String>) -> Self {
                 Self(s.into())
             }
@@ -278,6 +279,27 @@ mod lifecycle_fence_tests {
         drop(queued);
         assert!(weak.upgrade().is_none());
     }
+    #[test]
+    fn minted_text_keeps_its_form() {
+        let plain = SessionId::new();
+        let (prefix, hex) = plain.as_str().split_at(5);
+        assert_eq!(prefix, "sess_");
+        assert_eq!(hex, Uuid::parse_str(hex).unwrap().simple().to_string());
+        let fenced = ConnectionId::new().to_string();
+        let parts: Vec<_> = fenced.split('_').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "conn");
+        assert_eq!(
+            parts[1],
+            Uuid::parse_str(parts[1]).unwrap().simple().to_string()
+        );
+        let next = ConnectionId::new().to_string();
+        let sequence = |text: &str| u64::from_str_radix(text.rsplit('_').next().unwrap(), 16);
+        assert_eq!(parts[2].len(), 16);
+        // Other tests may mint in between, so the sequence only grows.
+        assert!(sequence(&next).unwrap() > sequence(&fenced).unwrap());
+    }
+
     #[test]
     fn minted_identity_is_unique_across_concurrent_issuers() {
         let threads: Vec<_> = (0..8)
