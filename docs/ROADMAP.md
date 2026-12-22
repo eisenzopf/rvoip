@@ -798,7 +798,8 @@ directory and a placeholder `UctpConfig`.
 **Gap:**
 - [x] Pluggable routing, directory and assignment: `CallRouter`, optional
   assignment and `EmployeeDirectory`.
-- [ ] Real UCTP configuration and start-up.
+- [x] Real UCTP configuration and start-up: a WebSocket listener, TLS off
+  loopback, and a role hook that makes a peer an employee.
 
 **Depends on:** `RvoipApp` multi-call runtime.
 

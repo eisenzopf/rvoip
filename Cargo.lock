@@ -7336,6 +7336,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
+ "rustls",
  "rvoip-amazon-a2a",
  "rvoip-auth-core",
  "rvoip-client",
@@ -7353,12 +7354,14 @@ dependencies = [
  "rvoip-webrtc",
  "rvoip-websocket",
  "rvoip-webtransport",
+ "serde_json",
  "serial_test",
  "thiserror 2.0.21",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

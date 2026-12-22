@@ -318,6 +318,15 @@ pub(super) struct LegCleanups {
 
 impl LegCleanups {
     fn spawn(self: &Arc<Self>, work: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_within(LEG_END_TIMEOUT, work);
+    }
+
+    /// Run `work` for at most `limit`, counted until it is done.
+    pub(super) fn spawn_within(
+        self: &Arc<Self>,
+        limit: Duration,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             // No runtime: the process is going away, and core with it.
             return;
@@ -325,7 +334,7 @@ impl LegCleanups {
         self.running.fetch_add(1, Ordering::AcqRel);
         let cleanups = Arc::clone(self);
         runtime.spawn(async move {
-            let _ = tokio::time::timeout(LEG_END_TIMEOUT, work).await;
+            let _ = tokio::time::timeout(limit, work).await;
             if cleanups.running.fetch_sub(1, Ordering::AcqRel) == 1 {
                 cleanups.idle.notify_waiters();
             }

@@ -11,6 +11,9 @@ mod leg;
 #[cfg(test)]
 mod multi_call_tests;
 mod routing;
+mod uctp;
+#[cfg(test)]
+mod uctp_tests;
 
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
 pub use leg::{ConnectedLeg, LegEndReason};
@@ -36,6 +39,7 @@ use axum::{
 };
 use call::CallRegistry;
 use dashmap::DashMap;
+use rvoip_auth_core::BearerValidator;
 use rvoip_core::adapter::{ConnectionAdapter, EndReason};
 use rvoip_core::config::Config as CoreConfig;
 use rvoip_core::events::Event;
@@ -98,9 +102,9 @@ pub enum AppError {
         reason: String,
     },
 
-    /// A requested transport is not available in the first app-layer runtime.
-    #[error("unsupported app transport: {0}")]
-    UnsupportedTransport(&'static str),
+    /// The UCTP listener failed to start.
+    #[error("UCTP error: {0}")]
+    Uctp(String),
 
     /// A role, capability, or routing decision was rejected by policy.
     #[error("policy rejected request: {0}")]
@@ -784,18 +788,69 @@ impl SipConfig {
     }
 }
 
-/// UCTP server configuration placeholder for app routing policy.
-#[derive(Clone, Debug)]
+/// A UCTP listener over WebSocket.
+///
+/// Every peer authenticates with a bearer token, checked by the validator.
+/// A peer that then invites a Session is a caller. It goes through the same
+/// admission as SIP and WebRTC callers, unless
+/// [`RvoipAppBuilder::uctp_role`] says it is an employee: an employee is
+/// added to the directory, reachable by [`Call::connect_employee`], and never
+/// becomes a call.
+///
+/// The listener needs TLS unless it is bound to a loopback address. Use
+/// [`Self::tls`], or [`Self::allow_plaintext`] when TLS ends in front of the
+/// app, for example at a load balancer.
+#[derive(Clone)]
 pub struct UctpConfig {
     bind: String,
+    validator: Arc<dyn BearerValidator>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    allow_plaintext: bool,
 }
 
 impl UctpConfig {
-    /// Bind a future UCTP service to `addr`.
-    pub fn bind(addr: impl Into<String>) -> Self {
-        Self { bind: addr.into() }
+    /// Listen for UCTP over WebSocket on `bind`, checking each peer's bearer
+    /// token with `validator`.
+    pub fn websocket(bind: impl Into<String>, validator: Arc<dyn BearerValidator>) -> Self {
+        Self {
+            bind: bind.into(),
+            validator,
+            tls: None,
+            allow_plaintext: false,
+        }
+    }
+
+    /// Serve `wss://` with this TLS configuration.
+    #[must_use]
+    pub fn tls(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls = Some(config);
+        self
+    }
+
+    /// Serve plain `ws://` on an address that is not loopback.
+    ///
+    /// Only for a deployment where TLS ends in front of the app. Bearer
+    /// tokens and messages otherwise cross the network in the clear.
+    #[must_use]
+    pub const fn allow_plaintext(mut self) -> Self {
+        self.allow_plaintext = true;
+        self
     }
 }
+
+impl std::fmt::Debug for UctpConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UctpConfig")
+            .field("bind", &self.bind)
+            .field("tls", &self.tls.is_some())
+            .field("allow_plaintext", &self.allow_plaintext)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Decides whether an authenticated UCTP peer is an employee or a customer.
+pub(crate) type UctpRoleHook = Arc<dyn Fn(&AuthenticatedPrincipal) -> Role + Send + Sync>;
 
 /// Employee admission policy.
 #[derive(Clone, Debug, Default)]
@@ -1021,6 +1076,9 @@ pub enum RejectCause {
     RouterFailed,
     /// The call's Conversation or Session could not be opened. SIP `500`.
     Failed,
+    /// A UCTP peer is an employee the app does not allow, or
+    /// [`RvoipAppBuilder::uctp_role`] panicked on it. UCTP `403`.
+    Employee,
 }
 
 /// How [`RvoipApp::adopt`] sets up a call.
@@ -1054,6 +1112,8 @@ pub struct RvoipAppAddresses {
     pub webrtc_ws: Option<SocketAddr>,
     /// SIP listener/registrar address, when configured.
     pub sip: Option<SocketAddr>,
+    /// UCTP WebSocket listener address, when configured.
+    pub uctp: Option<SocketAddr>,
 }
 
 /// Resolved voice target for an employee.
@@ -1262,6 +1322,7 @@ pub struct RvoipAppBuilder {
     webrtc: Option<WebRtcConfig>,
     sip: Option<SipConfig>,
     uctp: Option<UctpConfig>,
+    uctp_role: Option<UctpRoleHook>,
     employees: EmployeePolicy,
     customers: CustomerPolicy,
     router: Option<Arc<dyn CallRouter>>,
@@ -1299,9 +1360,34 @@ impl RvoipAppBuilder {
         self
     }
 
-    /// Configure UCTP admission policy.
+    /// Start a UCTP listener.
+    ///
+    /// UCTP customers are callers like any other, so [`Self::customers`]
+    /// must allow [`Transport::Uctp`] for them to be taken.
     pub fn uctp(mut self, config: UctpConfig) -> Self {
         self.uctp = Some(config);
+        self
+    }
+
+    /// Decide the role of each authenticated UCTP peer that invites a
+    /// Session. Every peer is a [`Role::Customer`] unless this says otherwise.
+    ///
+    /// An employee is known by its principal's subject, which
+    /// [`Self::employees`] must allow. It is added to the directory as an
+    /// active connection, so [`Call::connect_employee`] can bridge it into a
+    /// call, and it is removed when it disconnects. It never becomes a call
+    /// and takes no call slot. While the app drains, employees are turned
+    /// away like callers.
+    ///
+    /// The hook runs once per invite, before the caller waits for anything,
+    /// so it should only look at the principal. A hook that panics turns the
+    /// peer away. It does not apply in authoritative mode, where the owner
+    /// admits every connection.
+    pub fn uctp_role<F>(mut self, role: F) -> Self
+    where
+        F: Fn(&AuthenticatedPrincipal) -> Role + Send + Sync + 'static,
+    {
+        self.uctp_role = Some(Arc::new(role));
         self
     }
 
@@ -1515,12 +1601,10 @@ impl RvoipAppBuilder {
 
     /// Build and start configured services.
     pub async fn build(self) -> AppResult<RvoipApp> {
-        if let Some(uctp) = self.uctp {
-            let _bind = uctp.bind;
-            return Err(AppError::UnsupportedTransport(
-                "automatic UCTP service startup is not wired into rvoip::app yet",
-            ));
-        }
+        let uctp_bind = match &self.uctp {
+            Some(uctp) => Some(uctp::check_bind(uctp)?),
+            None => None,
+        };
 
         if let Some(employee) = &self.fixed_assignment {
             if !self.employees.allows(employee) {
@@ -1854,6 +1938,19 @@ impl RvoipAppBuilder {
             "CALL_ASSIGNED_EMPLOYEE".into()
         };
 
+        let uctp = match (self.uctp, uctp_bind) {
+            (Some(config), Some(bind)) => {
+                let adapter = uctp::start(config, bind, &orchestrator).await?;
+                addresses.uctp = Some(adapter.local_addr());
+                Some(uctp::UctpState::new(
+                    adapter,
+                    self.uctp_role
+                        .unwrap_or_else(|| Arc::new(|_: &AuthenticatedPrincipal| Role::Customer)),
+                ))
+            }
+            _ => None,
+        };
+
         // Retain the initial receiver until the application subscribes. This
         // preserves events emitted between listener startup and the caller's
         // first `subscribe_events()` call.
@@ -1864,6 +1961,7 @@ impl RvoipAppBuilder {
             directory,
             contact_resolver,
             webrtc_adapter: webrtc_adapter.clone(),
+            uctp,
             tenant_id: TenantId::from_string(tenant),
             router: self.router,
             router_timeout: self.router_timeout,
@@ -1895,27 +1993,29 @@ impl RvoipAppBuilder {
             loops.extend(spawn_call_dispatcher(Arc::clone(&state), ingress));
         }
 
-        let mut http_task = None;
-        if let Some(http) = self.http {
-            let ws_url = addresses
-                .webrtc_ws
-                .map(|addr| format!("ws://{addr}"))
-                .unwrap_or_default();
-            let (addr, task) = spawn_static_server(http, ws_url).await?;
-            addresses.http = Some(addr);
-            http_task = Some(task);
-        }
-
-        Ok(RvoipApp {
+        // Built before the last fallible step, so that a failure drops it,
+        // which stops everything already started.
+        let mut app = RvoipApp {
             state,
             initial_events: StdMutex::new(Some(initial_app_events)),
             authoritative_ingress: StdMutex::new(authoritative_ingress),
             _webrtc_server: webrtc_server,
             _sip_coordinator: sip_coordinator,
-            http_task,
+            http_task: None,
             loops,
             addresses,
-        })
+        };
+        if let Some(http) = self.http {
+            let ws_url = app
+                .addresses
+                .webrtc_ws
+                .map(|addr| format!("ws://{addr}"))
+                .unwrap_or_default();
+            let (addr, task) = spawn_static_server(http, ws_url).await?;
+            app.addresses.http = Some(addr);
+            app.http_task = Some(task);
+        }
+        Ok(app)
     }
 }
 
@@ -1926,6 +2026,7 @@ impl Default for RvoipAppBuilder {
             webrtc: None,
             sip: None,
             uctp: None,
+            uctp_role: None,
             employees: EmployeePolicy::default(),
             customers: CustomerPolicy::default(),
             router: None,
@@ -2050,10 +2151,17 @@ impl RvoipApp {
     /// running. Wait for [`Self::call_count`] to reach zero, or call
     /// [`Self::drain_for_shutdown`] to end the rest.
     ///
+    /// A UCTP listener closes its port. Peers already connected stay, and
+    /// employees among them stay reachable, but an invite from any of them
+    /// is refused like a new caller.
+    ///
     /// Core keeps working: this does not stop its adapter event handling,
     /// which [`Self::drain_for_shutdown`] does last.
     pub async fn drain(&self, budget: Duration) -> DrainOutcome {
         self.state.draining.store(true, Ordering::Release);
+        if let Some(uctp) = &self.state.uctp {
+            uctp.adapter.begin_drain();
+        }
         let completed = tokio::time::timeout(budget, self.state.leg_cleanups.wait())
             .await
             .is_ok();
@@ -2078,14 +2186,20 @@ impl RvoipApp {
     /// through the bounded provider teardown, so every quota slot returns.
     /// Session draining gets three quarters of the budget. The app then waits
     /// for every call to be released, while core still handles the hang-ups
-    /// that ending the Sessions caused. Last, prepared outbound connections
-    /// and core's connection lifecycle tasks, including adapter event
-    /// handling, are drained, within the rest of the budget.
+    /// that ending the Sessions caused. A UCTP listener then releases its
+    /// employees' Sessions and stops, disconnecting every peer. Last,
+    /// prepared outbound connections and core's connection lifecycle tasks,
+    /// including adapter event handling, are drained, within the rest of the
+    /// budget.
     ///
     /// Terminal: adapter registration and new connection-side work are
     /// rejected afterwards.
     pub async fn drain_for_shutdown(&self, budget: Duration) -> DrainOutcome {
         self.state.draining.store(true, Ordering::Release);
+        let uctp = self.state.uctp.as_ref();
+        if let Some(uctp) = uctp {
+            uctp.adapter.begin_drain();
+        }
         let orchestrator = &self.state.orchestrator;
         let deadline = tokio::time::Instant::now() + budget;
         let sessions = orchestrator
@@ -2101,6 +2215,21 @@ impl RvoipApp {
         })
         .await
         .is_ok();
+        // Employees' desks were Sessions too, so they are over; release
+        // them, then stop the listener and every peer still on it.
+        let uctp_stopped = match uctp {
+            Some(uctp) => {
+                uctp.close_all(orchestrator);
+                tokio::time::timeout_at(deadline, async {
+                    uctp.closed().await;
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    uctp.adapter.shutdown(left).await
+                })
+                .await
+                .unwrap_or(false)
+            }
+            None => true,
+        };
         orchestrator.drain_prepared_outbound_connections().await;
         let lifecycle_completed =
             tokio::time::timeout_at(deadline, orchestrator.drain_connection_lifecycle_tasks())
@@ -2109,12 +2238,14 @@ impl RvoipApp {
         let calls_remaining = self.state.calls.len();
         DrainOutcome {
             completed: calls_released
+                && uctp_stopped
                 && lifecycle_completed
                 && sessions.completed()
                 && calls_remaining == 0,
             calls_remaining,
             remaining_tasks: orchestrator.connection_lifecycle_task_count()
-                + self.state.leg_cleanups.running(),
+                + self.state.leg_cleanups.running()
+                + uctp.map_or(0, uctp::UctpState::closing),
             ai_teardowns_remaining,
             sessions_ended: sessions.sessions.len(),
             sessions_forced: sessions.sessions_forced.len(),
@@ -2145,6 +2276,14 @@ impl RvoipApp {
     /// WebRTC adapter, when WebRTC is configured.
     pub fn webrtc_adapter(&self) -> Option<Arc<WebRtcAdapter>> {
         self.state.webrtc_adapter.clone()
+    }
+
+    /// UCTP WebSocket adapter, when UCTP is configured.
+    pub fn uctp_adapter(&self) -> Option<Arc<rvoip_websocket::UctpWsAdapter>> {
+        self.state
+            .uctp
+            .as_ref()
+            .map(|uctp| Arc::clone(&uctp.adapter))
     }
 
     /// Register an already-authenticated employee connection in the app directory.
@@ -2193,7 +2332,8 @@ impl Drop for RvoipApp {
     /// Stop the app: its event loops end, core refuses new callers because
     /// nobody reads its admission gate, and every call ends as
     /// [`CallEndReason::AppStopped`] and is cleaned up by its own task, which
-    /// hangs up its legs and releases it. Returns at once.
+    /// hangs up its legs and releases it. A UCTP listener stops and
+    /// disconnects its peers. Returns at once.
     fn drop(&mut self) {
         let state = &self.state;
         state.draining.store(true, Ordering::Release);
@@ -2206,6 +2346,9 @@ impl Drop for RvoipApp {
         }
         for call in state.calls.all() {
             call.stop();
+        }
+        if let Some(uctp) = &state.uctp {
+            uctp.stop(&state.orchestrator);
         }
     }
 }
@@ -2339,6 +2482,8 @@ struct AppState {
     directory: Arc<dyn EmployeeDirectory>,
     contact_resolver: Option<RegistrarContactResolver>,
     webrtc_adapter: Option<Arc<WebRtcAdapter>>,
+    /// `None` unless UCTP is configured; nothing UCTP-specific runs then.
+    uctp: Option<uctp::UctpState>,
     tenant_id: TenantId,
     /// `None` takes every caller the limits allow, unassigned, and costs
     /// nothing per call.
@@ -2554,6 +2699,9 @@ fn dispatch_operational_event(state: &AppState, event: &OperationalEvent) {
         _ => return,
     };
     state.directory.connection_ended(&event.connection_id);
+    if let Some(uctp) = &state.uctp {
+        uctp.leave(&state.orchestrator, &event.connection_id);
+    }
     if let Some((_, leg)) = state.legs.remove(&event.connection_id) {
         leg.connection_ended(state, &event.connection_id, reason.clone());
     }
@@ -3241,22 +3389,6 @@ mod tests {
         directory.forget_connection(&old);
         assert_eq!(resolved(&directory), None);
         assert!(directory.connections.is_empty());
-    }
-
-    #[tokio::test]
-    async fn uctp_service_startup_fails_explicitly_until_wired() {
-        let result = RvoipApp::builder()
-            .uctp(UctpConfig::bind("127.0.0.1:0"))
-            .employees(EmployeePolicy::named(["alice"]))
-            .router(AssignmentPolicy::fixed("alice"))
-            .build()
-            .await;
-
-        match result {
-            Err(AppError::UnsupportedTransport(_)) => {}
-            Err(other) => panic!("expected unsupported transport, got {other}"),
-            Ok(_) => panic!("UCTP service startup should be explicitly unsupported"),
-        }
     }
 
     #[tokio::test]

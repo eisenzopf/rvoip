@@ -1,7 +1,7 @@
 # `RvoipApp` multi-call design (0.6)
 
-Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 4, 5a and 5c
-are implemented.
+Status: accepted on 2026-12-16 for 0.6. Delivery steps 1 to 5 are
+implemented.
 Roadmap item: "`RvoipApp` multi-call runtime" (was #108).
 
 ## Summary
@@ -61,7 +61,8 @@ message, escalation and call state are not connected to those calls at all.
 ## Not in this design
 
 - Queues, skills routing and wrap-up, beyond leaving a place to plug them in.
-- Starting a UCTP listener. That is the next roadmap item (#113).
+- UCTP over QUIC or WebTransport. Step 5b starts a UCTP listener over
+  WebSocket only.
 - Outbound campaigns, calls that survive a restart, and video.
 
 ## Design
@@ -280,6 +281,22 @@ registry entry come back, and core may keep that call's Conversation.
   handler decides what happens next. The built-in handler ends a voice-only
   call and keeps a chat open.
 - An employee who never answers gives `AppError::EmployeeUnavailable`.
+- UCTP (step 5b). `UctpConfig::websocket(bind, validator)` starts a
+  `UctpWsAdapter` before the app takes calls, with core answering the peers'
+  `conversation.*` requests, each scoped to the Conversations that peer
+  created. Its address is `RvoipAppAddresses::uctp`. It needs TLS
+  (`UctpConfig::tls`) unless it is bound to loopback; `allow_plaintext()` is
+  for TLS that ends in front of the app. Each peer that invites a Session
+  goes to the builder's `uctp_role` hook, `Customer` by default. A customer
+  is a caller like any other, through the same admission gate, and needs
+  `CustomerPolicy` to allow `Transport::Uctp`. An employee, known by its
+  principal's subject and allowed by `EmployeePolicy`, is admitted into a
+  Session of its own, its desk, and added to the directory as an active
+  connection. It is never a call and takes no slot. When it disconnects it
+  leaves the directory, and the desk is ended and released. A panicking
+  hook or an employee the app does not allow is refused with
+  `RejectCause::Employee`. With no UCTP configured nothing of this runs; an
+  app with UCTP checks one transport per caller.
 
 ### 8. Limits and tenants
 
@@ -364,6 +381,12 @@ Since step 5c:
   callers. Every call ends as `CallEndReason::AppStopped` and its own task
   cleans it up as usual; a call still being opened stops itself. Once the
   last call is released nothing of the app is left. Drop never waits.
+- A UCTP listener (step 5b). `drain` closes its port; connected peers stay,
+  and an invite from one of them is refused like any new caller.
+  `drain_for_shutdown` ends the employees' desks with the other Sessions,
+  waits for them to be released, then stops the listener and every peer
+  within what is left of the budget. Dropping the app stops the listener
+  and closes the desks without waiting.
 
 ## Migration from 0.5
 
