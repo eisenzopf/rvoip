@@ -3759,6 +3759,25 @@ impl DialogManager {
         if plan_guard.phase == InviteFailoverPlanPhase::WireUnknown {
             return InviteFailoverRemovalOutcome::NonExpiring;
         }
+        // A provisional response stops failover. A live INVITE still needs
+        // its transaction-to-dialog mapping for a late final answer and ACK.
+        // Cancellation or a final response schedules normal terminal expiry.
+        if expired
+            && plan_guard.phase == InviteFailoverPlanPhase::Active
+            && plan_guard
+                .active_payload
+                .as_ref()
+                .is_some_and(|p| p.provisional_seen)
+            && self
+                .active_invite_failover_by_dialog
+                .get(&plan_guard.dialog_id)
+                .is_some_and(|id| *id.value() == plan_id)
+        {
+            return InviteFailoverRemovalOutcome::Deferred {
+                wake_at: Instant::now() + INVITE_FAILOVER_PLAN_TTL,
+                overflow_evictable: false,
+            };
+        }
         let evictable_overflow = permit_overflow
             && plan_guard.phase.is_overflow_evictable()
             && self.invite_failover_plans.len() > self.invite_failover_plan_capacity;
