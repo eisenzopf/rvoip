@@ -25,5 +25,12 @@ tokio.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zeroize.workspace = true
 
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "ids"
+harness = false
+
 [lints]
 workspace = true
