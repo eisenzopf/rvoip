@@ -53,6 +53,7 @@ impl BearerValidator for DemoBearer {
                 user_id: IdentityId::from_string("id_example"),
                 scopes: vec![SCOPE.into()],
             },
+            trusted_network: None,
         })
     }
 }

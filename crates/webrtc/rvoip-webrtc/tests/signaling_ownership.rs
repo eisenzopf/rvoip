@@ -47,6 +47,7 @@ impl PrincipalTokenAuth {
             expires_at: expired.then(|| chrono::Utc::now() - chrono::Duration::seconds(1)),
             method: AuthenticationMethod::Bearer,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         };
         Ok(AuthContext {
             subject: principal.subject.clone(),

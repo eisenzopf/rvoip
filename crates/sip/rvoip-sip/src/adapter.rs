@@ -1409,6 +1409,9 @@ enum SipInboundContextState {
     Consumed,
 }
 
+// Not boxed: a short-lived return value moved once per inbound call, where a
+// box would add an allocation to every call.
+#[allow(clippy::large_enum_variant)]
 enum SipInboundBinding {
     Observed(Option<AuthenticatedPrincipal>),
     Rejected(InboundContextError),
@@ -7528,6 +7531,7 @@ Signal=5\r\nDuration=160\r\n";
             expires_at: None,
             method: AuthenticationMethod::Bearer,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         }
     }
 
@@ -7581,6 +7585,7 @@ Signal=5\r\nDuration=160\r\n";
             expires_at: None,
             method: rvoip_core_traits::identity::AuthenticationMethod::ApiKey,
             assurance: rvoip_core_traits::identity::IdentityAssurance::Anonymous,
+            trusted_network: None,
         }
     }
 

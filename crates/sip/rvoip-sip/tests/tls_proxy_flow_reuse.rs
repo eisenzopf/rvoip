@@ -186,6 +186,7 @@ impl Fixture {
             expires_at: None,
             method: AuthenticationMethod::ApiKey,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         };
         // The TLS listener must own its probed port: only this run's
         // identity completes the ownership handshake.

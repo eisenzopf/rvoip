@@ -109,6 +109,7 @@ impl WsAuthHook for AdmissionBearerAuth {
                 assurance: IdentityAssurance::Identified {
                     credential_kind: CredentialKind::Oidc,
                 },
+                trusted_network: None,
             }),
         })
     }
@@ -147,6 +148,7 @@ impl WsAuthHook for ExpiringAdmissionBearerAuth {
                 assurance: IdentityAssurance::Identified {
                     credential_kind: CredentialKind::Oidc,
                 },
+                trusted_network: None,
             }),
         })
     }

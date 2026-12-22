@@ -38,6 +38,7 @@ impl Validator {
                 user_id: identity,
                 scopes: self.scopes.clone(),
             },
+            trusted_network: None,
         }
     }
 }

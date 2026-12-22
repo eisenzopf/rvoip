@@ -19,6 +19,7 @@ fn principal_cross_crate_event_redacts_tenant_authorization_context() {
             expires_at: Some(expiry),
             method: AuthenticationMethod::Jwt,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         },
         at: Utc::now(),
     };

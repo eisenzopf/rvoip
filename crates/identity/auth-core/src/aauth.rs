@@ -62,6 +62,7 @@ pub trait ActorTokenValidator: Send + Sync {
             expires_at: None,
             method: AuthenticationMethod::Bearer,
             assurance,
+            trusted_network: None,
         })
     }
 }
@@ -221,6 +222,7 @@ impl AAuthValidator {
             expires_at,
             method: AuthenticationMethod::AAuth,
             assurance,
+            trusted_network: None,
         })
     }
 
@@ -338,6 +340,7 @@ mod tests {
                 expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 method: AuthenticationMethod::AAuth,
                 assurance,
+                trusted_network: None,
             })
         }
     }
@@ -378,6 +381,7 @@ mod tests {
                 expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
                 method: AuthenticationMethod::Bearer,
                 assurance,
+                trusted_network: None,
             })
         }
     }

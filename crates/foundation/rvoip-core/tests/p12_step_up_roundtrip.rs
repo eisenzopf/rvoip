@@ -214,6 +214,7 @@ impl IdentityProvider for AcceptingProvider {
             assurance: IdentityAssurance::Identified {
                 credential_kind: rvoip_core::identity::CredentialKind::OAuth2Dpop,
             },
+            trusted_network: None,
         };
         match token.as_str() {
             "cross-issuer" => principal.issuer = Some("other-issuer".into()),
@@ -296,6 +297,7 @@ async fn track_inbound(tx: &mpsc::Sender<AdapterEvent>, conn: &ConnectionId) {
                 user_id: IdentityId::from_string("id_p12_test"),
                 scopes: vec!["calls:read".into()],
             },
+            trusted_network: None,
         },
     })
     .await
@@ -514,6 +516,7 @@ async fn complete_step_up_rejects_credentials_for_a_different_owner() {
                 user_id: IdentityId::from_string("different-owner"),
                 scopes: vec!["calls:read".into()],
             },
+            trusted_network: None,
         },
     })
     .await

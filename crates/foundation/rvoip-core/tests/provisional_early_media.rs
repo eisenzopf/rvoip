@@ -342,6 +342,7 @@ fn principal() -> AuthenticatedPrincipal {
         expires_at: None,
         method: AuthenticationMethod::MutualTls,
         assurance: IdentityAssurance::Anonymous,
+        trusted_network: None,
     }
 }
 

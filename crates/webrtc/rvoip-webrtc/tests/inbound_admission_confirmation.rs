@@ -43,6 +43,7 @@ fn complete_auth_context(session_hint: Option<&str>) -> AuthContext {
             assurance: IdentityAssurance::Identified {
                 credential_kind: CredentialKind::Oidc,
             },
+            trusted_network: None,
         }),
     }
 }

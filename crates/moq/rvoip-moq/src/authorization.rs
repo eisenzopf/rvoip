@@ -611,6 +611,7 @@ mod tests {
             expires_at: Some(expires_at),
             method: AuthenticationMethod::Jwt,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         }
     }
 
@@ -978,6 +979,7 @@ mod tests {
                 algorithm: "sha-256".into(),
                 value: certificate_fingerprint.into(),
             },
+            trusted_network: None,
         };
         let peer = MoqPeerIdentity::from_principal(&principal);
         let diagnostic = format!("{peer:?}");

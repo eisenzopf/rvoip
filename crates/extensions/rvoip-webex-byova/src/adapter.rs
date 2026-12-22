@@ -474,6 +474,7 @@ impl WebexByovaAdapter {
             // The token identifies the Webex organization's data source,
             // never the human caller.
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         };
         self.routes.insert(connection_id.clone(), route.clone());
         if self

@@ -66,6 +66,7 @@ fn principal(subject: &str, tenant: Option<&str>) -> AuthenticatedPrincipal {
         assurance: IdentityAssurance::Identified {
             credential_kind: CredentialKind::SipDigest,
         },
+        trusted_network: None,
     }
 }
 

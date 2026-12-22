@@ -38,6 +38,7 @@ fn principal(issuer: &str) -> AuthenticatedPrincipal {
         expires_at: None,
         method: AuthenticationMethod::ApiKey,
         assurance: IdentityAssurance::Anonymous,
+        trusted_network: None,
     }
 }
 

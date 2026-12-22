@@ -87,6 +87,7 @@ impl SipRequestIngressAuthorizer for FixtureAuthorizer {
                         credential_kind: CredentialKind::SipDigest,
                     }
                 },
+                trusted_network: None,
             },
         }
     }

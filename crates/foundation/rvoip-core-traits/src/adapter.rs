@@ -1566,6 +1566,7 @@ mod tests {
             expires_at: None,
             method: AuthenticationMethod::ApiKey,
             assurance: IdentityAssurance::Anonymous,
+            trusted_network: None,
         };
         let address: std::net::IpAddr = "192.0.2.24".parse().unwrap();
         let caller = ObservedCallerNumber::new(
@@ -1606,6 +1607,7 @@ mod tests {
             assurance: IdentityAssurance::Identified {
                 credential_kind: crate::identity::CredentialKind::Oidc,
             },
+            trusted_network: None,
         }
     }
 
