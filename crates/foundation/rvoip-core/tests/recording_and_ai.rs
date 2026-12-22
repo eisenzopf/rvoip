@@ -232,7 +232,19 @@ async fn setup_with_quotas(
     Arc<TestStream>,
     ConnectionId,
 ) {
-    let orch = Orchestrator::new(Config::default());
+    setup_with_config(Config::default(), quotas).await
+}
+
+async fn setup_with_config(
+    config: Config,
+    quotas: Option<rvoip_core::config::TenantQuotas>,
+) -> (
+    Arc<Orchestrator>,
+    mpsc::Sender<AdapterEvent>,
+    Arc<TestStream>,
+    ConnectionId,
+) {
+    let orch = Orchestrator::new(config);
     let (adapter, tx, stream) = OneStreamAdapter::new();
     orch.register(adapter).unwrap();
     let tenant = TenantId::new();
@@ -278,6 +290,38 @@ async fn setup_with_quotas(
     .await
     .unwrap();
     (orch, tx, stream, connid)
+}
+
+/// Without a Session vCon there is nothing to refer to.
+#[tokio::test]
+async fn recording_complete_has_no_vcon_ref_without_a_session_vcon() {
+    let mut config = Config::default();
+    config.capture_session_vcon = false;
+    let (orch, _tx, _stream, connid) = setup_with_config(config, None).await;
+    orch.register_recording_sink("plain", Arc::new(VecRecordingSink::new("memory:rec/plain")));
+    let mut events = orch.subscribe_events();
+    let recording = orch
+        .start_recording(RecordingTarget::Connection(connid), "plain")
+        .await
+        .unwrap();
+    orch.stop_recording(recording.clone()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("RecordingComplete arrives")
+            .expect("event channel open");
+        if let Event::RecordingComplete {
+            recording_id,
+            vcon_ref,
+            ..
+        } = event
+        {
+            assert_eq!(recording_id, recording);
+            assert!(vcon_ref.is_none());
+            break;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1533,6 +1577,8 @@ async fn recordings_are_linked_to_the_session_vcon_when_it_is_ready() {
         .unwrap();
 
     let mut ready = None;
+    let mut ready_uuid = None;
+    let mut completed_ref = None;
     let mut linked = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while linked.len() < 2 {
@@ -1541,14 +1587,26 @@ async fn recordings_are_linked_to_the_session_vcon_when_it_is_ready() {
             .expect("VconReady and both links arrive")
             .expect("event channel open");
         match event {
+            Event::RecordingComplete {
+                recording_id,
+                vcon_ref,
+                ..
+            } if recording_id == stopped => completed_ref = vcon_ref,
             Event::VconReady {
-                session_id, handle, ..
-            } if session_id == sid => ready = Some(handle),
+                session_id,
+                handle,
+                uuid,
+                ..
+            } if session_id == sid => {
+                ready = Some(handle);
+                ready_uuid = Some(uuid);
+            }
             Event::RecordingVconLinked {
                 recording_id,
                 session_id,
                 connection_ids,
                 handle,
+                uuid,
                 ..
             } => {
                 let ready = ready.as_ref().expect("links follow VconReady");
@@ -1556,11 +1614,19 @@ async fn recordings_are_linked_to_the_session_vcon_when_it_is_ready() {
                 assert_eq!(connection_ids, vec![connid.clone()]);
                 assert_eq!(handle.url, ready.url);
                 assert_eq!(handle.content_hash, ready.content_hash);
+                assert_eq!(Some(uuid), ready_uuid, "links carry the vCon's uuid");
                 linked.push(recording_id);
             }
             _ => {}
         }
     }
+    // The recording that finished first already named the vCon it would
+    // belong to, and that is the vCon the store now holds.
+    let ready_uuid = ready_uuid.expect("VconReady seen");
+    assert!(
+        matches!(completed_ref, Some(rvoip_core::vcon::VconRef::Local { uuid }) if uuid == ready_uuid),
+        "RecordingComplete.vcon_ref names the Session's vCon"
+    );
     linked.sort_by_key(|id| id.to_string());
     let mut expected = vec![stopped, running];
     expected.sort_by_key(|id| id.to_string());
@@ -1873,12 +1939,8 @@ impl rvoip_core::harness::RecordingSink for MixedPathSink {
     }
 
     async fn close(&self) -> RvResult<rvoip_core::harness::RecordingArtifact> {
-        Ok(rvoip_core::harness::RecordingArtifact {
-            url: "memory:mixed".into(),
-            bytes_written: self.order.lock().unwrap().len() as u64,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        Ok(rvoip_core::harness::RecordingArtifact::new("memory:mixed")
+            .with_bytes_written(self.order.lock().unwrap().len() as u64))
     }
 
     fn try_write_now(&self, frame: MediaFrame) -> rvoip_core::harness::RecordingWrite {

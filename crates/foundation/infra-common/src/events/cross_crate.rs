@@ -2959,6 +2959,10 @@ pub enum RvoipCoreCrossCrateEvent {
     RecordingComplete {
         recording_id: String,
         sink: String,
+        /// The uuid of the vCon this recording will belong to; see
+        /// `rvoip_core::events::Event::RecordingComplete`. It may never be
+        /// stored. `None` without a Session vCon.
+        vcon_uuid: Option<String>,
     },
     /// A recording lost audio or could not produce its artifact. `reason` is
     /// a stable lowercase name; no media or sink error text is carried.
@@ -2978,6 +2982,7 @@ pub enum RvoipCoreCrossCrateEvent {
         session_id: String,
         handle_url: String,
         content_hash: String,
+        vcon_uuid: String,
     },
     /// A recording belongs to a Session's finalized vCon; follows that
     /// Session's `VconReady` with the same `handle_url` and `content_hash`.
@@ -2987,6 +2992,7 @@ pub enum RvoipCoreCrossCrateEvent {
         connection_ids: Vec<String>,
         handle_url: String,
         content_hash: String,
+        vcon_uuid: String,
     },
     /// One participant/Connection stretch of a recording; follows that
     /// recording's `RecordingVconLinked`. Times are RFC 3339.
@@ -3422,6 +3428,7 @@ mod tests {
                 connection_ids: vec!["conn-1".into()],
                 handle_url: "memory:vcon/1".into(),
                 content_hash: "hash".into(),
+                vcon_uuid: "vcon-1".into(),
             },
             RvoipCoreCrossCrateEvent::RecordingParticipantProvenance {
                 recording_id: "rec-1".into(),

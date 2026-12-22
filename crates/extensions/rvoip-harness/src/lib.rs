@@ -35,8 +35,9 @@ pub use reference::{
 
 use async_trait::async_trait;
 use rvoip_core_traits::error::Result;
-use rvoip_core_traits::ids::ConnectionId;
+use rvoip_core_traits::ids::{ConnectionId, StreamId};
 use rvoip_core_traits::stream::MediaFrame;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 pub struct NoOpAsrProvider;
@@ -110,15 +111,41 @@ impl DialogSession for ListenOnlySession {
     }
 }
 
+/// Keeps a recording's payload bytes in memory.
+///
+/// The reported duration counts 20 ms per frame, the frame size core
+/// records, on the stream that delivered the most frames, so a recording
+/// of several Connections is not counted twice.
 pub struct VecRecordingSink {
-    inner: Mutex<Vec<u8>>,
+    inner: Mutex<VecRecording>,
     url: String,
 }
+
+#[derive(Default)]
+struct VecRecording {
+    bytes: Vec<u8>,
+    frames: HashMap<StreamId, u64>,
+}
+
+impl VecRecording {
+    fn take(&mut self, frame: &MediaFrame) {
+        self.bytes.extend_from_slice(&frame.payload);
+        match self.frames.get_mut(&frame.stream_id) {
+            Some(count) => *count += 1,
+            None => {
+                self.frames.insert(frame.stream_id.clone(), 1);
+            }
+        }
+    }
+}
+
+/// Duration of one recorded frame.
+const FRAME_MS: u64 = 20;
 
 impl VecRecordingSink {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
-            inner: Mutex::new(Vec::new()),
+            inner: Mutex::new(VecRecording::default()),
             url: url.into(),
         }
     }
@@ -127,35 +154,34 @@ impl VecRecordingSink {
         self.inner
             .lock()
             .expect("vec recording sink lock poisoned")
+            .bytes
             .clone()
     }
 }
 
 #[async_trait]
 impl RecordingSink for VecRecordingSink {
-    async fn write(&self, frame: MediaFrame) -> Result<()> {
-        self.inner
-            .lock()
-            .expect("vec recording sink lock poisoned")
-            .extend_from_slice(&frame.payload);
-        Ok(())
-    }
     /// Appends to the in-memory buffer: no I/O, and the lock is only held
     /// for the copy, so it never waits on a writer.
     fn try_write_now(&self, frame: MediaFrame) -> RecordingWrite {
         self.inner
             .lock()
             .expect("vec recording sink lock poisoned")
-            .extend_from_slice(&frame.payload);
+            .take(&frame);
         RecordingWrite::Done(Ok(()))
+    }
+    async fn write(&self, frame: MediaFrame) -> Result<()> {
+        self.inner
+            .lock()
+            .expect("vec recording sink lock poisoned")
+            .take(&frame);
+        Ok(())
     }
     async fn close(&self) -> Result<RecordingArtifact> {
         let g = self.inner.lock().expect("vec recording sink lock poisoned");
-        Ok(RecordingArtifact {
-            url: self.url.clone(),
-            bytes_written: g.len() as u64,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        let frames = g.frames.values().copied().max().unwrap_or(0);
+        Ok(RecordingArtifact::new(self.url.clone())
+            .with_bytes_written(g.bytes.len() as u64)
+            .with_duration_ms(frames * FRAME_MS))
     }
 }

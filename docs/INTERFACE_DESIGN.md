@@ -492,8 +492,8 @@ Events are emitted on `infra-common::events::GlobalEventCoordinator` (per PRD §
 | `ListenerAttached` / `ListenerDetached` | Tap lifecycle |
 | `MessageReceived` / `MessageSent` / `MessageDelivered` / `MessageRead` | Messaging events |
 | `TranscriptTurn` | Per-turn ASR result with `stream_id`, `speaker`, `text`, `confidence`, `is_final`, `assigned_provider` |
-| `RecordingStarted` / `RecordingStopped` / `RecordingComplete` | Recording lifecycle with sink reference |
-| `VconReady` | Emitted when the in-flight vCon for a Session is validated, serialized, and persisted to `VconStore`. Carries the `VconHandle` (URL + content hash) for retrieval. |
+| `RecordingStarted` / `RecordingStopped` / `RecordingComplete` | Recording lifecycle with sink reference. `RecordingComplete.vcon_ref` is `VconRef::Local { uuid }` for the Session vCon the recording will belong to (a reference that may never be stored), or `None` without one. |
+| `VconReady` | Emitted when the in-flight vCon for a Session is validated, serialized, and persisted to `VconStore`. Carries the `VconHandle` (URL + content hash) for retrieval and the document uuid. |
 | `VconRedacted` | Records a consumer-produced redacted vCon and its predecessor handle; the event/model do not perform redaction. |
 | `IdentityAssuranceChanged` | A Connection's IdentityAssurance level changed mid-Session (e.g., user stepped up from Pseudonymous to Identified via passkey challenge). |
 | `DtmfReceived` | DTMF from far end |

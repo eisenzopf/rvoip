@@ -137,10 +137,13 @@ async fn ending_a_session_emits_vcon_ready_with_resolvable_handle() {
     // VconReady arrives via a tokio::spawn so it may come after
     // SessionEnded on the broadcast bus.
     let ev = next_matching(&mut events, |e| matches!(e, Event::VconReady { .. })).await;
-    let (sid_back, handle) = match ev {
+    let (sid_back, handle, ready_uuid) = match ev {
         Event::VconReady {
-            session_id, handle, ..
-        } => (session_id, handle),
+            session_id,
+            handle,
+            uuid,
+            ..
+        } => (session_id, handle, uuid),
         _ => unreachable!(),
     };
     assert_eq!(sid_back, sid);
@@ -158,6 +161,16 @@ async fn ending_a_session_emits_vcon_ready_with_resolvable_handle() {
 
     let document: rvoip_vcon::Vcon = serde_json::from_slice(&bytes).expect("canonical vCon JSON");
     document.validate().expect("valid vCon");
+    assert_eq!(
+        document.uuid, ready_uuid,
+        "VconReady carries the document uuid"
+    );
+    let by_uuid = store
+        .get_by_uuid(&ready_uuid)
+        .await
+        .unwrap()
+        .expect("found by uuid");
+    assert_eq!(by_uuid.url, handle.url);
     assert_eq!(document.vcon.as_deref(), Some("0.4.0"));
     assert_eq!(document.uuid.get_version(), Some(Version::Custom));
     assert_eq!(document.parties.len(), 2);

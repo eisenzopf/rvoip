@@ -289,12 +289,7 @@ impl RecordingSink for CountingSink {
         RecordingWrite::Done(Ok(()))
     }
     async fn close(&self) -> RvResult<RecordingArtifact> {
-        Ok(RecordingArtifact {
-            url: "memory:rec/counting".into(),
-            bytes_written: 0,
-            duration_ms: 0,
-            content_hash: String::new(),
-        })
+        Ok(RecordingArtifact::new("memory:rec/counting"))
     }
 }
 
