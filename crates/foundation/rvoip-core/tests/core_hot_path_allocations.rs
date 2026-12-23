@@ -446,7 +446,7 @@ fn recording_and_listener_stay_within_their_allocation_budgets() {
     let recorded = run(recording_allocations());
     let listened = run(listener_allocations());
     eprintln!(
-        "per frame: recording {:.2}, listener {:.2}",
+        "per frame: recording {:.2}, listener {:.2}; in all {recorded} and {listened}",
         recorded as f64 / FRAMES as f64,
         listened as f64 / FRAMES as f64
     );
