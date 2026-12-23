@@ -395,8 +395,8 @@ impl fmt::Display for RequestDispatchReason {
 
 /// The final SIP response that rejected an outgoing call.
 ///
-/// Read it from the error a call wait returns with
-/// [`SessionError::call_rejection`]: for example
+/// A call wait returns it as [`SessionError::CallRejected`], also readable
+/// with [`SessionError::call_rejection`]: for example
 /// [`Endpoint::call_and_wait`](crate::api::endpoint::Endpoint::call_and_wait)
 /// on a call answered `486 Busy Here`. It carries the status code only. The
 /// peer's own reason phrase, addresses and headers are not part of it, so it
@@ -423,34 +423,8 @@ impl CallRejection {
         }
     }
 
-    /// Prefixes of the [`SessionError::Other`] texts that report a rejected
-    /// call from a lifecycle wait. Each is followed by the three-digit status
-    /// and a space. [`call_failed_before`] writes them;
-    /// [`SessionError::call_rejection`] reads them back.
-    const LIFECYCLE_PREFIXES: [&'static str; 4] = [
-        "call failed before answer: ",
-        "call failed before matching provisional progress: ",
-        "call failed before media was negotiated: ",
-        "call failed before media security was negotiated: ",
-    ];
-
-    /// Prefix of the [`SessionError::Other`] text that reports a rejected
-    /// call from a `StreamPeer` event wait. It is followed by the three-digit
-    /// status and `": "`. [`stream_call_failed`] writes it.
-    const STREAM_PREFIX: &'static str = "Call failed with ";
-
     fn from_status(status: u16) -> Option<Self> {
         (300..=699).contains(&status).then_some(Self { status })
-    }
-
-    /// Read the status from the fixed encoding that follows one of this
-    /// type's prefixes: exactly three ASCII digits, then `separator`.
-    fn parse_status(rest: &str, separator: &str) -> Option<Self> {
-        let digits = rest.get(..3)?;
-        if !digits.bytes().all(|byte| byte.is_ascii_digit()) || !rest[3..].starts_with(separator) {
-            return None;
-        }
-        Self::from_status(digits.parse().ok()?)
     }
 }
 
@@ -464,36 +438,39 @@ impl fmt::Display for CallRejection {
 }
 
 /// The error a lifecycle wait returns when the call failed with a final
-/// response before reaching `context`. [`SessionError::call_rejection`]
-/// reads the status back from it.
+/// response before reaching `context`: [`SessionError::CallRejected`] for a
+/// 3xx-6xx rejection, otherwise `Other`.
 pub(crate) fn call_failed_before(
     context: CallWaitContext,
     status_code: u16,
     reason: &str,
 ) -> SessionError {
-    SessionError::Other(format!(
-        "{}{status_code} {reason}",
-        CallRejection::LIFECYCLE_PREFIXES[context as usize]
-    ))
+    match CallRejection::from_status(status_code) {
+        Some(rejection) => SessionError::CallRejected { rejection },
+        None => SessionError::Other(format!(
+            "call failed before {}: {status_code} {reason}",
+            context.as_str()
+        )),
+    }
 }
 
-/// The error a `StreamPeer` event wait returns when the call failed.
-/// [`SessionError::call_rejection`] reads the status back from it.
+/// The error a `StreamPeer` event wait returns when the call failed:
+/// [`SessionError::CallRejected`] for a 3xx-6xx rejection, otherwise
+/// `Other`.
 pub(crate) fn stream_call_failed(status_code: u16, reason: &str) -> SessionError {
-    SessionError::Other(format!(
-        "{}{status_code}: {reason}",
-        CallRejection::STREAM_PREFIX
-    ))
+    match CallRejection::from_status(status_code) {
+        Some(rejection) => SessionError::CallRejected { rejection },
+        None => SessionError::Other(format!("Call failed with {status_code}: {reason}")),
+    }
 }
 
-/// What a lifecycle wait was waiting for when the call failed. Each value
-/// indexes [`CallRejection::LIFECYCLE_PREFIXES`].
+/// What a lifecycle wait was waiting for when the call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallWaitContext {
-    Answer = 0,
-    MatchingProvisionalProgress = 1,
-    MediaNegotiated = 2,
-    MediaSecurityNegotiated = 3,
+    Answer,
+    MatchingProvisionalProgress,
+    MediaNegotiated,
+    MediaSecurityNegotiated,
 }
 
 impl CallWaitContext {
@@ -534,7 +511,11 @@ impl fmt::Debug for TextDiagnostic<'_> {
 }
 
 /// Errors returned by the `rvoip-sip` session layer.
+///
+/// New outcomes can be added in a minor release, so a `match` needs a
+/// wildcard arm.
 #[derive(Error)]
+#[non_exhaustive]
 pub enum SessionError {
     /// No session with the given identifier exists in the registry.
     #[error("Session not found: {}", TextDiagnostic(.0))]
@@ -681,6 +662,23 @@ pub enum SessionError {
     /// A flattened/stringly error from a lower layer that has no dedicated variant.
     #[error("Other error: {}", TextDiagnostic(.0))]
     Other(String),
+
+    /// The far end rejected an outgoing call with a final response
+    /// (300-699), for example `486 Busy Here` or `603 Decline`.
+    ///
+    /// Returned by call waits such as
+    /// [`Endpoint::call_and_wait`](crate::api::endpoint::Endpoint::call_and_wait),
+    /// [`SessionHandle::wait_for_answered`](crate::api::handle::SessionHandle::wait_for_answered)
+    /// and [`StreamPeer::wait_for_answered`](crate::api::stream_peer::StreamPeer::wait_for_answered).
+    /// `Display` shows the status code and its standard reason phrase, never
+    /// the text the far end sent. A call that ended or was cancelled before
+    /// the wait finished is still reported as [`Self::Other`].
+    #[error("call rejected: {rejection}")]
+    #[non_exhaustive]
+    CallRejected {
+        /// The final status that rejected the call.
+        rejection: CallRejection,
+    },
 
     /// SIP_API_DESIGN_2 §8 — a builder setter or `with_header` call
     /// staged a header that violates the per-method policy. The most
@@ -841,6 +839,10 @@ impl fmt::Debug for SessionError {
             Self::Other(value) => formatter
                 .debug_tuple("Other")
                 .field(&TextDiagnostic(value))
+                .finish(),
+            Self::CallRejected { rejection } => formatter
+                .debug_struct("CallRejected")
+                .field("rejection", rejection)
                 .finish(),
             Self::HeaderPolicy {
                 method,
@@ -1060,26 +1062,19 @@ impl SessionError {
     }
 
     /// The final SIP response that rejected an outgoing call, when this error
-    /// reports one.
+    /// is [`SessionError::CallRejected`].
     ///
     /// Returned by call waits such as
     /// [`Endpoint::call_and_wait`](crate::api::endpoint::Endpoint::call_and_wait),
     /// [`SessionHandle::wait_for_answered`](crate::api::handle::SessionHandle::wait_for_answered)
     /// and [`StreamPeer::wait_for_answered`](crate::api::stream_peer::StreamPeer::wait_for_answered)
     /// when the call ended with a 3xx–6xx final response: for example status
-    /// 486 for `486 Busy Here`. `None` for every other error. The error's
-    /// `Display` and `Debug` text stay redacted.
+    /// 486 for `486 Busy Here`. `None` for every other error.
     pub fn call_rejection(&self) -> Option<CallRejection> {
-        let SessionError::Other(text) = self else {
-            return None;
-        };
-        if let Some(rest) = text.strip_prefix(CallRejection::STREAM_PREFIX) {
-            return CallRejection::parse_status(rest, ": ");
+        match self {
+            SessionError::CallRejected { rejection } => Some(*rejection),
+            _ => None,
         }
-        CallRejection::LIFECYCLE_PREFIXES
-            .into_iter()
-            .find_map(|prefix| text.strip_prefix(prefix))
-            .and_then(|rest| CallRejection::parse_status(rest, " "))
     }
 }
 
@@ -1645,26 +1640,14 @@ mod request_dispatch_reason_tests {
 
 #[cfg(test)]
 mod call_rejection_tests {
-    use super::{
-        call_failed_before, stream_call_failed, CallRejection, CallWaitContext, SessionError,
-    };
+    use super::{call_failed_before, stream_call_failed, CallWaitContext, SessionError};
 
     fn peer_reason() -> String {
         format!("Gone Fishing {:016x}", rand::random::<u64>())
     }
 
     #[test]
-    fn lifecycle_prefixes_match_each_wait_context() {
-        for wait in CallWaitContext::ALL {
-            assert_eq!(
-                CallRejection::LIFECYCLE_PREFIXES[wait as usize],
-                format!("call failed before {}: ", wait.as_str())
-            );
-        }
-    }
-
-    #[test]
-    fn every_wait_reports_the_rejection_status() {
+    fn every_wait_reports_a_typed_rejection() {
         let reason = peer_reason();
         for status in [486, 603, 488, 302, 699] {
             let mut errors: Vec<_> = CallWaitContext::ALL
@@ -1673,8 +1656,11 @@ mod call_rejection_tests {
                 .collect();
             errors.push(stream_call_failed(status, &reason));
             for error in errors {
-                let rejection = error.call_rejection().expect("a rejection");
+                let SessionError::CallRejected { rejection } = &error else {
+                    panic!("{status} is not CallRejected: {error:?}");
+                };
                 assert_eq!(rejection.status, status);
+                assert_eq!(error.call_rejection(), Some(*rejection));
                 for text in [
                     error.to_string(),
                     format!("{error:?}"),
@@ -1683,61 +1669,50 @@ mod call_rejection_tests {
                 ] {
                     assert!(!text.contains(&reason), "peer text leaked: {text}");
                 }
-                assert!(error
-                    .to_string()
-                    .starts_with("Other error: redacted(bytes="));
             }
         }
     }
 
     #[test]
-    fn standard_phrase_comes_from_the_code_not_the_peer() {
-        let error = call_failed_before(CallWaitContext::Answer, 486, &peer_reason());
-        let rejection = error.call_rejection().unwrap();
+    fn display_gives_the_code_and_its_standard_phrase() {
+        let busy = call_failed_before(CallWaitContext::Answer, 486, &peer_reason());
+        assert_eq!(busy.to_string(), "call rejected: 486 Busy Here");
+        let rejection = busy.call_rejection().unwrap();
         assert_eq!(rejection.standard_reason_phrase(), Some("Busy Here"));
-        assert_eq!(rejection.to_string(), "486 Busy Here");
 
-        let decline = call_failed_before(CallWaitContext::Answer, 603, "")
-            .call_rejection()
-            .unwrap();
-        assert_eq!(decline.standard_reason_phrase(), Some("Decline"));
+        let decline = stream_call_failed(603, "");
+        assert_eq!(decline.to_string(), "call rejected: 603 Decline");
+        assert_eq!(
+            format!("{decline:?}"),
+            "CallRejected { rejection: CallRejection { status: 603 } }"
+        );
 
-        let custom = stream_call_failed(499, &peer_reason())
-            .call_rejection()
-            .unwrap();
+        let custom = stream_call_failed(499, &peer_reason());
+        assert_eq!(custom.to_string(), "call rejected: 499");
+        let custom = custom.call_rejection().unwrap();
         assert_eq!(custom.status, 499);
         assert_eq!(custom.standard_reason_phrase(), None);
-        assert_eq!(custom.to_string(), "499");
     }
 
     #[test]
-    fn unrelated_errors_carry_no_rejection() {
+    fn other_outcomes_are_not_rejections() {
         for error in [
-            // Not a final rejection status.
             call_failed_before(CallWaitContext::Answer, 200, "OK"),
             call_failed_before(CallWaitContext::Answer, 180, "Ringing"),
             call_failed_before(CallWaitContext::Answer, 0, "synthesized"),
             call_failed_before(CallWaitContext::Answer, 1486, "too long"),
             stream_call_failed(700, "out of range"),
-            // Same words, other variants or shapes.
-            SessionError::Other("call failed before answer: 4x6 Busy".into()),
-            SessionError::Other("call failed before answer: 486".into()),
-            SessionError::Other("call failed before dinner: 486 Busy".into()),
-            SessionError::Other("incoming call failed before cancellation: 486 Busy".into()),
+        ] {
+            assert!(matches!(error, SessionError::Other(_)), "{error:?}");
+            assert_eq!(error.call_rejection(), None, "{error:?}");
+        }
+        // Text that looks like the old encoding is only text.
+        for error in [
+            SessionError::Other("call failed before answer: 486 Busy".into()),
+            SessionError::Other("Call failed with 486: Busy".into()),
             SessionError::Other("call ended before answer: 486 Busy".into()),
-            SessionError::Other("Call failed with 486 Busy".into()),
-            SessionError::InternalError("call failed before answer: 486 Busy".into()),
-            SessionError::DialogError("Call failed with 486: Busy".into()),
-            SessionError::RegistrationFailed("486".into()),
-            SessionError::Other("call reached terminal state before answer".into()),
         ] {
             assert_eq!(error.call_rejection(), None, "{error:?}");
         }
-    }
-
-    #[test]
-    fn non_ascii_after_prefix_does_not_panic() {
-        let error = SessionError::Other("call failed before answer: 4é6 Busy".into());
-        assert_eq!(error.call_rejection(), None);
     }
 }

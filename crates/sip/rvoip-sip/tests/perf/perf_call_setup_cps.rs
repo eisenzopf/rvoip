@@ -310,6 +310,8 @@ fn classify_bye_failure(error: &rvoip_sip::SessionError) -> (&'static str, &'sta
         | SessionError::Other(_)
         | SessionError::HeaderPolicy { .. }
         | SessionError::MissingRequiredHeader { .. } => ("other", "other"),
+        SessionError::CallRejected { .. } => ("call_rejected", "other"),
+        _ => ("other", "other"),
     }
 }
 

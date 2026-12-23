@@ -243,6 +243,8 @@
 //!         eprintln!("Internal error: {}", message);
 //!         // Log for debugging, potentially restart client
 //!     },
+//!     // Later releases can add error kinds.
+//!     Err(error) => eprintln!("Call failed: {}", error),
 //! }
 //! # Ok(())
 //! # }

@@ -37,6 +37,8 @@
 //!         Err(ApiError::Internal { message }) => {
 //!             eprintln!("Internal error (please report): {}", message);
 //!         },
+//!         // Later releases can add error kinds.
+//!         Err(error) => eprintln!("Unexpected error: {}", error),
 //!     }
 //! }
 //! ```
@@ -131,6 +133,7 @@ pub type ApiResult<T> = Result<T, ApiError>;
 /// - System resource issues
 /// - Programming errors
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum ApiError {
     /// Configuration error
     ///
