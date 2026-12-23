@@ -37,6 +37,8 @@
 //!         Err(ApiError::Internal { message }) => {
 //!             eprintln!("Internal error (please report): {}", message);
 //!         },
+//!         // Later releases can add error kinds.
+//!         Err(error) => eprintln!("Unexpected error: {}", error),
 //!     }
 //! }
 //! ```
