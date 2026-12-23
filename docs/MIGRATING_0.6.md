@@ -38,6 +38,12 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [`try_write_now` is required](#try_write_now-is-required)
   - [Building a `RecordingArtifact`](#building-a-recordingartifact)
   - [`RecordingComplete.vcon_ref` names the Session vCon](#recordingcompletevcon_ref-names-the-session-vcon)
+- [Calls in `RvoipApp`](#calls-in-rvoipapp)
+  - [`on_message` receives a `Call`](#on_message-receives-a-call)
+  - [What the app now takes care of](#what-the-app-now-takes-care-of)
+  - [Your own adapters](#your-own-adapters)
+  - [Readiness probes](#readiness-probes)
+  - [Tenants](#tenants)
 - [Employees on a call](#employees-on-a-call)
   - [`connect_employee` replaces `escalate_to_voice`](#connect_employee-replaces-escalate_to_voice)
   - [When the employee leaves](#when-the-employee-leaves)
@@ -57,6 +63,8 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [`UctpConfig::websocket` replaces `UctpConfig::bind`](#uctpconfigwebsocket-replaces-uctpconfigbind)
   - [TLS off loopback](#tls-off-loopback)
   - [Employees over UCTP](#employees-over-uctp)
+- [UCTP conversations](#uctp-conversations)
+- [Principals from a trusted network](#principals-from-a-trusted-network)
 - [Upgrade checklist](#upgrade-checklist)
 
 ## Update the dependency
@@ -760,6 +768,96 @@ Treat it as a reference, not a document:
 unchanged: `get_by_uuid` defaults to finding nothing, so override it if your
 store can look vCons up by uuid.
 
+## Calls in `RvoipApp`
+
+This section is for every application that builds an `RvoipApp`. In 0.5 all
+callers shared one Conversation and one Session. Now each caller is a `Call` of
+its own, with its own Conversation, Session and cleanup.
+
+### `on_message` receives a `Call`
+
+`ConversationContext` is removed:
+
+```rust,ignore
+// Before
+RvoipApp::builder().on_message(|ctx, message| async move {
+    ctx.reply("alice", format!("You said {}", message.text)).await
+})
+
+// After
+RvoipApp::builder().on_message(|call, message| async move {
+    call.send_text(format!("You said {}", message.text)).await
+})
+```
+
+| In 0.5 | In 0.6 |
+|---|---|
+| `ctx.reply(from, text)` | `call.send_text(text)`; `from` was ignored |
+| `ctx.conversation_id()` | `call.conversation_id()`, which returns a reference |
+| `ctx.assigned_employee()` | `call.assigned_employee()`, an [`Option`](#assignment-is-optional) |
+| `ctx.escalate_to_voice()` | [`call.connect_employee(name)`](#connect_employee-replaces-escalate_to_voice) |
+| `app.escalate_assigned_voice()` | `connect_employee` on the call you mean, from `app.calls()` or `app.call(&id)` |
+
+Sending to a call that is over returns `AppError::CallEnded`; in 0.5 it silently
+succeeded. `AppError` is `#[non_exhaustive]`, so a `match` on it needs a wildcard
+arm.
+
+To own a call from start to end, use the new `RvoipAppBuilder::on_call` instead
+of `on_message`. An app has one or the other.
+
+### What the app now takes care of
+
+Except where noted, this is about an app that does not use authoritative
+ingress.
+
+- An app takes at most 1,000 calls at a time. Set another limit with
+  `RvoipAppBuilder::max_calls`. A SIP caller beyond it gets 503.
+- Read the dialed number and the captured headers from `call.caller()`. The app
+  takes them when it admits the call, so `Orchestrator::take_inbound_context` no
+  longer returns them.
+- A call's history is deleted when the call ends, and core records no vCon for
+  it, so `VconReady` is not emitted. Save what you need in your handler.
+- Core's bounded lifecycles are on. If you open Conversations of your own through
+  `app.orchestrator()`, close them and call `release_closed_conversation`, or
+  they count against a fixed budget. `recover_conversations` is not available.
+- A call that fails is reported with fixed text, such as
+  `EndReason::Failed { detail: "SIP 486" }`, never with what the peer sent.
+
+### Your own adapters
+
+An app that runs its own calls accepts only adapters that support core's
+fail-closed admission. The SIP, WebRTC and UCTP adapters the app starts do.
+Registering any other on `app.orchestrator()` fails with
+`FAIL_CLOSED_INBOUND_REQUIRED`. In your adapter:
+
+```rust,ignore
+fn lifecycle_capabilities(&self) -> AdapterLifecycleCapabilities {
+    AdapterLifecycleCapabilities::FAIL_CLOSED_INBOUND
+}
+```
+
+Return it only if the adapter keeps the promise: `is_connection_live` is exact,
+terminal events go to the sink given to `install_lifecycle_sink` when the event
+queue cannot take them, and an inbound connection is published before any other
+event for it.
+
+`rvoip-amazon-a2a` does not support this yet. Register it on an `Orchestrator`
+of its own.
+
+### Readiness probes
+
+`IngressHealth::admits_new_work` turns false only when core's operational event
+stream is lost. In 0.5 a slow event subscriber could turn it false too. That is
+now the separate field `observational_loss`: no call is affected, but a reader of
+`subscribe_events` may have missed events.
+
+### Tenants
+
+A call belongs to its caller's authenticated tenant, or else to the app's
+tenant, which is `"default"` unless you set `RvoipAppBuilder::tenant`. In 0.5 it
+was a random ID per process. Quotas set with `Orchestrator::set_tenant_quotas`
+therefore apply now, and a SIP caller over one gets 503.
+
 ## Employees on a call
 
 This section is for applications that connect callers to employees with
@@ -767,13 +865,13 @@ This section is for applications that connect callers to employees with
 
 ### `connect_employee` replaces `escalate_to_voice`
 
-`Call::escalate_to_voice()` always reached the assigned employee and returned a
-`BridgeEvidence`. `Call::connect_employee(name)` takes the employee's name and
+`ConversationContext::escalate_to_voice()` always reached the assigned employee
+and returned a `BridgeEvidence`. `Call::connect_employee(name)` takes the employee's name and
 returns a `ConnectedLeg`, which carries the same IDs through methods.
 
 ```rust,ignore
 // Before
-let bridge = call.escalate_to_voice().await?;
+let bridge = ctx.escalate_to_voice().await?;
 println!("{}", bridge.employee_connection);
 
 // After
@@ -818,7 +916,7 @@ tells a WebRTC chat caller that the employee has left.
   (`register_employee_connection`) is on one call at a time; a second call
   gets `AppError::EmployeeBusy`. That connection leaves the directory when it
   ends, and the newest connection of an employee is preferred.
-- Match `AppError` with a wildcard arm; it gained two variants.
+- Match `AppError` with a wildcard arm; these are new variants.
 
 ## Routing and assignment
 
@@ -844,7 +942,8 @@ An app without a router takes every caller its limits allow and assigns none.
 In 0.5 the app picked one of the named employees when no assignment was set;
 add `.router(AssignmentPolicy::fixed(name))` to keep that.
 
-- `Call::assigned_employee()` returns `Option<String>` instead of `&str`.
+- `Call::assigned_employee()` returns `Option<String>`; the 0.5 method on
+  `ConversationContext` returned a `String`.
 - `AppEvent::ConversationStarted` has `assigned_employee: Option<String>`, and
   `AssignmentChanged` is emitted only for a call with an assignment.
 - `Call::assign(employee)` assigns a call later, to an employee the
@@ -1070,6 +1169,68 @@ through `contact_added` and `connection_ended`.
 `drain` closes the listener's port and leaves connected peers alone;
 `drain_for_shutdown` and dropping the app disconnect every peer.
 
+## UCTP conversations
+
+This section is for applications whose UCTP peers send `conversation.create`,
+`conversation.list` or `conversation.close`, and for adapters built on
+`rvoip-uctp`.
+
+A Conversation that a peer creates now belongs to that peer's authenticated
+principal and carries its tenant. `list` returns only the peer's own
+Conversations, and `close`, or a `create` that names an existing `cid`, works
+only on them. Any other `cid` is answered `404 not-found`, and a `tenant_id`
+other than the principal's own is answered `403`. The QUIC, WebSocket and
+WebTransport adapters do this without configuration.
+
+- Clients send an empty `tenant_id`, or their own tenant.
+- To let peers reach every Conversation of their own issuer and tenant, call
+  `set_conversation_visibility(&orchestrator, ConversationVisibility::Tenant)`.
+- `conversation.close` also [hangs up the calls](#end_session-hangs-up-the-calls)
+  of the Conversation.
+- `UctpError` is `#[non_exhaustive]` and gained `NotFound` and `Forbidden`. Add a
+  wildcard arm where you match it.
+
+An adapter of your own says which peer a command comes from:
+
+```rust,ignore
+// Before
+consume_conversation_event(orchestrator.as_ref(), event).await
+
+// After
+let principal = is_conversation_command(&event)
+    .then(|| coordinator.authenticated_principal())
+    .flatten();
+let requester = ConversationRequester::new(principal.as_ref());
+consume_conversation_event(orchestrator.as_ref(), requester, event).await
+```
+
+If your application chose the `cid`, for example in a create hook, add
+`.with_app_chosen_cid()` so that the peer may join that Conversation.
+
+## Principals from a trusted network
+
+This section is for code that builds or inspects an `AuthenticatedPrincipal`.
+
+A SIP caller admitted by its address now always has the method
+`AuthenticationMethod::TrustedNetwork`, and the new field `trusted_network` holds
+the configured address range. In 0.5 the app's `SipConfig::trusted_trunk` reported
+`ApiKey`, and `with_trusted_cidr` kept the method of the principal you gave it.
+
+```rust,ignore
+// Before
+let from_trunk = principal.method == AuthenticationMethod::ApiKey;
+
+// After
+let from_trunk = principal.method == AuthenticationMethod::TrustedNetwork;
+```
+
+- Add `trusted_network: None` where you build an `AuthenticatedPrincipal`, or
+  start from `AuthenticatedPrincipal::anonymous()`.
+- `AuthenticationMethod` is `#[non_exhaustive]`; add a wildcard arm if you match
+  it.
+
+The assurance and the ownership key are the same as in 0.5.
+
 ## Upgrade checklist
 
 Search your code for what needs attention:
@@ -1092,6 +1253,10 @@ rg 'Session \{' --type rust
 # Recordings and vCons
 rg 'impl RecordingSink|RecordingArtifact \{|VconReady \{|RecordingVconLinked \{' --type rust
 
+# Calls in RvoipApp
+rg 'on_message\(|ConversationContext|escalate_assigned_voice|take_inbound_context' --type rust
+rg 'AppError::|admits_new_work|impl ConnectionAdapter' --type rust
+
 # Employees on a call
 rg 'escalate_to_voice|BridgeEvidence|CallEstablished' --type rust
 
@@ -1106,6 +1271,12 @@ rg 'AppEvent::|InboundCallAccepted|AuthoritativeIngressConfig \{' --type rust
 
 # A UCTP listener in the app
 rg 'UctpConfig::bind|UnsupportedTransport|RvoipAppAddresses \{' --type rust
+
+# UCTP conversations
+rg 'consume_conversation_event|UctpError::' --type rust
+
+# Principals from a trusted network
+rg 'AuthenticatedPrincipal \{|AuthenticationMethod::' --type rust
 ```
 
 Then build and test with the features you ship, and with `--all-features` if you
