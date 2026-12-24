@@ -70,6 +70,11 @@ Applied fixes:
    tests) depend on it. Cleanup candidate for 0.5.x: drop this patch and have
    rvoip-webrtc set its codec preferences itself, which returns the fork to
    upstream's `add_track` behaviour.
+6. Every outgoing sender report is followed by a source description with the
+   CNAME signaled in SDP (RFC 3550, section 6.1). Upstream sends the report
+   alone, which leaves a receiver without the CNAME that ties audio and video to
+   one clock. Regression: `source_description_tests` in
+   `peer_connection::handler::interceptor`.
 
 The supplemental-SSRC fix is applied at the receive path's MID/PT
 demultiplexing boundary. rvoip does not rewrite generated SDP or add a
