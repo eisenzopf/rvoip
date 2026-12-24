@@ -8,7 +8,9 @@ use super::ice_gatherer::{RTCIceGatherer, RTCIceGathererEvent};
 use crate::data_channel::{DataChannelEvent, DataChannelImpl};
 use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
-use crate::peer_connection::PeerConnectionRef;
+use crate::peer_connection::{
+    PeerConnectionEventHandler, PeerConnectionRef, SharedRtpTransceivers,
+};
 use crate::rtp_transceiver::rtp_receiver::RtpReceiverImpl;
 use crate::rtp_transceiver::{RtpReceiver, RtpTransceiverImpl};
 use crate::runtime::{AsyncUdpSocket, Receiver, channel};
@@ -59,6 +61,10 @@ pub(crate) enum PeerConnectionDriverEvent {
 /// Runs the event loop following rtc's EventLoop pattern with select!
 pub(crate) struct PeerConnectionDriver {
     inner: Arc<PeerConnectionRef>,
+    /// Event handler
+    handler: Arc<dyn PeerConnectionEventHandler>,
+    /// RTP transceivers, shared with the peer connection
+    rtp_transceivers: SharedRtpTransceivers,
     /// ICE gatherer for managing ICE candidate gathering
     ice_gatherer: RTCIceGatherer,
     sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
@@ -74,6 +80,8 @@ impl PeerConnectionDriver {
     /// Create a new driver for the given peer connection
     pub(crate) async fn new(
         inner: Arc<PeerConnectionRef>,
+        handler: Arc<dyn PeerConnectionEventHandler>,
+        rtp_transceivers: SharedRtpTransceivers,
         ice_gatherer: RTCIceGatherer,
         sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
         advertised_to_socket: HashMap<SocketAddr, SocketAddr>,
@@ -88,6 +96,8 @@ impl PeerConnectionDriver {
             .collect();
         Ok(Self {
             inner,
+            handler,
+            rtp_transceivers,
             ice_gatherer,
             sockets,
             advertised_to_socket,
@@ -341,31 +351,25 @@ impl PeerConnectionDriver {
     async fn handle_rtc_event(&mut self, event: RTCPeerConnectionEvent) {
         match event {
             RTCPeerConnectionEvent::OnNegotiationNeededEvent => {
-                self.inner.handler.on_negotiation_needed().await;
+                self.handler.on_negotiation_needed().await;
             }
             RTCPeerConnectionEvent::OnIceCandidateEvent(evt) => {
-                self.inner.handler.on_ice_candidate(evt).await;
+                self.handler.on_ice_candidate(evt).await;
             }
             RTCPeerConnectionEvent::OnIceCandidateErrorEvent(evt) => {
-                self.inner.handler.on_ice_candidate_error(evt).await;
+                self.handler.on_ice_candidate_error(evt).await;
             }
             RTCPeerConnectionEvent::OnSignalingStateChangeEvent(state) => {
-                self.inner.handler.on_signaling_state_change(state).await;
+                self.handler.on_signaling_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(state) => {
-                self.inner
-                    .handler
-                    .on_ice_connection_state_change(state)
-                    .await;
+                self.handler.on_ice_connection_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(state) => {
-                self.inner
-                    .handler
-                    .on_ice_gathering_state_change(state)
-                    .await;
+                self.handler.on_ice_gathering_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
-                self.inner.handler.on_connection_state_change(state).await;
+                self.handler.on_connection_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnDataChannel(evt) => {
                 let channel_id = match evt {
@@ -399,7 +403,7 @@ impl PeerConnectionDriver {
                             }
                         }
 
-                        self.inner.handler.on_data_channel(data_channel).await;
+                        self.handler.on_data_channel(data_channel).await;
                     }
                 }
 
@@ -502,7 +506,7 @@ impl PeerConnectionDriver {
                                 ));
 
                             {
-                                let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+                                let mut rtp_transceivers = self.rtp_transceivers.lock().await;
                                 rtp_transceivers.entry(id).or_insert_with(|| {
                                     Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner)))
                                 });
@@ -524,7 +528,7 @@ impl PeerConnectionDriver {
                                 .await
                                 .insert(track_id.clone(), (evt_tx, Arc::clone(&track_remote)));
 
-                            self.inner.handler.on_track(track_remote).await
+                            self.handler.on_track(track_remote).await
                         }
                     }
                 }
@@ -743,8 +747,6 @@ mod event_loop_tests {
         let inner = Arc::new(PeerConnectionRef {
             core: Mutex::new(core),
             runtime,
-            handler: Arc::new(NoopHandler),
-            rtp_transceivers: Mutex::new(HashMap::new()),
             driver_event_tx,
             data_channel_events_tx: Mutex::new(HashMap::new()),
             track_remote_events_tx: Mutex::new(HashMap::new()),
@@ -752,6 +754,8 @@ mod event_loop_tests {
         let gatherer = RTCIceGatherer::new(vec![local], vec![local], Default::default());
         let mut driver = PeerConnectionDriver::new(
             inner,
+            Arc::new(NoopHandler),
+            Arc::new(Mutex::new(HashMap::new())),
             gatherer,
             HashMap::from([(local, socket)]),
             HashMap::new(),

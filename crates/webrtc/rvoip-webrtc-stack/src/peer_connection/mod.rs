@@ -436,19 +436,26 @@ pub trait PeerConnection: Send + Sync + 'static {
 /// Not exposed directly — obtained as `Arc<dyn PeerConnection>` from `PeerConnectionBuilder::build()`.
 pub(crate) struct PeerConnectionImpl {
     inner: Arc<PeerConnectionRef>,
+    /// RTP transceivers, shared with the driver
+    rtp_transceivers: SharedRtpTransceivers,
     driver_handle: Mutex<Option<JoinHandle>>,
     turn_lease: turn::TurnLease,
 }
 
+/// The transceivers of one peer connection, shared by [`PeerConnectionImpl`] and its driver.
+pub(crate) type SharedRtpTransceivers =
+    Arc<Mutex<HashMap<RTCRtpTransceiverId, Arc<RtpTransceiverImpl>>>>;
+
+/// The state every transceiver, sender, receiver and data channel of a peer connection holds an
+/// `Arc` to.
+///
+/// It must not own any of them, nor the application's event handler, which may keep them: that
+/// would be a reference cycle, and a closed peer connection would never be freed.
 pub(crate) struct PeerConnectionRef {
     /// The sans-I/O peer connection core
     pub(crate) core: Mutex<RTCPeerConnection>,
     /// Runtime for async operations
     pub(crate) runtime: Arc<dyn Runtime>,
-    /// Event handler
-    pub(crate) handler: Arc<dyn PeerConnectionEventHandler>,
-    /// RTP Transceivers
-    pub(crate) rtp_transceivers: Mutex<HashMap<RTCRtpTransceiverId, Arc<RtpTransceiverImpl>>>,
     /// Unified channel for all outgoing driver events
     pub(crate) driver_event_tx: Sender<PeerConnectionDriverEvent>,
     /// Channels for incoming data channel events
@@ -495,10 +502,9 @@ impl PeerConnectionImpl {
                 runtime: runtime.clone(),
                 data_channel_events_tx: Mutex::new(HashMap::new()),
                 track_remote_events_tx: Mutex::new(HashMap::new()),
-                rtp_transceivers: Mutex::new(HashMap::new()),
-                handler,
                 driver_event_tx,
             }),
+            rtp_transceivers: Arc::new(Mutex::new(HashMap::new())),
             driver_handle: Mutex::new(None),
             turn_lease,
         };
@@ -510,6 +516,8 @@ impl PeerConnectionImpl {
         let socket_count = async_udp_sockets.len();
         let mut driver = PeerConnectionDriver::new(
             peer_connection.inner.clone(),
+            handler,
+            peer_connection.rtp_transceivers.clone(),
             ice_gatherer,
             async_udp_sockets,
             advertised_to_socket,
@@ -554,10 +562,9 @@ impl PeerConnectionImpl {
                 runtime: runtime.clone(),
                 data_channel_events_tx: Mutex::new(HashMap::new()),
                 track_remote_events_tx: Mutex::new(HashMap::new()),
-                rtp_transceivers: Mutex::new(HashMap::new()),
-                handler,
                 driver_event_tx,
             }),
+            rtp_transceivers: Arc::new(Mutex::new(HashMap::new())),
             driver_handle: Mutex::new(None),
             turn_lease,
         };
@@ -568,6 +575,8 @@ impl PeerConnectionImpl {
         let socket_count = async_udp_sockets.len();
         let mut driver = PeerConnectionDriver::new(
             peer_connection.inner.clone(),
+            handler,
+            peer_connection.rtp_transceivers.clone(),
             ice_gatherer,
             async_udp_sockets,
             advertised_to_socket,
@@ -810,7 +819,7 @@ impl PeerConnection for PeerConnectionImpl {
             core.get_transceivers().collect::<HashSet<_>>()
         };
 
-        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        let mut rtp_transceivers = self.rtp_transceivers.lock().await;
         // only keep rtp_transceiver in current_transceiver_ids
         rtp_transceivers.retain(|id, _| current_transceiver_ids.contains(id));
         for id in current_transceiver_ids {
@@ -833,7 +842,7 @@ impl PeerConnection for PeerConnectionImpl {
             core.add_track(track.track().await)?.into()
         };
 
-        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        let mut rtp_transceivers = self.rtp_transceivers.lock().await;
         rtp_transceivers
             .entry(id)
             .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
@@ -859,7 +868,7 @@ impl PeerConnection for PeerConnectionImpl {
             core.remove_track(sender.id())?;
         }
 
-        let rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        let rtp_transceivers = self.rtp_transceivers.lock().await;
         let rtp_transceiver = rtp_transceivers
             .get(&sender.id().into())
             .ok_or(Error::ErrRTPTransceiverNotExisted)?;
@@ -879,7 +888,7 @@ impl PeerConnection for PeerConnectionImpl {
             core.add_transceiver_from_track(track.track().await, init)?
         };
 
-        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        let mut rtp_transceivers = self.rtp_transceivers.lock().await;
         rtp_transceivers
             .entry(id)
             .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
@@ -914,7 +923,7 @@ impl PeerConnection for PeerConnectionImpl {
             )
         };
 
-        let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
+        let mut rtp_transceivers = self.rtp_transceivers.lock().await;
         rtp_transceivers
             .entry(id)
             .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
@@ -1043,3 +1052,6 @@ mod udp_port_range_tests {
         assert!(error.to_string().contains("address-family-mismatch"));
     }
 }
+
+#[cfg(test)]
+mod lifetime_tests;
