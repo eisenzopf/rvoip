@@ -12,6 +12,7 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters,
 };
 use rvoip_core::capability::CodecInfo;
+use rvoip_core::ids::StreamId;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelState};
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
@@ -142,6 +143,9 @@ struct AdditionalAudioSender {
 pub struct RvoipPeerConnection {
     pc: Arc<dyn PeerConnection>,
     role: PeerRole,
+    /// Stream id of the primary audio and the video track. It is also their CNAME, by which the
+    /// remote side synchronizes them.
+    local_stream_id: String,
     gather_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     connected_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     connected_flag: Arc<AtomicBool>,
@@ -229,6 +233,7 @@ impl RvoipPeerConnection {
         Ok(Arc::new(Self {
             pc,
             role,
+            local_stream_id: format!("rvoip-stream-{}", StreamId::new()),
             gather_rx: Arc::new(AsyncMutex::new(receivers.gather_complete)),
             connected_rx: Arc::new(AsyncMutex::new(receivers.connected)),
             connected_flag,
@@ -551,7 +556,7 @@ impl RvoipPeerConnection {
             dtmf_ssrcs_by_clock.insert(codec.clock_rate_hz, ssrc);
         }
         let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            format!("rvoip-stream-{ssrc}"),
+            self.local_stream_id.clone(),
             format!("rvoip-track-{ssrc}"),
             "rvoip-audio".into(),
             RtpCodecKind::Audio,
@@ -1251,7 +1256,7 @@ impl RvoipPeerConnection {
         };
         let ssrc = rand_ssrc();
         let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            format!("rvoip-vstream-{ssrc}"),
+            self.local_stream_id.clone(),
             format!("rvoip-vtrack-{ssrc}"),
             "rvoip-video".into(),
             RtpCodecKind::Video,
@@ -2173,5 +2178,45 @@ mod negotiated_encoding_tests {
         assert!(writer.ensure_send_enabled().is_ok());
         offerer.close().await.unwrap();
         answerer.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod av_sync_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn audio_and_video_share_one_stream_identity_per_peer() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut identities = HashSet::new();
+        for _ in 0..2 {
+            let peer = RvoipPeerConnection::new(&WebRtcConfig::loopback(), PeerRole::Offerer)
+                .await
+                .expect("peer");
+            peer.add_local_audio_track().await.expect("audio");
+            peer.add_local_video_track().await.expect("video");
+            let offer = peer.pc.create_offer(None).await.expect("offer");
+            let sdp = sdp_to_string(&offer).expect("SDP");
+            peer.close().await.expect("close");
+
+            let cnames: HashSet<_> = sdp
+                .lines()
+                .filter(|line| line.starts_with("a=ssrc:"))
+                .filter_map(|line| line.split_once(" cname:"))
+                .map(|(_, cname)| cname.trim().to_owned())
+                .collect();
+            assert_eq!(cnames.len(), 1, "one CNAME for audio and video: {cnames:?}");
+            let msids: Vec<_> = sdp
+                .lines()
+                .filter_map(|line| line.strip_prefix("a=msid:"))
+                .filter_map(|msid| msid.split_once(' '))
+                .collect();
+            assert_eq!(msids.len(), 2);
+            assert_eq!(msids[0].0, msids[1].0, "one MediaStream");
+            assert_ne!(msids[0].1, msids[1].1, "two tracks");
+            identities.extend(cnames);
+        }
+        assert_eq!(identities.len(), 2, "peers must not share a CNAME");
     }
 }
