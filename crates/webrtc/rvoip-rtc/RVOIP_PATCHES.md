@@ -70,6 +70,11 @@ Applied fixes:
    tests) depend on it. Cleanup candidate for 0.5.x: drop this patch and have
    rvoip-webrtc set its codec preferences itself, which returns the fork to
    upstream's `add_track` behaviour.
+6. A transceiver created from a remote offer keeps, for each codec, only the RTCP
+   feedback both sides support. Upstream answers with that subset but leaves the
+   offer's full list in the codec preferences, so
+   `RTCRtpSender::get_parameters` names feedback that was never negotiated.
+   Regression: `tests/answer_codec_preference_order.rs`.
 
 The supplemental-SSRC fix is applied at the receive path's MID/PT
 demultiplexing boundary. rvoip does not rewrite generated SDP or add a

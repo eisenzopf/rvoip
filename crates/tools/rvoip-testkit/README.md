@@ -8,8 +8,8 @@ Add it as a dev-dependency, at the same version as your other rvoip crates:
 
 ```toml
 [dev-dependencies]
-rvoip-testkit = "0.5.11"
-rvoip-core = "0.5.11"
+rvoip-testkit = "0.6.0"
+rvoip-core = "0.6.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
