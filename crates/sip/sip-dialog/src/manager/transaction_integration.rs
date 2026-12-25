@@ -7423,17 +7423,19 @@ impl DialogManager {
 
                         // RFC 4028 UAC: capture negotiated Session-Expires
                         // from the 2xx. The refresher is whoever the peer
-                        // named; if the peer omitted `refresher=`, RFC 4028
-                        // §7.1 default for a UAC that originally requested
-                        // `refresher=uac` is that the UAC refreshes.
+                        // named. Section 9 obliges it to name one; if it
+                        // didn't, we refresh only when we asked to. Without
+                        // our own offer nothing was agreed, so no timer runs.
                         use rvoip_sip_core::types::session_expires::Refresher;
                         use rvoip_sip_core::types::TypedHeader;
-                        if let Some(se) = response.headers.iter().find_map(|h| {
-                            if let TypedHeader::SessionExpires(se) = h {
+                        if let Some(se) = response.headers.iter().find_map(|h| match h {
+                            TypedHeader::SessionExpires(se)
+                                if se.refresher.is_some()
+                                    || self.config_session_timer_settings().is_some() =>
+                            {
                                 Some(se)
-                            } else {
-                                None
                             }
+                            _ => None,
                         }) {
                             dialog.session_expires_secs = Some(se.delta_seconds);
                             dialog.is_session_refresher =

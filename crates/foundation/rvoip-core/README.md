@@ -63,7 +63,7 @@ along transitively.
 
 ```toml
 [dependencies]
-rvoip-core = "0.5.11"
+rvoip-core = "0.6.0"
 ```
 
 ## Examples
