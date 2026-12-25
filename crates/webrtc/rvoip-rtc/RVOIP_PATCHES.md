@@ -75,6 +75,11 @@ Applied fixes:
    offer's full list in the codec preferences, so
    `RTCRtpSender::get_parameters` names feedback that was never negotiated.
    Regression: `tests/answer_codec_preference_order.rs`.
+7. Every outgoing sender report is followed by a source description with the
+   CNAME signaled in SDP (RFC 3550, section 6.1). Upstream sends the report
+   alone, which leaves a receiver without the CNAME that ties audio and video to
+   one clock. Regression: `source_description_tests` in
+   `peer_connection::handler::interceptor`.
 
 The supplemental-SSRC fix is applied at the receive path's MID/PT
 demultiplexing boundary. rvoip does not rewrite generated SDP or add a
