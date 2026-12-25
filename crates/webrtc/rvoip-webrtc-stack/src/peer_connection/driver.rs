@@ -450,6 +450,7 @@ impl PeerConnectionDriver {
                     }
                 };
 
+                let mut opened_now = false;
                 if let RTCTrackEvent::OnOpen(init) = &evt {
                     let (id, track) = {
                         let mut core = self.inner.core.lock().await;
@@ -462,7 +463,17 @@ impl PeerConnectionDriver {
                                     track.track_id().clone(),
                                     track.label().clone(),
                                     track.kind(),
-                                    vec![],
+                                    // The callback reads the SSRC and codec of the packet
+                                    // that opened the track. Further simulcast layers
+                                    // are added below, each on its own OnOpen.
+                                    track
+                                        .codings()
+                                        .iter()
+                                        .filter(|coding| {
+                                            coding.rtp_coding_parameters.ssrc == Some(init.ssrc)
+                                        })
+                                        .cloned()
+                                        .collect(),
                                 )
                             }),
                         )
@@ -480,6 +491,7 @@ impl PeerConnectionDriver {
                             .contains_key(track_id);
 
                         if !already_open {
+                            opened_now = true;
                             let (evt_tx, evt_rx) = channel(TRACK_REMOTE_EVENT_CHANNEL_CAPACITY);
                             let track_remote: Arc<dyn TrackRemote> =
                                 Arc::new(TrackRemoteStaticRTP::new(
@@ -521,7 +533,7 @@ impl PeerConnectionDriver {
                 if let Some((evt_tx, track_remote)) = track_remotes.get(track_id) {
                     let (track_id, result) = match evt {
                         RTCTrackEvent::OnOpen(init) => {
-                            {
+                            if !opened_now {
                                 let mut core = self.inner.core.lock().await;
                                 if let Some(receiver) = core.rtp_receiver(init.receiver_id) {
                                     for coding in
@@ -833,3 +845,6 @@ mod event_loop_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod track_open_tests;
