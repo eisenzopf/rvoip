@@ -145,6 +145,8 @@ pub struct RvoipPeerConnection {
     gather_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     connected_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     connected_flag: Arc<AtomicBool>,
+    /// Set by a local [`close`](Self::close), which is final.
+    closed: AtomicBool,
     failed_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     failed_flag: Arc<AtomicBool>,
     ice_candidates: IceCandidateLog,
@@ -232,6 +234,7 @@ impl RvoipPeerConnection {
             gather_rx: Arc::new(AsyncMutex::new(receivers.gather_complete)),
             connected_rx: Arc::new(AsyncMutex::new(receivers.connected)),
             connected_flag,
+            closed: AtomicBool::new(false),
             failed_rx: Arc::new(AsyncMutex::new(receivers.failed)),
             failed_flag,
             ice_candidates,
@@ -1746,7 +1749,7 @@ impl RvoipPeerConnection {
 
     /// Returns true once ICE/DTLS has reached `Connected`.
     pub fn is_connected(&self) -> bool {
-        self.connected_flag.load(Ordering::Acquire)
+        self.connected_flag.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
     }
 
     /// Wait until `RTCPeerConnectionState::Connected` or timeout.
@@ -1761,6 +1764,11 @@ impl RvoipPeerConnection {
             return Err(WebRtcError::Webrtc("peer connection failed".into()));
         }
 
+        let closed = || WebRtcError::Webrtc("peer connection closed".into());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+
         let connected_rx = Arc::clone(&self.connected_rx);
         let failed_rx = Arc::clone(&self.failed_rx);
         let connected_flag = Arc::clone(&self.connected_flag);
@@ -1768,6 +1776,9 @@ impl RvoipPeerConnection {
 
         tokio::time::timeout(timeout, async move {
             loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(closed());
+                }
                 if connected_flag.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -1779,7 +1790,8 @@ impl RvoipPeerConnection {
                     msg = async {
                         connected_rx.lock().await.recv().await
                     } => {
-                        if msg.is_some() {
+                        // The notification may predate a local close.
+                        if msg.is_some() && !self.closed.load(Ordering::Acquire) {
                             connected_flag.store(true, Ordering::Release);
                             return Ok(());
                         }
@@ -1801,6 +1813,7 @@ impl RvoipPeerConnection {
     }
 
     pub async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
         self.pc.close().await?;
         Ok(())
     }
@@ -2173,5 +2186,47 @@ mod negotiated_encoding_tests {
         assert!(writer.ensure_send_enabled().is_ok());
         offerer.close().await.unwrap();
         answerer.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod close_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_closed_peer_is_not_connected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (offerer, answerer) = connect_loopback(&WebRtcConfig::loopback())
+            .await
+            .expect("loopback");
+        assert!(offerer.is_connected());
+
+        offerer.close().await.expect("close");
+        assert!(!offerer.is_connected());
+        assert!(matches!(
+            offerer.wait_connected(Duration::from_secs(5)).await,
+            Err(WebRtcError::Webrtc(_))
+        ));
+        assert!(answerer.is_connected());
+        answerer.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn close_releases_a_pending_wait_connected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let peer = RvoipPeerConnection::new(&WebRtcConfig::loopback(), PeerRole::Offerer)
+            .await
+            .expect("peer");
+        let waiter = tokio::spawn({
+            let peer = Arc::clone(&peer);
+            async move { peer.wait_connected(Duration::from_secs(30)).await }
+        });
+        tokio::task::yield_now().await;
+        peer.close().await.expect("close");
+        let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("close must release the waiter")
+            .expect("waiter");
+        assert!(matches!(result, Err(WebRtcError::Webrtc(_))));
     }
 }
