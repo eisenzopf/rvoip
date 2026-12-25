@@ -46,10 +46,10 @@
 
   - `on_message` receives a `Call` instead of a `ConversationContext`. Replace
     `ctx.reply(from, text)` with `call.send_text(text)`; `from` was ignored.
-    `escalate_to_voice()` and `assigned_employee()` are on `Call` too, and
-    `conversation_id()` now returns a reference.
-  - Replace `app.escalate_assigned_voice()` with `call.escalate_to_voice()` on the
-    call you mean. Find it with `app.calls()` or `app.call(&id)`.
+    `assigned_employee()` is on `Call` too, `connect_employee(name)` replaces
+    `escalate_to_voice()`, and `conversation_id()` now returns a reference.
+  - Replace `app.escalate_assigned_voice()` with `call.connect_employee(name)` on
+    the call you mean. Find it with `app.calls()` or `app.call(&id)`.
   - Sending to a call that is over returns the new `AppError::CallEnded` instead of
     silently succeeding. `AppError` is now `#[non_exhaustive]`, so a `match` on it
     needs a wildcard arm.
@@ -192,7 +192,7 @@
   never answers no longer keeps ringing, and the caller stays on the call when the
   employee leaves. What changes, and how to migrate:
 
-  - `Call::escalate_to_voice()` is removed. Call `call.connect_employee(name)`,
+  - `ConversationContext::escalate_to_voice()` is removed. Call `call.connect_employee(name)`,
     for example with the assigned employee. `BridgeEvidence` is removed too:
     `ConnectedLeg` has the same IDs as methods (`bridge_id()`,
     `customer_connection()`, `employee_connection()`, `route()`), and
@@ -463,7 +463,7 @@
     grace period.
 
   If the caller leaves while the assigned employee is being rung, the employee is
-  hung up and `escalate_to_voice` fails with `AppError::CallEnded`. Before, the
+  hung up and `connect_employee` fails with `AppError::CallEnded`. Before, the
   escalation command held up the app until the ringing stopped. (#674)
 
 - An AI agent attached with `attach_ai` can say goodbye and hang up. A
@@ -499,7 +499,7 @@
 
   `RvoipApp` now emits `AppEvent::CallFailed` when the employee cannot be dialled
   or bridged. Before, only a missing or unregistered contact was reported. The
-  `reason` is now the text of the error that `escalate_to_voice` returns. (#670)
+  `reason` is now the text of the error that `connect_employee` returns. (#670)
 
 - The Vapi voice-agent example (14) enables `rvoip`'s `opus` feature. Without it
   the bridge between a WebRTC caller who speaks Opus and the Vapi agent is refused. (#674)

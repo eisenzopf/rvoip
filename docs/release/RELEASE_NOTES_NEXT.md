@@ -1,7 +1,9 @@
 # rvoip 0.6.0 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.6.0 makes `RvoipApp` ready to run many calls at once and gives AI agents a full place on the call. Each caller gets its own `Call`, handled in its own task. An AI agent keeps its own state, can call tools while it speaks, learns what the caller did not hear, and can say goodbye and hang up. Ending a Session now hangs up its calls, and a rejected SIP call comes back as a typed error.
+
+This release has breaking changes. Start with [Migrating from rvoip 0.5 to 0.6.0](https://github.com/eisenzopf/rvoip/blob/main/docs/MIGRATING_0.6.md), which shows the code before and after and ends with an upgrade checklist.
 
 The workspace publishes all 50 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,48 +11,80 @@ The workspace publishes all 50 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- One `Call` per caller: `RvoipApp` runs up to 1,000 calls at a time by default, and `.on_call(..)` handles a whole call in one async function. A slow or panicking handler no longer affects other calls.
+- Employees and routing: `Call::connect_employee(name)` brings an employee onto the call, and the caller stays when the employee leaves. A `CallRouter` decides whether to take each caller and who the call is assigned to.
+- AI agents: one `DialogSession` per call replaces `DialogManager`. Agents can call tools, follow partial speech results, learn how much of a reply was heard, and hang up after a goodbye.
+- Ending calls: `Orchestrator::end_session` hangs up every call of the Session and reports how each one ended.
+- App lifecycle: events name their call, `RvoipApp::adopt` takes over calls that your own code admitted, `drain` leaves current calls working for a rolling deploy, and dropping the app stops it.
+- UCTP: `RvoipApp` starts a real UCTP listener over WebSocket, and UCTP peers see and close only the Conversations they created.
+- SIP errors: a call the far end rejects is `SessionError::CallRejected`, with the status code.
+- Recordings: `RecordingComplete` names the vCon of its Session.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
 
 ## Release checks
 
-This release uses `release-patch-smoke`: regular unit, integration, regression,
-example, and doc tests; explicit direct ICE and TURN relay checks; formatting,
-Clippy, feature-bundle builds, and package inventory checks. Final crate
-archives are built and verified once by the protected publisher. Signed evidence binds
-the complete selected gate set to the qualified source commit. See the
-qualification record below and the GitHub release attachments for commands,
-results, and fresh/reused evidence.
+This release uses the full `release-minor` profile. It runs the workspace unit,
+integration, regression, example and doc tests; formatting, Clippy,
+feature-bundle builds and package inventory checks; fuzz and dependency checks;
+load tests and one-hour and two-hour soaks; interoperability runs against
+external PBXs, proxies and test tools; and the RFC 7502 benchmark
+confirmation. Final crate archives are built and verified once by the protected
+publisher. Signed evidence binds the complete selected gate set to the
+qualified source commit. See the qualification record below and the GitHub
+release attachments for commands, results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.6.0.** The shorter path intentionally omits benchmarks, load,
-long-running soak/fuzz campaigns, and extended external interoperability jobs.
-The 0.5.0 benchmark reports remain historical evidence for their recorded
-commits and environments; they are not a new performance measurement of 0.6.0.
-General-user 10,000 CPS full-media capability remains outside this release's
-claims.
+These results come from the candidate's protected qualification run, on the
+machines and with the workloads recorded in its evidence:
+
+| Test | Result |
+| --- | --- |
+| Call setup with real media, 2,000 CPS target, three runs | 65,000 of 65,000 calls succeeded in each run; the achieved rate averaged 1,857 CPS; setup latency p99 was 2.4 to 2.7 ms |
+| One-hour soak, 30 calls at a time | 587 of 587 calls succeeded; nothing retained after the drain; memory growth 9.9 MB per hour against a limit of 15 |
+| Two-hour soak, 500 calls at a time, caller and receiver in separate processes | 19,655 of 19,655 calls succeeded; nothing retained after the drain; receiver memory growth 5.5 MB per hour against a limit of 15 |
+| High-density media burst, 160 CPS | every call succeeded; nothing retained after the drain |
+
+The release qualification also requires the RFC 7502 confirmation of the
+recorded session establishment rates on the pinned testbed. The signed
+qualification artifact is the authority for every measured result, and the
+GitHub release links it. General-user 10,000 CPS full-media capability remains
+outside this release's claims.
 
 ## Interoperability
 
-The extended Asterisk, FreeSWITCH, Jambonz OSS, Kamailio, OpenSIPS, and SIPp
-release matrix was not repeated by this patch profile. Regular automated
-integration tests remain included. Use the full release profile when that
-extended qualification is required.
+The candidate passed the external interoperability matrix:
 
-For context, the [published 0.5.0 notes](https://github.com/eisenzopf/rvoip/blob/v0.5.0/docs/release/RELEASE_NOTES_NEXT.md)
-describe the Jambonz OSS 0.9.15 profile: `Endpoint`, `StreamPeer`, and
-`CallbackPeer` over UDP, PCMU/PCMA audio, DTMF, CANCEL, and transfer. Its
-exclusions include G.729, AMR, TLS/SRTP, WebRTC, and PSTN. Those boundaries
-remain historical; this patch does not claim a fresh execution or expand
-them. The transfer `Referred-By` header remains optional.
+- Asterisk and FreeSWITCH, including session timers.
+- Jambonz OSS 0.9.15 over UDP with plain RTP: `Endpoint`, `StreamPeer` and
+  `CallbackPeer`, PCMU/PCMA audio, DTMF, CANCEL, and transfer. G.729, AMR,
+  TLS/SRTP, WebRTC and PSTN are outside the Jambonz profile. The transfer
+  `Referred-By` header remains optional.
+- Kamailio and OpenSIPS over UDP, TCP and TLS, with rvoip before and after the
+  proxy.
+- SIPp, libsrtp, and AMR-NB and AMR-WB rate changes over UDP and TLS.
+
+The qualification does not place calls through live AI voice or speech
+providers.
 
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.6.0 is not source-compatible with 0.5.x. The [migration guide](https://github.com/eisenzopf/rvoip/blob/main/docs/MIGRATING_0.6.md) covers every breaking change; where an entry below describes an API that a later entry replaced, the guide has the final form.
+
+These changes alter behaviour even where code still compiles:
+
+- `Orchestrator::end_session` hangs up the Session's calls. Use `end_session_keep_connections` to keep them up. (#679)
+- `RvoipApp` accepts at most 1,000 calls at a time unless `.max_calls(n)` is set. Outside authoritative mode it deletes a call's history when the call ends and records no vCon for it. (#667)
+- Without a router, `RvoipApp` assigns no employee to a call; before, it picked one. (#685)
+- An employee's phone rings for 30 seconds instead of 10. (#682)
+- Dropping an `RvoipApp` ends its calls. Keep it alive for as long as it should take calls. (#686)
+- An AI dialog call that takes longer than 30 seconds ends the attachment as `TimedOut`, and an agent the application detaches ends as `Cancelled` instead of `Ended`. (#666, #669)
+- `rvoip-amazon-a2a` can no longer be registered on an `RvoipApp` that runs its own calls. Register it on its own `Orchestrator`. (#680)
+- UCTP peers no longer see Conversations that other peers created. `ConversationVisibility::Tenant` opens them to peers with the same issuer and tenant. (#683)
+- Callers admitted by a trusted address range are reported as `TrustedNetwork` instead of `ApiKey`. (#688)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
@@ -100,10 +134,10 @@ migrations in the historical 0.5.0 changelog.
 
   - `on_message` receives a `Call` instead of a `ConversationContext`. Replace
     `ctx.reply(from, text)` with `call.send_text(text)`; `from` was ignored.
-    `escalate_to_voice()` and `assigned_employee()` are on `Call` too, and
-    `conversation_id()` now returns a reference.
-  - Replace `app.escalate_assigned_voice()` with `call.escalate_to_voice()` on the
-    call you mean. Find it with `app.calls()` or `app.call(&id)`.
+    `assigned_employee()` is on `Call` too, `connect_employee(name)` replaces
+    `escalate_to_voice()`, and `conversation_id()` now returns a reference.
+  - Replace `app.escalate_assigned_voice()` with `call.connect_employee(name)` on
+    the call you mean. Find it with `app.calls()` or `app.call(&id)`.
   - Sending to a call that is over returns the new `AppError::CallEnded` instead of
     silently succeeding. `AppError` is now `#[non_exhaustive]`, so a `match` on it
     needs a wildcard arm.
@@ -241,7 +275,7 @@ migrations in the historical 0.5.0 changelog.
   never answers no longer keeps ringing, and the caller stays on the call when the
   employee leaves. What changes, and how to migrate:
 
-  - `Call::escalate_to_voice()` is removed. Call `call.connect_employee(name)`,
+  - `ConversationContext::escalate_to_voice()` is removed. Call `call.connect_employee(name)`,
     for example with the assigned employee. `BridgeEvidence` is removed too:
     `ConnectedLeg` has the same IDs as methods (`bridge_id()`,
     `customer_connection()`, `employee_connection()`, `route()`), and
@@ -523,7 +557,7 @@ migrations in the historical 0.5.0 changelog.
     grace period.
 
   If the caller leaves while the assigned employee is being rung, the employee is
-  hung up and `escalate_to_voice` fails with `AppError::CallEnded`. Before, the
+  hung up and `connect_employee` fails with `AppError::CallEnded`. Before, the
   escalation command held up the app until the ringing stopped. (#674)
 - An AI agent attached with `attach_ai` can say goodbye and hang up. A
   `DialogSession` returns `DialogAction::HangUp { say }`, from any of its calls,
@@ -558,7 +592,7 @@ migrations in the historical 0.5.0 changelog.
 
   `RvoipApp` now emits `AppEvent::CallFailed` when the employee cannot be dialled
   or bridged. Before, only a missing or unregistered contact was reported. The
-  `reason` is now the text of the error that `escalate_to_voice` returns. (#670)
+  `reason` is now the text of the error that `connect_employee` returns. (#670)
 - The Vapi voice-agent example (14) enables `rvoip`'s `opus` feature. Without it
   the bridge between a WebRTC caller who speaks Opus and the Vapi agent is refused. (#674)
 - A message that arrives just before the sender hangs up is now delivered. If core
