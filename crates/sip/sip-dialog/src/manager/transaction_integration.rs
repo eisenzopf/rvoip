@@ -1024,6 +1024,10 @@ pub(crate) struct InviteFailoverPlan {
     /// generated again by either the explicit caller or teardown supervisor.
     pub cancel_dispatch_state: InviteCancelDispatchState,
     pub cancel_transaction: Option<std::sync::Arc<TransactionKey>>,
+    /// The local call is gone, but the peer has not answered its INVITE yet.
+    /// The transaction lives as long as this plan, so that a late 2xx still
+    /// gets its ACK and BYE.
+    pub abandoned_invite: Option<std::sync::Arc<TransactionKey>>,
     /// Allocated only for the exceptional late/forked-2xx cleanup path.
     pub(crate) fork_cleanup: Option<Box<InviteFailoverForkCleanup>>,
     pub expires_at: Instant,
@@ -1295,6 +1299,7 @@ mod retained_invite_payload_tests {
             accepted_to_tag: Some("selected-tag".into()),
             cancel_dispatch_state: InviteCancelDispatchState::Idle,
             cancel_transaction: None,
+            abandoned_invite: None,
             fork_cleanup: Some(Box::new(InviteFailoverForkCleanup {
                 cleaned: ["cleaned-tag".into()].into_iter().collect(),
                 in_flight: ["pending-tag".into()].into_iter().collect(),
@@ -3457,6 +3462,81 @@ impl DialogManager {
         true
     }
 
+    /// Take over the INVITEs of a dialog whose local owner goes away before the
+    /// peer has sent a final answer. The phone may still ring and be picked up,
+    /// so the transaction stays until the late-2xx horizon: a 2xx then gets
+    /// its ACK and BYE from [`Self::handle_invite_failover_event`]. If no CANCEL
+    /// was sent yet, it is sent now, or with the first provisional response
+    /// (RFC 3261 section 9.1).
+    pub(crate) async fn abandon_unanswered_invites(
+        &self,
+        dialog_id: &DialogId,
+    ) -> Vec<std::sync::Arc<TransactionKey>> {
+        let mut retained = Vec::new();
+        for plan_id in self.invite_failover_plan_ids_for_dialog(dialog_id) {
+            let Some(plan) = self
+                .invite_failover_plans
+                .get(&plan_id)
+                .map(|entry| entry.value().clone())
+            else {
+                continue;
+            };
+            let mut plan = plan.lock().await;
+            if plan.id != plan_id
+                || &plan.dialog_id != dialog_id
+                || !plan.wire_attempted
+                || plan.accepted_transaction.is_some()
+                || !matches!(
+                    plan.phase,
+                    InviteFailoverPlanPhase::Active | InviteFailoverPlanPhase::WireUnknown
+                )
+            {
+                continue;
+            }
+            let Some(invite) = plan.current_transaction.clone() else {
+                continue;
+            };
+            let Ok(last_response) = self.transaction_manager.last_response(&invite).await else {
+                continue;
+            };
+            if last_response
+                .as_ref()
+                .is_some_and(|response| response.status_code() >= 200)
+            {
+                continue;
+            }
+            self.close_active_invite_failover_plan(&mut plan, InviteFailoverPlanPhase::Cancelled);
+            plan.abandoned_invite = Some(invite.clone());
+            if last_response.is_some() {
+                self.cancel_abandoned_invite(&mut plan).await;
+            }
+            retained.push(invite);
+        }
+        retained
+    }
+
+    /// Send the one CANCEL of an abandoned INVITE, unless it was sent before.
+    async fn cancel_abandoned_invite(&self, plan: &mut InviteFailoverPlan) {
+        let Some(invite) = plan.abandoned_invite.clone() else {
+            return;
+        };
+        if plan.cancel_dispatch_state != InviteCancelDispatchState::Idle {
+            return;
+        }
+        plan.cancel_dispatch_state = InviteCancelDispatchState::Sent;
+        if self
+            .transaction_manager
+            .cancel_invite_transaction_with_extras(&invite, Vec::new())
+            .await
+            .is_err()
+        {
+            warn!(
+                transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(&invite),
+                "Failed to cancel an INVITE whose call is gone"
+            );
+        }
+    }
+
     /// Mark a non-expiring wire-unknown INVITE plan as legally torn down and
     /// immediately release its retained CANCEL route/reservations.
     pub(crate) async fn complete_wire_unknown_invite_for_dialog(&self, dialog_id: &DialogId) {
@@ -3506,6 +3586,22 @@ impl DialogManager {
         scheduled
     }
 
+    fn abandoned_invite(&self, plan_id: u64) -> Option<std::sync::Arc<TransactionKey>> {
+        let plan = self.invite_failover_plans.get(&plan_id)?.value().clone();
+        let abandoned = plan.try_lock().ok()?.abandoned_invite.clone();
+        abandoned
+    }
+
+    /// Usually the transaction ended long ago, with its final response.
+    async fn end_abandoned_invite(&self, invite: Option<std::sync::Arc<TransactionKey>>) {
+        if let Some(invite) = invite {
+            let _ = self
+                .transaction_manager
+                .terminate_transaction(&invite)
+                .await;
+        }
+    }
+
     pub(crate) async fn prune_invite_failover_state(&self) {
         let now = Instant::now();
         // Dialog cleanup has a reserved share of the bounded maintenance
@@ -3549,6 +3645,7 @@ impl DialogManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_due(now, expiry_budget);
         for mut expiry in due {
+            let abandoned = self.abandoned_invite(expiry.key.plan_id);
             match self.try_remove_scheduled_invite_failover_plan(
                 expiry.key.plan_id,
                 expiry.key.generation,
@@ -3573,8 +3670,10 @@ impl DialogManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .restore_after_busy(expiry, wake_at);
                 }
-                InviteFailoverRemovalOutcome::Removed
-                | InviteFailoverRemovalOutcome::Missing
+                InviteFailoverRemovalOutcome::Removed => {
+                    self.end_abandoned_invite(abandoned).await;
+                }
+                InviteFailoverRemovalOutcome::Missing
                 | InviteFailoverRemovalOutcome::Stale
                 | InviteFailoverRemovalOutcome::NonExpiring => {}
             }
@@ -3597,6 +3696,7 @@ impl DialogManager {
                 break;
             };
             overflow_attempts += 1;
+            let abandoned = self.abandoned_invite(expiry.key.plan_id);
             match self.try_remove_scheduled_invite_failover_plan(
                 expiry.key.plan_id,
                 expiry.key.generation,
@@ -3618,8 +3718,10 @@ impl DialogManager {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .restore_after_busy(expiry, wake_at);
                 }
-                InviteFailoverRemovalOutcome::Removed
-                | InviteFailoverRemovalOutcome::Missing
+                InviteFailoverRemovalOutcome::Removed => {
+                    self.end_abandoned_invite(abandoned).await;
+                }
+                InviteFailoverRemovalOutcome::Missing
                 | InviteFailoverRemovalOutcome::Stale
                 | InviteFailoverRemovalOutcome::NonExpiring => {}
             }
@@ -4492,6 +4594,9 @@ impl DialogManager {
                     }
                     InviteFailoverEventDisposition::Continue
                 } else {
+                    if is_current {
+                        self.cancel_abandoned_invite(&mut plan).await;
+                    }
                     InviteFailoverEventDisposition::Consumed
                 }
             }
@@ -4587,6 +4692,9 @@ impl DialogManager {
                     .await;
                     InviteFailoverEventDisposition::Consumed
                 }
+            }
+            TransactionEvent::FailureResponse { .. } if plan.abandoned_invite.is_some() => {
+                InviteFailoverEventDisposition::Consumed
             }
             TransactionEvent::FailureResponse { response, .. } => {
                 // A locally initiated CANCEL retains the exact current INVITE
@@ -5390,6 +5498,7 @@ impl DialogManager {
                 accepted_to_tag: None,
                 cancel_dispatch_state: InviteCancelDispatchState::Idle,
                 cancel_transaction: None,
+                abandoned_invite: None,
                 fork_cleanup: None,
                 expires_at,
                 expiry_generation,
