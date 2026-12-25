@@ -70,7 +70,12 @@ Applied fixes:
    tests) depend on it. Cleanup candidate for 0.5.x: drop this patch and have
    rvoip-webrtc set its codec preferences itself, which returns the fork to
    upstream's `add_track` behaviour.
-6. Every outgoing sender report is followed by a source description with the
+6. A transceiver created from a remote offer keeps, for each codec, only the RTCP
+   feedback both sides support. Upstream answers with that subset but leaves the
+   offer's full list in the codec preferences, so
+   `RTCRtpSender::get_parameters` names feedback that was never negotiated.
+   Regression: `tests/answer_codec_preference_order.rs`.
+7. Every outgoing sender report is followed by a source description with the
    CNAME signaled in SDP (RFC 3550, section 6.1). Upstream sends the report
    alone, which leaves a receiver without the CNAME that ties audio and video to
    one clock. Regression: `source_description_tests` in
