@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-25
+
 ### Breaking changes
 
 - AI agents attached with `attach_ai` get one `DialogSession` per call, which keeps
