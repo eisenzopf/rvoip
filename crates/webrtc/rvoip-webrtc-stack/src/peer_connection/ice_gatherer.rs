@@ -182,17 +182,13 @@ impl RTCIceGatherer {
         local_addr: SocketAddr,
         stun_url: &str,
     ) -> Result<StunClient, Error> {
-        // Resolve STUN server address (add default port 3478 if not specified)
-        let stun_server_addr_str = if stun_url.contains(':') {
-            stun_url
-                .strip_prefix("stun:")
-                .unwrap_or(stun_url)
-                .to_string()
+        // RFC 7064: the port is optional and defaults to 3478.
+        let uri = rtc::stun::uri::Uri::parse_uri(stun_url)?;
+        let port = uri.port.unwrap_or(rtc::stun::DEFAULT_PORT);
+        let stun_server_addr_str = if uri.host.contains(':') {
+            format!("[{}]:{port}", uri.host)
         } else {
-            format!(
-                "{}:3478",
-                stun_url.strip_prefix("stun:").unwrap_or(stun_url)
-            )
+            format!("{}:{port}", uri.host)
         };
 
         debug!("Resolving STUN server: {}", stun_server_addr_str);
@@ -369,5 +365,29 @@ impl Protocol<TaggedBytesMut, (), ()> for RTCIceGatherer {
             stun_client.close()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stun_url_port_is_optional_for_both_address_families() {
+        for (local, url, expected) in [
+            ("127.0.0.1:44111", "stun:127.0.0.1", "127.0.0.1:3478"),
+            ("127.0.0.1:44111", "stun:127.0.0.1:44777", "127.0.0.1:44777"),
+            ("[::1]:44111", "stun:[::1]", "[::1]:3478"),
+            ("[::1]:44111", "stun:[::1]:44777", "[::1]:44777"),
+        ] {
+            let client = RTCIceGatherer::gather_from_stun_server(local.parse().unwrap(), url)
+                .await
+                .unwrap_or_else(|error| panic!("{url}: {error}"));
+            assert_eq!(
+                client.peer_addr(),
+                expected.parse::<SocketAddr>().unwrap(),
+                "{url}"
+            );
+        }
     }
 }
