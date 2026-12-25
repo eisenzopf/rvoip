@@ -737,6 +737,18 @@ impl SipOutboundRoute {
         };
     }
 
+    /// Drop the media failure that started this cleanup in favour of the
+    /// signaling terminal already staged on the route.
+    fn yield_media_failure_to_staged_terminal(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.terminal.is_some() {
+            state.cleanup_event = None;
+        }
+    }
+
     fn cleanup_snapshot(&self) -> (SipOutboundWireState, bool) {
         let state = self
             .state
@@ -5450,6 +5462,12 @@ async fn run_outbound_cleanup(
     // A media failure may only be the effect of signaling that had already
     // ended (a peer BYE); the cleanup's hangup below tells the two apart.
     let media_failed = source == SIP_OUTBOUND_MEDIA_FAILED_SOURCE && !remote_terminal;
+    if source == SIP_OUTBOUND_MEDIA_FAILED_SOURCE && remote_terminal {
+        // The signaling end was staged between the media failure's request for
+        // this cleanup and now. This cleanup has sent nothing yet, so that end
+        // is the cause of the media failure, not an effect of the cleanup.
+        route.yield_media_failure_to_staged_terminal();
+    }
     if wire != SipOutboundWireState::NotStarted {
         let exact_already_released = lifecycle_handle.as_ref().is_some_and(|handle| {
             coordinator
@@ -11840,6 +11858,87 @@ Signal=5\r\nDuration=160\r\n";
                 ..
             }) if observed == connection_id
         ));
+    }
+
+    /// A peer BYE stops the media pump. When its terminal is staged after the
+    /// media failure requested cleanup but before that cleanup runs, the call
+    /// ended normally. Any other cleanup cause still wins.
+    #[tokio::test]
+    async fn peer_bye_staged_before_media_failure_cleanup_runs_is_a_normal_end() {
+        let coordinator = UnifiedCoordinator::new(ApiConfig::local("bye-before-cleanup", 0))
+            .await
+            .expect("coordinator");
+        let adapter = SipAdapter::new(Arc::clone(&coordinator))
+            .await
+            .expect("adapter");
+        let mut events = adapter
+            .try_subscribe_atomic_events()
+            .expect("atomic events");
+        let mut ended_normally = Vec::new();
+        for source in [SIP_OUTBOUND_MEDIA_FAILED_SOURCE, "outbound-peer-retired"] {
+            let session_id = SessionId::new();
+            let handle = admit_test_session(&coordinator, &session_id).await;
+            let connection_id = ConnectionId::new();
+            let route = SipOutboundRoute::new(
+                connection_id.clone(),
+                session_id,
+                "sip:target@example.test".to_string(),
+                Arc::new(SipOriginateContext::default()),
+                crate::media_stream::SipMediaStream::dormant_deferred(Direction::Outbound),
+            );
+            assert!(route.attach_lifecycle_handle(handle.clone()));
+            assert!(route.claim_activation().expect("activation claim"));
+            route.begin_wire_send().expect("wire boundary");
+            assert!(route.request_cleanup(Some(AdapterEvent::Failed {
+                connection_id: connection_id.clone(),
+                detail: "cleanup cause".to_string(),
+            })));
+            assert_eq!(
+                route.stage_event(AdapterEvent::Ended {
+                    connection_id: connection_id.clone(),
+                    reason: EndReason::Normal,
+                }),
+                SipRouteStageDisposition::Retained
+            );
+            retire_test_session(&coordinator, &handle).await;
+            let cleanup = run_outbound_cleanup(
+                Arc::downgrade(&adapter),
+                Arc::clone(&coordinator),
+                Arc::clone(&route),
+                adapter.lifecycle.clone(),
+                adapter.out_tx.clone(),
+                source,
+                Arc::clone(&adapter.retained_tasks),
+            );
+            let terminal = async {
+                loop {
+                    match events.recv().await.expect("adapter events") {
+                        OrchestratorAdapterEvent::Public(AdapterEvent::Ended {
+                            connection_id: ended,
+                            reason,
+                        }) if ended == connection_id => break matches!(reason, EndReason::Normal),
+                        OrchestratorAdapterEvent::Public(AdapterEvent::Failed {
+                            connection_id: failed,
+                            ..
+                        }) if failed == connection_id => break false,
+                        _ => {}
+                    }
+                }
+            };
+            let (_, normal) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(cleanup, terminal)
+            })
+            .await
+            .expect("cleanup publishes its terminal");
+            ended_normally.push(normal);
+        }
+
+        drop(adapter);
+        coordinator
+            .shutdown_gracefully(Some(Duration::from_secs(1)))
+            .await
+            .expect("shutdown");
+        assert_eq!(ended_normally, [true, false]);
     }
 
     #[tokio::test]
