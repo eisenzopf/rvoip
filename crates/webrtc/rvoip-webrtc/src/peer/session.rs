@@ -12,6 +12,7 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters,
 };
 use rvoip_core::capability::CodecInfo;
+use rvoip_core::ids::StreamId;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelState};
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
@@ -142,9 +143,14 @@ struct AdditionalAudioSender {
 pub struct RvoipPeerConnection {
     pc: Arc<dyn PeerConnection>,
     role: PeerRole,
+    /// Stream id of the primary audio and the video track. It is also their CNAME, by which the
+    /// remote side synchronizes them.
+    local_stream_id: String,
     gather_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     connected_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     connected_flag: Arc<AtomicBool>,
+    /// Set by a local [`close`](Self::close), which is final.
+    closed: AtomicBool,
     failed_rx: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     failed_flag: Arc<AtomicBool>,
     ice_candidates: IceCandidateLog,
@@ -229,9 +235,11 @@ impl RvoipPeerConnection {
         Ok(Arc::new(Self {
             pc,
             role,
+            local_stream_id: format!("rvoip-stream-{}", StreamId::new()),
             gather_rx: Arc::new(AsyncMutex::new(receivers.gather_complete)),
             connected_rx: Arc::new(AsyncMutex::new(receivers.connected)),
             connected_flag,
+            closed: AtomicBool::new(false),
             failed_rx: Arc::new(AsyncMutex::new(receivers.failed)),
             failed_flag,
             ice_candidates,
@@ -551,7 +559,7 @@ impl RvoipPeerConnection {
             dtmf_ssrcs_by_clock.insert(codec.clock_rate_hz, ssrc);
         }
         let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            format!("rvoip-stream-{ssrc}"),
+            self.local_stream_id.clone(),
             format!("rvoip-track-{ssrc}"),
             "rvoip-audio".into(),
             RtpCodecKind::Audio,
@@ -1251,7 +1259,7 @@ impl RvoipPeerConnection {
         };
         let ssrc = rand_ssrc();
         let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-            format!("rvoip-vstream-{ssrc}"),
+            self.local_stream_id.clone(),
             format!("rvoip-vtrack-{ssrc}"),
             "rvoip-video".into(),
             RtpCodecKind::Video,
@@ -1746,7 +1754,7 @@ impl RvoipPeerConnection {
 
     /// Returns true once ICE/DTLS has reached `Connected`.
     pub fn is_connected(&self) -> bool {
-        self.connected_flag.load(Ordering::Acquire)
+        self.connected_flag.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire)
     }
 
     /// Wait until `RTCPeerConnectionState::Connected` or timeout.
@@ -1761,6 +1769,11 @@ impl RvoipPeerConnection {
             return Err(WebRtcError::Webrtc("peer connection failed".into()));
         }
 
+        let closed = || WebRtcError::Webrtc("peer connection closed".into());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+
         let connected_rx = Arc::clone(&self.connected_rx);
         let failed_rx = Arc::clone(&self.failed_rx);
         let connected_flag = Arc::clone(&self.connected_flag);
@@ -1768,6 +1781,9 @@ impl RvoipPeerConnection {
 
         tokio::time::timeout(timeout, async move {
             loop {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(closed());
+                }
                 if connected_flag.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -1779,7 +1795,8 @@ impl RvoipPeerConnection {
                     msg = async {
                         connected_rx.lock().await.recv().await
                     } => {
-                        if msg.is_some() {
+                        // The notification may predate a local close.
+                        if msg.is_some() && !self.closed.load(Ordering::Acquire) {
                             connected_flag.store(true, Ordering::Release);
                             return Ok(());
                         }
@@ -1801,6 +1818,7 @@ impl RvoipPeerConnection {
     }
 
     pub async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
         self.pc.close().await?;
         Ok(())
     }
@@ -2173,5 +2191,87 @@ mod negotiated_encoding_tests {
         assert!(writer.ensure_send_enabled().is_ok());
         offerer.close().await.unwrap();
         answerer.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod close_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_closed_peer_is_not_connected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (offerer, answerer) = connect_loopback(&WebRtcConfig::loopback())
+            .await
+            .expect("loopback");
+        assert!(offerer.is_connected());
+
+        offerer.close().await.expect("close");
+        assert!(!offerer.is_connected());
+        assert!(matches!(
+            offerer.wait_connected(Duration::from_secs(5)).await,
+            Err(WebRtcError::Webrtc(_))
+        ));
+        assert!(answerer.is_connected());
+        answerer.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn close_releases_a_pending_wait_connected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let peer = RvoipPeerConnection::new(&WebRtcConfig::loopback(), PeerRole::Offerer)
+            .await
+            .expect("peer");
+        let waiter = tokio::spawn({
+            let peer = Arc::clone(&peer);
+            async move { peer.wait_connected(Duration::from_secs(30)).await }
+        });
+        tokio::task::yield_now().await;
+        peer.close().await.expect("close");
+        let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("close must release the waiter")
+            .expect("waiter");
+        assert!(matches!(result, Err(WebRtcError::Webrtc(_))));
+    }
+}
+
+#[cfg(test)]
+mod av_sync_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn audio_and_video_share_one_stream_identity_per_peer() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut identities = HashSet::new();
+        for _ in 0..2 {
+            let peer = RvoipPeerConnection::new(&WebRtcConfig::loopback(), PeerRole::Offerer)
+                .await
+                .expect("peer");
+            peer.add_local_audio_track().await.expect("audio");
+            peer.add_local_video_track().await.expect("video");
+            let offer = peer.pc.create_offer(None).await.expect("offer");
+            let sdp = sdp_to_string(&offer).expect("SDP");
+            peer.close().await.expect("close");
+
+            let cnames: HashSet<_> = sdp
+                .lines()
+                .filter(|line| line.starts_with("a=ssrc:"))
+                .filter_map(|line| line.split_once(" cname:"))
+                .map(|(_, cname)| cname.trim().to_owned())
+                .collect();
+            assert_eq!(cnames.len(), 1, "one CNAME for audio and video: {cnames:?}");
+            let msids: Vec<_> = sdp
+                .lines()
+                .filter_map(|line| line.strip_prefix("a=msid:"))
+                .filter_map(|msid| msid.split_once(' '))
+                .collect();
+            assert_eq!(msids.len(), 2);
+            assert_eq!(msids[0].0, msids[1].0, "one MediaStream");
+            assert_ne!(msids[0].1, msids[1].1, "two tracks");
+            identities.extend(cnames);
+        }
+        assert_eq!(identities.len(), 2, "peers must not share a CNAME");
     }
 }

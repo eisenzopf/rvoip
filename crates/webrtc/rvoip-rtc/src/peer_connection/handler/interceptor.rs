@@ -23,10 +23,13 @@ use rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtcp::receiver_report::ReceiverReport;
 use rtcp::sender_report::SenderReport;
+use rtcp::source_description::{
+    SdesType, SourceDescription, SourceDescriptionChunk, SourceDescriptionItem,
+};
 use rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
 use shared::error::{Error, Result};
 use shared::marshal::MarshalSize;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
 /// Select the receiver that can own an un-signaled SSRC. An explicit MID is
@@ -216,6 +219,72 @@ impl<'a> InterceptorHandler<'a> {
                 }
             }
         }
+    }
+
+    /// Adds the CNAME of each sender report's source, as RFC 3550 section 6.1 requires of every
+    /// compound packet: without it a receiver cannot tell which streams share a clock and has to
+    /// play audio and video unsynchronized.
+    ///
+    /// The CNAME is the one SDP signals in `a=ssrc`, the track's stream id. A source that already
+    /// has one, or that no sender owns, is left alone.
+    fn append_source_descriptions(&self, packets: &mut Vec<Box<dyn rtcp::Packet>>) {
+        // The source count of an SDES packet is a five-bit field.
+        const MAX_CHUNKS: usize = 31;
+        // The length of an SDES item is an eight-bit field.
+        const MAX_CNAME_LEN: usize = 255;
+
+        let described: HashSet<SSRC> = packets
+            .iter()
+            .filter_map(|packet| packet.as_any().downcast_ref::<SourceDescription>())
+            .flat_map(|description| &description.chunks)
+            .filter(|chunk| {
+                chunk
+                    .items
+                    .iter()
+                    .any(|item| item.sdes_type == SdesType::SdesCname)
+            })
+            .map(|chunk| chunk.source)
+            .collect();
+        let chunks: Vec<SourceDescriptionChunk> = packets
+            .iter()
+            .filter_map(|packet| packet.as_any().downcast_ref::<SenderReport>())
+            .filter(|report| !described.contains(&report.ssrc))
+            .filter_map(|report| {
+                let cname = self.local_cname(report.ssrc)?;
+                (1..=MAX_CNAME_LEN)
+                    .contains(&cname.len())
+                    .then(|| SourceDescriptionChunk {
+                        source: report.ssrc,
+                        items: vec![SourceDescriptionItem {
+                            sdes_type: SdesType::SdesCname,
+                            text: cname.as_bytes().to_vec().into(),
+                        }],
+                    })
+            })
+            .collect();
+        for chunks in chunks.chunks(MAX_CHUNKS) {
+            packets.push(Box::new(SourceDescription {
+                chunks: chunks.to_vec(),
+            }));
+        }
+    }
+
+    /// The CNAME signaled in SDP for a stream this peer sends.
+    fn local_cname(&self, ssrc: SSRC) -> Option<&str> {
+        self.rtp_transceivers
+            .iter()
+            .filter(|transceiver| !transceiver.stopped())
+            .filter_map(|transceiver| transceiver.sender().as_ref())
+            .map(|sender| sender.track())
+            .find(|track| {
+                track.codings().iter().any(|coding| {
+                    let coding = &coding.rtp_coding_parameters;
+                    coding.ssrc == Some(ssrc)
+                        || coding.rtx.as_ref().is_some_and(|rtx| rtx.ssrc == ssrc)
+                        || coding.fec.as_ref().is_some_and(|fec| fec.ssrc == ssrc)
+                })
+            })
+            .map(|track| track.stream_id().as_str())
     }
 
     /// Process outgoing RTCP packets and update stats
@@ -934,7 +1003,10 @@ impl<'a>
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
         if self.ctx.is_dtls_handshake_complete {
-            while let Some(packet) = self.interceptor.poll_write() {
+            while let Some(mut packet) = self.interceptor.poll_write() {
+                if let Packet::Rtcp(rtcp_packets) = &mut packet.message.packet {
+                    self.append_source_descriptions(rtcp_packets);
+                }
                 // Process outgoing packets for stats
                 match &packet.message.packet {
                     Packet::Rtcp(rtcp_packets) => {
@@ -1794,5 +1866,134 @@ mod undeclared_ssrc_tests {
         assert!(!append_undeclared_coding(&mut codings, 1001));
         assert_eq!(codings.len(), 2, "repeated packets reuse their coding");
         assert_eq!(codings[0].ssrc, Some(1001));
+    }
+}
+
+#[cfg(test)]
+mod source_description_tests {
+    use super::*;
+    use crate::media_stream::MediaStreamTrack;
+    use crate::rtp_transceiver::rtp_sender::RTCRtpEncodingParameters;
+    use crate::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+    use interceptor::{AttributedPacket, NoopInterceptor};
+    use sansio::Protocol;
+
+    fn sender(kind: RtpCodecKind, ssrc: SSRC, stream_id: &str) -> RTCRtpTransceiverInternal {
+        let encodings = vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let track = MediaStreamTrack::new(
+            stream_id.to_owned(),
+            format!("track-{ssrc}"),
+            "label".to_owned(),
+            kind,
+            encodings.clone(),
+        );
+        let mut transceiver = RTCRtpTransceiverInternal::new(
+            kind,
+            Some(track),
+            RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Sendonly,
+                send_encodings: encodings,
+                ..Default::default()
+            },
+        );
+        transceiver.set_current_direction(RTCRtpTransceiverDirection::Sendonly);
+        transceiver
+    }
+
+    fn sender_report(ssrc: SSRC) -> Box<dyn rtcp::Packet> {
+        Box::new(SenderReport {
+            ssrc,
+            ..Default::default()
+        })
+    }
+
+    /// Sends `packets` through the outgoing side of the handler.
+    fn send(
+        packets: Vec<Box<dyn rtcp::Packet>>,
+        transceivers: &mut Vec<RTCRtpTransceiverInternal>,
+    ) -> Vec<Box<dyn rtcp::Packet>> {
+        let mut chain = NoopInterceptor::default();
+        chain
+            .handle_write(TaggedPacket {
+                now: Instant::now(),
+                transport: Default::default(),
+                message: AttributedPacket::new(Packet::Rtcp(packets)),
+            })
+            .expect("write");
+        let mut ctx = InterceptorHandlerContext {
+            is_dtls_handshake_complete: true,
+            ..Default::default()
+        };
+        let mut stats = RTCStatsAccumulator::default();
+        let media_engine = MediaEngine::default();
+        let mut handler = InterceptorHandler::new(
+            &mut ctx,
+            transceivers,
+            &media_engine,
+            &mut chain,
+            &mut stats,
+        );
+        match handler.poll_write().expect("RTCP").message {
+            RTCMessageInternal::Rtp(RTPMessage::Packet(Packet::Rtcp(packets))) => packets,
+            _ => panic!("expected RTCP"),
+        }
+    }
+
+    fn cnames(packets: &[Box<dyn rtcp::Packet>]) -> Vec<(SSRC, String)> {
+        packets
+            .iter()
+            .filter_map(|packet| packet.as_any().downcast_ref::<SourceDescription>())
+            .flat_map(|description| &description.chunks)
+            .flat_map(|chunk| {
+                chunk
+                    .items
+                    .iter()
+                    .filter(|item| item.sdes_type == SdesType::SdesCname)
+                    .map(|item| {
+                        let text = String::from_utf8(item.text.to_vec()).expect("UTF-8");
+                        (chunk.source, text)
+                    })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sender_report_carries_the_cname_signaled_in_sdp() {
+        let mut transceivers = vec![
+            sender(RtpCodecKind::Audio, 11, "call"),
+            sender(RtpCodecKind::Video, 22, "call"),
+            sender(RtpCodecKind::Video, 33, "screen"),
+        ];
+        for (ssrc, cname) in [(11, "call"), (22, "call"), (33, "screen")] {
+            let packets = send(vec![sender_report(ssrc)], &mut transceivers);
+            assert!(packets[0].as_any().is::<SenderReport>());
+            assert_eq!(cnames(&packets), vec![(ssrc, cname.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn an_existing_cname_is_kept_and_an_unknown_source_gets_none() {
+        let mut transceivers = vec![sender(RtpCodecKind::Audio, 11, "call")];
+        let described: Box<dyn rtcp::Packet> = Box::new(SourceDescription {
+            chunks: vec![SourceDescriptionChunk {
+                source: 11,
+                items: vec![SourceDescriptionItem {
+                    sdes_type: SdesType::SdesCname,
+                    text: "application".as_bytes().to_vec().into(),
+                }],
+            }],
+        });
+        let packets = send(vec![sender_report(11), described], &mut transceivers);
+        assert_eq!(cnames(&packets), vec![(11, "application".to_owned())]);
+
+        assert_eq!(send(vec![sender_report(99)], &mut transceivers).len(), 1);
+        let feedback: Vec<Box<dyn rtcp::Packet>> = vec![Box::new(PictureLossIndication::default())];
+        assert_eq!(send(feedback, &mut transceivers).len(), 1);
     }
 }

@@ -70,6 +70,22 @@ this crate is adapted to that API without otherwise moving its own `webrtc`
   tests and examples build `SettingEngine` through it. A relay-only ICE policy
   now needs a TURN server, so the policy test configures one.
 
+## STUN URLs without a port
+
+Upstream meant to add the default port to a STUN URL without one, but looked for
+a colon in the whole URL, which its scheme always contains. `stun:host` therefore
+failed to resolve and gathered no server-reflexive candidate. rvoip parses the
+URL with `rtc::stun::uri::Uri` and applies the default port 3478 (RFC 7064), also
+for IPv6 literals. Regression: `ice_gatherer::tests`.
+
+## `on_track` receives a track with its SSRC and codec
+
+Upstream created the `TrackRemote` without codings, called `on_track`, and added
+the SSRC and codec only afterwards, so `ssrcs()` and `codec()` were empty inside
+the callback. rvoip creates the track with the coding of the packet that opened
+it. Further simulcast layers are still added as each one opens. Regression:
+`peer_connection::driver::track_open_tests`.
+
 ## Examples: in-tree signaling helper on hyper 1
 
 Upstream's examples import the `rtc-signal` crate for SDP signaling and use
