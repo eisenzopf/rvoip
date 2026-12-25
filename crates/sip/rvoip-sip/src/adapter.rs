@@ -163,6 +163,9 @@ struct SipSessionBinding {
 struct SipConnectionBinding {
     session_id: SessionId,
     owner: SipRouteBindingOwner,
+    /// Set while a failed-media owner settles this inbound route. The event
+    /// translator hands it the call's terminal instead of publishing it.
+    failed_media: Option<mpsc::Sender<AdapterEvent>>,
 }
 
 #[derive(Clone)]
@@ -325,6 +328,9 @@ struct SipOutboundRouteState {
     overflowed: bool,
     activation_completed: bool,
     cleanup_started: bool,
+    /// The route was active when cleanup began, so what the peer sent before
+    /// the end of signaling is still forwarded while cleanup runs.
+    forward_late_peer_data: bool,
 }
 
 struct SipOutboundRoute {
@@ -380,6 +386,7 @@ impl SipOutboundRoute {
                 overflowed: false,
                 activation_completed: false,
                 cleanup_started: false,
+                forward_late_peer_data: false,
             }),
             activation,
             cleanup,
@@ -466,6 +473,12 @@ impl SipOutboundRoute {
             event,
             AdapterEvent::Ended { .. } | AdapterEvent::Failed { .. }
         );
+        let late_peer_data = matches!(
+            event,
+            AdapterEvent::DataMessage { .. }
+                | AdapterEvent::TransferStatus { .. }
+                | AdapterEvent::Dtmf { .. }
+        );
         let mut state = self
             .state
             .lock()
@@ -508,6 +521,15 @@ impl SipOutboundRoute {
                     state.remote_terminal_seen = true;
                     state.terminal = Some(event);
                     SipRouteStageDisposition::Retained
+                } else if late_peer_data
+                    && state.forward_late_peer_data
+                    && !state.remote_terminal_seen
+                {
+                    // Media can stop, and start this cleanup, while the event
+                    // translator still holds what the peer sent before its
+                    // BYE. Cleanup publishes the terminal only after retiring
+                    // the route under the mapping lock, so this stays ahead.
+                    SipRouteStageDisposition::Forward
                 } else {
                     SipRouteStageDisposition::Discard
                 }
@@ -704,6 +726,9 @@ impl SipOutboundRoute {
                     state.cleanup_event = Some(event);
                 }
             }
+            if state.phase == SipOutboundRoutePhase::Active {
+                state.forward_late_peer_data = true;
+            }
             state.phase = match state.phase {
                 SipOutboundRoutePhase::Terminated => SipOutboundRoutePhase::Terminated,
                 _ => SipOutboundRoutePhase::Terminating,
@@ -735,6 +760,21 @@ impl SipOutboundRoute {
         } else {
             Some(signaling_end())
         };
+    }
+
+    /// Wait, bounded, until the event translator has staged the call's
+    /// signaling terminal. It handles events in order, so everything the peer
+    /// sent before that terminal has then been forwarded.
+    async fn wait_remote_terminal(&self) {
+        let mut staged = self.cancel.subscribe();
+        let _ = tokio::time::timeout(SIP_RETAINED_TASK_TIMEOUT, async {
+            while !self.cleanup_snapshot().1 {
+                if staged.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
     }
 
     /// Drop the media failure that started this cleanup in favour of the
@@ -2445,6 +2485,7 @@ impl SipAdapter {
                     SipConnectionBinding {
                         session_id: epoch.session_id.clone(),
                         owner,
+                        failed_media: None,
                     },
                 );
                 Some(SipRouteEpoch {
@@ -2479,7 +2520,8 @@ impl SipAdapter {
         }
     }
 
-    /// Resolve a route for an already-published terminal API event.
+    /// Resolve a route for an already-published terminal API event, or for
+    /// what the peer sent before it: a message, a transfer result or a digit.
     ///
     /// Terminal publication deliberately precedes coordinator/session release,
     /// but the adapter's event translator may observe that publication only
@@ -2540,6 +2582,7 @@ impl SipAdapter {
             SipConnectionBinding {
                 session_id: session_id.clone(),
                 owner,
+                failed_media: None,
             },
         );
         Some(SipRouteEpoch {
@@ -2585,6 +2628,7 @@ impl SipAdapter {
             SipConnectionBinding {
                 session_id: route.session_id.clone(),
                 owner,
+                failed_media: None,
             },
         );
         self.streams_cache
@@ -3796,23 +3840,37 @@ impl SipAdapter {
         let Some(lifecycle_handle) = epoch.admitted_handle().cloned() else {
             return;
         };
-        let still_exact = {
+        // Claim the route but keep it mapped: the event translator may still
+        // hold what the peer sent before its BYE.
+        let (terminal_tx, mut translated_terminal) = mpsc::channel(1);
+        let stream = {
             let _mapping = self
                 .mapping_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.epoch_is_current_locked(epoch)
-                && !self.outbound_routes.contains_key(&epoch.connection_id)
+            if !self.epoch_is_current_locked(epoch)
+                || self.outbound_routes.contains_key(&epoch.connection_id)
+            {
+                return;
+            }
+            let Some(mut binding) = self.by_connection.get_mut(&epoch.connection_id) else {
+                return;
+            };
+            if binding.failed_media.is_some() {
+                return;
+            }
+            binding.failed_media = Some(terminal_tx);
+            drop(binding);
+            self.streams_cache
+                .get(&epoch.connection_id)
+                .map(|stream| Arc::clone(stream.value()))
         };
-        if !still_exact {
-            return;
+        if let Some(stream) = stream {
+            self.close_stream_retained(stream);
         }
-        if !self.forget_epoch(epoch) {
-            return;
-        }
-        // The route is claimed, so the session layer's own terminal for this
-        // call is dropped from here on; this owner publishes the terminal the
-        // call actually reached. A peer BYE stops media from its CleanupMedia
+        // The route is claimed, so the translator hands the session layer's own
+        // terminal for this call to this owner, which publishes the terminal
+        // the call actually reached. A peer BYE stops media from its CleanupMedia
         // action while it still holds the session lane, before it commits
         // Terminated, so a state read here would still see Active. The local
         // HangupCall queued behind that lane is exact: when it meets no
@@ -3871,8 +3929,24 @@ impl SipAdapter {
                 .and_then(|snapshot| signaling_end_before_media_failure(&snapshot, lane_noop)),
             None => None,
         };
-        let (terminal, source) = self.failed_media_terminal(epoch, signaling_end);
-        self.deliver_terminal_event(terminal, source).await;
+        // The translator handles events in order: once it hands over the
+        // signaling terminal, it has forwarded everything the peer sent before.
+        let translated = match signaling_end {
+            Some(_) => tokio::time::timeout(SIP_RETAINED_TASK_TIMEOUT, translated_terminal.recv())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        let (terminal, source) = match translated {
+            Some(terminal) => (terminal, "media-stopped-signaling-ended"),
+            None => self.failed_media_terminal(epoch, signaling_end),
+        };
+        // An application end or drain that retired the route meanwhile owns
+        // its terminal.
+        if self.forget_epoch(epoch) {
+            self.deliver_terminal_event(terminal, source).await;
+        }
         let hangup = match joined {
             Some(result) => Ok(result),
             None => tokio::time::timeout_at(deadline, &mut hangup).await,
@@ -3890,8 +3964,8 @@ impl SipAdapter {
     /// delivery source. `signaling_end` is the end signaling reached before
     /// media failed, if any (see `signaling_end_before_media_failure`).
     ///
-    /// The owner has claimed the route, so `translate_api_event` never
-    /// translates the session layer's own terminal for this call. Every
+    /// The owner has claimed the route, and `translate_api_event` has not
+    /// handed it the session layer's own terminal for this call. Every
     /// per-call adapter fact that translation would consult for a `CallEnded`
     /// or `CallCancelled` must therefore be consulted, and consumed, here.
     fn failed_media_terminal(
@@ -4234,7 +4308,7 @@ impl SipAdapter {
                 // Event::DtmfReceived. Duration is the typical RFC
                 // 4733 default (100ms) — the underlying ApiEvent
                 // doesn't carry per-digit timing.
-                let Some(epoch) = self.existing_mapped_epoch(&call_id) else {
+                let Some(epoch) = self.existing_mapped_terminal_epoch(&call_id) else {
                     return;
                 };
                 self.try_send_for_epoch(
@@ -4248,8 +4322,9 @@ impl SipAdapter {
             }
             ApiEvent::MessageReceived { call_id, request } => {
                 // MESSAGE is meaningful only on an already admitted dialog.
-                // Never create a route from a late or out-of-dialog event.
-                let epoch = self.existing_mapped_epoch(&call_id);
+                // Never create a route from a late or out-of-dialog event. The
+                // session may already be released when a BYE followed.
+                let epoch = self.existing_mapped_terminal_epoch(&call_id);
                 let Some(epoch) = epoch else {
                     return;
                 };
@@ -4275,7 +4350,7 @@ impl SipAdapter {
                 }
             }
             ApiEvent::TransferAccepted { call_id, .. } => {
-                let Some(epoch) = self.existing_mapped_epoch(&call_id) else {
+                let Some(epoch) = self.existing_mapped_terminal_epoch(&call_id) else {
                     return;
                 };
                 let Some(attempt_id) = self.transfer_attempt_for_status(&epoch, false) else {
@@ -4295,7 +4370,7 @@ impl SipAdapter {
                 status_code,
                 reason,
             } => {
-                let Some(epoch) = self.existing_mapped_epoch(&call_id) else {
+                let Some(epoch) = self.existing_mapped_terminal_epoch(&call_id) else {
                     return;
                 };
                 let Some(attempt_id) = self.transfer_attempt_for_status(&epoch, false) else {
@@ -4319,7 +4394,7 @@ impl SipAdapter {
                 reason,
                 ..
             } => {
-                let Some(epoch) = self.existing_mapped_epoch(&call_id) else {
+                let Some(epoch) = self.existing_mapped_terminal_epoch(&call_id) else {
                     return;
                 };
                 let Some(attempt_id) = self.transfer_attempt_for_status(&epoch, true) else {
@@ -4342,7 +4417,7 @@ impl SipAdapter {
                 status_code,
                 reason,
             } => {
-                let Some(epoch) = self.existing_mapped_epoch(&call_id) else {
+                let Some(epoch) = self.existing_mapped_terminal_epoch(&call_id) else {
                     return;
                 };
                 let Some(attempt_id) = self.transfer_attempt_for_status(&epoch, true) else {
@@ -4573,6 +4648,13 @@ impl SipAdapter {
                     }
                     SipRouteStageDisposition::Discard => return,
                 }
+            } else if let Some(owner) = self
+                .by_connection
+                .get(&epoch.connection_id)
+                .and_then(|binding| binding.failed_media.clone())
+            {
+                let _ = owner.try_send(event);
+                return;
             } else {
                 (
                     None,
@@ -5419,7 +5501,10 @@ async fn hangup_after_outbound_media_failure(
 /// whose media stopped because signaling had already ended. A media security
 /// failure recorded for the call still turns the end into a failure, exactly
 /// as in `translate_api_event`.
-fn settle_outbound_media_failure(
+///
+/// The translator may still hold what the peer sent before that end, so this
+/// first waits for it to reach the end.
+async fn settle_outbound_media_failure(
     weak_adapter: &Weak<SipAdapter>,
     route: &SipOutboundRoute,
     reason: EndReason,
@@ -5428,6 +5513,7 @@ fn settle_outbound_media_failure(
         ?reason,
         "SipAdapter outbound media stopped after signaling ended; reporting the signaling terminal"
     );
+    route.wait_remote_terminal().await;
     route.settle_media_failure_as_signaling_end(|| {
         let security_failure = weak_adapter.upgrade().and_then(|adapter| {
             adapter
@@ -5489,7 +5575,7 @@ async fn run_outbound_cleanup(
                     .ok()
                     .and_then(|snapshot| signaling_end_before_media_failure(&snapshot, false));
                 if let Some(reason) = signaling_end {
-                    settle_outbound_media_failure(&weak_adapter, &route, reason);
+                    settle_outbound_media_failure(&weak_adapter, &route, reason).await;
                 }
             }
         } else if let Some(handle) = lifecycle_handle.as_ref() {
@@ -5502,7 +5588,7 @@ async fn run_outbound_cleanup(
                     let (hangup, signaling_end) =
                         hangup_after_outbound_media_failure(&coordinator, handle).await;
                     if let Some(reason) = signaling_end {
-                        settle_outbound_media_failure(&weak_adapter, &route, reason);
+                        settle_outbound_media_failure(&weak_adapter, &route, reason).await;
                     }
                     hangup
                 } else {
@@ -5667,7 +5753,11 @@ impl ConnectionAdapter for SipAdapter {
             .mapping_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !self.by_connection.contains_key(conn) {
+        if self
+            .by_connection
+            .get(conn)
+            .is_none_or(|binding| binding.failed_media.is_some())
+        {
             return false;
         }
         self.outbound_routes
@@ -10885,6 +10975,7 @@ Signal=5\r\nDuration=160\r\n";
         coordinator: &Arc<UnifiedCoordinator>,
         adapter: &Arc<SipAdapter>,
         session_id: &SessionId,
+        transfer: bool,
     ) -> (
         SessionRegistryHandle,
         ConnectionId,
@@ -10902,6 +10993,11 @@ Signal=5\r\nDuration=160\r\n";
             .ensure_mapped_epoch(session_id.clone())
             .expect("failed-media route");
         let connection_id = epoch.connection_id.clone();
+        if transfer {
+            adapter
+                .reserve_transfer_attempt(&connection_id, None)
+                .expect("transfer reservation");
+        }
         let lane = store
             .state_machine_lane_exact(&handle)
             .expect("failed-media exact state-machine lane");
@@ -10924,7 +11020,7 @@ Signal=5\r\nDuration=160\r\n";
 
     /// A peer BYE's CleanupMedia fails the media pump while the BYE still
     /// holds the session lane. The failed-media owner claims the route (so the
-    /// session layer's `CallEnded` is dropped) and its local hangup meets
+    /// session layer's `CallEnded` is handed to it) and its local hangup meets
     /// Terminated with no transition. That is a normal remote hangup and must
     /// reach the runtime as `Ended { Normal }`, not as a media `Failed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10940,7 +11036,8 @@ Signal=5\r\nDuration=160\r\n";
             .expect("atomic events");
         let session_id = SessionId::from("failed-media-peer-bye-session".to_string());
         let (handle, connection_id, peer_bye, media_owner) =
-            start_failed_media_behind_peer_bye_lane(&coordinator, &adapter, &session_id).await;
+            start_failed_media_behind_peer_bye_lane(&coordinator, &adapter, &session_id, false)
+                .await;
 
         // The peer BYE commits Terminated, then releases the lane.
         coordinator
@@ -10952,6 +11049,12 @@ Signal=5\r\nDuration=160\r\n";
             })
             .expect("commit the peer BYE terminal state");
         drop(peer_bye);
+        adapter
+            .translate_api_event(ApiEvent::CallEnded {
+                call_id: session_id.clone(),
+                reason: "peer BYE".into(),
+            })
+            .await;
 
         let terminal = tokio::time::timeout(Duration::from_secs(1), events.recv())
             .await
@@ -11011,8 +11114,8 @@ Signal=5\r\nDuration=160\r\n";
         let connection_id = epoch.connection_id.clone();
         // The session layer's terminal release order: record the exact
         // terminal fact, then release the session. Recording only the fact
-        // (not publishing it) keeps the adapter's own `CallEnded` translation
-        // out of this test, as the route claim does in production.
+        // (not publishing it) also covers the owner's bounded wait for a
+        // `CallEnded` that never reaches the translator.
         coordinator.lifecycle_index().record_event_exact(
             &handle,
             &ApiEvent::CallEnded {
@@ -11052,6 +11155,246 @@ Signal=5\r\nDuration=160\r\n";
             .expect("shutdown");
     }
 
+    /// Publish one transfer result and then the peer's hangup, in the order
+    /// the session layer queued them for the event translator.
+    async fn translate_transfer_result_then_hangup(adapter: &SipAdapter, session_id: &SessionId) {
+        adapter
+            .translate_api_event(ApiEvent::ReferCompleted {
+                call_id: session_id.clone(),
+                target: "sip:target@example.test".into(),
+                status_code: 200,
+                reason: "OK".into(),
+            })
+            .await;
+        adapter
+            .translate_api_event(ApiEvent::CallEnded {
+                call_id: session_id.clone(),
+                reason: "peer BYE".into(),
+            })
+            .await;
+    }
+
+    /// The route reports the transfer result first and its normal end second.
+    async fn expect_transfer_result_then_normal_end(
+        events: &mut mpsc::Receiver<OrchestratorAdapterEvent>,
+        connection_id: &ConnectionId,
+    ) {
+        let mut next = Vec::new();
+        for _ in 0..2 {
+            next.push(
+                tokio::time::timeout(Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("missing event after {next:?}"))
+                    .expect("adapter events"),
+            );
+        }
+        assert!(
+            matches!(
+                next.as_slice(),
+                [
+                    OrchestratorAdapterEvent::Public(AdapterEvent::TransferStatus {
+                        connection_id: transferred,
+                        status: TransferStatus::Completed { status_code: 200, .. },
+                        ..
+                    }),
+                    OrchestratorAdapterEvent::Public(AdapterEvent::Ended {
+                        connection_id: ended,
+                        reason: EndReason::Normal,
+                    }),
+                ] if transferred == connection_id && ended == connection_id
+            ),
+            "{next:?}"
+        );
+    }
+
+    /// The session may be released before the translator reaches what the
+    /// peer sent just before its BYE.
+    #[tokio::test]
+    async fn transfer_result_queued_before_the_hangup_survives_the_session_release() {
+        let coordinator = UnifiedCoordinator::new(ApiConfig::local("late-result-release", 0))
+            .await
+            .expect("coordinator");
+        let adapter = SipAdapter::new(Arc::clone(&coordinator))
+            .await
+            .expect("adapter");
+        let mut events = adapter
+            .try_subscribe_atomic_events()
+            .expect("atomic events");
+        let session_id = SessionId::new();
+        let handle = admit_test_session(&coordinator, &session_id).await;
+        let connection_id = adapter
+            .ensure_mapped_epoch(session_id.clone())
+            .expect("route")
+            .connection_id;
+        adapter
+            .reserve_transfer_attempt(&connection_id, None)
+            .expect("transfer reservation");
+        retire_test_session(&coordinator, &handle).await;
+
+        translate_transfer_result_then_hangup(&adapter, &session_id).await;
+        expect_transfer_result_then_normal_end(&mut events, &connection_id).await;
+        assert!(!adapter.by_connection.contains_key(&connection_id));
+        adapter.shutdown().await.expect("adapter shutdown");
+    }
+
+    /// Inbound call: the BYE stops media, and the failed-media owner runs
+    /// before the translator reaches what the peer sent before the BYE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inbound_transfer_result_queued_before_the_hangup_survives_the_media_stop() {
+        let coordinator = UnifiedCoordinator::new(ApiConfig::local("late-result-inbound", 0))
+            .await
+            .expect("coordinator");
+        let adapter = SipAdapter::new(Arc::clone(&coordinator))
+            .await
+            .expect("adapter");
+        let mut events = adapter
+            .try_subscribe_atomic_events()
+            .expect("atomic events");
+        let session_id = SessionId::from("late-result-inbound-session".to_string());
+        let (handle, connection_id, peer_bye, media_owner) =
+            start_failed_media_behind_peer_bye_lane(&coordinator, &adapter, &session_id, true)
+                .await;
+        assert!(!adapter.is_connection_live(&connection_id));
+        coordinator
+            .helpers
+            .state_machine
+            .store
+            .update_session_exact_with(&handle, None, |session| {
+                session.call_state = CallState::Terminated;
+            })
+            .expect("commit the peer BYE terminal state");
+        drop(peer_bye);
+        // The translator is behind: the owner learns first that signaling
+        // ended.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        translate_transfer_result_then_hangup(&adapter, &session_id).await;
+        expect_transfer_result_then_normal_end(&mut events, &connection_id).await;
+        tokio::time::timeout(Duration::from_secs(5), media_owner)
+            .await
+            .expect("failed-media owner is bounded")
+            .expect("failed-media owner");
+        assert!(!adapter.by_connection.contains_key(&connection_id));
+        assert!(!adapter.by_session.contains_key(&session_id));
+
+        drop(adapter);
+        let _ = coordinator
+            .shutdown_gracefully(Some(Duration::from_secs(1)))
+            .await;
+    }
+
+    /// Outbound call: the same race against the route's retained cleanup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_transfer_result_queued_before_the_hangup_survives_the_media_stop() {
+        let coordinator = UnifiedCoordinator::new(ApiConfig::local("late-result-outbound", 0))
+            .await
+            .expect("coordinator");
+        let adapter = SipAdapter::new(Arc::clone(&coordinator))
+            .await
+            .expect("adapter");
+        let mut events = adapter
+            .try_subscribe_atomic_events()
+            .expect("atomic events");
+        let session_id = SessionId::from("late-result-outbound-session".to_string());
+        let handle = admit_test_session(&coordinator, &session_id).await;
+        let connection_id = ConnectionId::new();
+        let route = SipOutboundRoute::new(
+            connection_id.clone(),
+            session_id.clone(),
+            "sip:target@example.test".to_string(),
+            Arc::new(SipOriginateContext::default()),
+            crate::media_stream::SipMediaStream::dormant_deferred(Direction::Outbound),
+        );
+        adapter
+            .reserve_outbound_route(Arc::clone(&route))
+            .expect("route reservation");
+        assert!(adapter.existing_mapped_epoch(&session_id).is_some());
+        assert!(route.claim_activation().expect("activation claim"));
+        route.begin_wire_send().expect("wire boundary");
+        route.state.lock().unwrap().phase = SipOutboundRoutePhase::Active;
+        assert!(
+            route.complete_activation_success(OutboundActivation::with_external_reference(
+                ExternalConnectionReference::new("sip.call-id", "late@example.test")
+                    .expect("reference"),
+            ))
+        );
+        adapter
+            .reserve_transfer_attempt(&connection_id, None)
+            .expect("transfer reservation");
+
+        // The peer's BYE ended the call and released its session.
+        coordinator.lifecycle_index().record_event_exact(
+            &handle,
+            &ApiEvent::CallEnded {
+                call_id: session_id.clone(),
+                reason: "peer BYE".into(),
+            },
+        );
+        retire_test_session(&coordinator, &handle).await;
+        begin_outbound_cleanup(
+            Arc::downgrade(&adapter),
+            Arc::clone(&coordinator),
+            Arc::clone(&route),
+            adapter.lifecycle.clone(),
+            adapter.out_tx.clone(),
+            Some(AdapterEvent::Failed {
+                connection_id: connection_id.clone(),
+                detail: "SIP media driver failed".to_string(),
+            }),
+            SIP_OUTBOUND_MEDIA_FAILED_SOURCE,
+        );
+        // The translator is behind the cleanup.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        translate_transfer_result_then_hangup(&adapter, &session_id).await;
+        expect_transfer_result_then_normal_end(&mut events, &connection_id).await;
+        assert!(!adapter.by_connection.contains_key(&connection_id));
+
+        drop(adapter);
+        let _ = coordinator
+            .shutdown_gracefully(Some(Duration::from_secs(1)))
+            .await;
+    }
+
+    /// Only what the peer sent on a call core knows is forwarded during
+    /// cleanup, and nothing after the end of signaling.
+    #[test]
+    fn cleanup_forwards_only_late_peer_data_of_an_active_route() {
+        let stage = |active: bool| {
+            let connection_id = ConnectionId::new();
+            let route = SipOutboundRoute::new(
+                connection_id.clone(),
+                SessionId::new(),
+                "sip:target@example.test".to_string(),
+                Arc::new(SipOriginateContext::default()),
+                crate::media_stream::SipMediaStream::dormant_deferred(Direction::Outbound),
+            );
+            if active {
+                route.state.lock().unwrap().phase = SipOutboundRoutePhase::Active;
+            }
+            assert!(route.request_cleanup(None));
+            let digit = || AdapterEvent::Dtmf {
+                connection_id: connection_id.clone(),
+                digits: "1".to_string(),
+                duration_ms: 100,
+            };
+            [
+                route.stage_event(digit()),
+                route.stage_event(AdapterEvent::Connected {
+                    connection_id: connection_id.clone(),
+                }),
+                route.stage_event(AdapterEvent::Ended {
+                    connection_id: connection_id.clone(),
+                    reason: EndReason::Normal,
+                }),
+                route.stage_event(digit()),
+            ]
+        };
+        use SipRouteStageDisposition::{Discard, Forward, Retained};
+        assert_eq!(stage(true), [Forward, Discard, Retained, Discard]);
+        assert_eq!(stage(false), [Discard, Discard, Retained, Discard]);
+    }
+
     /// Control for the tests above: when the lane is released with the call
     /// still Active, the failed-media hangup takes its own transition, so
     /// the media failure is genuine and stays `Failed`.
@@ -11068,7 +11411,8 @@ Signal=5\r\nDuration=160\r\n";
             .expect("atomic events");
         let session_id = SessionId::from("failed-media-own-hangup-session".to_string());
         let (_handle, connection_id, lane, media_owner) =
-            start_failed_media_behind_peer_bye_lane(&coordinator, &adapter, &session_id).await;
+            start_failed_media_behind_peer_bye_lane(&coordinator, &adapter, &session_id, false)
+                .await;
         drop(lane);
 
         let terminal = tokio::time::timeout(Duration::from_secs(5), events.recv())
