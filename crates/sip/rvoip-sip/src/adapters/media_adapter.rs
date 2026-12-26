@@ -214,12 +214,28 @@ fn validate_rtcp_mux(session: &SdpSession, required: bool) -> SrtpDetailedResult
 }
 
 fn audio_direction(session: &SdpSession) -> Option<rvoip_sip_core::MediaDirection> {
-    session
+    use rvoip_sip_core::MediaDirection::{Inactive, RecvOnly, SendOnly, SendRecv};
+
+    let audio = session
         .media_descriptions
         .iter()
-        .find(|m| m.media == "audio")
-        .and_then(|m| m.direction)
-        .or(session.direction)
+        .find(|m| m.media == "audio")?;
+    let direction = audio.direction.or(session.direction);
+    // RFC 3264 section 8.4: older equipment holds a call with the address
+    // 0.0.0.0 instead of a direction.
+    let silent = audio
+        .connection_info
+        .as_ref()
+        .or(session.connection_info.as_ref())
+        .and_then(|connection| connection.connection_address.parse::<IpAddr>().ok())
+        .is_some_and(|address| address.is_unspecified());
+    if !silent {
+        return direction;
+    }
+    Some(match direction.unwrap_or(SendRecv) {
+        SendRecv | SendOnly => SendOnly,
+        RecvOnly | Inactive => Inactive,
+    })
 }
 
 fn sip_direction_to_session(
@@ -3019,7 +3035,8 @@ impl MediaAdapter {
         // the connection-extraction classification of a syntax failure.
         let parsed_answer = SdpSession::from_str(remote_sdp)
             .map_err(|_| bounded_sdp_failure("connection-extract", "syntax"))?;
-        let (remote_ip, remote_port) = Self::sdp_connection(&parsed_answer)?;
+        let named = Self::sdp_connection(&parsed_answer)?;
+        let (remote_ip, remote_port) = self.peer_or_known(session, named).await;
         // Plain-RTP calls (carrier trunks/legacy peers) do not negotiate RTCP
         // mux; the requirement belongs to the secure/WebRTC profile.
         if !session.plain_rtp_offer {
@@ -3376,7 +3393,8 @@ impl MediaAdapter {
         let parsed_offer = SdpSession::from_str(remote_sdp)
             .map_err(|_| bounded_sdp_failure("remote-offer", "syntax"))?;
         validate_rtcp_mux(&parsed_offer, self.rtcp_mux_required)?;
-        let (remote_ip, remote_port) = Self::sdp_connection(&parsed_offer)?;
+        let named = Self::sdp_connection(&parsed_offer)?;
+        let (remote_ip, remote_port) = self.peer_or_known(session, named).await;
         // ICE (RFC 8839): honor the peer's offer when policy allows. A
         // detected mismatch means a middlebox rewrote the SDP after the
         // peer built it; ICE stands down for this call rather than fighting
@@ -6511,6 +6529,22 @@ impl MediaAdapter {
         Self::sdp_connection(&session)
     }
 
+    /// Where the peer's media is. An SDP with 0.0.0.0 names no machine, so the
+    /// known one stays; `audio_direction` sees to it that nothing goes there.
+    async fn peer_or_known(&self, session: &SessionState, named: (IpAddr, u16)) -> (IpAddr, u16) {
+        if !named.0.is_unspecified() || named.1 == 0 {
+            return named;
+        }
+        let Ok(media) = self.lane_owned_media(session) else {
+            return named;
+        };
+        self.controller
+            .get_session_info(&media.dialog_id)
+            .await
+            .and_then(|info| info.config.remote_addr)
+            .map_or(named, |known| (known.ip(), known.port()))
+    }
+
     /// Extract the audio connection from SDP the caller already parsed, so
     /// one negotiation step parses each SDP body once.
     fn sdp_connection(session: &SdpSession) -> Result<(IpAddr, u16)> {
@@ -9458,6 +9492,28 @@ a=fmtp:101 0-15\r\n";
             .expect("offer builds");
 
         assert_eq!(audio_direction(&sdp), Some(SipDirection::SendOnly));
+    }
+
+    #[test]
+    fn an_address_of_zeros_holds_the_audio() {
+        use rvoip_sip_core::MediaDirection::{Inactive, RecvOnly, SendOnly, SendRecv};
+
+        let offer = |direction: &str| {
+            let sdp = format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n\
+                 m=audio 16000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n{direction}"
+            );
+            audio_direction(&SdpSession::from_str(&sdp).expect("offer parses"))
+        };
+        assert_eq!(offer(""), Some(SendOnly));
+        for (asked, meant) in [
+            (SendRecv, SendOnly),
+            (SendOnly, SendOnly),
+            (RecvOnly, Inactive),
+            (Inactive, Inactive),
+        ] {
+            assert_eq!(offer(&format!("a={asked}\r\n")), Some(meant), "{asked}");
+        }
     }
 
     /// Build the offer the same way `generate_local_sdp` does, but with
