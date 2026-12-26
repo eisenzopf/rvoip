@@ -114,8 +114,8 @@ async fn keys_arrive_in_order_and_end_with_the_call() {
     let (_app, adapter, call) = one_call().await;
     press(&adapter, &call, "12").await;
     assert_eq!(soon("key", call.next_key()).await, Some('1'));
-    // Giving up loses nothing.
     assert_eq!(soon("key", call.next_key()).await, Some('2'));
+    // Giving up loses nothing.
     let none = tokio::time::timeout(Duration::from_millis(20), call.next_key()).await;
     assert!(none.is_err(), "no key was pressed");
 
