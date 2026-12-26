@@ -34,6 +34,7 @@ use rvoip_core_traits::identity::AuthenticatedPrincipal;
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use uuid::Uuid;
 
+use super::control::Controls;
 use super::routing::{self, CallDecision, IncomingCall};
 use super::uctp::Seat;
 use super::{
@@ -233,6 +234,7 @@ struct CallInner {
     /// The user on the call, if any. Held while one is being connected,
     /// so two requests cannot ring two users.
     leg: Mutex<Option<ConnectedLeg>>,
+    controls: Controls,
     /// The user the call is assigned to, if any.
     assigned: std::sync::Mutex<Option<String>>,
 }
@@ -544,7 +546,15 @@ impl Call {
         self.inner.end.borrow().is_some()
     }
 
-    fn ensure_live(&self) -> AppResult<()> {
+    pub(super) fn app(&self) -> &Arc<AppState> {
+        &self.inner.app
+    }
+
+    pub(super) fn controls(&self) -> &Controls {
+        &self.inner.controls
+    }
+
+    pub(super) fn ensure_live(&self) -> AppResult<()> {
         if self.is_over() {
             return Err(AppError::CallEnded);
         }
@@ -1309,6 +1319,7 @@ async fn open(
             new_message: Notify::new(),
             inbox: Mutex::default(),
             leg: Mutex::new(None),
+            controls: Controls::default(),
             assigned: std::sync::Mutex::new(assigned),
         }),
     })

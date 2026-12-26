@@ -1,5 +1,7 @@
 //! Many callers on one app: isolation, admission, cleanup and limits.
 
+mod control;
+
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
@@ -7,7 +9,7 @@ use rvoip_core::adapter::OriginateRequest;
 use rvoip_core::adapter::{
     AdapterEvent, AdapterKind, AdapterLifecycleCapabilities, AdapterLifecycleSink,
     AdapterLifecycleSinkSlot, ConnectionHandle, EndReason, RejectReason, SignatureHeaders,
-    TransferTarget,
+    TransferAttemptId, TransferTarget,
 };
 use rvoip_core::capability::{CapabilityDescriptor, NegotiatedCodecs};
 use rvoip_core::connection::{
@@ -32,6 +34,9 @@ struct TestAdapter {
     accepted: StdMutex<Vec<ConnectionId>>,
     sent: StdMutex<Vec<(ConnectionId, String)>>,
     refuse_accept: AtomicBool,
+    /// The controls the app used, in order.
+    controls: StdMutex<Vec<String>>,
+    transfer: StdMutex<Option<TransferAttemptId>>,
 }
 
 impl TestAdapter {
@@ -46,6 +51,8 @@ impl TestAdapter {
             accepted: StdMutex::default(),
             sent: StdMutex::default(),
             refuse_accept: AtomicBool::new(false),
+            controls: StdMutex::default(),
+            transfer: StdMutex::default(),
         })
     }
 
@@ -157,9 +164,27 @@ impl ConnectionAdapter for TestAdapter {
         Ok(())
     }
     async fn hold(&self, _: ConnectionId) -> CoreResult<()> {
+        self.controls.lock().unwrap().push("hold".into());
         Ok(())
     }
     async fn resume(&self, _: ConnectionId) -> CoreResult<()> {
+        self.controls.lock().unwrap().push("resume".into());
+        Ok(())
+    }
+    async fn transfer_with_attempt(
+        &self,
+        _: ConnectionId,
+        attempt: TransferAttemptId,
+        target: TransferTarget,
+    ) -> CoreResult<()> {
+        let TransferTarget::Uri(target) = target else {
+            return Err(RvoipError::NotImplemented("only URIs"));
+        };
+        *self.transfer.lock().unwrap() = Some(attempt);
+        self.controls
+            .lock()
+            .unwrap()
+            .push(format!("transfer {target}"));
         Ok(())
     }
     async fn transfer(&self, _: ConnectionId, _: TransferTarget) -> CoreResult<()> {
@@ -173,7 +198,8 @@ impl ConnectionAdapter for TestAdapter {
         self.sent.lock().unwrap().push((id, text));
         Ok(())
     }
-    async fn send_dtmf(&self, _: ConnectionId, _: &str, _: u32) -> CoreResult<()> {
+    async fn send_dtmf(&self, _: ConnectionId, keys: &str, _: u32) -> CoreResult<()> {
+        self.controls.lock().unwrap().push(format!("keys {keys}"));
         Ok(())
     }
     async fn renegotiate_media(
