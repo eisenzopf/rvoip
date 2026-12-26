@@ -1,6 +1,7 @@
 //! A user connected to a call: ringing, bridging and hanging up.
 //!
-//! A call has at most one user at a time. A user reached through
+//! One user is bridged to the caller. When more join, with
+//! [`Call::add_user`], core's conference mixer takes over from the bridge. A user reached through
 //! SIP is rung for the call, in the call's Session. A user already on a
 //! WebRTC or UCTP connection is bridged as they are, and is on one call at a
 //! time. Core's operational events say when a leg answers or ends; the app's
@@ -15,9 +16,11 @@ use std::time::Duration;
 use dashmap::mapref::entry::Entry;
 use rvoip_core::adapter::{EndReason, OriginateRequest};
 use rvoip_core::capability::CapabilityDescriptor;
+use rvoip_core::conference::ConferenceId;
 use rvoip_core::connection::{Direction, Transport as CoreTransport};
-use rvoip_core::ids::{BridgeId, ConnectionId, SessionId};
+use rvoip_core::ids::{BridgeId, ConnectionId, ParticipantId, SessionId};
 use rvoip_core::orchestrator::PreparedOutboundConnection;
+use rvoip_core::stream::StreamKind;
 use rvoip_core::RvoipError;
 use rvoip_sip::server::contact_resolver::{ContactRequest, ContactResolver, ResolvedContact};
 use rvoip_sip::SipOriginateContext;
@@ -56,6 +59,8 @@ pub struct ConnectedLeg {
 struct LegInner {
     user: String,
     bridge_id: BridgeId,
+    /// What carries the leg's audio now.
+    audio: std::sync::Mutex<Audio>,
     caller_connection: ConnectionId,
     user_connection: ConnectionId,
     route: String,
@@ -63,6 +68,59 @@ struct LegInner {
     rung: bool,
     signal: Arc<LegSignal>,
     app: Arc<AppState>,
+}
+
+/// What carries a leg's audio.
+#[derive(Clone)]
+enum Audio {
+    /// To the caller and back.
+    Bridge(BridgeId),
+    /// To everyone on the call.
+    Mix(ConferenceId),
+}
+
+impl Audio {
+    fn bridge_id(&self) -> BridgeId {
+        match self {
+            Self::Bridge(id) => id.clone(),
+            // Names no bridge: the leg never had one.
+            Self::Mix(_) => BridgeId::new(),
+        }
+    }
+}
+
+/// The users on a call, and the mixer when there is more than one. Locked
+/// while a user is being connected.
+#[derive(Default)]
+pub(super) struct Legs {
+    users: Vec<ConnectedLeg>,
+    conference: Option<ConferenceId>,
+}
+
+impl Legs {
+    fn forget_ended(&mut self) {
+        self.users.retain(|leg| !leg.is_ended());
+    }
+
+    pub(super) fn has_user(&self) -> bool {
+        self.users.iter().any(|leg| !leg.is_ended())
+    }
+
+    /// Take every user off, because the call is over.
+    pub(super) async fn end_with_call(&mut self, app: &AppState) {
+        let mut ending = tokio::task::JoinSet::new();
+        for leg in self.users.drain(..) {
+            ending.spawn(async move { leg.end_with_call().await });
+        }
+        while ending.join_next().await.is_some() {}
+        self.end_mix(app).await;
+    }
+
+    async fn end_mix(&mut self, app: &AppState) {
+        if let Some(id) = self.conference.take() {
+            let _ = app.orchestrator.conference_end(&id).await;
+        }
+    }
 }
 
 impl fmt::Debug for ConnectedLeg {
@@ -91,6 +149,9 @@ impl ConnectedLeg {
     }
 
     /// Core's bridge between the caller and the user.
+    ///
+    /// Once [`Call::add_user`] has brought in another user, core mixes
+    /// everyone's audio and this names no bridge any more.
     pub fn bridge_id(&self) -> &BridgeId {
         &self.inner.bridge_id
     }
@@ -152,18 +213,65 @@ impl ConnectedLeg {
         let inner = &self.inner;
         let app = &inner.app;
         app.legs.remove(&inner.user_connection);
+        let bridge_id = match self.audio() {
+            Audio::Bridge(id) => Some(id),
+            Audio::Mix(id) => {
+                let _ = app
+                    .orchestrator
+                    .conference_leave(&id, &inner.user_connection)
+                    .await;
+                None
+            }
+        };
         if inner.rung {
             end_bounded(app, &inner.user_connection).await;
-        } else if let Err(error) = tokio::time::timeout(
+            return;
+        }
+        let Some(bridge_id) = bridge_id else {
+            return;
+        };
+        if let Err(error) = tokio::time::timeout(
             LEG_END_TIMEOUT,
-            app.orchestrator
-                .unbridge_connections(inner.bridge_id.clone()),
+            app.orchestrator.unbridge_connections(bridge_id),
         )
         .await
         .unwrap_or(Err(RvoipError::InvalidState(
             "unbridging the user timed out",
         ))) {
             tracing::debug!(bridge_id = %inner.bridge_id, %error, "user was not unbridged");
+        }
+    }
+
+    fn audio(&self) -> Audio {
+        self.inner
+            .audio
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_audio(&self, audio: Audio) {
+        *self
+            .inner
+            .audio
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = audio;
+    }
+
+    /// Take a user who hangs up out of the mix. Does nothing for a bridged
+    /// leg, whose bridge goes with its connection.
+    fn leave_mix_when_ended(&self) {
+        if let Audio::Mix(id) = self.audio() {
+            let leg = self.clone();
+            tokio::spawn(async move {
+                leg.ended().await;
+                let _ = leg
+                    .inner
+                    .app
+                    .orchestrator
+                    .conference_leave(&id, &leg.inner.user_connection)
+                    .await;
+            });
         }
     }
 
@@ -446,11 +554,25 @@ impl Drop for Ringing {
 impl AppState {
     /// Reach `user` and bridge them to `call`. Every request ends in
     /// exactly one `CallEstablished` or `CallFailed`.
+    ///
+    /// Unless `add` is set, the user must be the only one on the call.
     pub(super) async fn connect_user(
         self: &Arc<Self>,
         call: &Call,
+        legs: &mut Legs,
         user: &str,
+        add: bool,
     ) -> AppResult<ConnectedLeg> {
+        legs.forget_ended();
+        if let Some(leg) = legs.users.iter().find(|leg| leg.user() == user) {
+            return Ok(leg.clone());
+        }
+        if let (Some(leg), false) = (legs.users.first(), add) {
+            return Err(AppError::Policy(format!(
+                "the call is already connected to `{}`",
+                leg.user()
+            )));
+        }
         self.emit(
             *call.id(),
             AppEventKind::EscalationRequested {
@@ -458,8 +580,9 @@ impl AppState {
                 assigned_employee: user.to_string(),
             },
         );
-        match self.reach_user(call, user).await {
+        match self.reach_user(call, legs, user).await {
             Ok(leg) => {
+                legs.users.push(leg.clone());
                 self.emit(
                     *call.id(),
                     AppEventKind::CallEstablished {
@@ -492,7 +615,12 @@ impl AppState {
         }
     }
 
-    async fn reach_user(self: &Arc<Self>, call: &Call, user: &str) -> AppResult<ConnectedLeg> {
+    async fn reach_user(
+        self: &Arc<Self>,
+        call: &Call,
+        legs: &mut Legs,
+        user: &str,
+    ) -> AppResult<ConnectedLeg> {
         match self
             .directory
             .resolve(user, &self.voice_routing)
@@ -507,21 +635,144 @@ impl AppState {
                     .resolve_contact(&ContactRequest::Registered { aor })
                     .await
                     .map_err(|error| AppError::ContactResolution(error.to_string()))?;
-                self.ring_sip_and_bridge(call, user, contact).await
+                self.ring_sip_and_bridge(call, legs, user, contact).await
             }
             UserContact::ActiveConnection {
                 transport,
                 connection_id,
             } => {
-                self.bridge_active_connection(call, user, transport, connection_id)
+                self.bridge_active_connection(call, legs, user, transport, connection_id)
                     .await
             }
         }
     }
 
+    /// Let someone who answered hear the call and be heard: bridged to the
+    /// caller when they are alone, otherwise mixed with everyone.
+    async fn join_audio(
+        &self,
+        call: &Call,
+        legs: &mut Legs,
+        connection: &ConnectionId,
+    ) -> AppResult<Audio> {
+        // Someone may have left while this one was ringing.
+        legs.forget_ended();
+        if legs.users.is_empty() {
+            // Left over from a larger call; only the caller is still in it.
+            legs.end_mix(self).await;
+            // The agent has kept the caller company until now.
+            call.end_agent(AgentEndReason::HungUp).await;
+            let bridge_id = self
+                .orchestrator
+                .bridge_connections(call.connection_id().clone(), connection.clone())
+                .await?;
+            return Ok(Audio::Bridge(bridge_id));
+        }
+        if let Some(id) = &legs.conference {
+            self.orchestrator
+                .conference_join(id, connection.clone())
+                .await?;
+            return Ok(Audio::Mix(id.clone()));
+        }
+        // The new user first: if their audio cannot be mixed, the others have
+        // not been disturbed.
+        let rate = self
+            .mix_rate(
+                std::iter::once(call.connection_id())
+                    .chain(std::iter::once(connection))
+                    .chain(legs.users.iter().map(ConnectedLeg::user_connection)),
+            )
+            .await;
+        let id = self.orchestrator.conference_create(rate);
+        if let Err(error) = self
+            .orchestrator
+            .conference_join(&id, connection.clone())
+            .await
+        {
+            let _ = self.orchestrator.conference_end(&id).await;
+            return Err(error.into());
+        }
+        if let Err(error) = self.move_to_mix(call, legs, &id).await {
+            let _ = self.orchestrator.conference_end(&id).await;
+            self.bridge_again(call, legs).await;
+            return Err(error.into());
+        }
+        legs.conference = Some(id.clone());
+        for leg in &legs.users {
+            leg.set_audio(Audio::Mix(id.clone()));
+            leg.leave_mix_when_ended();
+        }
+        Ok(Audio::Mix(id))
+    }
+
+    /// Take the caller and the user they are bridged to off the bridge and
+    /// into the mix.
+    async fn move_to_mix(
+        &self,
+        call: &Call,
+        legs: &Legs,
+        id: &ConferenceId,
+    ) -> Result<(), RvoipError> {
+        for leg in &legs.users {
+            if let Audio::Bridge(bridge_id) = leg.audio() {
+                // Fails when the user has just hung up; joining then does too.
+                let _ = self.orchestrator.unbridge_connections(bridge_id).await;
+            }
+        }
+        self.orchestrator
+            .conference_join(id, call.connection_id().clone())
+            .await?;
+        for leg in &legs.users {
+            self.orchestrator
+                .conference_join(id, leg.user_connection().clone())
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Put the caller and their user back on a bridge after a mix failed.
+    async fn bridge_again(&self, call: &Call, legs: &Legs) {
+        for leg in &legs.users {
+            match self
+                .orchestrator
+                .bridge_connections(call.connection_id().clone(), leg.user_connection().clone())
+                .await
+            {
+                Ok(bridge_id) => leg.set_audio(Audio::Bridge(bridge_id)),
+                Err(error) => {
+                    tracing::warn!(call_id = %call.id(), %error, "could not restore the bridge");
+                }
+            }
+        }
+    }
+
+    /// 8 kHz when everyone uses it, which needs no conversion; otherwise wide
+    /// enough for speech.
+    async fn mix_rate(&self, connections: impl Iterator<Item = &ConnectionId>) -> u32 {
+        for connection in connections {
+            let Ok(adapter) = self
+                .orchestrator
+                .connection_transport(connection)
+                .and_then(|transport| self.orchestrator.adapter(transport))
+            else {
+                continue;
+            };
+            let streams = adapter.streams(connection.clone()).await;
+            if streams.is_ok_and(|streams| {
+                streams.iter().any(|stream| {
+                    stream.kind() == StreamKind::Audio && stream.codec().clock_rate_hz > 8_000
+                })
+            }) {
+                return 16_000;
+            }
+        }
+        8_000
+    }
+
     async fn bridge_active_connection(
         self: &Arc<Self>,
         call: &Call,
+        legs: &mut Legs,
         user: &str,
         transport: Transport,
         connection_id: ConnectionId,
@@ -542,24 +793,19 @@ impl AppState {
             }
         }
         let caller_connection = call.connection_id().clone();
-        // The agent has kept the caller company until now.
-        call.end_agent(AgentEndReason::HungUp).await;
-        let bridged = self
-            .orchestrator
-            .bridge_connections(caller_connection.clone(), connection_id.clone())
-            .await;
-        let bridge_id = match bridged {
-            Ok(bridge_id) => bridge_id,
+        let audio = match self.join_audio(call, legs, &connection_id).await {
+            Ok(audio) => audio,
             Err(error) => {
                 self.legs.remove(&connection_id);
                 signal.end(self, LegEndReason::HungUp);
-                return Err(error.into());
+                return Err(error);
             }
         };
         let leg = ConnectedLeg {
             inner: Arc::new(LegInner {
                 user: user.to_string(),
-                bridge_id,
+                bridge_id: audio.bridge_id(),
+                audio: std::sync::Mutex::new(audio),
                 caller_connection,
                 route: format!("{transport:?}:{connection_id}"),
                 user_connection: connection_id,
@@ -576,12 +822,14 @@ impl AppState {
                 reason: "the user left".into(),
             });
         }
+        leg.leave_mix_when_ended();
         Ok(leg)
     }
 
     async fn ring_sip_and_bridge(
         self: &Arc<Self>,
         call: &Call,
+        legs: &mut Legs,
         user: &str,
         contact: ResolvedContact,
     ) -> AppResult<ConnectedLeg> {
@@ -599,7 +847,12 @@ impl AppState {
             .prepare_outbound_connection(
                 OriginateRequest {
                     session_id: call.session_id().clone(),
-                    participant_id: call.user_participant().clone(),
+                    // The first user is who the caller's messages come from.
+                    participant_id: if legs.users.is_empty() {
+                        call.user_participant().clone()
+                    } else {
+                        ParticipantId::new()
+                    },
                     target: contact.uri.clone(),
                     direction: Direction::Outbound,
                     capabilities: CapabilityDescriptor::default(),
@@ -638,23 +891,18 @@ impl AppState {
             ringing.hang_up(LegEndReason::HungUp).await;
             return Err(error);
         }
-        // The agent has kept the caller company until now.
-        call.end_agent(AgentEndReason::HungUp).await;
-        let bridged = self
-            .orchestrator
-            .bridge_connections(caller_connection.clone(), user_connection.clone())
-            .await;
-        let bridge_id = match bridged {
-            Ok(bridge_id) => bridge_id,
+        let audio = match self.join_audio(call, legs, &user_connection).await {
+            Ok(audio) => audio,
             Err(error) => {
                 ringing.hang_up(LegEndReason::HungUp).await;
-                return Err(error.into());
+                return Err(error);
             }
         };
-        Ok(ConnectedLeg {
+        let leg = ConnectedLeg {
             inner: Arc::new(LegInner {
                 user: user.to_string(),
-                bridge_id,
+                bridge_id: audio.bridge_id(),
+                audio: std::sync::Mutex::new(audio),
                 caller_connection,
                 user_connection,
                 route: contact.uri,
@@ -662,7 +910,9 @@ impl AppState {
                 signal: ringing.answered(),
                 app: Arc::clone(self),
             }),
-        })
+        };
+        leg.leave_mix_when_ended();
+        Ok(leg)
     }
 }
 
