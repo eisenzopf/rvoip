@@ -54,7 +54,7 @@ exercises it against an independent peer.
 Asterisk 20.20.1 and FreeSWITCH 1.10.12 run the full public-API matrix in
 `interop.asterisk-matrix` (223/223 cells) and `interop.freeswitch-matrix`
 (208/208 cells), both on the tested `0.5.0` commit; see the
-[repository README](../../../../README.md#sip-interoperability-and-release-evidence)
+[interoperability evidence](../../../../docs/INTEROP_EVIDENCE.md)
 for their scope. Kamailio 6.1.3 and OpenSIPS 3.6 run the proxy rows
 (`interop.remote-proxies.*`, 12/12 cells) and the registrar-proxy rtpengine
 rows (`interop.proxy-pbx.*`, 32/32 Kamailio and 16/16 OpenSIPS cells), also on
