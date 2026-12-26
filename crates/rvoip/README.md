@@ -271,13 +271,38 @@ handler affects no other call, and the caller is hung up when it returns:
 When the caller hangs up first, the handler has five seconds to finish;
 `.hangup_grace(duration)` changes that.
 
+### Control a call
+
+```rust,no_run
+use rvoip::app::{AppResult, Call};
+
+# async fn handler(call: Call) -> AppResult<()> {
+call.hold().await?;
+call.resume().await?;
+call.send_dtmf("1#").await?;
+
+while let Some(key) = call.next_key().await {
+    if key == '0' {
+        // A blind transfer. On success the caller has left.
+        call.transfer("sip:sales@example.com").await?;
+        break;
+    }
+}
+# Ok(())
+# }
+```
+
+`call.start_recording("name")` records into a sink registered on
+`app.orchestrator()`, and returns a `CallRecording` with `pause`, `resume` and
+`stop`. A transport that cannot do what you ask returns an error.
+
 ### What `RvoipApp` does not do
 
 - **Place new outbound calls.** It rings a user for a caller who is already
   connected.
-- **Control a call beyond text, connecting a user and hanging up.** `Call`
-  has no transfer, hold, mute, DTMF or recording methods. Use
-  `app.orchestrator()` for those that core offers.
+- **Mute a caller.** The SIP, WebRTC and UCTP transports do not implement mute.
+- **Transfer a WebRTC caller.** Browsers have no way to be told to call
+  someone else. Use `connect_user` instead.
 - **Connect more than one user to a call at a time.**
 - **Queue calls, route by skill or track wrap-up.** `CallRouter` and
   `UserDirectory` are where you plug in your own.

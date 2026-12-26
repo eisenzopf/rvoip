@@ -1481,13 +1481,21 @@ async fn exercise_queued_nonterminal_events_cannot_resurrect_an_ended_route(boun
             duration_ms: 100,
         })
         .await
-        .expect("queue stale DTMF event");
+        .expect("queue a key pressed before the hangup");
     adapter
         .deliver_terminal(AdapterEvent::Ended {
             connection_id: conn_id.clone(),
             reason: EndReason::Normal,
         })
         .await;
+    adapter_tx
+        .send(AdapterEvent::Dtmf {
+            connection_id: conn_id.clone(),
+            digits: "2".into(),
+            duration_ms: 100,
+        })
+        .await
+        .expect("queue stale DTMF event");
 
     assert!(matches!(
         orch.connection_transport(&conn_id),
@@ -1501,6 +1509,12 @@ async fn exercise_queued_nonterminal_events_cannot_resurrect_an_ended_route(boun
             Event::ConnectionEnded { connection_id, .. } if connection_id == conn_id => {
                 terminal_count += 1;
             }
+            // The key pressed before the hangup may still arrive ahead of it.
+            Event::DtmfReceived {
+                connection_id,
+                digits,
+                ..
+            } if connection_id == conn_id && digits == "1" && terminal_count == 0 => {}
             Event::ConnectionConnected { connection_id, .. }
             | Event::DtmfReceived { connection_id, .. }
                 if connection_id == conn_id =>

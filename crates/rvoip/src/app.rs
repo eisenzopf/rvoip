@@ -7,6 +7,7 @@
 //! signaling, message callbacks, assignment policy, and voice escalation.
 
 mod call;
+mod control;
 mod leg;
 #[cfg(test)]
 mod multi_call_tests;
@@ -18,6 +19,7 @@ mod uctp;
 mod uctp_tests;
 
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
+pub use control::{CallRecording, TransferOutcome};
 pub use leg::{ConnectedLeg, LegEndReason};
 /// The former name of [`UserDirectory`]. It will be removed in 0.7.
 pub use routing::UserDirectory as EmployeeDirectory;
@@ -117,6 +119,13 @@ pub enum AppError {
     /// The assigned user cannot currently be reached for voice.
     #[error("no routeable voice contact for `{0}`")]
     NoVoiceContact(String),
+
+    /// The target of [`Call::transfer`] did not take the call.
+    #[error("the transfer failed with status {status_code}")]
+    TransferFailed {
+        /// The final SIP status the caller's phone reported.
+        status_code: u16,
+    },
 
     /// The call is over.
     #[error("the call has ended")]
@@ -2729,8 +2738,8 @@ struct OperationalSeen {
 }
 
 /// Tell a call that its caller left, or that ending its Session hung the
-/// caller up, and a user leg that it was answered or ended. Core waits for this loop when its queue
-/// is full, and holds every other connection's events meanwhile, so it only
+/// caller up, what keys they pressed and how a transfer went, and a user leg
+/// that it was answered or ended. Core waits for this loop when its queue is full, and holds every other connection's events meanwhile, so it only
 /// looks up a call and signals it.
 fn dispatch_operational_event(state: &AppState, event: &OperationalEvent) {
     #[cfg(test)]
@@ -2757,6 +2766,18 @@ fn dispatch_operational_event(state: &AppState, event: &OperationalEvent) {
         OperationalEventKind::Failed { reason } => EndReason::Failed {
             detail: failure_text(*reason),
         },
+        OperationalEventKind::Dtmf { digits, .. } => {
+            control::signal(state, &event.connection_id, |call| {
+                call.keys_pressed(digits)
+            });
+            return;
+        }
+        OperationalEventKind::TransferStatus { attempt_id, status } => {
+            control::signal(state, &event.connection_id, |call| {
+                call.transfer_status(attempt_id.as_ref(), status);
+            });
+            return;
+        }
         _ => return,
     };
     state.directory.connection_ended(&event.connection_id);

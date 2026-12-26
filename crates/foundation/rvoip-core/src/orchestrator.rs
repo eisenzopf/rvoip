@@ -11625,7 +11625,7 @@ impl Orchestrator {
         };
         if let Some(connection_id) = scoped_connection_id {
             // An adapter forgets its route before it queues the terminal event,
-            // so a message that arrived just before the hangup is handled when
+            // so a message or key that arrived just before the hangup is handled when
             // the route is already gone. It is still ahead of that terminal in
             // the adapter's queue, and core retires the connection only when it
             // gets there. Core's own record therefore decides for these events;
@@ -11635,6 +11635,7 @@ impl Orchestrator {
                 &event,
                 AdapterEvent::Message { .. }
                     | AdapterEvent::DataMessage { .. }
+                    | AdapterEvent::Dtmf { .. }
                     | AdapterEvent::TransferStatus { .. }
             );
             if !self.adapter_connection_is_live(transport, connection_id)
