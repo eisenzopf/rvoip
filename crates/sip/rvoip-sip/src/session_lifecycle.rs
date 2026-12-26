@@ -67,6 +67,11 @@ fn retained_lifecycle_capacity(active_capacity: usize, anti_reuse_horizon: Durat
         .max(active_capacity.saturating_mul(2))
 }
 
+/// An operation limit that wakes this much late means that the process stood
+/// still. The operation had no chance to run either, and its answer may still
+/// wait in the socket.
+const OPERATION_LIMIT_STALL: Duration = Duration::from_millis(500);
+
 type ClockSleep = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 trait LifecycleClock: Send + Sync {
@@ -3926,23 +3931,40 @@ impl SessionLeaseAuthority {
             let execution =
                 AssertUnwindSafe(async move { operation(operation_token).await }).catch_unwind();
             tokio::pin!(execution);
-            let deadline = clock.sleep_until(hard_deadline);
-            tokio::pin!(deadline);
-            tokio::select! {
-                execution = &mut execution => {
-                    match execution {
-                        Ok(completion) => {
-                            let disposition = completion.disposition;
-                            task.finish(disposition);
-                            let _ = result_tx.send(Ok(completion.into_inner()));
+            // The limit catches an operation that hangs. After a standstill the
+            // operation and its limit are due together, so the operation gets
+            // its full time once more. That happens once: the limit stays hard.
+            let completed = tokio::select! {
+                execution = &mut execution => Some(execution),
+                () = clock.sleep_until(hard_deadline) => {
+                    let now = clock.now();
+                    match now.checked_add(hard_timeout) {
+                        Some(extended)
+                            if now.saturating_duration_since(hard_deadline)
+                                >= OPERATION_LIMIT_STALL =>
+                        {
+                            tokio::select! {
+                                execution = &mut execution => Some(execution),
+                                () = clock.sleep_until(extended) => None,
+                            }
                         }
-                        Err(_) => {
-                            task.fail(QuarantineReason::OperationPanicked);
-                            let _ = result_tx.send(Err(OwnedOperationError::Panicked));
-                        }
+                        _ => None,
                     }
                 }
-                _ = &mut deadline => {
+            };
+            match completed {
+                Some(execution) => match execution {
+                    Ok(completion) => {
+                        let disposition = completion.disposition;
+                        task.finish(disposition);
+                        let _ = result_tx.send(Ok(completion.into_inner()));
+                    }
+                    Err(_) => {
+                        task.fail(QuarantineReason::OperationPanicked);
+                        let _ = result_tx.send(Err(OwnedOperationError::Panicked));
+                    }
+                },
+                None => {
                     // Latch failure while the operation registration is still
                     // present, publish the deadline to the caller, then retain
                     // the creator future until it explicitly commits or rolls
@@ -5722,6 +5744,58 @@ mod tests {
                 .operation_deadline,
             1
         );
+    }
+
+    /// A process that stood still wakes with the operation and its limit both
+    /// due. The operation must get to run, and the session must survive.
+    #[tokio::test]
+    async fn operation_limit_that_woke_late_gives_the_operation_its_time_once_more() {
+        for finishes in [true, false] {
+            let clock = ManualClock::new();
+            let authority = authority(&clock, 1);
+            let lease = authority
+                .admit(SessionId::from("standstill"))
+                .expect("admission");
+            let (answer_tx, answer_rx) = oneshot::channel::<()>();
+            let mut waiter = lease
+                .spawn_owned(
+                    SessionOperationKind::Test("standstill"),
+                    Duration::from_secs(35),
+                    move |operation| async move {
+                        if answer_rx.await.is_err() {
+                            return operation.rollback(()).await.expect("rollback");
+                        }
+                        operation
+                            .commit()
+                            .expect("the session is still current")
+                            .complete(())
+                    },
+                )
+                .expect("owned operation");
+            tokio::task::yield_now().await;
+            clock.advance(Duration::from_secs(60));
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                futures::poll!(&mut waiter).is_pending(),
+                "a limit that woke late must not end the operation"
+            );
+            if finishes {
+                clock.advance(Duration::from_secs(34));
+                answer_tx.send(()).expect("the answer arrives");
+                assert_eq!(waiter.await, Ok(()));
+                assert!(matches!(
+                    authority.phase(lease.key()),
+                    Some(SessionPhase::Active)
+                ));
+            } else {
+                // The second limit is hard, even if it wakes late as well.
+                clock.advance(Duration::from_secs(60));
+                assert_eq!(waiter.await, Err(OwnedOperationError::DeadlineExceeded));
+                drop(answer_tx);
+            }
+        }
     }
 
     #[tokio::test]
