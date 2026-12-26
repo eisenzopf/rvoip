@@ -8,6 +8,7 @@
 
 mod call;
 mod control;
+mod dial;
 mod leg;
 #[cfg(test)]
 mod multi_call_tests;
@@ -20,6 +21,7 @@ mod uctp_tests;
 
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
 pub use control::{CallRecording, TransferOutcome};
+pub use dial::Dial;
 pub use leg::{ConnectedLeg, LegEndReason};
 /// The former name of [`UserDirectory`]. It will be removed in 0.7.
 pub use routing::UserDirectory as EmployeeDirectory;
@@ -46,7 +48,9 @@ use axum::{
 use call::CallRegistry;
 use dashmap::DashMap;
 use rvoip_auth_core::BearerValidator;
-use rvoip_core::adapter::{ConnectionAdapter, EndReason};
+use rvoip_core::adapter::ConnectionAdapter;
+/// Why the app ends a call, for [`Call::end`].
+pub use rvoip_core::adapter::EndReason;
 use rvoip_core::config::Config as CoreConfig;
 use rvoip_core::events::Event;
 use rvoip_core::ids::{ConnectionId, ConversationId, MessageId, TenantId};
@@ -131,8 +135,17 @@ pub enum AppError {
     #[error("the call has ended")]
     CallEnded,
 
-    /// [`RvoipApp::adopt`] turned the caller away, and told the caller so.
-    #[error("the caller was turned away: {0:?}")]
+    /// The call [`RvoipApp::dial`] placed was not answered.
+    #[error("the call was not answered: {reason}")]
+    NotAnswered {
+        /// What went wrong, for a log.
+        reason: String,
+    },
+
+    /// [`RvoipApp::adopt`] turned the caller away, and told the caller so; or
+    /// the app is draining, full or over a quota and [`RvoipApp::dial`] did
+    /// not place the call.
+    #[error("the call was turned away: {0:?}")]
     CallRefused(RejectCause),
 
     /// The configured WebRTC server did not expose a WS signaling address.
@@ -1012,7 +1025,8 @@ pub struct AppEvent {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum AppEventKind {
-    /// A caller was accepted into a Conversation of its own.
+    /// A caller was accepted into a Conversation of its own, or someone
+    /// called with [`RvoipApp::dial`] answered.
     /// [`RvoipApp::call`] has its [`Call`].
     CallAccepted {
         /// Transport-independent connection identifier used by bridges and
@@ -2190,6 +2204,27 @@ impl RvoipApp {
     /// releases the call when it ends.
     pub async fn adopt(&self, admission: InboundAdmission, setup: CallSetup) -> AppResult<Call> {
         call::adopt(&self.state, admission, setup).await
+    }
+
+    /// Call someone, and return the call once they answer.
+    ///
+    /// The app needs a SIP listener ([`RvoipAppBuilder::sip`]). Browsers cannot
+    /// be called; they connect to the app.
+    ///
+    /// The call is like an inbound one, with the person called as its caller:
+    /// it has the same controls, counts against
+    /// [`RvoipAppBuilder::max_calls`], and can be connected to a user. No
+    /// handler runs for it. It lasts until they hang up or you call
+    /// [`Call::end`]; dropping the `Call` does not end it.
+    ///
+    /// If nobody answers in time, the call is declined or it cannot be placed,
+    /// this returns an error and the call is gone. So it is when the future is
+    /// dropped.
+    ///
+    /// In authoritative mode this needs the events passed to
+    /// [`Self::observe_operational_event`], as [`Self::adopt`] does.
+    pub async fn dial(&self, call: Dial) -> AppResult<Call> {
+        dial::dial(&self.state, call).await
     }
 
     /// Tell the app about one event from the authoritative operational

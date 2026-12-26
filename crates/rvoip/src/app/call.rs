@@ -90,7 +90,7 @@ impl fmt::Debug for CallId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum CallState {
-    /// The caller is being accepted.
+    /// The caller is being accepted, or the person called is being rung.
     Accepting,
     /// The caller is connected to the app.
     Active,
@@ -115,7 +115,7 @@ pub enum CallEndReason {
     /// `Orchestrator::end_session`. This holds when that end hung up the
     /// caller too; a caller who hung up first is [`Self::CallerLeft`].
     SessionEnded,
-    /// The caller could not be accepted.
+    /// The caller could not be accepted, or the person called did not answer.
     NotAccepted,
     /// The [`RvoipApp`](super::RvoipApp) was dropped.
     AppStopped,
@@ -214,6 +214,8 @@ pub struct Call {
 
 struct CallInner {
     id: CallId,
+    /// The app placed the call.
+    outbound: bool,
     /// When the app opened the call.
     opened: std::time::Instant,
     conversation_id: ConversationId,
@@ -253,6 +255,13 @@ impl Call {
     /// This call's identity.
     pub fn id(&self) -> &CallId {
         &self.inner.id
+    }
+
+    /// Whether the app placed this call, with
+    /// [`RvoipApp::dial`](super::RvoipApp::dial). "The caller" then means the
+    /// person who was called.
+    pub fn is_outbound(&self) -> bool {
+        self.inner.outbound
     }
 
     /// The Conversation opened for this call.
@@ -514,17 +523,28 @@ impl Call {
         {
             return Ok(());
         }
+        self.released().await;
+        Ok(())
+    }
+
+    pub(super) fn user_participant(&self) -> &ParticipantId {
+        &self.inner.user_participant
+    }
+
+    /// The caller is connected.
+    pub(super) fn answered(&self) {
+        self.inner.state.send_replace(CallState::Active);
+        announce(self);
+    }
+
+    /// Wait until the call has left the app and its slot is free.
+    pub(super) async fn released(&self) {
         let mut state = self.inner.state.subscribe();
         while *state.borrow_and_update() != CallState::Ended {
             if state.changed().await.is_err() {
                 break;
             }
         }
-        Ok(())
-    }
-
-    pub(super) fn user_participant(&self) -> &ParticipantId {
-        &self.inner.user_participant
     }
 
     /// End the call because the app is going away.
@@ -795,7 +815,7 @@ impl CallRegistry {
 /// Owns a call's slot and registry entry, so both are returned even if the
 /// call's task is cancelled or panics. If that happens before cleanup, the
 /// guard starts the cleanup itself.
-struct CallGuard {
+pub(super) struct CallGuard {
     call: Call,
     slot: Option<OwnedSemaphorePermit>,
     cleanup_started: bool,
@@ -804,7 +824,7 @@ struct CallGuard {
 impl CallGuard {
     /// Hang up while `handler` finishes, then release the call from core and
     /// give its slot back.
-    async fn clean_up(mut self, handler: impl Future<Output = ()>) {
+    pub(super) async fn clean_up(mut self, handler: impl Future<Output = ()>) {
         self.cleanup_started = true;
         let call = self.call.clone();
         let app = &call.inner.app;
@@ -983,7 +1003,7 @@ pub(super) fn admit(app: &Arc<AppState>, admission: InboundAdmission) {
 }
 
 /// A slot for one more call, unless the app is draining or full.
-fn take_slot(app: &AppState) -> Result<OwnedSemaphorePermit, RejectCause> {
+pub(super) fn take_slot(app: &AppState) -> Result<OwnedSemaphorePermit, RejectCause> {
     if app.is_draining() {
         return Err(RejectCause::Draining);
     }
@@ -1055,8 +1075,9 @@ async fn take(
     assigned: Option<String>,
 ) -> Option<(Call, CallGuard)> {
     let connection_id = incoming.connection_id.clone();
-    let call = match open(app, call_id, incoming, assigned).await {
-        Ok(call) => call,
+    let IncomingCall { tenant, caller, .. } = incoming;
+    let call = match Opened::new(app, tenant, assigned).await {
+        Ok(opened) => opened.into_call(app, call_id, connection_id.clone(), caller, false),
         Err(AppError::Core(RvoipError::AdmissionRejected(why))) => {
             tracing::info!(%connection_id, reason = why, "refused a caller over a tenant quota");
             refuse(
@@ -1082,19 +1103,7 @@ async fn take(
             return None;
         }
     };
-    // Registered before the caller is admitted, so no lifecycle event that
-    // follows can miss the call.
-    app.calls.insert(&call);
-    // Dropping the app stops every registered call, so a call registered
-    // after that stops itself.
-    if app.stopped.load(std::sync::atomic::Ordering::SeqCst) {
-        call.stop();
-    }
-    let guard = CallGuard {
-        call: call.clone(),
-        slot: Some(slot),
-        cleanup_started: false,
-    };
+    let guard = register(app, &call, slot);
 
     let accepted = match admission.accept().await {
         Ok(()) => {
@@ -1118,8 +1127,7 @@ async fn take(
         guard.clean_up(std::future::ready(())).await;
         return None;
     }
-    call.inner.state.send_replace(CallState::Active);
-    announce(&call);
+    call.answered();
     Some((call, guard))
 }
 
@@ -1267,62 +1275,121 @@ pub(super) fn call_tenant(app: &AppState, principal: Option<&AuthenticatedPrinci
         .map_or_else(|| app.tenant_id.clone(), TenantId::from_string)
 }
 
-/// Open the Conversation and Session for one caller. On failure nothing is
-/// left behind.
-async fn open(
-    app: &Arc<AppState>,
-    call_id: CallId,
-    incoming: IncomingCall,
+/// A Conversation and Session with nobody in them yet.
+pub(super) struct Opened {
+    conversation_id: ConversationId,
+    pub(super) session_id: SessionId,
+    /// Who the call is with.
+    pub(super) participant_id: ParticipantId,
     assigned: Option<String>,
-) -> AppResult<Call> {
-    let IncomingCall {
-        connection_id,
-        tenant,
-        caller,
-    } = incoming;
-    let orchestrator = &app.orchestrator;
-    let mut metadata = HashMap::from([("app_layer".to_string(), "rvoip::app".to_string())]);
-    // The assignment the call started with; `Call::assign` changes the call,
-    // not this record.
-    if let Some(user) = &assigned {
-        metadata.insert("assigned_employee".to_string(), user.clone());
-    }
-    let conversation_id = orchestrator
-        .open_conversation(tenant, ConversationPolicy::default(), metadata)
-        .await?;
-    let session_id = match orchestrator
-        .start_session(conversation_id.clone(), SessionMedium::Mixed, vec![])
-        .await
-    {
-        Ok(session_id) => session_id,
-        Err(error) => {
-            let _ = orchestrator
-                .close_conversation(conversation_id.clone(), true)
-                .await;
-            release(app, &conversation_id, RELEASE_WITH_SLOT).await;
-            return Err(error.into());
+}
+
+impl Opened {
+    /// Open them. On failure nothing is left behind.
+    pub(super) async fn new(
+        app: &Arc<AppState>,
+        tenant: TenantId,
+        assigned: Option<String>,
+    ) -> AppResult<Self> {
+        let orchestrator = &app.orchestrator;
+        let mut metadata = HashMap::from([("app_layer".to_string(), "rvoip::app".to_string())]);
+        // The assignment the call started with; `Call::assign` changes the call,
+        // not this record.
+        if let Some(user) = &assigned {
+            metadata.insert("assigned_employee".to_string(), user.clone());
         }
-    };
-    Ok(Call {
-        inner: Arc::new(CallInner {
-            id: call_id,
-            opened: std::time::Instant::now(),
-            conversation_id,
-            session_id,
-            connection_id,
-            caller,
-            caller_participant: ParticipantId::new(),
-            user_participant: ParticipantId::new(),
-            app: Arc::clone(app),
-            state: watch::Sender::new(CallState::Accepting),
-            end: watch::Sender::new(None),
-            new_message: Notify::new(),
-            inbox: Mutex::default(),
-            leg: Mutex::new(None),
-            controls: Controls::default(),
-            assigned: std::sync::Mutex::new(assigned),
-        }),
-    })
+        let conversation_id = orchestrator
+            .open_conversation(tenant, ConversationPolicy::default(), metadata)
+            .await?;
+        match orchestrator
+            .start_session(conversation_id.clone(), SessionMedium::Mixed, vec![])
+            .await
+        {
+            Ok(session_id) => Ok(Self {
+                conversation_id,
+                session_id,
+                participant_id: ParticipantId::new(),
+                assigned,
+            }),
+            Err(error) => {
+                let _ = orchestrator
+                    .close_conversation(conversation_id.clone(), true)
+                    .await;
+                release(app, &conversation_id, RELEASE_WITH_SLOT).await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Close them again, because nobody will join.
+    pub(super) async fn discard(self, app: &AppState) {
+        let _ = app
+            .orchestrator
+            .end_session_bounded(self.session_id, EndReason::Cancelled, LEG_END_TIMEOUT)
+            .await;
+        let _ = app
+            .orchestrator
+            .close_conversation(self.conversation_id.clone(), true)
+            .await;
+        release(app, &self.conversation_id, RELEASE_WITH_SLOT).await;
+    }
+
+    /// The call to someone the app is calling on `connection_id`.
+    pub(super) fn outbound(self, app: &Arc<AppState>, connection_id: ConnectionId) -> Call {
+        let callee = CallerInfo {
+            transport: Transport::Sip,
+            principal: None,
+            context: None,
+        };
+        self.into_call(app, CallId::new(), connection_id, callee, true)
+    }
+
+    fn into_call(
+        self,
+        app: &Arc<AppState>,
+        id: CallId,
+        connection_id: ConnectionId,
+        caller: CallerInfo,
+        outbound: bool,
+    ) -> Call {
+        Call {
+            inner: Arc::new(CallInner {
+                id,
+                outbound,
+                opened: std::time::Instant::now(),
+                conversation_id: self.conversation_id,
+                session_id: self.session_id,
+                connection_id,
+                caller,
+                caller_participant: self.participant_id,
+                user_participant: ParticipantId::new(),
+                app: Arc::clone(app),
+                state: watch::Sender::new(CallState::Accepting),
+                end: watch::Sender::new(None),
+                new_message: Notify::new(),
+                inbox: Mutex::default(),
+                leg: Mutex::new(None),
+                controls: Controls::default(),
+                assigned: std::sync::Mutex::new(self.assigned),
+            }),
+        }
+    }
+}
+
+/// Make a call findable, so that no lifecycle event that follows can miss it,
+/// and hand its slot to the guard that returns both.
+pub(super) fn register(app: &AppState, call: &Call, slot: OwnedSemaphorePermit) -> CallGuard {
+    app.calls.insert(call);
+    // Dropping the app stops every registered call, so a call registered
+    // after that stops itself.
+    if app.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        call.stop();
+    }
+    CallGuard {
+        call: call.clone(),
+        slot: Some(slot),
+        cleanup_started: false,
+    }
 }
 
 fn announce(call: &Call) {

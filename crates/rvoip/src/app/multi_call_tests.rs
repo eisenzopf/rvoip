@@ -1,6 +1,7 @@
 //! Many callers on one app: isolation, admission, cleanup and limits.
 
 mod control;
+mod dial;
 
 use super::*;
 use std::sync::atomic::AtomicUsize;
