@@ -512,7 +512,6 @@ What a carrier or CPaaS would normally expect and rvoip does not yet claim:
 | Inbound OPTIONS 503/Retry-After policy while draining | issue #207 |
 | Production storage for SAML/SCIM/LDAP/WebAuthn (all process-local) | issue #94 |
 | Redacted secret references and strict config loading | issue #117 |
-| Production multi-call `RvoipApp` runtime | issue #108 |
 | Carrier SBC certification, IMS certification | TOPOLOGY_PROFILES.md "Post-beta" |
 | Anything above 2,000 CPS as a supported claim | TOPOLOGY_PROFILES.md "Advanced" |
 | Deferred design items (AAuth hardening, RFC 9421 default-on signing, DTLS fingerprint binding default-on, SIP-over-QUIC) | [GAP_PLAN.md](GAP_PLAN.md) deferred backlog |

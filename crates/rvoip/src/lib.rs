@@ -11,10 +11,17 @@
 //! All workspace crates are aligned on one release version. Maturity is
 //! product-specific rather than encoded in the version number: the `sip`
 //! surface is beta-qualified, while `webrtc`, `uctp`, the `voip-3`
-//! extensions, and `client` are available as developer previews.
+//! extensions, `client`, and `app` are available as developer previews.
 //!
 //! See `docs/PRD.md`, `INTERFACE_DESIGN.md`, and `CONVERSATION_PROTOCOL.md`
 //! for the architectural context.
+//!
+//! ## Which API to use
+//!
+//! - For a server that takes callers over SIP, WebRTC or UCTP, start with
+//!   `rvoip::app::RvoipApp` (feature `app`).
+//! - For a SIP phone, IVR, PBX, proxy or trunk gateway, use `rvoip::sip`.
+//! - For anything those do not cover, use the [`Orchestrator`] directly.
 //!
 //! ## Quick start
 //!
@@ -50,7 +57,7 @@
 //! | `sip-stir-shaken` | no | RFC 8224 caller-ID attestation; requires `sip` (`rvoip::stir_shaken`) — developer preview |
 //! | `voip-3` | no | SIP + WebRTC + UCTP **+** vCon / identity / AI-harness extensions — developer preview |
 //! | `client` | no | Cross-transport client SDK (`rvoip::client`) — developer preview |
-//! | `app` | no | High-level SIP and WebRTC gateway builder (`rvoip::app`); starts no UCTP listener yet — developer preview |
+//! | `app` | no | High-level SIP, WebRTC and UCTP gateway builder (`rvoip::app`) — developer preview |
 //! | `full` | no | `voip-3` + `vapi` + `amazon-a2a` + `webex-byova` + `sip-stir-shaken` + `client` + `app` |
 //!
 //! Deployment-oriented `bundle-*` features group these flags into tested

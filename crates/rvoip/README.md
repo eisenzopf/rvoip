@@ -25,6 +25,18 @@ application-builder, and conversation-extension surfaces.
 > the [changelog](../../CHANGELOG.md) and the
 > [release notes](../../docs/release/RELEASE_NOTES_NEXT.md).
 
+## Which API to use
+
+| You are building | Use |
+| --- | --- |
+| A server that takes callers over SIP, WebRTC or UCTP and connects them to people or agents | [`rvoip::app::RvoipApp`](#high-level-gateway-builder), feature `app` (developer preview) |
+| A SIP phone, IVR, PBX, registrar, proxy, B2BUA or trunk gateway | [`rvoip::sip`](../sip/rvoip-sip), on by default (beta-qualified) |
+| Something `RvoipApp` does not cover, or your own adapter | `Orchestrator`, always available |
+
+`RvoipApp` is the recommended starting point for a cross-transport server. It
+runs on an `Orchestrator`, which `app.orchestrator()` returns, so you can use
+both. See [what it does not do](#what-rvoipapp-does-not-do) before you choose it.
+
 ## Quick start
 
 The default feature is `sip`:
@@ -82,7 +94,7 @@ This table mirrors `crates/rvoip/Cargo.toml`.
 | `sip-stir-shaken` | no | Developer preview | STIR/SHAKEN signing/verification under `rvoip::stir_shaken`; implies `sip` |
 | `voip-3` | no | Developer preview | `sip` + `webrtc` + `uctp` + vCon + identity + AI harness |
 | `client` | no | Developer preview | Cross-transport SDK under `rvoip::client` |
-| `app` | no | Developer preview | High-level SIP and WebRTC gateway builder under `rvoip::app`. It does not start a UCTP listener yet |
+| `app` | no | Developer preview | High-level SIP, WebRTC and UCTP gateway builder under `rvoip::app`. The UCTP listener is WebSocket only |
 | `full` | no | Developer preview | `voip-3` + `vapi` + `amazon-a2a` + `webex-byova` + `sip-stir-shaken` + `client` + `app` + `dtls-srtp` + `g729` + `amr`. Excludes `opus`, which needs libopus on the build host — use `all-codecs` for that |
 
 ### Deployment bundles
@@ -215,16 +227,16 @@ use rvoip::app::*;
 let app = RvoipApp::builder()
     .webrtc(
         WebRtcConfig::ws("127.0.0.1:8081")
-            .allow(Role::Customer, [Capability::Text, Capability::Voice]),
+            .allow(Role::Caller, [Capability::Text, Capability::Voice]),
     )
     .sip(
         SipConfig::bind("127.0.0.1:5060")
             .domain("callcenter.local")
-            .allow(Role::Employee, [Capability::Voice])
+            .allow(Role::User, [Capability::Voice])
             .registrar_users([("alice", "password123")]),
     )
-    .employees(EmployeePolicy::named(["alice"]))
-    .customers(CustomerPolicy::webrtc_only())
+    .users(UserPolicy::named(["alice"]))
+    .callers(CallerPolicy::webrtc_only())
     .router(AssignmentPolicy::fixed("alice"))
     .on_message(|call, msg| async move {
         call.send_text(format!("Alice received: {}", msg.text)).await
@@ -249,7 +261,7 @@ handler affects no other call, and the caller is hung up when it returns:
     call.send_text("Welcome. Say agent to talk to someone.").await?;
     while let Some(message) = call.next_message().await {
         if message.text == "agent" {
-            call.connect_employee("alice").await?;
+            call.connect_user("alice").await?;
         }
     }
     Ok(()) // the caller has left
@@ -258,6 +270,18 @@ handler affects no other call, and the caller is hung up when it returns:
 
 When the caller hangs up first, the handler has five seconds to finish;
 `.hangup_grace(duration)` changes that.
+
+### What `RvoipApp` does not do
+
+- **Place new outbound calls.** It rings a user for a caller who is already
+  connected.
+- **Control a call beyond text, connecting a user and hanging up.** `Call`
+  has no transfer, hold, mute, DTMF or recording methods. Use
+  `app.orchestrator()` for those that core offers.
+- **Connect more than one user to a call at a time.**
+- **Queue calls, route by skill or track wrap-up.** `CallRouter` and
+  `UserDirectory` are where you plug in your own.
+- **Video, or calls that survive a restart.**
 
 See the repository's
 [`12-customer-escalation-sip-webrtc`](../../examples/12-customer-escalation-sip-webrtc)

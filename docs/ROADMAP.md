@@ -781,31 +781,38 @@ call ends. The application handles a call in `on_call`, in that call's own task.
 - [x] Per-call cleanup and the call limit.
 - [x] `on_call`, and message handlers that cannot delay other calls.
 - [x] Lossless lifecycle events, tenants and quotas.
-- [x] Employee legs: `connect_employee`, timeouts and directory fixes.
-- [ ] Call routing, `adopt`, new events and shutdown.
-- [ ] Tests with many concurrent calls.
+- [x] User legs: `connect_user` (`connect_employee` in 0.6.0), timeouts and
+  directory fixes.
+- [x] Call routing, `adopt`, new events and shutdown.
+- [x] Tests with 1,000 concurrent calls, on a test adapter.
+- [ ] Many concurrent SIP calls in CI. The test with 1,000 bridged SIP calls is
+  run by hand, because it needs a raised open-file limit.
 
 **Depends on:** nothing.
 
-**Target:** 0.6 (breaking).
+**Target:** done in 0.6.0; the SIP test in CI later.
 
 ### `RvoipApp` routing, directory and assignment, and real UCTP start-up (was #113)
 
 **Goal:** `rvoip::app` supports real routing and assignment beyond one
 customer and one employee, and starts a real UCTP listener.
 
-**Exists:** `Customer` and `Employee` roles, `AssignmentPolicy::Fixed`, a static
-directory and a placeholder `UctpConfig`.
+**Exists (before 0.6.0):** `Customer` and `Employee` roles,
+`AssignmentPolicy::Fixed`, a static directory and a placeholder `UctpConfig`.
 
 **Gap:**
 - [x] Pluggable routing, directory and assignment: `CallRouter`, optional
-  assignment and `EmployeeDirectory`.
+  assignment and `UserDirectory`.
 - [x] Real UCTP configuration and start-up: a WebSocket listener, TLS off
-  loopback, and a role hook that makes a peer an employee.
+  loopback, and a role hook that makes a peer a user.
+- [ ] Finish the neutral names in 0.7: rename `AppError::EmployeeBusy` and
+  `EmployeeUnavailable`, `AppEventKind::EmployeeLeft`,
+  `LegEndReason::EmployeeLeft` and the `assigned_employee` event fields, and
+  remove the names deprecated in 0.6.1.
 
 **Depends on:** `RvoipApp` multi-call runtime.
 
-**Target:** 0.6 (breaking).
+**Target:** done in 0.6.0; the last names in 0.7 (breaking).
 
 ### Remote `ConnectionAdapter` over UCTP (was #114)
 
@@ -1146,8 +1153,8 @@ stable specification and independent test evidence exist.
 | Durable orchestration contracts | #112 | Orchestration | needs design |
 | Conversation journal subscriptions | #267 | Orchestration | 0.6 if ready, or later |
 | Durable messaging connectors | #268 | Orchestration | out of scope |
-| `RvoipApp` multi-call runtime | #108 | Orchestration | 0.6 (breaking) |
-| `RvoipApp` routing and UCTP start-up | #113 | Orchestration | 0.6 (breaking) |
+| `RvoipApp` multi-call runtime | #108 | Orchestration | done (0.6.0) |
+| `RvoipApp` routing and UCTP start-up | #113 | Orchestration | done (0.6.0) |
 | Remote `ConnectionAdapter` over UCTP | #114 | Orchestration | needs design |
 | Production identity storage | #94 | Identity and auth | done (0.5.10) |
 | Trusted-network auth and Bearer parsing | #118 | Identity and auth | 0.6 (breaking) |
