@@ -15255,6 +15255,10 @@ impl Orchestrator {
             .await;
             drop(push_loop);
             drop(dialog_loop);
+            // The media graph notices that nobody reads the route only at the
+            // next frame, and a silent or held caller may send none. Whether
+            // the attachment is gone already does not matter.
+            me.remove_ai_owner_with(&aid_for_task, outcome);
             // Exactly one close attempt per opened stream and session, begun
             // together so that neither can use up the other's time. Teardown
             // awaits this under its deadline; abort is only the timeout

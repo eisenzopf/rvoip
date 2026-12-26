@@ -1,5 +1,6 @@
 //! Many callers on one app: isolation, admission, cleanup and limits.
 
+mod agent;
 mod control;
 mod dial;
 

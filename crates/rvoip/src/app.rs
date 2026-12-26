@@ -6,6 +6,7 @@
 //! module is allowed to own adapter startup, SIP registrar resolution, browser
 //! signaling, message callbacks, assignment policy, and voice escalation.
 
+mod agent;
 mod call;
 mod control;
 mod dial;
@@ -19,6 +20,7 @@ mod uctp;
 #[cfg(test)]
 mod uctp_tests;
 
+pub use agent::{Agent, AgentEndReason, ConnectedAgent};
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
 pub use control::{CallRecording, TransferOutcome};
 pub use dial::Dial;
@@ -53,7 +55,7 @@ use rvoip_core::adapter::ConnectionAdapter;
 pub use rvoip_core::adapter::EndReason;
 use rvoip_core::config::Config as CoreConfig;
 use rvoip_core::events::Event;
-use rvoip_core::ids::{ConnectionId, ConversationId, MessageId, TenantId};
+use rvoip_core::ids::{AiAttachmentId, ConnectionId, ConversationId, MessageId, TenantId};
 use rvoip_core::inbound_admission::InboundAdmission;
 use rvoip_core::operational_events::{
     OperationalEndReason, OperationalEvent, OperationalEventKind, OperationalEventStreamHealth,
@@ -1097,6 +1099,13 @@ pub enum AppEventKind {
         /// Why the leg ended.
         reason: LegEndReason,
     },
+    /// An AI agent joined the call, through [`Call::connect_agent`].
+    AgentConnected,
+    /// The AI agent on the call left it. Follows its `AgentConnected`.
+    AgentLeft {
+        /// Why.
+        reason: AgentEndReason,
+    },
     /// The call is over and the app has let go of it: its slot is free and
     /// [`RvoipApp::call`] no longer finds it.
     CallEnded {
@@ -2059,6 +2068,7 @@ impl RvoipAppBuilder {
             hangup_grace: self.hangup_grace,
             user_ring_timeout: self.user_ring_timeout,
             legs: DashMap::new(),
+            agents: DashMap::new(),
             leg_cleanups: Arc::default(),
             voice_routing: self.voice_routing,
             escalation_command,
@@ -2621,6 +2631,8 @@ struct AppState {
     /// User legs that are ringing or connected, by the user's
     /// connection. A user's existing connection is busy while it is here.
     legs: DashMap<ConnectionId, Arc<leg::LegSignal>>,
+    /// AI agents built from providers, by their attachment.
+    agents: DashMap<AiAttachmentId, Arc<agent::AgentSignal>>,
     leg_cleanups: Arc<leg::LegCleanups>,
     voice_routing: VoiceRoutingPolicy,
     escalation_command: String,
@@ -2716,8 +2728,14 @@ async fn run_app_event_loop(
                     call.signal_message();
                 }
             }
+            Ok(Event::AiTerminated {
+                attachment_id,
+                outcome,
+                ..
+            }) => agent::terminated(&state, &attachment_id, outcome),
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                agent::find_ended(&state);
                 state.observational_loss.store(true, Ordering::Relaxed);
                 tracing::warn!(
                     skipped,

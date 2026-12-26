@@ -34,6 +34,7 @@ use rvoip_core_traits::identity::AuthenticatedPrincipal;
 use tokio::sync::{watch, Mutex, Notify, OwnedSemaphorePermit};
 use uuid::Uuid;
 
+use super::agent::{AgentEndReason, ConnectedAgent};
 use super::control::Controls;
 use super::routing::{self, CallDecision, IncomingCall};
 use super::uctp::Seat;
@@ -236,6 +237,8 @@ struct CallInner {
     /// The user on the call, if any. Held while one is being connected,
     /// so two requests cannot ring two users.
     leg: Mutex<Option<ConnectedLeg>>,
+    /// The AI agent on the call, if any. Locked after `leg`.
+    agent: Mutex<Option<ConnectedAgent>>,
     controls: Controls,
     /// The user the call is assigned to, if any.
     assigned: std::sync::Mutex<Option<String>>,
@@ -455,6 +458,9 @@ impl Call {
     /// or the caller leaves meanwhile, the user's phone stops ringing and
     /// this returns an error. So does dropping the future.
     ///
+    /// An AI agent on the call, from [`Call::connect_agent`], stays until the
+    /// user answers and then leaves.
+    ///
     /// A call has one user at a time. Asking for the same user again
     /// returns the same leg; asking for another while one is connected
     /// returns [`AppError::Policy`]. Once the leg has ended, another can be
@@ -570,6 +576,14 @@ impl Call {
         &self.inner.app
     }
 
+    pub(super) fn leg(&self) -> &Mutex<Option<ConnectedLeg>> {
+        &self.inner.leg
+    }
+
+    pub(super) fn agent(&self) -> &Mutex<Option<ConnectedAgent>> {
+        &self.inner.agent
+    }
+
     pub(super) fn controls(&self) -> &Controls {
         &self.inner.controls
     }
@@ -669,6 +683,7 @@ impl Call {
         if let Some(leg) = self.inner.leg.lock().await.take() {
             leg.end_with_call().await;
         }
+        self.end_agent(AgentEndReason::CallEnded).await;
         let orchestrator = &self.inner.app.orchestrator;
         let reason = self
             .inner
@@ -1369,6 +1384,7 @@ impl Opened {
                 new_message: Notify::new(),
                 inbox: Mutex::default(),
                 leg: Mutex::new(None),
+                agent: Mutex::new(None),
                 controls: Controls::default(),
                 assigned: std::sync::Mutex::new(self.assigned),
             }),

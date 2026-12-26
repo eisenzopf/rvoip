@@ -7,8 +7,8 @@ SIP or WebRTC caller → rvoip::app → shared Orchestrator bridge → Vapi WebS
 ```
 
 The listener is the only transport-specific part. Call admission,
-`ConnectionId`, Vapi attachment, media bridging, events, and symmetric teardown
-use the same `rvoip` APIs in both modes.
+the call handler, media bridging and teardown use the same `rvoip` APIs in both
+modes.
 
 ## Configure Vapi
 
@@ -92,17 +92,17 @@ For microphone access, serve your browser client from `localhost` or HTTPS.
 
 ## What to look for
 
-The shared event handler receives `AppEventKind::CallAccepted` for either
-transport and runs:
+The same handler runs for every caller, whichever transport they use:
 
 ```rust
-vapi.attach_agent(&orchestrator, connection_id, options).await?
+let agent = call.connect_agent(agent).await?;
+let reason = agent.ended().await;
 ```
 
-`attach_agent` joins a distinct AI Participant, originates the Vapi WebSocket
-leg, bridges full-duplex audio, and supervises both sides. The Vapi Connection
-is not attributed to the caller. If the caller hangs up, rvoip sends Vapi
-`end-call`; if Vapi ends first, the caller is ended by the default peer policy.
+`connect_agent` opens the Vapi WebSocket leg, bridges full-duplex audio and
+watches both sides. If the caller hangs up, rvoip sends Vapi `end-call`. If the
+agent leaves first, the caller stays until the handler returns, so a handler can
+connect a person instead with `call.connect_user`.
 
 Run `cargo run -- --help` for all flags. `RUST_LOG=debug` enables more
 transport diagnostics; credentials, socket URLs, assistant content,

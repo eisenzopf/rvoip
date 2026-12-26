@@ -23,6 +23,7 @@ use rvoip_sip::server::contact_resolver::{ContactRequest, ContactResolver, Resol
 use rvoip_sip::SipOriginateContext;
 use tokio::sync::{watch, Notify};
 
+use super::agent::AgentEndReason;
 use super::call::{Call, CallId};
 use super::{AppError, AppEventKind, AppResult, AppState, Transport, UserContact};
 
@@ -541,6 +542,8 @@ impl AppState {
             }
         }
         let caller_connection = call.connection_id().clone();
+        // The agent has kept the caller company until now.
+        call.end_agent(AgentEndReason::HungUp).await;
         let bridged = self
             .orchestrator
             .bridge_connections(caller_connection.clone(), connection_id.clone())
@@ -635,6 +638,8 @@ impl AppState {
             ringing.hang_up(LegEndReason::HungUp).await;
             return Err(error);
         }
+        // The agent has kept the caller company until now.
+        call.end_agent(AgentEndReason::HungUp).await;
         let bridged = self
             .orchestrator
             .bridge_connections(caller_connection.clone(), user_connection.clone())
