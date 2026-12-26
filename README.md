@@ -12,62 +12,23 @@
 [![Facade API](https://img.shields.io/docsrs/rvoip/0.6.0?label=Facade%20API)](https://docs.rs/rvoip/0.6.0/rvoip/)
 [![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.6.0?label=SIP%20API)](https://docs.rs/rvoip-sip/0.6.0/rvoip_sip/)
 
-[**Five-minute start**](#five-minute-start) · [**For carriers**](docs/CARRIERS.md) · [**Which crate?**](#you-need-one-crate) · [**Pick a path**](#pick-your-path) · [**How it fits together**](#how-it-fits-together) · [**What ships**](#what-ships-today) · [**Interop evidence**](#sip-interoperability-and-release-evidence) · [**Changes**](CHANGELOG.md) · [**Upgrading from 0.3**](docs/MIGRATING_0.4.md)
+[**Quick start**](#quick-start) · [**Which interface?**](#which-interface-should-i-use) · [**Build something**](#build-something) · [**How it fits together**](#how-it-fits-together) · [**Features**](#features-and-maturity) · [**Performance and interop**](#performance-and-interoperability) · [**For carriers**](docs/CARRIERS.md) · [**Changes**](CHANGELOG.md) · [**Upgrading to 0.6**](docs/MIGRATING_0.6.md)
 
 </div>
 
 ---
 
-## What rvoip is
+rvoip is a library, not a server you deploy next to your application. It handles
+signalling, media, codecs, NAT traversal and security for SIP, WebRTC and UCTP
+(rvoip's own protocol for QUIC, WebTransport and WebSocket), so there is no
+separate SIP proxy or media server to install.
 
-rvoip is a library, not a server you deploy next to your application. Signalling,
-media, codecs, NAT traversal, security, and the conversation model are all
-Rust crates in this workspace, so a call goes from your code to the wire without
-a separately installed SIP proxy, media server, or RTP engine. The examples
-below run on a laptop with nothing installed but Rust; the same crates carry
-the release-gated interoperability evidence against Asterisk, FreeSWITCH,
-Jambonz, Kamailio, and OpenSIPS. Carriers evaluating standards coverage,
-performance, and reliability should start with [For carriers](docs/CARRIERS.md).
+## Quick start
 
-## Historical performance: published 0.5.0
+### Make a call
 
-One AWS c8i.4xlarge (16 vCPU, 8 cores, Intel Xeon 6, 32 GiB) running a single
-rvoip process, measured with the RFC 7501/7502 benchmark:
-
-| Workload | Max CPS | CPS per vCPU | Concurrent calls (10 s calls) | p50 setup at 90% load | p99 setup at 90% load |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| SIP over TLS, signaling only | 8,348 | ~520 | n/a | 1 ms | 6 ms |
-| SIP over UDP, signaling only | 8,256 | ~515 | n/a | 1 ms | 6 ms |
-| TLS + SRTP (SDES), G.711, 10 s calls | 1,124 | ~70 | ~11,200 | 1 ms | 4 ms |
-| UDP + RTP, G.711, 10 s calls | 1,204 | ~75 | ~12,000 | n/m | n/m |
-
-At 2x capacity, rvoip keeps admitting calls at its max CPS, refuses the
-excess with fast 503 responses, and recovers cleanly once the load drops.
-
-- Max CPS (calls per second; RFC 7502's Session Establishment Rate) is the
-  highest rate with zero failed calls over a trial of at least 180 s and
-  50,000 call attempts.
-- rvoip was measured as a terminating endpoint: it answers each call and echoes
-  its media. A relaying B2BUA or SBC handles two call legs per session.
-- G.711 media is passed through; nothing is transcoded.
-- Concurrent calls is the CPS times the 10 s call length, not a measured
-  maximum; long-call capacity, where most SBC datasheets quote their
-  concurrency, has not been measured yet.
-- The server is a cloud VM, not an appliance.
-- p50 and p99 setup are the RFC 6076 session request delay measured at 90% of
-  max CPS, recorded in whole milliseconds (so 1 ms means 1 ms or less);
-  n/m = not measured.
-- The UDP + RTP max CPS was confirmed twice rather than three times.
-- The release check also passed at 5% above the TLS and UDP signaling max CPS,
-  so those two figures may be slightly understated.
-- Not yet measured: B2BUA/relay mode (two legs per call), registrations,
-  transcoding, WebRTC (DTLS-SRTP), and failover.
-
-Full method and per-trial data: [RFC 7501/7502 benchmark report](crates/sip/rvoip-sip/docs/releases/qualification/20261124T012650Z-45304004340/rfc7502-ietf-report.md).
-
-## Five-minute start
-
-**1. Add one dependency.**
+You need only Rust. Everything runs on your own machine, with no PBX and no
+account.
 
 ```toml
 [dependencies]
@@ -75,13 +36,7 @@ rvoip-sip = "0.6.0"
 tokio = { version = "1", features = ["full"] }
 ```
 
-Upgrading an existing application from 0.3? The
-[0.4 migration guide](docs/MIGRATING_0.4.md) has before/after code for every
-breaking change.
-
-**2. Make a call.** Bob answers, Alice dials, Alice hangs up. Everything runs
-on loopback, so this works on a laptop with no PBX, no account, and no network
-setup.
+Bob answers, Alice dials, Alice hangs up:
 
 ```rust
 use std::time::Duration;
@@ -118,71 +73,92 @@ async fn main() -> rvoip_sip::Result<()> {
 }
 ```
 
-**3. Or run the same program from the checkout.**
+Or run the same program from a checkout:
 
 ```sh
 git clone https://github.com/eisenzopf/rvoip.git && cd rvoip
 cargo run -p rvoip-sip --example endpoint_local_call
 ```
 
-From here, [`examples/`](examples/) walks forward one step at a time: real
-microphone audio, registering to a PBX, hold/DTMF, transfers, SRTP and TLS, an
-IVR, a B2BUA, then browser and voice-AI gateways.
+### Answer calls on a server
 
-## You need one crate
+`RvoipApp` takes callers over SIP, WebRTC and UCTP. Your code gets each one as a
+`Call`, whichever way it arrived. This server accepts browser and SIP callers and
+connects them to Alice's SIP phone:
 
-The workspace publishes 50 crates. You import **one** of them; it pulls in
-everything it needs. The rest are internal layers you never name in your own
-`Cargo.toml`.
+```toml
+[dependencies]
+rvoip = { version = "0.6.0", features = ["app"] }
+tokio = { version = "1", features = ["full"] }
+```
 
-| You are building | Depend on | Enable |
-| --- | --- | --- |
-| A SIP phone, PBX, IVR, registrar, proxy, B2BUA, or trunk gateway | [`rvoip-sip`](crates/sip/rvoip-sip) | nothing extra |
-| One server that takes SIP **and** browser (WebRTC) callers and connects them | [`rvoip`](crates/rvoip) | `features = ["app"]` |
-| A SIP or WebRTC caller talking to a hosted voice agent (Vapi) | [`rvoip`](crates/rvoip) | `features = ["app", "vapi"]` |
-| Your own ASR / TTS / dialog pipeline, with recordings and signed vCons | [`rvoip`](crates/rvoip) | `features = ["voip-3"]` |
-| A native, mobile, or embedded client SDK | [`rvoip-client`](crates/rvoip-client) | pick transports |
-| Amazon Connect A2A callers bridged to an external agent | [`rvoip-amazon-a2a`](crates/extensions/rvoip-amazon-a2a) | — |
-| SIP calls delivered to Amazon Connect agents | [`rvoip-amazon-connect`](crates/webrtc/rvoip-amazon-connect) | — |
-| Media fan-out over Media over QUIC | [`rvoip-moq`](crates/moq/rvoip-moq) | — |
-| Tests for your own adapter, media code or store backend (dev-dependency) | [`rvoip-testkit`](crates/tools/rvoip-testkit) | — |
+```rust,no_run
+use rvoip::app::*;
 
-Two shortcuts:
+#[tokio::main]
+async fn main() -> AppResult<()> {
+    let app = RvoipApp::builder()
+        .sip(
+            SipConfig::bind("127.0.0.1:5060")
+                .domain("example.local")
+                .allow(Role::Caller, [Capability::Voice])
+                .allow(Role::User, [Capability::Voice])
+                .registrar_users([("alice", "change-me")]),
+        )
+        .webrtc(WebRtcConfig::ws("127.0.0.1:8081").allow(Role::Caller, [Capability::Voice]))
+        .callers(CallerPolicy::only([Transport::Sip, Transport::WebRtc]))
+        .users(UserPolicy::named(["alice"]))
+        .on_call(|call| async move {
+            println!("call over {:?}", call.caller().transport());
+            let leg = call.connect_user("alice").await?;
+            leg.ended().await;
+            Ok(()) // returning hangs up the caller
+        })
+        .build()
+        .await?;
 
-- **`rvoip-sip` is the release-gated product.** If your application is
-  telephony, start and stay there. It is the only crate with a signed
-  interoperability attestation (see [evidence](#sip-interoperability-and-release-evidence)).
-- **`rvoip` is the facade.** It re-exports `rvoip-sip` as `rvoip::sip` and adds
-  the shared `Orchestrator` plus optional transports and extensions behind
-  Cargo features. Its [feature table](crates/rvoip/README.md#cargo-features)
-  and the [deployment bundles](docs/FEATURE_BUNDLES.md) (`bundle-sip-endpoint`,
-  `bundle-carrier-sip`, `bundle-browser-gateway`, `bundle-ai-conversation`,
-  `bundle-full-pure-rust`, `bundle-full-native`) are the only feature lists you
-  need.
+    app.run().await
+}
+```
 
-Deployment backends (Keycloak, LDAP, Redis, Postgres vCon storage, audit and
-SIEM sinks, SAML, SCIM, WebAuthn, STIR/SHAKEN, IMS AKA) are separate
-`rvoip-*` extension crates you add only when you operate that backend. The
-[extension catalog](#extensions) lists them.
+Register a SIP phone as `alice` with the server `127.0.0.1:5060`, then call in
+from another one. `RvoipApp` is a developer preview.
 
-## Pick your path
+## Which interface should I use?
 
-For JavaScript UCTP control, see the [experimental browser/Node WebSocket
-client](sdk/uctp-js/README.md). It is available as source with TypeScript
-declarations; the package is not yet published to npm. Application-profile
-dispatch is a separate opt-in server extension that stock servers do not enable.
+| You are building | Use | Transports | Maturity |
+| --- | --- | --- | --- |
+| A SIP phone, or a scripted caller | [`rvoip-sip`](crates/sip/rvoip-sip): `Endpoint` | SIP | Beta-qualified |
+| An IVR or another SIP server that answers calls | [`rvoip-sip`](crates/sip/rvoip-sip): `CallbackPeer` | SIP | Beta-qualified |
+| A PBX, registrar, proxy, B2BUA or trunk gateway | [`rvoip-sip`](crates/sip/rvoip-sip): `UnifiedCoordinator` | SIP | Beta-qualified |
+| A server that takes callers and connects them to people | [`rvoip`](crates/rvoip): `RvoipApp`, feature `app` | SIP, WebRTC, UCTP | Developer preview |
+| An AI voice agent | `RvoipApp`, plus feature `vapi` (hosted) or `voip-3` (your own models) | SIP, WebRTC | Developer preview |
+| WebRTC signalling and media on their own | [`rvoip-webrtc`](crates/webrtc/rvoip-webrtc): `WebRtcServer`, or `WebRtcClient` for a native client | WebRTC | Developer preview |
+| UCTP over QUIC, WebTransport or WebSocket on its own | [`rvoip-quic`](crates/uctp/rvoip-quic), [`rvoip-webtransport`](crates/uctp/rvoip-webtransport), [`rvoip-websocket`](crates/uctp/rvoip-websocket) | UCTP | Developer preview |
+| Your own transport, or routing none of these cover | [`rvoip`](crates/rvoip): `Orchestrator` | Any | Developer preview |
 
-### Path 1 — SIP telephony (`rvoip-sip`)
+Not sure? If everything you connect to speaks SIP, use `rvoip-sip`. If browsers
+or apps call in too, use `RvoipApp`.
 
-Four API surfaces, from simplest to most control. Most applications use the
-first one.
+**Choosing a transport**
 
-| Surface | Use it when | Example |
-| --- | --- | --- |
-| `Endpoint` | You want a softphone, an account that registers, or a scripted caller/callee | [`01-quickstart-p2p`](examples/01-quickstart-p2p), [`02-softphone-audio`](examples/02-softphone-audio), [`03-register-to-pbx`](examples/03-register-to-pbx) |
-| `StreamPeer` | You want a sequential "send, then wait for the matching event" client | [`04-call-control`](examples/04-call-control), [`05-blind-transfer`](examples/05-blind-transfer) |
-| `CallbackPeer` | You are writing a server that reacts to inbound calls (IVR, auto-attendant) | [`09-ivr-server`](examples/09-ivr-server) |
-| `UnifiedCoordinator` + `server::b2bua` | You need a PBX, registrar, proxy, or B2BUA with routing and media bridging | [`10-call-center-b2bua`](examples/10-call-center-b2bua) |
+- **SIP** for phones, PBXs and carriers.
+- **WebRTC** for browsers. They need no plugin or SDK, only their built-in
+  WebRTC support and rvoip's signalling (WebSocket, WHIP or WHEP).
+- **UCTP** when you control both ends and want calls, chat and app messages in
+  one protocol. Its clients are early: [`rvoip-client`](crates/rvoip-client)
+  signals over QUIC but does not send audio for you, and the
+  [JavaScript client](sdk/uctp-js/README.md) is for control messages only.
+
+The [feature table](crates/rvoip/README.md#cargo-features) and the
+[deployment bundles](docs/FEATURE_BUNDLES.md) list every Cargo feature.
+
+## Build something
+
+The [`examples/`](examples/) are numbered from simplest to most advanced, and
+each one runs from a checkout.
+
+### A SIP phone
 
 Register an account on a PBX and place a call through it:
 
@@ -212,7 +188,19 @@ endpoint.shutdown().await?;
 # }
 ```
 
-Answer calls and react to key presses, the shape of an IVR or auto-attendant:
+Examples: [`02-softphone-audio`](examples/02-softphone-audio),
+[`03-register-to-pbx`](examples/03-register-to-pbx),
+[`04-call-control`](examples/04-call-control) (hold and DTMF),
+[`05-blind-transfer`](examples/05-blind-transfer),
+[`06-attended-transfer`](examples/06-attended-transfer),
+[`07-secure-call-srtp`](examples/07-secure-call-srtp) and
+[`08-tls-transport`](examples/08-tls-transport). For a script that waits for one
+event at a time, `StreamPeer` is an alternative to `Endpoint`
+([`01-quickstart-p2p`](examples/01-quickstart-p2p)).
+
+### An IVR
+
+Answer calls and react to key presses:
 
 ```rust,no_run
 use rvoip_sip::{CallHandlerDecision, CallbackPeer, Config, Result};
@@ -240,20 +228,19 @@ peer.run().await
 # }
 ```
 
-Security and transports are configuration, not different APIs: SDES-SRTP in
-[`07-secure-call-srtp`](examples/07-secure-call-srtp), TLS in
-[`08-tls-transport`](examples/08-tls-transport), DTLS-SRTP, G.729, AMR-NB/WB,
-and Opus behind Cargo features. The full surface is documented in the
-[SIP crate README](crates/sip/rvoip-sip/README.md).
+Example: [`09-ivr-server`](examples/09-ivr-server).
 
-### Path 2 — Browser and cross-transport gateways (`rvoip` + `app`)
+### A PBX, B2BUA or trunk gateway
 
-`RvoipApp` declares transports, roles, and routing through one builder and
-runs SIP, WebRTC, and UCTP listeners on the shared `Orchestrator`:
+Use `UnifiedCoordinator` with `server::b2bua` for routing, registration and media
+bridging. Start from [`10-call-center-b2bua`](examples/10-call-center-b2bua), and
+from [`15-sip-policy`](examples/15-sip-policy) to screen callers before they
+reach your code. Carriers should read [For carriers](docs/CARRIERS.md).
 
-```toml
-rvoip = { version = "0.6.0", features = ["app"] }
-```
+### Browser callers with WebRTC
+
+Browsers connect to `RvoipApp` with the WebRTC support they already have. Here a
+visitor chats first and can then ask to be connected to Alice's SIP phone:
 
 ```rust,no_run
 use rvoip::app::*;
@@ -283,46 +270,83 @@ app.run().await
 # }
 ```
 
-Start from [`12-customer-escalation-sip-webrtc`](examples/12-customer-escalation-sip-webrtc):
-a browser chat escalates to a SIP agent's phone. For SIP into Amazon Connect,
-see [`13-sip-to-amazon-connect`](examples/13-sip-to-amazon-connect).
+Example: [`12-customer-escalation-sip-webrtc`](examples/12-customer-escalation-sip-webrtc)
+includes the web page. If you do not need `RvoipApp`, the
+[`rvoip-webrtc` README](crates/webrtc/rvoip-webrtc/README.md) shows a server with
+WHIP, WHEP and WebSocket signalling. For NAT traversal, see
+[TURN and ICE](docs/TURN_ICE.md).
 
-### Path 3 — Voice AI (`rvoip` + `vapi` or `voip-3`)
+### Callers over UCTP
 
-- **Hosted agent.** [`rvoip-vapi`](crates/extensions/rvoip-vapi) speaks Vapi's
-  bidirectional raw-audio WebSocket directly. Your SIP or WebRTC caller is
-  bridged to the agent through the `Orchestrator`; the agent joins as its own
-  AI participant with typed events, control messages, and supervised teardown.
-  Start from [`14-vapi-agent`](examples/14-vapi-agent), one server that accepts
-  either kind of caller. Attaching an agent to a caller you already hold:
+Add a UCTP listener to the same app. Every peer signs in with a bearer token that
+your `BearerValidator` checks:
 
-  ```rust,no_run
-  use std::sync::Arc;
-  use rvoip::Orchestrator;
-  use rvoip::core_traits::ids::ConnectionId;
-  use rvoip::vapi::{VapiAdapter, VapiApiKey, VapiAssistant, VapiCallOptions, VapiConfig};
+```rust,no_run
+use std::sync::Arc;
+use rvoip::app::*;
+use rvoip::auth::BearerValidator;
 
-  # async fn attach(orchestrator: Arc<Orchestrator>, caller: ConnectionId)
-  # -> Result<(), Box<dyn std::error::Error>> {
-  let key = VapiApiKey::new(std::env::var("VAPI_API_KEY")?)?;
-  let adapter = VapiAdapter::new(VapiConfig::new(key))?;
-  let options = VapiCallOptions::new(VapiAssistant::saved(std::env::var("VAPI_ASSISTANT_ID")?));
+# async fn run(validator: Arc<dyn BearerValidator>) -> AppResult<()> {
+let app = RvoipApp::builder()
+    .uctp(UctpConfig::websocket("127.0.0.1:9443", validator))
+    .callers(CallerPolicy::only([Transport::Uctp]))
+    .on_call(|call| async move {
+        while let Some(message) = call.next_message().await {
+            call.send_text(format!("You said: {}", message.text)).await?;
+        }
+        Ok(())
+    })
+    .build()
+    .await?;
 
-  // Joins a distinct AI participant, originates the agent leg, bridges audio.
-  let mut call = adapter.attach_agent(&orchestrator, caller, options).await?;
-  call.say("One moment while I look that up.", false, true).await?;
-  let _outcome = call.wait().await;
-  # Ok(())
-  # }
-  ```
+app.run().await
+# }
+```
 
-- **Your own pipeline.** [`rvoip-harness`](crates/extensions/rvoip-harness)
-  gives you ASR, TTS, dialog, and recording provider traits, and
-  [`rvoip-vcon`](crates/extensions/rvoip-vcon) emits signed vCon records of the
-  conversation. [`11-ai-harness-demo`](examples/11-ai-harness-demo) is
-  an agent that remembers the call, uses tools, and handles interruptions and
-  keypresses. It runs with scripted providers, so you can see the shape before
-  you plug in a real model.
+`RvoipApp` serves UCTP over WebSocket, and needs TLS (`UctpConfig::tls`) on any
+address that is not loopback. For QUIC or WebTransport, register that adapter on
+an `Orchestrator`. The protocol is described in
+[`CONVERSATION_PROTOCOL.md`](docs/CONVERSATION_PROTOCOL.md).
+
+### An AI voice agent
+
+**Hosted agent.** [`rvoip-vapi`](crates/extensions/rvoip-vapi) connects a caller
+to a Vapi agent. The agent joins the call as its own participant:
+
+```rust,no_run
+use std::sync::Arc;
+use rvoip::Orchestrator;
+use rvoip::core_traits::ids::ConnectionId;
+use rvoip::vapi::{VapiAdapter, VapiApiKey, VapiAssistant, VapiCallOptions, VapiConfig};
+
+# async fn attach(orchestrator: Arc<Orchestrator>, caller: ConnectionId)
+# -> Result<(), Box<dyn std::error::Error>> {
+let key = VapiApiKey::new(std::env::var("VAPI_API_KEY")?)?;
+let adapter = VapiAdapter::new(VapiConfig::new(key))?;
+let options = VapiCallOptions::new(VapiAssistant::saved(std::env::var("VAPI_ASSISTANT_ID")?));
+
+// Joins a distinct AI participant, originates the agent leg, bridges audio.
+let mut call = adapter.attach_agent(&orchestrator, caller, options).await?;
+call.say("One moment while I look that up.", false, true).await?;
+let _outcome = call.wait().await;
+# Ok(())
+# }
+```
+
+Example: [`14-vapi-agent`](examples/14-vapi-agent) accepts SIP or WebRTC callers.
+
+**Your own models.** [`rvoip-harness`](crates/extensions/rvoip-harness) has
+interfaces for speech recognition, speech synthesis, dialog and recording, and
+[`rvoip-vcon`](crates/extensions/rvoip-vcon) writes signed records of the
+conversation. Example: [`11-ai-harness-demo`](examples/11-ai-harness-demo) runs
+with scripted providers, so you need no model or API key.
+
+### Contact-center platforms and broadcast
+
+- SIP callers to Amazon Connect agents:
+  [`13-sip-to-amazon-connect`](examples/13-sip-to-amazon-connect).
+- One speaker to many listeners over Media over QUIC:
+  [`rvoip-moq`](crates/moq/rvoip-moq).
 
 ## How it fits together
 
@@ -359,9 +383,9 @@ Words you will meet in the API:
 
 - **Conversation** — the thing people are in together. It outlives any one
   connection.
-- **Session** — one participant's time in a conversation.
-- **Participant** — a human or an AI agent. Roles (`Agent`, `Observer`,
-  customer) can change without moving connections.
+- **Session** — one call or chat inside a conversation, with everyone who is
+  on it.
+- **Participant** — a human or an AI agent. Roles can change without moving connections.
 - **Connection** — one transport leg: a SIP dialog, a browser peer connection,
   a UCTP session.
 - **Stream** — the audio (or video, or data) flowing on a connection. Bridges
@@ -372,7 +396,9 @@ imports a transport. The [design docs](docs/) go deeper, starting with
 [`INTERFACE_DESIGN.md`](docs/INTERFACE_DESIGN.md) and
 [`CONVERSATION_PROTOCOL.md`](docs/CONVERSATION_PROTOCOL.md).
 
-## What ships today
+[`WORKSPACE_MAP.md`](docs/WORKSPACE_MAP.md) lists every crate.
+
+## Features and maturity
 
 | Product area | Available capabilities | Maturity |
 | --- | --- | --- |
@@ -385,72 +411,39 @@ imports a transport. The [design docs](docs/) go deeper, starting with
 | **Voice AI and conversation data** | Pluggable ASR/TTS/dialog/recording providers, native Vapi agents, signed vCons, Postgres vCon storage | Developer preview |
 | **Identity and compliance** | Digest/Bearer, OIDC, Keycloak, LDAP, Redis, SAML, SCIM, WebAuthn, IMS AKA, STIR/SHAKEN, redacted audit and SIEM sinks | Beta-qualified SIP auth core + preview extensions |
 
-**Beta-qualified** means covered by the SIP release gate and its
-interoperability, security, standards, performance, and soak evidence.
-**Developer preview** means implemented and published, but API-unstable or
-outside that attestation. **Planned** items appear only in the
-[roadmap](#roadmap). A published crate or Cargo feature is evidence of
-availability, not a blanket production-readiness statement.
+**Beta-qualified** features are covered by the SIP release gate. **Developer
+preview** features are implemented and published, but their APIs can change and
+they are outside that gate. See [every capability in detail](docs/CAPABILITIES.md).
 
-<details>
-<summary><strong>Capability detail by area</strong> (click to expand)</summary>
+## Performance and interoperability
 
-### SIP application and signaling
+One rvoip 0.5.0 process on a 16 vCPU AWS c8i.4xlarge, measured with the RFC
+7501/7502 benchmark. Later releases have not repeated it:
 
-| Capability | Maturity | Supported behavior | Start/evidence |
-| --- | --- | --- | --- |
-| Endpoint and server APIs | **Beta-qualified** | Outbound/inbound calls through `Endpoint`, scripted `StreamPeer`, reactive `CallbackPeer`, and lower-level `UnifiedCoordinator` | [`rvoip-sip`](crates/sip/rvoip-sip) |
-| Core dialog control | **Beta-qualified** | INVITE, ACK, BYE, CANCEL, REGISTER, OPTIONS, UPDATE, PRACK, REFER, SUBSCRIBE/NOTIFY, MESSAGE, and INFO within documented bounds | [RFC matrix](crates/sip/rvoip-sip/docs/RFC_COMPLIANCE_MATRIX.md) |
-| PBX/gateway building | **Beta-qualified** | Registrar bindings, stateful proxy primitives, B2BUA call-leg coordination, media bridging, custom SIP headers | [`10-call-center-b2bua`](examples/10-call-center-b2bua) |
-| Blind transfer | **Beta-qualified** | REFER-driven transfer and typed NOTIFY progress/final outcomes | [`05-blind-transfer`](examples/05-blind-transfer) |
-| Attended-transfer primitives | Developer preview | Consultation dialog identity, `Replaces` construction, REFER delivery, working orchestration example; not a complete RFC 3891 qualification | [`06-attended-transfer`](examples/06-attended-transfer) |
-| SIP transport | **Beta-qualified** | UDP, TCP, and TLS; plain SIP-over-WebSocket has bounded evidence | [`rvoip-sip-transport`](crates/sip/sip-transport) |
-| Secure WebSocket | Developer preview | WSS listener/lower-level support; outbound WSS dialing is not a SIP beta claim | [Transport README](crates/sip/sip-transport/README.md) |
-| Ingress protection | Developer preview | Per-source request budget and an admission observer on the SIP listener | [`rvoip-sip`](crates/sip/rvoip-sip) |
+| Workload | Calls per second |
+| --- | ---: |
+| SIP over TLS, signaling only | 8,348 |
+| SIP over UDP, signaling only | 8,256 |
+| TLS + SRTP, G.711, 10 s calls | 1,124 |
+| UDP + RTP, G.711, 10 s calls | 1,204 |
 
-### Media
+[Method, latency and limits](docs/PERFORMANCE.md)
 
-| Capability | Maturity | Supported behavior | Start/evidence |
-| --- | --- | --- | --- |
-| RTP/RTCP and G.711 | **Beta-qualified** | PCMU/PCMA media delivery, RTCP receiver reports, telephone-event DTMF, hold/resume, bridging | [`rvoip-media-core`](crates/media/media-core) |
-| SDES-SRTP | **Beta-qualified** | Tested AES-CM/HMAC profiles with negotiated encrypted media | [`07-secure-call-srtp`](examples/07-secure-call-srtp) |
-| DTLS-SRTP for SIP | Developer preview | Feature-gated `dtls-srtp`: SAVPF and configurable DTLS-SRTP offers, authenticated SDP fingerprints | [Compatibility matrix](crates/sip/rvoip-sip/docs/COMPATIBILITY_MATRIX.md) |
-| NAT traversal | Developer preview | STUN-discovered advertised addresses, with the mapping learned on the live RTP socket | [`rvoip-sip`](crates/sip/rvoip-sip) |
-| G.729A/G.729AB | Developer preview | Fully integrated optional path: PT 18 SDP/Annex B negotiation, RTP encode/decode, G.711 transcoding, Asterisk/FreeSWITCH matrix coverage | [Compatibility matrix](crates/sip/rvoip-sip/docs/COMPATIBILITY_MATRIX.md) |
-| AMR-NB and AMR-WB | Developer preview | Bit-exact against the 3GPP reference over committed fixtures, RFC 4867 octet-aligned and bandwidth-efficient framing, DTX, CMR and mode negotiation, live calls through Asterisk, FreeSWITCH, Kamailio, OpenSIPS | [AMR status](crates/media/codec-core/docs/AMR_IMPLEMENTATION_STATUS.md) |
-| Opus and G.722 | Developer preview | Feature-gated codec/media support; Opus needs libopus on the build host | [`rvoip-media-core`](crates/media/media-core) |
-| OS audio devices | Developer preview | Microphone/speaker bridge, drift-free pacing, resampling, jitter buffering, mute-as-silence, VU metering | [`02-softphone-audio`](examples/02-softphone-audio) |
-| Conference mixing | Developer preview | Lower-level N-way/N-1 mixing and conference monitoring primitives | [Media README](crates/media/media-core/README.md) |
-
-### WebRTC, UCTP, MoQ, and integrations
-
-| Capability | Maturity | Supported behavior | Start/evidence |
-| --- | --- | --- | --- |
-| WebRTC interop | Developer preview | WHIP/WHEP and WebSocket signaling, full-gather/trickle ICE, DTLS-SRTP, Opus/G.711, VP8, SCTP data channels, DTMF; mDNS and dual-stack browser candidates accepted | [`rvoip-webrtc`](crates/webrtc/rvoip-webrtc) |
-| TURN integration | Developer preview | External TURN server configuration; rvoip does not ship a hosted TURN service | [WebRTC scope](crates/webrtc/rvoip-webrtc/README.md) |
-| UCTP | Developer preview | Envelopes, state machines, capability negotiation, authenticated resource binding, conversation dispatch, RTP datagram framing | [`rvoip-uctp`](crates/uctp/rvoip-uctp) |
-| UCTP substrates | Developer preview | Raw QUIC, WebTransport (with origin allowlist), and WebSocket adapters | [`crates/uctp`](crates/uctp) |
-| Media over QUIC | Developer preview | MOQT draft-19 transport/native/relay packages plus media-graph broadcast integration | [`crates/moq`](crates/moq) |
-| Cross-transport app builder | Developer preview | Role/capability policy, assignment, callbacks, SIP, WebRTC and UCTP (WebSocket) listeners, orchestration | [`rvoip::app`](crates/rvoip/src/app.rs) |
-| Amazon Connect | Developer preview | `StartWebRTCContact`, Amazon Chime WebRTC media, SIP-header contact attributes, G.711 ↔ Opus bridging, agent screen pops | [`13-sip-to-amazon-connect`](examples/13-sip-to-amazon-connect) |
-| Vapi voice agents | Developer preview | Native bidirectional μ-law/PCM raw-audio WebSocket sessions bridged to SIP or WebRTC legs; the agent is a distinct AI participant | [`rvoip-vapi`](crates/extensions/rvoip-vapi) |
-| Webex Contact Center BYOVA | Experimental adapter | `Transport::WebexByova` over Webex's WebSocket and gRPC protocols; Cisco JWS authentication, atomic admission, ordered unpaced media to agents such as Vapi; facade feature `webex-byova`; no live Cisco qualification yet | [`rvoip-webex-byova`](crates/extensions/rvoip-webex-byova) |
-| AI harness | Developer preview | Provider-neutral ASR/TTS/dialog/recording attachments with bounded, fenced lifecycle and in-process bridge handoff | [`rvoip-harness`](crates/extensions/rvoip-harness) |
-
-The WebRTC implementation of ICE and DTLS-SRTP is separate from the SIP beta
-claim. UCTP and MoQ availability does not imply that SIP-over-QUIC or
-RTP-over-QUIC has shipped.
-
-</details>
+`rvoip-sip` is tested against Asterisk, FreeSWITCH, Jambonz OSS 0.9.15, Kamailio,
+OpenSIPS, SIPp and baresip in full release qualification. Patch releases can use
+a shorter path that does not repeat those runs. This is evidence for specific
+versions and scenarios, not carrier certification.
+[What was tested, and the results](docs/INTEROP_EVIDENCE.md)
 
 ## Extensions
 
-All 14 extension crates ship at `0.6.0`. They stay optional so protocol
-crates depend on provider contracts, never on a deployment backend.
+The 16 extension crates are optional and ship with every release, so you only
+pull in the backends you use.
 
 | Group | Extensions | Available capability |
 | --- | --- | --- |
 | **AI and conversation data** | [`rvoip-harness`](crates/extensions/rvoip-harness), [`rvoip-vapi`](crates/extensions/rvoip-vapi), [`rvoip-vcon`](crates/extensions/rvoip-vcon), [`rvoip-vcon-postgres`](crates/extensions/rvoip-vcon-postgres) | ASR/TTS/dialog/recording provider traits, native Vapi agents, signed vCon artifacts, Postgres storage |
+| **Contact-center platforms** | [`rvoip-amazon-a2a`](crates/extensions/rvoip-amazon-a2a), [`rvoip-webex-byova`](crates/extensions/rvoip-webex-byova) | Amazon Connect external agents, Webex Contact Center virtual agents (experimental) |
 | **Caller trust** | [`rvoip-stir-shaken`](crates/extensions/rvoip-stir-shaken) | STIR/SHAKEN PASSporT signing and verification (RFC 8224/8225, ATIS profiles) |
 | **Authentication providers** | [`rvoip-oidc`](crates/extensions/rvoip-oidc), [`rvoip-keycloak`](crates/extensions/rvoip-keycloak), [`rvoip-ldap`](crates/extensions/rvoip-ldap), [`rvoip-redis`](crates/extensions/rvoip-redis), [`rvoip-ims-aka`](crates/extensions/rvoip-ims-aka) | OIDC discovery and validation, Keycloak, LDAP password verification, clustered auth/revocation/replay state, IMS AKA |
 | **User lifecycle** | [`rvoip-saml`](crates/extensions/rvoip-saml), [`rvoip-scim`](crates/extensions/rvoip-scim), [`rvoip-webauthn`](crates/extensions/rvoip-webauthn) | SAML 2.0 service provider, SCIM 2.0 provisioning, WebAuthn/passkeys |
@@ -472,89 +465,11 @@ The contracts they implement live in
 [`rvoip-users-core`](crates/identity/users-core), and
 [`rvoip-identity`](crates/identity/rvoip-identity).
 
-## Workspace map
+## Upgrading
 
-For orientation only. Everything below the front doors is a transitive
-dependency of `rvoip` or `rvoip-sip`; depend on it directly only when you are
-extending the platform itself.
-
-| Family | Crates |
-| --- | --- |
-| **Front doors** | [`rvoip`](crates/rvoip), [`rvoip-sip`](crates/sip/rvoip-sip), [`rvoip-client`](crates/rvoip-client) |
-| Foundation | [`rvoip-core`](crates/foundation/rvoip-core), [`rvoip-core-traits`](crates/foundation/rvoip-core-traits), [`rvoip-infra-common`](crates/foundation/infra-common) |
-| SIP internals | [`rvoip-sip-core`](crates/sip/sip-core), [`rvoip-sip-transport`](crates/sip/sip-transport), [`rvoip-sip-dialog`](crates/sip/sip-dialog), [`rvoip-sip-proxy`](crates/sip/sip-proxy), [`rvoip-sip-registrar`](crates/sip/sip-registrar) |
-| Media | [`rvoip-media-core`](crates/media/media-core), [`rvoip-codec-core`](crates/media/codec-core), [`rvoip-rtp-core`](crates/media/rtp-core), [`rvoip-ice-core`](crates/media/ice-core), [`rvoip-audio-send-queue`](crates/media/rvoip-audio-send-queue), [`rvoip-audio-device`](crates/media/rvoip-audio-device) |
-| WebRTC and Connect | [`rvoip-webrtc`](crates/webrtc/rvoip-webrtc), [`rvoip-rtc`](crates/webrtc/rvoip-rtc), [`rvoip-webrtc-stack`](crates/webrtc/rvoip-webrtc-stack), [`rvoip-amazon-connect`](crates/webrtc/rvoip-amazon-connect) |
-| UCTP | [`rvoip-uctp`](crates/uctp/rvoip-uctp), [`rvoip-quic`](crates/uctp/rvoip-quic), [`rvoip-webtransport`](crates/uctp/rvoip-webtransport), [`rvoip-websocket`](crates/uctp/rvoip-websocket) |
-| MoQ | [`rvoip-moq`](crates/moq/rvoip-moq), [`rvoip-moq-transport`](crates/moq/rvoip-moq-transport), [`rvoip-moq-native`](crates/moq/rvoip-moq-native), [`rvoip-moq-relay`](crates/moq/rvoip-moq-relay) |
-| Identity | [`rvoip-auth-core`](crates/identity/auth-core), [`rvoip-users-core`](crates/identity/users-core), [`rvoip-identity`](crates/identity/rvoip-identity) |
-| Extensions | The [14 extension crates](#extensions) above |
-
-## SIP interoperability and release evidence
-
-The full release path exercises `rvoip-sip` public APIs against independently
-implemented peers. The exact peer versions, scenarios, transports, results, and
-exclusions are recorded in signed qualification evidence; see the
-[compatibility matrix](crates/sip/rvoip-sip/docs/COMPATIBILITY_MATRIX.md).
-
-Patch releases can explicitly use the [shorter release path](docs/RELEASING.md#shorter-patch-release-step-by-step):
-unit, integration, regression, example, and doc tests, including runnable
-[TURN/ICE examples](docs/TURN_ICE.md), without
-benchmark, soak/load, or extended interoperability jobs. Each GitHub release
-links its tested commit and gate results; a reduced patch report marks
-performance qualification **NOT RUN**. The matrix below describes the full
-qualification scope, not a claim that a patch run repeated it.
-
-| Peer/tool | Status | Executed scope |
-| --- | --- | --- |
-| **Asterisk** | Release-gated | `Endpoint`, `StreamPeer`, and `CallbackPeer`; registration, calls/media, codecs, hold/resume, ring-cancel, RFC 4733 DTMF, rejection, and blind transfer over the documented UDP and TLS profiles |
-| **FreeSWITCH** | Release-gated | The corresponding public-API, scenario, codec, and transport matrix |
-| **Jambonz OSS 0.9.15** | Release-gated | Revision- and digest-pinned Jambonz SBC/registrar/RTPengine profile across the applicable public-API UDP/plain-RTP matrix |
-| **SIPp** | Release-gated | Standards scenarios and bounded signaling-load profiles |
-| **baresip** | Release-gated | External strict user-agent call against the RVoIP SIP listener |
-| **Kamailio** | Release-gated | RFC 3261 transaction-stateful proxy in both hop orders over UDP, TCP, and TLS, plus registrar-proxy with an rtpengine media relay: registration, calls, AMR in all four framings, DTMF, SDES-SRTP |
-| **OpenSIPS** | Release-gated | The same proxy matrix in both hop orders over UDP, TCP, and TLS, and the same rtpengine lab scope |
-
-### SIP interoperability attestation
-
-The strict full-beta gate requires an explicit PASS attestation for every
-required independently managed peer below. The report generator binds each row
-to the tested source tree, exact peer identity and configuration, selected
-matrix, and hashed evidence; it refuses to produce a strict release-candidate
-report if a required peer is missing, skipped, ambiguous, unpinned, or failing.
-
-| Peer | Attested boundary | Required release evidence |
-| --- | --- | --- |
-| **Asterisk** | PBX/B2BUA call control and RTP media | Provider-specific all-PASS rows from the recorded API, scenario, codec, and security matrix, plus the exact local revision and configuration fingerprint |
-| **FreeSWITCH** | PBX/B2BUA call control and RTP media | Provider-specific all-PASS rows from the recorded API, scenario, codec, and security matrix, plus the exact local revision and configuration fingerprint |
-| **Jambonz OSS** | SBC/B2BUA, registrar, and anchored RTP media | Latest-version check, source and image pins, all-PASS applicable public-API UDP/plain-RTP matrix, and post-run cleanup |
-| **Kamailio** | RFC 3261 transaction-stateful proxy interoperability | Digest-pinned peer, both hop orders, UDP/TCP/TLS, packet assertions, verified TLS evidence, and post-retention cleanup |
-| **OpenSIPS** | RFC 3261 transaction-stateful proxy interoperability | Digest-pinned peer, both hop orders, UDP/TCP/TLS, packet assertions, verified TLS evidence, and post-retention cleanup |
-
-The 0.6.0 release uses the shorter patch profile: regular unit, integration,
-regression, example, and doc tests, including TURN/ICE checks. Benchmarks and
-extended external interoperability were not rerun. See the
-[0.6.0 release notes](docs/release/RELEASE_NOTES_NEXT.md) and the
-[release's qualification attachments](https://github.com/eisenzopf/rvoip/releases/tag/v0.5.1)
-for exact commands, results, and scope.
-
-Historical full-release evidence, retained at its original versions:
-
-- [Qualification report](crates/sip/rvoip-sip/docs/BETA_RELEASE_REPORT.md) — exact versions, row counts, scenarios, hashes, PASS status.
-- [Performance report](crates/sip/rvoip-sip/docs/BETA_PERFORMANCE_REPORT.md).
-- [RFC 7501/7502 benchmark report](crates/sip/rvoip-sip/docs/releases/qualification/20261124T012650Z-45304004340/rfc7502-ietf-report.md): sustained Session Establishment Rates for published 0.5.0 on one c8i.4xlarge, reported in IETF format (R1 TLS 8,348 and R5 UDP 8,256 sessions/s without media; R2 TLS+SRTP 1,124 and R6 UDP+RTP 1,204 with media).
-- [RFC evidence matrix](crates/sip/rvoip-sip/docs/RFC_COMPLIANCE_MATRIX.md) and [security posture](crates/sip/rvoip-sip/docs/SECURITY_POSTURE.md).
-- [Interop plan](crates/sip/rvoip-sip/docs/INTEROP_CI_PLAN.md) — the evidence boundaries.
-- [Changelog](CHANGELOG.md), [release notes](docs/release/RELEASE_NOTES_NEXT.md) and the [0.4 migration guide](docs/MIGRATING_0.4.md) — what changed in this release and how to upgrade from 0.3.
-
-This is bounded interoperability evidence, not a claim of compatibility with
-every version, module, configuration, transport, codec, or SIP extension, and
-not carrier certification. Anything outside a stated qualification boundary
-remains the application's responsibility to validate in its own deployment.
-
-Developer-preview products document their own supported scope and gaps in
-their crate READMEs. A published crate or Cargo feature is evidence of
-availability, not a blanket production-readiness statement.
+- [From 0.5 to 0.6](docs/MIGRATING_0.6.md), including the new names in 0.6.1
+- [From 0.3 to 0.4](docs/MIGRATING_0.4.md)
+- [Changelog](CHANGELOG.md) and [release notes](docs/release/RELEASE_NOTES_NEXT.md)
 
 ## Building and testing the workspace
 
