@@ -36,6 +36,7 @@ use uuid::Uuid;
 
 use super::agent::{AgentEndReason, ConnectedAgent};
 use super::control::Controls;
+use super::leg::Legs;
 use super::routing::{self, CallDecision, IncomingCall};
 use super::uctp::Seat;
 use super::{
@@ -234,10 +235,10 @@ struct CallInner {
     /// messages arrive, so whoever sets it never waits.
     new_message: Notify,
     inbox: Mutex<Inbox>,
-    /// The user on the call, if any. Held while one is being connected,
-    /// so two requests cannot ring two users.
-    leg: Mutex<Option<ConnectedLeg>>,
-    /// The AI agent on the call, if any. Locked after `leg`.
+    /// The users on the call. Held while one is being connected, so two
+    /// requests cannot ring the same user twice.
+    legs: Mutex<Legs>,
+    /// The AI agent on the call, if any. Locked after `legs`.
     agent: Mutex<Option<ConnectedAgent>>,
     controls: Controls,
     /// The user the call is assigned to, if any.
@@ -461,32 +462,41 @@ impl Call {
     /// An AI agent on the call, from [`Call::connect_agent`], stays until the
     /// user answers and then leaves.
     ///
-    /// A call has one user at a time. Asking for the same user again
+    /// This connects one user at a time; [`Self::add_user`] brings in more. Asking for the same user again
     /// returns the same leg; asking for another while one is connected
     /// returns [`AppError::Policy`]. Once the leg has ended, another can be
     /// connected. The caller stays on the call when the user leaves.
     ///
     /// [`RvoipAppBuilder::user_ring_timeout`]: super::RvoipAppBuilder::user_ring_timeout
     pub async fn connect_user(&self, user: &str) -> AppResult<ConnectedLeg> {
+        self.reach(user, false).await
+    }
+
+    /// Bring another user into the call, so that everyone hears everyone.
+    ///
+    /// The user is reached as [`Self::connect_user`] does. The others keep
+    /// talking while they ring. A failure leaves the call as it was. The first
+    /// user added to a call is simply connected.
+    ///
+    /// From the second user on, core mixes the audio. That costs more than the
+    /// bridge of an ordinary call, adds a little delay, and needs an audio
+    /// format that rvoip can decode: a WebRTC caller needs the `opus` feature.
+    ///
+    /// Each user has a leg of their own. The call goes on when one of them
+    /// leaves.
+    pub async fn add_user(&self, user: &str) -> AppResult<ConnectedLeg> {
+        self.reach(user, true).await
+    }
+
+    async fn reach(&self, user: &str, add: bool) -> AppResult<ConnectedLeg> {
         self.ensure_live()?;
         let app = &self.inner.app;
         if !app.users.allows(user) {
             return Err(AppError::Policy(format!("`{user}` is not a user")));
         }
-        let mut current = self.inner.leg.lock().await;
+        let mut legs = self.inner.legs.lock().await;
         self.ensure_live()?;
-        if let Some(leg) = current.as_ref().filter(|leg| !leg.is_ended()) {
-            if leg.user() == user {
-                return Ok(leg.clone());
-            }
-            return Err(AppError::Policy(format!(
-                "the call is already connected to `{}`",
-                leg.user()
-            )));
-        }
-        let leg = app.connect_user(self, user).await?;
-        *current = Some(leg.clone());
-        Ok(leg)
+        app.connect_user(self, &mut legs, user, add).await
     }
 
     /// The former name of [`Self::connect_user`].
@@ -576,8 +586,8 @@ impl Call {
         &self.inner.app
     }
 
-    pub(super) fn leg(&self) -> &Mutex<Option<ConnectedLeg>> {
-        &self.inner.leg
+    pub(super) fn legs(&self) -> &Mutex<Legs> {
+        &self.inner.legs
     }
 
     pub(super) fn agent(&self) -> &Mutex<Option<ConnectedAgent>> {
@@ -680,9 +690,8 @@ impl Call {
         self.inner.state.send_replace(CallState::Ending);
         // Waits for a request that is still connecting a user; the call
         // is over, so that request gives up.
-        if let Some(leg) = self.inner.leg.lock().await.take() {
-            leg.end_with_call().await;
-        }
+        let app = &self.inner.app;
+        self.inner.legs.lock().await.end_with_call(app).await;
         self.end_agent(AgentEndReason::CallEnded).await;
         let orchestrator = &self.inner.app.orchestrator;
         let reason = self
@@ -1383,7 +1392,7 @@ impl Opened {
                 end: watch::Sender::new(None),
                 new_message: Notify::new(),
                 inbox: Mutex::default(),
-                leg: Mutex::new(None),
+                legs: Mutex::default(),
                 agent: Mutex::new(None),
                 controls: Controls::default(),
                 assigned: std::sync::Mutex::new(self.assigned),

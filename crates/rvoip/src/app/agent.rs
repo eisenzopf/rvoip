@@ -390,8 +390,8 @@ impl Call {
     /// ```
     pub async fn connect_agent(&self, agent: Agent) -> AppResult<ConnectedAgent> {
         self.ensure_live()?;
-        let leg = self.leg().lock().await;
-        if leg.as_ref().is_some_and(|leg| !leg.is_ended()) {
+        let legs = self.legs().lock().await;
+        if legs.has_user() {
             return Err(AppError::Policy(
                 "the call is already connected to a user".into(),
             ));

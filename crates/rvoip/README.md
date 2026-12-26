@@ -292,6 +292,24 @@ Use `Dial::context` with a `rvoip_sip::SipOriginateContext` for a caller ID, a
 carrier login or a proxy. The call lasts until they hang up or you end it.
 Browsers cannot be called; they connect to the app.
 
+### Bring in more people
+
+`connect_user` connects one user. `add_user` brings in another, and everyone
+hears everyone:
+
+```rust,no_run
+# async fn handler(call: rvoip::app::Call) -> rvoip::app::AppResult<()> {
+let alice = call.connect_user("alice").await?;
+let bob = call.add_user("bob").await?;
+alice.hang_up().await?; // the caller and bob go on
+bob.ended().await;
+# Ok(())
+# }
+```
+
+A call with browser callers needs the `opus` feature for this, because rvoip
+then mixes the audio itself.
+
 ### Connect an AI agent
 
 `connect_agent` puts an AI voice agent on the call. `connect_user` hands the
@@ -343,7 +361,6 @@ while let Some(key) = call.next_key().await {
 - **Mute a caller.** The SIP, WebRTC and UCTP transports do not implement mute.
 - **Transfer a WebRTC caller.** Browsers have no way to be told to call
   someone else. Use `connect_user` instead.
-- **Connect more than one user to a call at a time.**
 - **Queue calls, route by skill or track wrap-up.** `CallRouter` and
   `UserDirectory` are where you plug in your own.
 - **Video, or calls that survive a restart.**
