@@ -276,7 +276,7 @@ jobs:
       # the exact candidate.
       - name: Restore hosted shard Rust cache
         if: matrix.hosted
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: release-hosted-${{ matrix.id }}
 
@@ -288,13 +288,13 @@ jobs:
 
       - name: Install cargo-fuzz
         if: matrix.needs_nightly
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-fuzz@0.13.2
 
       - name: Install cargo-deny
         if: matrix.needs_cargo_deny
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-deny@0.20.2
 
@@ -359,7 +359,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Restore bench DUT build cache
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: release-bench-dut
       - name: Install DUT build dependencies
@@ -367,7 +367,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libasound2-dev libopus-dev libssl-dev protobuf-compiler pkg-config cmake
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
@@ -402,7 +402,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Restore bench DUT build cache
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: release-bench-dut
       - name: Install DUT build dependencies
@@ -410,7 +410,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libasound2-dev libopus-dev libssl-dev protobuf-compiler pkg-config cmake
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
@@ -458,7 +458,7 @@ jobs:
           toolchain: 1.95.0
 
       - name: Restore bench DUT build cache
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           shared-key: release-bench-dut
 
@@ -468,7 +468,7 @@ jobs:
           libasound2-dev libopus-dev libssl-dev protobuf-compiler pkg-config cmake
 
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
@@ -513,7 +513,7 @@ jobs:
       ami_id: ${{ steps.capacity.outputs.ami_id }}
     steps:
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
@@ -648,7 +648,7 @@ jobs:
           ref: ${{ needs.plan.outputs.candidate_sha }}
 
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
@@ -1411,7 +1411,7 @@ jobs:
       id-token: write
     steps:
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
@@ -1460,7 +1460,7 @@ jobs:
       id-token: write
     steps:
       - name: Assume the provisioner role without a stored key
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.RVOIP_AWS_PROVISIONER_ROLE_ARN }}
           aws-region: ${{ vars.RVOIP_AWS_REGION }}
