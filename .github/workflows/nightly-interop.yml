@@ -1,4 +1,5 @@
-# G8 — nightly browser-interop workflow for rvoip-webrtc.
+# G8 — nightly browser-interop workflow for rvoip-webrtc, and the nightly runs
+# of tests that are too heavy or too timing-sensitive for a pull request.
 #
 # This is the active workflow. The reference copy at
 # `crates/webrtc/rvoip-webrtc/docs/ci/nightly-interop.yml` is documentation only.
@@ -50,6 +51,33 @@ jobs:
           --test security_timing_attack_tests
           --locked
           -- --ignored --test-threads=1 --nocapture
+
+  # A thousand SIP callers, each bridged to a phone through RvoipApp, with audio
+  # on every leg. It fails if a call does not connect, if core falls behind on
+  # its event stream, or if anything is still held once everyone has hung up.
+  thousand-sip-calls:
+    name: 1,000 bridged SIP calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        with:
+          shared-key: nightly-thousand-sip-calls
+      - name: Install native dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libasound2-dev libopus-dev protobuf-compiler pkg-config cmake
+      # Each call uses several sockets on this one machine.
+      - name: Run 1,000 bridged SIP calls
+        run: |
+          sudo prlimit --pid $$ --nofile=65536:65536
+          cargo test -p rvoip --features app --lib --locked -- \
+            --ignored --exact --nocapture \
+            app::multi_call_tests::a_thousand_bridged_calls_on_the_operational_stream
 
   interop:
     runs-on: ubuntu-latest
