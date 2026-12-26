@@ -292,6 +292,27 @@ Use `Dial::context` with a `rvoip_sip::SipOriginateContext` for a caller ID, a
 carrier login or a proxy. The call lasts until they hang up or you end it.
 Browsers cannot be called; they connect to the app.
 
+### Connect an AI agent
+
+`connect_agent` puts an AI voice agent on the call. `connect_user` hands the
+caller to a person: the agent keeps talking until they answer, then leaves.
+
+```rust,no_run
+use rvoip::app::{Agent, AgentEndReason, AppResult, Call};
+
+# async fn handler(call: Call, agent: Agent) -> AppResult<()> {
+let agent = call.connect_agent(agent).await?;
+if agent.ended().await == AgentEndReason::Failed {
+    call.connect_user("alice").await?.ended().await;
+}
+# Ok(())
+# }
+```
+
+`Agent::from_providers` uses the speech and dialog providers you registered on
+`app.orchestrator()`. `Agent::vapi`, with the `vapi` feature, uses an assistant
+hosted by Vapi.
+
 ### Control a call
 
 ```rust,no_run
