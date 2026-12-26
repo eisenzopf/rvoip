@@ -1,24 +1,20 @@
 //! One high-level rvoip voice-agent server for SIP or WebRTC callers.
 //!
 //! Only the listener configuration changes with `--transport`; admission,
-//! Vapi attachment, bridging, events, and teardown all use the same code.
+//! the call handler, and teardown all use the same code.
 
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use rvoip::app::{
-    AppEvent, AppEventKind, AssignmentPolicy, CallerPolicy, Capability, Role, RvoipApp, SipConfig,
-    UserPolicy, WebRtcConfig,
+    Agent, AssignmentPolicy, Call, CallerPolicy, Capability, Role, RvoipApp, SipConfig, UserPolicy,
+    WebRtcConfig,
 };
-use rvoip::core_traits::adapter::EndReason;
 use rvoip::vapi::{
     VapiAdapter, VapiApiKey, VapiAssistant, VapiAudioFormat, VapiCallOptions, VapiConfig,
 };
-use rvoip::Orchestrator;
-use tokio::sync::broadcast;
-use tracing::{error, info, warn};
+use tracing::info;
 
 type AnyError = Box<dyn Error + Send + Sync>;
 
@@ -93,28 +89,40 @@ async fn main() -> Result<(), AnyError> {
     let assistant = load_assistant(args.assistant_id.clone())?;
     let audio_format = resolve_audio_format(args.transport, args.audio);
 
-    let app = build_app(&args).await?;
-    // Subscribe before any remaining setup so an immediately arriving caller
-    // cannot lose the transport-neutral accepted-call event.
-    let events = app.subscribe_events();
-    let orchestrator = app.orchestrator();
     let vapi = VapiAdapter::new(VapiConfig::new(api_key))?;
+    let agent = Agent::vapi(
+        vapi.clone(),
+        VapiCallOptions::new(assistant).with_audio_format(audio_format),
+    );
 
-    // Register the exact shared adapter before accepting calls. attach_agent()
-    // would register lazily, but eager registration also makes simultaneous
-    // first calls deterministic.
-    orchestrator.register(vapi.clone())?;
+    let app = build_app(&args, agent).await?;
+    // The first call would register the adapter. Doing it now reports a
+    // conflict before anyone calls.
+    app.orchestrator().register(vapi)?;
 
     print_ready(&app, &args, audio_format);
-    serve_calls(app, events, orchestrator, vapi, assistant, audio_format).await
+    app.run().await?;
+    Ok(())
 }
 
-async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
+/// Runs once for every caller. The caller is hung up when it returns, or when
+/// it fails.
+async fn answer(call: Call, agent: Agent) -> rvoip::app::AppResult<()> {
+    info!(call_id = %call.id(), "caller accepted; connecting the Vapi agent");
+    let agent = call.connect_agent(agent).await?;
+    let reason = agent.ended().await;
+    // `AgentEndReason::Failed` is where a real service would connect a person,
+    // with `call.connect_user("alice")`.
+    info!(call_id = %call.id(), ?reason, "the Vapi agent left");
+    Ok(())
+}
+
+async fn build_app(args: &Args, agent: Agent) -> Result<RvoipApp, AnyError> {
     let builder = RvoipApp::builder()
-        // RvoipApp currently models an assigned service target even when an
-        // extension such as Vapi owns the agent leg.
+        // Every caller is assigned to a user, even when an agent answers.
         .users(UserPolicy::named(["vapi-agent"]))
-        .router(AssignmentPolicy::fixed("vapi-agent"));
+        .router(AssignmentPolicy::fixed("vapi-agent"))
+        .on_call(move |call| answer(call, agent.clone()));
 
     let app = match args.transport {
         InboundTransport::Sip => {
@@ -160,88 +168,6 @@ async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
         }
     };
     Ok(app)
-}
-
-async fn serve_calls(
-    _app: RvoipApp,
-    mut events: broadcast::Receiver<AppEvent>,
-    orchestrator: Arc<Orchestrator>,
-    vapi: Arc<VapiAdapter>,
-    assistant: VapiAssistant,
-    audio_format: VapiAudioFormat,
-) -> Result<(), AnyError> {
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("shutdown requested");
-                return Ok(());
-            }
-            event = events.recv() => {
-                match event {
-                    Ok(AppEvent {
-                        kind: AppEventKind::CallAccepted { connection_id, transport },
-                        ..
-                    }) => {
-                        info!(%connection_id, ?transport, ?audio_format, "caller accepted; attaching Vapi");
-                        spawn_agent_call(
-                            Arc::clone(&orchestrator),
-                            Arc::clone(&vapi),
-                            assistant.clone(),
-                            audio_format,
-                            connection_id,
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, "high-level app event receiver lagged");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return Err("high-level app event stream closed".into());
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn spawn_agent_call(
-    orchestrator: Arc<Orchestrator>,
-    vapi: Arc<VapiAdapter>,
-    assistant: VapiAssistant,
-    audio_format: VapiAudioFormat,
-    caller_connection: rvoip::core_traits::ids::ConnectionId,
-) {
-    tokio::spawn(async move {
-        let options = VapiCallOptions::new(assistant).with_audio_format(audio_format);
-        let mut call = match vapi
-            .attach_agent(&orchestrator, caller_connection.clone(), options)
-            .await
-        {
-            Ok(call) => call,
-            Err(error) => {
-                error!(%caller_connection, error = %error, "failed to attach Vapi agent");
-                let _ = orchestrator
-                    .end_connection(
-                        caller_connection,
-                        EndReason::Failed {
-                            detail: "Vapi attachment failed".into(),
-                        },
-                    )
-                    .await;
-                return;
-            }
-        };
-
-        info!(
-            caller = %call.caller_connection_id(),
-            vapi = %call.vapi_connection_id(),
-            ai_participant = %call.ai_participant_id(),
-            bridge = %call.bridge_id(),
-            "Vapi agent bridge active"
-        );
-        let outcome = call.wait().await;
-        info!(?outcome, "Vapi agent call finished");
-    });
 }
 
 fn load_assistant(cli_id: Option<String>) -> Result<VapiAssistant, AnyError> {
