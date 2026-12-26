@@ -17,6 +17,7 @@ use rvoip_core::adapter::{EndReason, OriginateRequest};
 use rvoip_core::capability::CapabilityDescriptor;
 use rvoip_core::connection::{Direction, Transport as CoreTransport};
 use rvoip_core::ids::{BridgeId, ConnectionId, SessionId};
+use rvoip_core::orchestrator::PreparedOutboundConnection;
 use rvoip_core::RvoipError;
 use rvoip_sip::server::contact_resolver::{ContactRequest, ContactResolver, ResolvedContact};
 use rvoip_sip::SipOriginateContext;
@@ -198,6 +199,11 @@ enum LegState {
 }
 
 impl LegSignal {
+    /// A leg being rung in `session_id`.
+    pub(super) fn ringing(session_id: SessionId) -> Arc<Self> {
+        Self::new(Some(session_id), LegState::Ringing)
+    }
+
     fn new(session_id: Option<SessionId>, state: LegState) -> Arc<Self> {
         Arc::new(Self {
             session_id,
@@ -287,6 +293,11 @@ impl LegSignal {
                 LegEndReason::EmployeeLeft(reason)
             },
         );
+    }
+
+    /// Why the leg ended, in words, if it has.
+    pub(super) fn why_ended(&self) -> Option<String> {
+        self.end_reason().as_ref().map(why)
     }
 
     fn end_reason(&self) -> Option<LegEndReason> {
@@ -596,7 +607,7 @@ impl AppState {
             )
             .await?;
         let user_connection = prepared.connection_id().clone();
-        let signal = LegSignal::new(Some(call.session_id().clone()), LegState::Ringing);
+        let signal = LegSignal::ringing(call.session_id().clone());
         self.legs
             .insert(user_connection.clone(), Arc::clone(&signal));
         let ringing = Ringing {
@@ -612,28 +623,8 @@ impl AppState {
         // Activating a SIP leg sends the INVITE and lasts until the user
         // answers or the call to them ends, so the ring timeout and the
         // caller leaving cover it too. Dropping it aborts the leg.
-        let ring = async {
-            if let Err(error) = prepared.commit().await {
-                return Err(match signal.end_reason() {
-                    Some(reason) => unavailable(why(&reason)),
-                    None if matches!(
-                        error,
-                        RvoipError::OutboundTerminalPublishedDuringActivation
-                            | RvoipError::ConnectionNotFound(_)
-                    ) =>
-                    {
-                        unavailable("the call to the user failed".into())
-                    }
-                    None => error.into(),
-                });
-            }
-            signal
-                .answered()
-                .await
-                .map_err(|reason| unavailable(why(&reason)))
-        };
         let answered = tokio::select! {
-            answered = ring => answered,
+            answered = ring(prepared, &signal, unavailable) => answered,
             () = tokio::time::sleep(self.user_ring_timeout) => Err(unavailable(format!(
                 "no answer within {} seconds",
                 self.user_ring_timeout.as_secs()
@@ -670,11 +661,38 @@ impl AppState {
     }
 }
 
-/// Fixed text for why a rung user never answered.
+/// Send the call and wait for its answer. `unavailable` makes the error for
+/// someone who did not take it. Dropping this aborts the leg.
+pub(super) async fn ring(
+    prepared: PreparedOutboundConnection,
+    signal: &LegSignal,
+    unavailable: impl Fn(String) -> AppError,
+) -> AppResult<()> {
+    if let Err(error) = prepared.commit().await {
+        return Err(match signal.end_reason() {
+            Some(reason) => unavailable(why(&reason)),
+            None if matches!(
+                error,
+                RvoipError::OutboundTerminalPublishedDuringActivation
+                    | RvoipError::ConnectionNotFound(_)
+            ) =>
+            {
+                unavailable("the call failed".into())
+            }
+            None => error.into(),
+        });
+    }
+    signal
+        .answered()
+        .await
+        .map_err(|reason| unavailable(why(&reason)))
+}
+
+/// Fixed text for why a rung phone was never answered.
 fn why(reason: &LegEndReason) -> String {
     match reason {
         LegEndReason::EmployeeLeft(EndReason::Failed { detail }) => detail.clone(),
-        LegEndReason::EmployeeLeft(_) => "the user's phone hung up".into(),
+        LegEndReason::EmployeeLeft(_) => "their phone hung up".into(),
         LegEndReason::HungUp => "hung up".into(),
         LegEndReason::CallEnded => "the call ended".into(),
     }

@@ -271,6 +271,27 @@ handler affects no other call, and the caller is hung up when it returns:
 When the caller hangs up first, the handler has five seconds to finish;
 `.hangup_grace(duration)` changes that.
 
+### Place a call
+
+`app.dial` calls a SIP phone and returns the same `Call` once it is answered:
+
+```rust,no_run
+use std::time::Duration;
+use rvoip::app::{AppResult, Dial, RvoipApp};
+
+# async fn remind(app: &RvoipApp) -> AppResult<()> {
+let call = app
+    .dial(Dial::sip("sip:bob@192.0.2.10").ring_timeout(Duration::from_secs(30)))
+    .await?;
+call.connect_user("alice").await?.ended().await;
+call.end(rvoip::app::EndReason::Normal).await
+# }
+```
+
+Use `Dial::context` with a `rvoip_sip::SipOriginateContext` for a caller ID, a
+carrier login or a proxy. The call lasts until they hang up or you end it.
+Browsers cannot be called; they connect to the app.
+
 ### Control a call
 
 ```rust,no_run
@@ -298,8 +319,6 @@ while let Some(key) = call.next_key().await {
 
 ### What `RvoipApp` does not do
 
-- **Place new outbound calls.** It rings a user for a caller who is already
-  connected.
 - **Mute a caller.** The SIP, WebRTC and UCTP transports do not implement mute.
 - **Transfer a WebRTC caller.** Browsers have no way to be told to call
   someone else. Use `connect_user` instead.
