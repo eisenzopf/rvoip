@@ -10,6 +10,8 @@ mod call;
 mod leg;
 #[cfg(test)]
 mod multi_call_tests;
+#[cfg(test)]
+mod old_names_tests;
 mod routing;
 mod uctp;
 #[cfg(test)]
@@ -17,9 +19,11 @@ mod uctp_tests;
 
 pub use call::{Call, CallEndReason, CallId, CallState, CallerInfo};
 pub use leg::{ConnectedLeg, LegEndReason};
+/// The former name of [`UserDirectory`]. It will be removed in 0.7.
+pub use routing::UserDirectory as EmployeeDirectory;
 pub use routing::{
-    AssignmentPolicy, CallDecision, CallRouter, EmployeeContact, EmployeeDirectory, IncomingCall,
-    RejectReason,
+    AssignmentPolicy, CallDecision, CallRouter, IncomingCall, RejectReason, UserContact,
+    UserDirectory,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -86,17 +90,17 @@ pub enum AppError {
         source: std::net::AddrParseError,
     },
 
-    /// The employee is on another call. Only an employee reached through an
+    /// The user is on another call. Only a user reached through an
     /// existing WebRTC or UCTP connection is ever busy; a SIP phone answers
     /// busy itself.
-    #[error("employee `{0}` is on another call")]
+    #[error("user `{0}` is on another call")]
     EmployeeBusy(String),
 
-    /// The employee was rung but never answered: no answer in time, declined,
+    /// The user was rung but never answered: no answer in time, declined,
     /// or the call to them failed.
-    #[error("employee `{employee}` did not answer: {reason}")]
+    #[error("user `{employee}` did not answer: {reason}")]
     EmployeeUnavailable {
-        /// The employee's name.
+        /// The user's name.
         employee: String,
         /// Why, in fixed words that carry no caller data.
         reason: String,
@@ -110,7 +114,7 @@ pub enum AppError {
     #[error("policy rejected request: {0}")]
     Policy(String),
 
-    /// The assigned employee cannot currently be reached for voice.
+    /// The assigned user cannot currently be reached for voice.
     #[error("no routeable voice contact for `{0}`")]
     NoVoiceContact(String),
 
@@ -150,10 +154,22 @@ pub enum AppError {
 /// Logical application role.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Role {
-    /// A customer/end-user connecting to the app.
+    /// The former name of [`Role::Caller`].
+    #[deprecated(since = "0.6.1", note = "use `Role::Caller`")]
     Customer,
-    /// An employee/agent serving customers.
+    /// The former name of [`Role::User`].
+    #[deprecated(since = "0.6.1", note = "use `Role::User`")]
     Employee,
+}
+
+// Constants, because renaming the variants would break code written for 0.6.0.
+// They become the variants in 0.7.
+#[allow(deprecated, non_upper_case_globals)]
+impl Role {
+    /// Whoever connects to the app to start a call.
+    pub const Caller: Self = Self::Customer;
+    /// A named person or service of the app that callers are connected to.
+    pub const User: Self = Self::Employee;
 }
 
 /// Application-level capability.
@@ -793,8 +809,8 @@ impl SipConfig {
 /// Every peer authenticates with a bearer token, checked by the validator.
 /// A peer that then invites a Session is a caller. It goes through the same
 /// admission as SIP and WebRTC callers, unless
-/// [`RvoipAppBuilder::uctp_role`] says it is an employee: an employee is
-/// added to the directory, reachable by [`Call::connect_employee`], and never
+/// [`RvoipAppBuilder::uctp_role`] says it is a user: a user is
+/// added to the directory, reachable by [`Call::connect_user`], and never
 /// becomes a call.
 ///
 /// The listener needs TLS unless it is bound to a loopback address. Use
@@ -849,51 +865,51 @@ impl std::fmt::Debug for UctpConfig {
     }
 }
 
-/// Decides whether an authenticated UCTP peer is an employee or a customer.
+/// Decides whether an authenticated UCTP peer is a user or a caller.
 pub(crate) type UctpRoleHook = Arc<dyn Fn(&AuthenticatedPrincipal) -> Role + Send + Sync>;
 
-/// Employee admission policy.
+/// User admission policy.
 #[derive(Clone, Debug, Default)]
-pub struct EmployeePolicy {
-    employees: HashSet<String>,
+pub struct UserPolicy {
+    users: HashSet<String>,
 }
 
-impl EmployeePolicy {
-    /// Allow exactly the named employees.
-    pub fn named<I, S>(employees: I) -> Self
+impl UserPolicy {
+    /// Allow exactly the named users.
+    pub fn named<I, S>(users: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         Self {
-            employees: employees.into_iter().map(Into::into).collect(),
+            users: users.into_iter().map(Into::into).collect(),
         }
     }
 
-    /// Returns true when `employee` is allowed.
-    pub fn allows(&self, employee: &str) -> bool {
-        self.employees.is_empty() || self.employees.contains(employee)
+    /// Returns true when `user` is allowed.
+    pub fn allows(&self, user: &str) -> bool {
+        self.users.is_empty() || self.users.contains(user)
     }
 }
 
-/// Customer admission policy.
+/// Caller admission policy.
 #[derive(Clone, Debug)]
-pub struct CustomerPolicy {
+pub struct CallerPolicy {
     transports: HashSet<Transport>,
 }
 
-impl CustomerPolicy {
-    /// Allow customers to use only SIP.
+impl CallerPolicy {
+    /// Allow callers to use only SIP.
     pub fn sip_only() -> Self {
         Self::only([Transport::Sip])
     }
 
-    /// Allow customers to use only WebRTC.
+    /// Allow callers to use only WebRTC.
     pub fn webrtc_only() -> Self {
         Self::only([Transport::WebRtc])
     }
 
-    /// Allow customers to use exactly the supplied transports.
+    /// Allow callers to use exactly the supplied transports.
     pub fn only<I>(transports: I) -> Self
     where
         I: IntoIterator<Item = Transport>,
@@ -903,17 +919,29 @@ impl CustomerPolicy {
         }
     }
 
-    /// Returns true when customers may use `transport`.
+    /// Returns true when callers may use `transport`.
     pub fn allows(&self, transport: Transport) -> bool {
         self.transports.contains(&transport)
     }
 }
 
-impl Default for CustomerPolicy {
+impl Default for CallerPolicy {
     fn default() -> Self {
         Self::webrtc_only()
     }
 }
+
+/// The former name of [`UserPolicy`].
+#[deprecated(since = "0.6.1", note = "use `UserPolicy`")]
+pub type EmployeePolicy = UserPolicy;
+
+/// The former name of [`UserContact`].
+#[deprecated(since = "0.6.1", note = "use `UserContact`")]
+pub type EmployeeContact = UserContact;
+
+/// The former name of [`CallerPolicy`].
+#[deprecated(since = "0.6.1", note = "use `CallerPolicy`")]
+pub type CustomerPolicy = CallerPolicy;
 
 /// Voice transport preference policy.
 #[derive(Clone, Debug)]
@@ -991,11 +1019,11 @@ pub enum AppEventKind {
         /// Why.
         cause: RejectCause,
     },
-    /// A conversation was created for a customer's call.
+    /// A conversation was created for a call.
     ConversationStarted {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// The employee the router assigned the call to, if any.
+        /// The user the router assigned the call to, if any.
         assigned_employee: Option<String>,
     },
     /// A message arrived in a call's conversation.
@@ -1007,41 +1035,41 @@ pub enum AppEventKind {
         /// Message text.
         text: String,
     },
-    /// A call was assigned to an employee, by the router or by
+    /// A call was assigned to a user, by the router or by
     /// [`Call::assign`].
     AssignmentChanged {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// Assigned employee user id.
+        /// The user.
         assigned_employee: String,
     },
-    /// [`Call::connect_employee`] started to reach an employee.
+    /// [`Call::connect_user`] started to reach a user.
     EscalationRequested {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// The employee being reached.
+        /// The user being reached.
         assigned_employee: String,
     },
     /// A voice bridge was established.
     CallEstablished {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// The employee's leg.
+        /// The user's leg.
         leg: ConnectedLeg,
     },
-    /// [`Call::connect_employee`] failed.
+    /// [`Call::connect_user`] failed.
     CallFailed {
         /// Conversation identifier.
         conversation_id: ConversationId,
-        /// The employee who was not reached.
+        /// The user who was not reached.
         assigned_employee: String,
         /// Failure reason.
         reason: String,
     },
-    /// An employee who was connected to the call left it. Follows the leg's
+    /// A user who was connected to the call left it. Follows the leg's
     /// `CallEstablished`.
     EmployeeLeft {
-        /// The employee.
+        /// The user.
         employee: String,
         /// Why the leg ended.
         reason: LegEndReason,
@@ -1066,19 +1094,28 @@ pub enum RejectCause {
     CallLimit,
     /// The caller's tenant is over a core quota. SIP `503`.
     TenantQuota,
-    /// Customers may not use this transport. SIP `403`, or `488` for a
+    /// Callers may not use this transport. SIP `403`, or `488` for a
     /// transport the app cannot take calls on.
     Transport,
     /// The [`CallRouter`] turned the caller away.
     Router(RejectReason),
-    /// The router did not decide in time, panicked, or assigned an employee
+    /// The router did not decide in time, panicked, or assigned a user
     /// the app does not allow. SIP `503`.
     RouterFailed,
     /// The call's Conversation or Session could not be opened. SIP `500`.
     Failed,
-    /// A UCTP peer is an employee the app does not allow, or
-    /// [`RvoipAppBuilder::uctp_role`] panicked on it. UCTP `403`.
+    /// The former name of [`RejectCause::User`].
+    #[deprecated(since = "0.6.1", note = "use `RejectCause::User`")]
     Employee,
+}
+
+#[allow(deprecated, non_upper_case_globals)]
+impl RejectCause {
+    /// A UCTP peer is a user the app does not allow, or
+    /// [`RvoipAppBuilder::uctp_role`] panicked on it. UCTP `403`.
+    ///
+    /// A constant until 0.7, like [`Role::User`].
+    pub const User: Self = Self::Employee;
 }
 
 /// How [`RvoipApp::adopt`] sets up a call.
@@ -1094,11 +1131,11 @@ impl CallSetup {
         Self::default()
     }
 
-    /// Assign the call to `employee`, who must be allowed by the app's
-    /// [`EmployeePolicy`].
+    /// Assign the call to `user`, who must be allowed by the app's
+    /// [`UserPolicy`].
     #[must_use]
-    pub fn assign_to(mut self, employee: impl Into<String>) -> Self {
-        self.assign_to = Some(employee.into());
+    pub fn assign_to(mut self, user: impl Into<String>) -> Self {
+        self.assign_to = Some(user.into());
         self
     }
 }
@@ -1116,12 +1153,12 @@ pub struct RvoipAppAddresses {
     pub uctp: Option<SocketAddr>,
 }
 
-/// Resolved voice target for an employee.
+/// Resolved voice target for a user.
 #[derive(Clone, Debug)]
 pub enum ResolvedVoiceContact {
     /// A SIP AOR resolved through the live registrar.
     Sip {
-        /// Employee SIP address-of-record.
+        /// User SIP address-of-record.
         aor: String,
         /// Dialable registered contact URI.
         contact_uri: String,
@@ -1292,15 +1329,15 @@ const DEFAULT_MAX_CALLS: usize = 1_000;
 /// How long a call's handler may go on after the call ends, unless
 /// [`RvoipAppBuilder::hangup_grace`] says otherwise.
 const DEFAULT_HANGUP_GRACE: Duration = Duration::from_secs(5);
-/// How long an employee's phone rings before the app gives up.
-const DEFAULT_EMPLOYEE_RING_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a user's phone rings before the app gives up.
+const DEFAULT_USER_RING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a [`CallRouter`] may take to decide, unless
 /// [`RvoipAppBuilder::router_timeout`] says otherwise.
 const DEFAULT_ROUTER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Connections core may track for each call the app accepts: the caller, an
-/// employee, an AI agent, and one more that is joining or still leaving.
+/// user, an AI agent, and one more that is joining or still leaving.
 const CONNECTIONS_PER_CALL: usize = 4;
 
 /// Connections core may track on top of that, so callers beyond the limit can
@@ -1323,17 +1360,17 @@ pub struct RvoipAppBuilder {
     sip: Option<SipConfig>,
     uctp: Option<UctpConfig>,
     uctp_role: Option<UctpRoleHook>,
-    employees: EmployeePolicy,
-    customers: CustomerPolicy,
+    users: UserPolicy,
+    callers: CallerPolicy,
     router: Option<Arc<dyn CallRouter>>,
     fixed_assignment: Option<String>,
     router_timeout: Duration,
-    directory: Option<Arc<dyn EmployeeDirectory>>,
+    directory: Option<Arc<dyn UserDirectory>>,
     voice_routing: VoiceRoutingPolicy,
     on_call: Option<CallHandler>,
     on_message: Option<MessageHandler>,
     hangup_grace: Duration,
-    employee_ring_timeout: Duration,
+    user_ring_timeout: Duration,
     authoritative_ingress: Option<AuthoritativeIngressConfig>,
     /// Cadence for the periodic media-quality heartbeat, when requested.
     media_quality_interval: Option<Duration>,
@@ -1362,7 +1399,7 @@ impl RvoipAppBuilder {
 
     /// Start a UCTP listener.
     ///
-    /// UCTP customers are callers like any other, so [`Self::customers`]
+    /// Peers calling over UCTP are callers like any other, so [`Self::callers`]
     /// must allow [`Transport::Uctp`] for them to be taken.
     pub fn uctp(mut self, config: UctpConfig) -> Self {
         self.uctp = Some(config);
@@ -1370,13 +1407,13 @@ impl RvoipAppBuilder {
     }
 
     /// Decide the role of each authenticated UCTP peer that invites a
-    /// Session. Every peer is a [`Role::Customer`] unless this says otherwise.
+    /// Session. Every peer is a [`Role::Caller`] unless this says otherwise.
     ///
-    /// An employee is known by its principal's subject, which
-    /// [`Self::employees`] must allow. It is added to the directory as an
-    /// active connection, so [`Call::connect_employee`] can bridge it into a
+    /// A user is known by its principal's subject, which
+    /// [`Self::users`] must allow. It is added to the directory as an
+    /// active connection, so [`Call::connect_user`] can bridge it into a
     /// call, and it is removed when it disconnects. It never becomes a call
-    /// and takes no call slot. While the app drains, employees are turned
+    /// and takes no call slot. While the app drains, users are turned
     /// away like callers.
     ///
     /// The hook runs once per invite, before the caller waits for anything,
@@ -1391,16 +1428,28 @@ impl RvoipAppBuilder {
         self
     }
 
-    /// Configure employees.
-    pub fn employees(mut self, policy: EmployeePolicy) -> Self {
-        self.employees = policy;
+    /// Configure users.
+    pub fn users(mut self, policy: UserPolicy) -> Self {
+        self.users = policy;
         self
     }
 
-    /// Configure customers.
-    pub fn customers(mut self, policy: CustomerPolicy) -> Self {
-        self.customers = policy;
+    /// The former name of [`Self::users`].
+    #[deprecated(since = "0.6.1", note = "use `users`")]
+    pub fn employees(self, policy: UserPolicy) -> Self {
+        self.users(policy)
+    }
+
+    /// Configure callers.
+    pub fn callers(mut self, policy: CallerPolicy) -> Self {
+        self.callers = policy;
         self
+    }
+
+    /// The former name of [`Self::callers`].
+    #[deprecated(since = "0.6.1", note = "use `callers`")]
+    pub fn customers(self, policy: CallerPolicy) -> Self {
+        self.callers(policy)
     }
 
     /// Decide for each caller whether the app takes the call and who it is
@@ -1409,11 +1458,11 @@ impl RvoipAppBuilder {
     /// Without a router every caller the limits allow is taken, and none is
     /// assigned. See [`CallRouter`].
     pub fn router<R: CallRouter + 'static>(mut self, router: R) -> Self {
-        // A fixed assignment is checked against the employee policy when the
+        // A fixed assignment is checked against the user policy when the
         // app is built; any other router's choices are checked per call.
         self.fixed_assignment =
             match (&router as &dyn std::any::Any).downcast_ref::<AssignmentPolicy>() {
-                Some(AssignmentPolicy::Fixed(employee)) => Some(employee.clone()),
+                Some(AssignmentPolicy::Fixed(user)) => Some(user.clone()),
                 None => None,
             };
         self.router = Some(Arc::new(router));
@@ -1429,9 +1478,9 @@ impl RvoipAppBuilder {
         self
     }
 
-    /// Look employees up in `directory` instead of the built-in one. See
-    /// [`EmployeeDirectory`].
-    pub fn directory(mut self, directory: impl EmployeeDirectory + 'static) -> Self {
+    /// Look users up in `directory` instead of the built-in one. See
+    /// [`UserDirectory`].
+    pub fn directory(mut self, directory: impl UserDirectory + 'static) -> Self {
         self.directory = Some(Arc::new(directory));
         self
     }
@@ -1561,7 +1610,7 @@ impl RvoipAppBuilder {
     /// How long a call's handler may go on once the call is over (5 seconds
     /// by default).
     ///
-    /// The caller and any employee are hung up right away; this is time to
+    /// The caller and any user are hung up right away; this is time to
     /// save a result or close other resources. The call keeps its slot until
     /// the handler is done. A handler that is still running then is cancelled
     /// at its next `.await`.
@@ -1571,18 +1620,25 @@ impl RvoipAppBuilder {
         self
     }
 
-    /// How long [`Call::connect_employee`] rings a SIP employee before it
+    /// How long [`Call::connect_user`] rings a SIP user before it
     /// gives up and stops the ringing (30 seconds by default).
     #[must_use]
-    pub const fn employee_ring_timeout(mut self, timeout: Duration) -> Self {
-        self.employee_ring_timeout = timeout;
+    pub const fn user_ring_timeout(mut self, timeout: Duration) -> Self {
+        self.user_ring_timeout = timeout;
         self
+    }
+
+    /// The former name of [`Self::user_ring_timeout`].
+    #[deprecated(since = "0.6.1", note = "use `user_ring_timeout`")]
+    #[must_use]
+    pub const fn employee_ring_timeout(self, timeout: Duration) -> Self {
+        self.user_ring_timeout(timeout)
     }
 
     /// Handle each text message, for apps that only answer messages.
     ///
     /// This is a shortcut for [`Self::on_call`]. The app's own handler reads
-    /// the caller's messages in order, connects the assigned employee on the
+    /// the caller's messages in order, connects the assigned user on the
     /// escalation command, and calls this for everything else. The call goes
     /// on until the caller leaves or [`Call::end`] is called.
     ///
@@ -1606,10 +1662,10 @@ impl RvoipAppBuilder {
             None => None,
         };
 
-        if let Some(employee) = &self.fixed_assignment {
-            if !self.employees.allows(employee) {
+        if let Some(user) = &self.fixed_assignment {
+            if !self.users.allows(user) {
                 return Err(AppError::Policy(format!(
-                    "assigned employee `{employee}` is not allowed"
+                    "assigned user `{user}` is not allowed"
                 )));
             }
         }
@@ -1721,7 +1777,7 @@ impl RvoipAppBuilder {
         // Subscribe before any adapter starts a listener so an immediate
         // inbound call cannot race app admission-loop startup.
         let core_events = orchestrator.subscribe_events();
-        let directory: Arc<dyn EmployeeDirectory> = self
+        let directory: Arc<dyn UserDirectory> = self
             .directory
             .unwrap_or_else(|| Arc::new(Directory::default()));
         let mut addresses = RvoipAppAddresses::default();
@@ -1731,16 +1787,14 @@ impl RvoipAppBuilder {
         let mut webrtc_adapter = None;
 
         if let Some(sip) = self.sip {
-            let employee_voice = sip
-                .role_capabilities
-                .allows(Role::Employee, Capability::Voice);
-            let customer_voice = self.customers.allows(Transport::Sip)
+            let user_voice = sip.role_capabilities.allows(Role::User, Capability::Voice);
+            let caller_voice = self.callers.allows(Transport::Sip)
                 && sip
                     .role_capabilities
-                    .allows(Role::Customer, Capability::Voice);
-            if !employee_voice && !customer_voice {
+                    .allows(Role::Caller, Capability::Voice);
+            if !user_voice && !caller_voice {
                 return Err(AppError::Policy(
-                    "SIP is configured but neither employee nor customer voice is allowed".into(),
+                    "SIP is configured but neither user nor caller voice is allowed".into(),
                 ));
             }
             let sip_addr = parse_socket_addr(&sip.bind)?;
@@ -1887,11 +1941,11 @@ impl RvoipAppBuilder {
                     .map_err(|error| AppError::Sip(error.to_string()))?
             };
             orchestrator.register(adapter)?;
-            if employee_voice {
-                for employee in &self.employees.employees {
+            if user_voice {
+                for user in &self.users.users {
                     directory.contact_added(
-                        employee,
-                        EmployeeContact::SipAor(format!("sip:{employee}@{}", sip.domain)),
+                        user,
+                        UserContact::SipAor(format!("sip:{user}@{}", sip.domain)),
                     );
                 }
             }
@@ -1901,20 +1955,20 @@ impl RvoipAppBuilder {
         }
 
         let escalation_command = if let Some(webrtc) = self.webrtc {
-            if !self.customers.allows(Transport::WebRtc) {
+            if !self.callers.allows(Transport::WebRtc) {
                 return Err(AppError::Policy(
-                    "WebRTC is configured but customers are not allowed to use WebRTC".into(),
+                    "WebRTC is configured but callers are not allowed to use WebRTC".into(),
                 ));
             }
-            let customer_text = webrtc
+            let caller_text = webrtc
                 .role_capabilities
-                .allows(Role::Customer, Capability::Text);
-            let customer_voice = webrtc
+                .allows(Role::Caller, Capability::Text);
+            let caller_voice = webrtc
                 .role_capabilities
-                .allows(Role::Customer, Capability::Voice);
-            if !customer_text && !customer_voice {
+                .allows(Role::Caller, Capability::Voice);
+            if !caller_text && !caller_voice {
                 return Err(AppError::Policy(
-                    "WebRTC customer text or voice is required for the app runtime".into(),
+                    "WebRTC caller text or voice is required for the app runtime".into(),
                 ));
             }
             let mut config = webrtc.media;
@@ -1945,7 +1999,7 @@ impl RvoipAppBuilder {
                 Some(uctp::UctpState::new(
                     adapter,
                     self.uctp_role
-                        .unwrap_or_else(|| Arc::new(|_: &AuthenticatedPrincipal| Role::Customer)),
+                        .unwrap_or_else(|| Arc::new(|_: &AuthenticatedPrincipal| Role::Caller)),
                 ))
             }
             _ => None,
@@ -1965,8 +2019,8 @@ impl RvoipAppBuilder {
             tenant_id: TenantId::from_string(tenant),
             router: self.router,
             router_timeout: self.router_timeout,
-            employees: self.employees,
-            customers: self.customers,
+            users: self.users,
+            callers: self.callers,
             calls: CallRegistry::default(),
             call_slots: Arc::new(Semaphore::new(max_calls)),
             draining: AtomicBool::new(false),
@@ -1980,7 +2034,7 @@ impl RvoipAppBuilder {
             app_events: app_events.clone(),
             call_handler,
             hangup_grace: self.hangup_grace,
-            employee_ring_timeout: self.employee_ring_timeout,
+            user_ring_timeout: self.user_ring_timeout,
             legs: DashMap::new(),
             leg_cleanups: Arc::default(),
             voice_routing: self.voice_routing,
@@ -2027,8 +2081,8 @@ impl Default for RvoipAppBuilder {
             sip: None,
             uctp: None,
             uctp_role: None,
-            employees: EmployeePolicy::default(),
-            customers: CustomerPolicy::default(),
+            users: UserPolicy::default(),
+            callers: CallerPolicy::default(),
             router: None,
             fixed_assignment: None,
             router_timeout: DEFAULT_ROUTER_TIMEOUT,
@@ -2037,7 +2091,7 @@ impl Default for RvoipAppBuilder {
             on_call: None,
             on_message: None,
             hangup_grace: DEFAULT_HANGUP_GRACE,
-            employee_ring_timeout: DEFAULT_EMPLOYEE_RING_TIMEOUT,
+            user_ring_timeout: DEFAULT_USER_RING_TIMEOUT,
             authoritative_ingress: None,
             media_quality_interval: None,
             max_calls: DEFAULT_MAX_CALLS,
@@ -2116,8 +2170,8 @@ impl RvoipApp {
     ///
     /// Do not accept or reject the ticket yourself. The app turns the caller
     /// away, and returns [`AppError::CallRefused`], when it is draining or
-    /// full, or when customers may not use the caller's transport. A setup
-    /// that names an employee the app does not allow turns the caller away
+    /// full, or when callers may not use this caller's transport. A setup
+    /// that names a user the app does not allow turns the caller away
     /// too, with [`AppError::Policy`].
     ///
     /// The app learns that an adopted call's connections ended only from the
@@ -2130,7 +2184,7 @@ impl RvoipApp {
     }
 
     /// Tell the app about one event from the authoritative operational
-    /// stream, so that it can end adopted calls and follow their employee
+    /// stream, so that it can end adopted calls and follow their user
     /// legs. Costs one map lookup for an event about another connection, and
     /// never waits. Does nothing in convenience mode, where the app reads the
     /// stream itself.
@@ -2141,7 +2195,7 @@ impl RvoipApp {
     }
 
     /// Stop taking new calls, for a rolling deploy. Calls already in
-    /// progress keep running in full: their messages, DTMF, employee legs,
+    /// progress keep running in full: their messages, DTMF, user legs,
     /// AI attachments and transcriptions all go on, and they end and are
     /// released as usual.
     ///
@@ -2152,7 +2206,7 @@ impl RvoipApp {
     /// [`Self::drain_for_shutdown`] to end the rest.
     ///
     /// A UCTP listener closes its port. Peers already connected stay, and
-    /// employees among them stay reachable, but an invite from any of them
+    /// users among them stay reachable, but an invite from any of them
     /// is refused like a new caller.
     ///
     /// Core keeps working: this does not stop its adapter event handling,
@@ -2187,7 +2241,7 @@ impl RvoipApp {
     /// Session draining gets three quarters of the budget. The app then waits
     /// for every call to be released, while core still handles the hang-ups
     /// that ending the Sessions caused. A UCTP listener then releases its
-    /// employees' Sessions and stops, disconnecting every peer. Last,
+    /// users' Sessions and stops, disconnecting every peer. Last,
     /// prepared outbound connections and core's connection lifecycle tasks,
     /// including adapter event handling, are drained, within the rest of the
     /// budget.
@@ -2215,7 +2269,7 @@ impl RvoipApp {
         })
         .await
         .is_ok();
-        // Employees' desks were Sessions too, so they are over; release
+        // Users' desks were Sessions too, so they are over; release
         // them, then stop the listener and every peer still on it.
         let uctp_stopped = match uctp {
             Some(uctp) => {
@@ -2286,22 +2340,22 @@ impl RvoipApp {
             .map(|uctp| Arc::clone(&uctp.adapter))
     }
 
-    /// Register an already-authenticated employee connection in the app directory.
-    pub async fn register_employee_connection(
+    /// Register an already-authenticated user connection in the app directory.
+    pub async fn register_user_connection(
         &self,
-        employee: impl Into<String>,
+        user: impl Into<String>,
         transport: Transport,
         connection_id: ConnectionId,
     ) -> AppResult<()> {
-        let employee = employee.into();
+        let user = user.into();
         match transport {
             Transport::Sip => Err(AppError::Policy(
-                "SIP employee reachability must come from REGISTER/contact resolution".into(),
+                "SIP user reachability must come from REGISTER/contact resolution".into(),
             )),
             Transport::WebRtc | Transport::Uctp => {
                 self.state.directory.contact_added(
-                    &employee,
-                    EmployeeContact::ActiveConnection {
+                    &user,
+                    UserContact::ActiveConnection {
                         transport,
                         connection_id,
                     },
@@ -2311,14 +2365,33 @@ impl RvoipApp {
         }
     }
 
-    /// Resolve the employee voice route using the configured routing policy.
+    /// The former name of [`Self::register_user_connection`].
+    #[deprecated(since = "0.6.1", note = "use `register_user_connection`")]
+    pub async fn register_employee_connection(
+        &self,
+        employee: impl Into<String>,
+        transport: Transport,
+        connection_id: ConnectionId,
+    ) -> AppResult<()> {
+        self.register_user_connection(employee, transport, connection_id)
+            .await
+    }
+
+    /// Resolve the user voice route using the configured routing policy.
+    pub async fn resolve_user_voice_contact(
+        &self,
+        user: impl AsRef<str>,
+    ) -> AppResult<ResolvedVoiceContact> {
+        self.state.resolve_user_voice_contact(user.as_ref()).await
+    }
+
+    /// The former name of [`Self::resolve_user_voice_contact`].
+    #[deprecated(since = "0.6.1", note = "use `resolve_user_voice_contact`")]
     pub async fn resolve_employee_voice_contact(
         &self,
         employee: impl AsRef<str>,
     ) -> AppResult<ResolvedVoiceContact> {
-        self.state
-            .resolve_employee_voice_contact(employee.as_ref())
-            .await
+        self.resolve_user_voice_contact(employee).await
     }
 
     /// Run until Ctrl-C.
@@ -2376,72 +2449,67 @@ impl RoleCapabilities {
 
 #[derive(Default)]
 struct Directory {
-    contacts: StdMutex<HashMap<String, Vec<EmployeeContact>>>,
+    contacts: StdMutex<HashMap<String, Vec<UserContact>>>,
     /// Whose each active connection is, so that it can be removed when it
     /// ends.
     connections: DashMap<ConnectionId, String>,
 }
 
 impl Directory {
-    fn add_sip_aor(&self, employee: &str, aor: String) {
+    fn add_sip_aor(&self, user: &str, aor: String) {
         let mut contacts = self.contacts.lock().expect("directory lock poisoned");
-        let contacts = contacts.entry(employee.to_string()).or_default();
+        let contacts = contacts.entry(user.to_string()).or_default();
         if !contacts
             .iter()
-            .any(|contact| matches!(contact, EmployeeContact::SipAor(known) if *known == aor))
+            .any(|contact| matches!(contact, UserContact::SipAor(known) if *known == aor))
         {
-            contacts.push(EmployeeContact::SipAor(aor));
+            contacts.push(UserContact::SipAor(aor));
         }
     }
 
-    fn add_active_connection(
-        &self,
-        employee: &str,
-        transport: Transport,
-        connection_id: ConnectionId,
-    ) {
+    fn add_active_connection(&self, user: &str, transport: Transport, connection_id: ConnectionId) {
         let mut contacts = self.contacts.lock().expect("directory lock poisoned");
         self.connections
-            .insert(connection_id.clone(), employee.to_string());
-        let contacts = contacts.entry(employee.to_string()).or_default();
+            .insert(connection_id.clone(), user.to_string());
+        let contacts = contacts.entry(user.to_string()).or_default();
         contacts.retain(|contact| {
-            !matches!(contact, EmployeeContact::ActiveConnection { connection_id: known, .. }
+            !matches!(contact, UserContact::ActiveConnection { connection_id: known, .. }
                 if *known == connection_id)
         });
-        contacts.push(EmployeeContact::ActiveConnection {
+        contacts.push(UserContact::ActiveConnection {
             transport,
             connection_id,
         });
     }
 
-    /// Forget an employee connection that has ended. Costs one map lookup
+    /// Forget a user connection that has ended. Costs one map lookup
     /// for any other connection.
     fn forget_connection(&self, connection_id: &ConnectionId) {
-        let Some((_, employee)) = self.connections.remove(connection_id) else {
+        let Some((_, user)) = self.connections.remove(connection_id) else {
             return;
         };
         if let Some(contacts) = self
             .contacts
             .lock()
             .expect("directory lock poisoned")
-            .get_mut(&employee)
+            .get_mut(&user)
         {
             contacts.retain(|contact| {
-                !matches!(contact, EmployeeContact::ActiveConnection { connection_id: known, .. }
+                !matches!(contact, UserContact::ActiveConnection { connection_id: known, .. }
                     if known == connection_id)
             });
         }
     }
 
-    /// The employee's contact on the first transport the policy prefers. Of
+    /// The user's contact on the first transport the policy prefers. Of
     /// several connections on one transport, the newest wins.
-    fn find(&self, employee: &str, policy: &VoiceRoutingPolicy) -> Option<EmployeeContact> {
+    fn find(&self, user: &str, policy: &VoiceRoutingPolicy) -> Option<UserContact> {
         let contacts = self.contacts.lock().expect("directory lock poisoned");
-        let contacts = contacts.get(employee)?;
+        let contacts = contacts.get(user)?;
         for preferred in &policy.transports {
             if let Some(contact) = contacts.iter().rev().find(|contact| match contact {
-                EmployeeContact::SipAor(_) => preferred == &Transport::Sip,
-                EmployeeContact::ActiveConnection { transport, .. } => transport == preferred,
+                UserContact::SipAor(_) => preferred == &Transport::Sip,
+                UserContact::ActiveConnection { transport, .. } => transport == preferred,
             }) {
                 return Some(contact.clone());
             }
@@ -2451,22 +2519,18 @@ impl Directory {
 }
 
 #[async_trait::async_trait]
-impl EmployeeDirectory for Directory {
-    async fn resolve(
-        &self,
-        employee: &str,
-        policy: &VoiceRoutingPolicy,
-    ) -> Option<EmployeeContact> {
-        self.find(employee, policy)
+impl UserDirectory for Directory {
+    async fn resolve(&self, user: &str, policy: &VoiceRoutingPolicy) -> Option<UserContact> {
+        self.find(user, policy)
     }
 
-    fn contact_added(&self, employee: &str, contact: EmployeeContact) {
+    fn contact_added(&self, user: &str, contact: UserContact) {
         match contact {
-            EmployeeContact::SipAor(aor) => self.add_sip_aor(employee, aor),
-            EmployeeContact::ActiveConnection {
+            UserContact::SipAor(aor) => self.add_sip_aor(user, aor),
+            UserContact::ActiveConnection {
                 transport,
                 connection_id,
-            } => self.add_active_connection(employee, transport, connection_id),
+            } => self.add_active_connection(user, transport, connection_id),
         }
     }
 
@@ -2479,7 +2543,7 @@ impl EmployeeDirectory for Directory {
 /// its [`Call`].
 struct AppState {
     orchestrator: Arc<Orchestrator>,
-    directory: Arc<dyn EmployeeDirectory>,
+    directory: Arc<dyn UserDirectory>,
     contact_resolver: Option<RegistrarContactResolver>,
     webrtc_adapter: Option<Arc<WebRtcAdapter>>,
     /// `None` unless UCTP is configured; nothing UCTP-specific runs then.
@@ -2489,8 +2553,8 @@ struct AppState {
     /// nothing per call.
     router: Option<Arc<dyn CallRouter>>,
     router_timeout: Duration,
-    employees: EmployeePolicy,
-    customers: CustomerPolicy,
+    users: UserPolicy,
+    callers: CallerPolicy,
     calls: CallRegistry,
     /// One permit per call the app may still accept.
     call_slots: Arc<Semaphore>,
@@ -2509,9 +2573,9 @@ struct AppState {
     app_events: broadcast::Sender<AppEvent>,
     call_handler: CallHandler,
     hangup_grace: Duration,
-    employee_ring_timeout: Duration,
-    /// Employee legs that are ringing or connected, by the employee's
-    /// connection. An employee's existing connection is busy while it is here.
+    user_ring_timeout: Duration,
+    /// User legs that are ringing or connected, by the user's
+    /// connection. A user's existing connection is busy while it is here.
     legs: DashMap<ConnectionId, Arc<leg::LegSignal>>,
     leg_cleanups: Arc<leg::LegCleanups>,
     voice_routing: VoiceRoutingPolicy,
@@ -2536,16 +2600,13 @@ impl AppState {
         });
     }
 
-    async fn resolve_employee_voice_contact(
-        &self,
-        employee: &str,
-    ) -> AppResult<ResolvedVoiceContact> {
-        match self.directory.resolve(employee, &self.voice_routing).await {
-            Some(EmployeeContact::SipAor(aor)) => {
+    async fn resolve_user_voice_contact(&self, user: &str) -> AppResult<ResolvedVoiceContact> {
+        match self.directory.resolve(user, &self.voice_routing).await {
+            Some(UserContact::SipAor(aor)) => {
                 let resolver = self
                     .contact_resolver
                     .as_ref()
-                    .ok_or_else(|| AppError::NoVoiceContact(employee.to_string()))?;
+                    .ok_or_else(|| AppError::NoVoiceContact(user.to_string()))?;
                 let contact = resolver
                     .resolve_contact(&ContactRequest::Registered { aor: aor.clone() })
                     .await
@@ -2555,14 +2616,14 @@ impl AppState {
                     contact_uri: contact.uri,
                 })
             }
-            Some(EmployeeContact::ActiveConnection {
+            Some(UserContact::ActiveConnection {
                 transport,
                 connection_id,
             }) => Ok(ResolvedVoiceContact::ActiveConnection {
                 transport,
                 connection_id,
             }),
-            None => Err(AppError::NoVoiceContact(employee.to_string())),
+            None => Err(AppError::NoVoiceContact(user.to_string())),
         }
     }
 }
@@ -2668,7 +2729,7 @@ struct OperationalSeen {
 }
 
 /// Tell a call that its caller left, or that ending its Session hung the
-/// caller up, and an employee leg that it was answered or ended. Core waits for this loop when its queue
+/// caller up, and a user leg that it was answered or ended. Core waits for this loop when its queue
 /// is full, and holds every other connection's events meanwhile, so it only
 /// looks up a call and signals it.
 fn dispatch_operational_event(state: &AppState, event: &OperationalEvent) {
@@ -2741,7 +2802,7 @@ fn failure_text(reason: OperationalFailureReason) -> String {
 
 #[derive(Clone)]
 struct StaticState {
-    customer_html: String,
+    caller_html: String,
     ws_url: String,
 }
 
@@ -2751,14 +2812,14 @@ async fn spawn_static_server(
 ) -> AppResult<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let bind = config.bind;
     let root = config.static_root.unwrap_or_else(|| PathBuf::from("."));
-    let customer_html = load_customer_html(root).await?;
+    let caller_html = load_caller_html(root).await?;
     let state = StaticState {
-        customer_html,
+        caller_html,
         ws_url,
     };
     let app = Router::new()
         .route("/", get(|| async { Redirect::temporary("/customer.html") }))
-        .route("/customer.html", get(serve_customer_html))
+        .route("/customer.html", get(serve_caller_html))
         .with_state(state);
     let listener = TcpListener::bind(bind.as_str()).await?;
     let addr = listener.local_addr()?;
@@ -2770,26 +2831,24 @@ async fn spawn_static_server(
     Ok((addr, task))
 }
 
-async fn load_customer_html(root: PathBuf) -> AppResult<String> {
+async fn load_caller_html(root: PathBuf) -> AppResult<String> {
     let canonical_root = tokio::fs::canonicalize(root).await?;
-    let customer_html = tokio::fs::canonicalize(canonical_root.join("customer.html")).await?;
-    if !customer_html.starts_with(&canonical_root) {
+    let caller_html = tokio::fs::canonicalize(canonical_root.join("customer.html")).await?;
+    if !caller_html.starts_with(&canonical_root) {
         return Err(AppError::Policy(
-            "the configured customer page resolves outside its static root".to_string(),
+            "the configured caller page resolves outside its static root".to_string(),
         ));
     }
-    if !tokio::fs::metadata(&customer_html).await?.is_file() {
+    if !tokio::fs::metadata(&caller_html).await?.is_file() {
         return Err(AppError::Policy(
-            "the configured customer page is not a regular file".to_string(),
+            "the configured caller page is not a regular file".to_string(),
         ));
     }
-    Ok(tokio::fs::read_to_string(customer_html).await?)
+    Ok(tokio::fs::read_to_string(caller_html).await?)
 }
 
-async fn serve_customer_html(State(state): State<StaticState>) -> impl IntoResponse {
-    let body = state
-        .customer_html
-        .replace("__RVOIP_WS_URL__", &state.ws_url);
+async fn serve_caller_html(State(state): State<StaticState>) -> impl IntoResponse {
+    let body = state.caller_html.replace("__RVOIP_WS_URL__", &state.ws_url);
     let mut headers = HeaderMap::new();
     headers.insert(
         "content-type",
@@ -2931,7 +2990,7 @@ fn resolve_udp_bind_addr(addr: SocketAddr) -> AppResult<SocketAddr> {
 mod tests {
 
     #[tokio::test]
-    async fn static_customer_page_is_resolved_to_an_exact_file() {
+    async fn static_caller_page_is_resolved_to_an_exact_file() {
         let root = std::env::temp_dir().join(format!(
             "rvoip-static-page-{}-{}",
             std::process::id(),
@@ -2945,7 +3004,7 @@ mod tests {
             .await
             .expect("write page");
 
-        let resolved = load_customer_html(root.clone())
+        let resolved = load_caller_html(root.clone())
             .await
             .expect("page under the configured root should load");
         assert_eq!(resolved, "safe");
@@ -2955,7 +3014,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn static_customer_page_refuses_a_symlink_escape() {
+    async fn static_caller_page_refuses_a_symlink_escape() {
         use std::os::unix::fs::symlink;
 
         let nonce = format!(
@@ -2974,9 +3033,9 @@ mod tests {
             .expect("write outside page");
         symlink(&outside, root.join("customer.html")).expect("create symlink");
 
-        let error = load_customer_html(root.clone())
+        let error = load_caller_html(root.clone())
             .await
-            .expect_err("a customer page outside the configured root must be refused");
+            .expect_err("a caller page outside the configured root must be refused");
         assert!(matches!(error, AppError::Policy(message) if message.contains("outside")));
 
         tokio::fs::remove_dir_all(root).await.expect("clean root");
@@ -3006,13 +3065,13 @@ mod tests {
     #[tokio::test]
     async fn lite_without_a_reachable_address_refuses_to_build() {
         let result = RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
-            .employees(EmployeePolicy::named(["thelve-runtime"]))
+            .callers(CallerPolicy::sip_only())
+            .users(UserPolicy::named(["thelve-runtime"]))
             .router(AssignmentPolicy::fixed("thelve-runtime"))
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .ice(rvoip_sip::SipIcePolicy::Lite)
-                    .allow(Role::Customer, [Capability::Voice]),
+                    .allow(Role::Caller, [Capability::Voice]),
             )
             .build()
             .await;
@@ -3169,13 +3228,13 @@ mod tests {
     #[tokio::test]
     async fn tls_advertisement_without_identity_fails_closed() {
         let result = RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
-            .employees(EmployeePolicy::named(["operator"]))
+            .callers(CallerPolicy::sip_only())
+            .users(UserPolicy::named(["operator"]))
             .router(AssignmentPolicy::fixed("operator"))
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .tls_advertised_addr("192.0.2.10:5061".parse().expect("TLS address"))
-                    .allow(Role::Customer, [Capability::Voice]),
+                    .allow(Role::Caller, [Capability::Voice]),
             )
             .build()
             .await;
@@ -3247,14 +3306,10 @@ mod tests {
     #[test]
     fn role_capabilities_gate_transport_capability() {
         let cfg = WebRtcConfig::ws("127.0.0.1:0")
-            .allow(Role::Customer, [Capability::Text, Capability::Voice]);
+            .allow(Role::Caller, [Capability::Text, Capability::Voice]);
 
-        assert!(cfg
-            .role_capabilities
-            .allows(Role::Customer, Capability::Text));
-        assert!(!cfg
-            .role_capabilities
-            .allows(Role::Employee, Capability::Text));
+        assert!(cfg.role_capabilities.allows(Role::Caller, Capability::Text));
+        assert!(!cfg.role_capabilities.allows(Role::User, Capability::Text));
     }
 
     #[test]
@@ -3282,12 +3337,12 @@ mod tests {
     }
 
     #[test]
-    fn customer_policy_selects_the_inbound_transport() {
-        let sip = CustomerPolicy::sip_only();
+    fn caller_policy_selects_the_inbound_transport() {
+        let sip = CallerPolicy::sip_only();
         assert!(sip.allows(Transport::Sip));
         assert!(!sip.allows(Transport::WebRtc));
 
-        let both = CustomerPolicy::only([Transport::Sip, Transport::WebRtc]);
+        let both = CallerPolicy::only([Transport::Sip, Transport::WebRtc]);
         assert!(both.allows(Transport::Sip));
         assert!(both.allows(Transport::WebRtc));
     }
@@ -3340,8 +3395,8 @@ mod tests {
     }
 
     #[test]
-    fn fixed_assignment_must_be_allowed_employee() {
-        let allowed = EmployeePolicy::named(["alice"]);
+    fn fixed_assignment_must_be_allowed_user() {
+        let allowed = UserPolicy::named(["alice"]);
         assert!(allowed.allows("alice"));
         assert!(!allowed.allows("bob"));
     }
@@ -3356,7 +3411,7 @@ mod tests {
 
         let policy = VoiceRoutingPolicy::prefer([Transport::WebRtc, Transport::Sip]);
         match directory.find("alice", &policy) {
-            Some(EmployeeContact::ActiveConnection { connection_id, .. }) => {
+            Some(UserContact::ActiveConnection { connection_id, .. }) => {
                 assert_eq!(connection_id, webrtc_conn);
             }
             other => panic!("expected WebRTC active connection, got {other:?}"),
@@ -3364,7 +3419,7 @@ mod tests {
 
         let policy = VoiceRoutingPolicy::prefer([Transport::Sip, Transport::WebRtc]);
         match directory.find("alice", &policy) {
-            Some(EmployeeContact::SipAor(aor)) => assert_eq!(aor, sip_conn),
+            Some(UserContact::SipAor(aor)) => assert_eq!(aor, sip_conn),
             other => panic!("expected SIP AOR, got {other:?}"),
         }
     }
@@ -3377,7 +3432,7 @@ mod tests {
         directory.add_active_connection("bob", Transport::WebRtc, new.clone());
         let policy = VoiceRoutingPolicy::prefer([Transport::WebRtc]);
         let resolved = |directory: &Directory| match directory.find("bob", &policy) {
-            Some(EmployeeContact::ActiveConnection { connection_id, .. }) => Some(connection_id),
+            Some(UserContact::ActiveConnection { connection_id, .. }) => Some(connection_id),
             None => None,
             other => panic!("expected an active connection, got {other:?}"),
         };
@@ -3394,9 +3449,9 @@ mod tests {
     #[tokio::test]
     async fn wildcard_sip_bind_requires_advertised_address() {
         let result = RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
-            .sip(SipConfig::bind("0.0.0.0:5060").allow(Role::Customer, [Capability::Voice]))
-            .employees(EmployeePolicy::named(["vapi-agent"]))
+            .callers(CallerPolicy::sip_only())
+            .sip(SipConfig::bind("0.0.0.0:5060").allow(Role::Caller, [Capability::Voice]))
+            .users(UserPolicy::named(["vapi-agent"]))
             .router(AssignmentPolicy::fixed("vapi-agent"))
             .build()
             .await;
@@ -3417,13 +3472,13 @@ mod tests {
     /// hand *is* the ordering proof.
     async fn authoritative_app(config: AuthoritativeIngressConfig) -> RvoipApp {
         RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
+            .callers(CallerPolicy::sip_only())
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .domain("test.local")
-                    .allow(Role::Customer, [Capability::Voice]),
+                    .allow(Role::Caller, [Capability::Voice]),
             )
-            .employees(EmployeePolicy::named(["agent"]))
+            .users(UserPolicy::named(["agent"]))
             .router(AssignmentPolicy::fixed("agent"))
             .authoritative_ingress(config)
             .build()
@@ -3516,13 +3571,13 @@ mod tests {
     #[tokio::test]
     async fn convenience_mode_reads_the_lossless_streams_itself() {
         let app = RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
+            .callers(CallerPolicy::sip_only())
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .domain("test.local")
-                    .allow(Role::Customer, [Capability::Voice]),
+                    .allow(Role::Caller, [Capability::Voice]),
             )
-            .employees(EmployeePolicy::named(["agent"]))
+            .users(UserPolicy::named(["agent"]))
             .router(AssignmentPolicy::fixed("agent"))
             .build()
             .await
@@ -3593,7 +3648,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unregistered_sip_employee_fails_contact_resolution() {
+    async fn unregistered_sip_user_fails_contact_resolution() {
         let test_password = format!(
             "test-{}-{}",
             std::process::id(),
@@ -3606,16 +3661,16 @@ mod tests {
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .domain("callcenter.local")
-                    .allow(Role::Employee, [Capability::Voice])
+                    .allow(Role::User, [Capability::Voice])
                     .registrar_users([("alice", test_password.as_str())]),
             )
-            .employees(EmployeePolicy::named(["alice"]))
+            .users(UserPolicy::named(["alice"]))
             .router(AssignmentPolicy::fixed("alice"))
             .build()
             .await
             .expect("build SIP app");
 
-        let result = app.resolve_employee_voice_contact("alice").await;
+        let result = app.resolve_user_voice_contact("alice").await;
         match result {
             Err(AppError::ContactResolution(reason)) => {
                 assert!(
@@ -3638,15 +3693,15 @@ mod tests {
     #[tokio::test]
     async fn authoritative_trunk_invite_surfaces_an_admission_ticket() {
         let app = RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
+            .callers(CallerPolicy::sip_only())
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .domain("test.local")
                     .tenant("edge-namespace")
                     .trusted_trunk("127.0.0.0/8", "trunk-under-test")
-                    .allow(Role::Customer, [Capability::Voice]),
+                    .allow(Role::Caller, [Capability::Voice]),
             )
-            .employees(EmployeePolicy::named(["agent"]))
+            .users(UserPolicy::named(["agent"]))
             .router(AssignmentPolicy::fixed("agent"))
             .authoritative_ingress(AuthoritativeIngressConfig::default())
             .build()
@@ -3704,19 +3759,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sip_customer_inbound_emits_accepted_call() {
+    async fn sip_caller_inbound_emits_accepted_call() {
         let app = RvoipApp::builder()
-            .customers(CustomerPolicy::sip_only())
+            .callers(CallerPolicy::sip_only())
             .sip(
                 SipConfig::bind("127.0.0.1:0")
                     .domain("test.local")
-                    .allow(Role::Customer, [Capability::Voice]),
+                    .allow(Role::Caller, [Capability::Voice]),
             )
-            .employees(EmployeePolicy::named(["vapi-agent"]))
+            .users(UserPolicy::named(["vapi-agent"]))
             .router(AssignmentPolicy::fixed("vapi-agent"))
             .build()
             .await
-            .expect("build SIP customer app");
+            .expect("build SIP caller app");
         let mut app_events = app.subscribe_events();
         let gateway = app.addresses().sip.expect("SIP listener");
 
@@ -3757,7 +3812,7 @@ mod tests {
             }
         })
         .await
-        .expect("inbound SIP customer was not accepted");
+        .expect("inbound SIP caller was not accepted");
 
         assert_eq!(transport, Transport::Sip);
         assert_eq!(
@@ -3776,17 +3831,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webrtc_voice_customer_emits_accepted_call() {
+    async fn webrtc_voice_caller_emits_accepted_call() {
         use rvoip_webrtc::peer::{PeerRole, RvoipPeerConnection};
 
         let app = RvoipApp::builder()
-            .customers(CustomerPolicy::webrtc_only())
-            .webrtc(WebRtcConfig::ws("127.0.0.1:0").allow(Role::Customer, [Capability::Voice]))
-            .employees(EmployeePolicy::named(["vapi-agent"]))
+            .callers(CallerPolicy::webrtc_only())
+            .webrtc(WebRtcConfig::ws("127.0.0.1:0").allow(Role::Caller, [Capability::Voice]))
+            .users(UserPolicy::named(["vapi-agent"]))
             .router(AssignmentPolicy::fixed("vapi-agent"))
             .build()
             .await
-            .expect("build WebRTC customer app");
+            .expect("build WebRTC caller app");
         let mut app_events = app.subscribe_events();
         let adapter = app.webrtc_adapter().expect("WebRTC adapter");
 
@@ -3830,7 +3885,7 @@ mod tests {
             }
         })
         .await
-        .expect("inbound WebRTC customer was not accepted");
+        .expect("inbound WebRTC caller was not accepted");
 
         assert_eq!(accepted_connection, offered_connection);
         assert_eq!(

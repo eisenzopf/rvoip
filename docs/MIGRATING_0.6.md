@@ -59,6 +59,7 @@ Rust blocks without `ignore` are compiled as doctests of rvoip-core.
   - [Handing calls to the app in authoritative mode](#handing-calls-to-the-app-in-authoritative-mode)
   - [`calls_remaining` in `DrainOutcome`](#calls_remaining-in-drainoutcome)
   - [Dropping the app stops it](#dropping-the-app-stops-it)
+- [New names in 0.6.1](#new-names-in-061)
 - [A UCTP listener in the app](#a-uctp-listener-in-the-app)
   - [`UctpConfig::websocket` replaces `UctpConfig::bind`](#uctpconfigwebsocket-replaces-uctpconfigbind)
   - [TLS off loopback](#tls-off-loopback)
@@ -1104,6 +1105,36 @@ Dropping an `RvoipApp` now ends its calls (`CallEndReason::AppStopped`), stops
 its event loops and its static HTTP server, and releases everything. Keep the
 app alive, for example in an `Arc`, for as long as it should take calls, and
 prefer `drain_for_shutdown` for an orderly stop.
+
+## New names in 0.6.1
+
+`RvoipApp` now says *caller* and *user* instead of *customer* and *employee*,
+because it is not only for contact centers. A user is any named person or
+service that your app connects callers to. The rest of this guide describes
+0.6.0 and uses the old names. They still work in 0.6.x, are deprecated, and
+will be removed in 0.7.
+
+| 0.6.0 | 0.6.1 |
+| --- | --- |
+| `Role::Customer`, `Role::Employee` | `Role::Caller`, `Role::User` |
+| `CustomerPolicy`, `.customers(..)` | `CallerPolicy`, `.callers(..)` |
+| `EmployeePolicy`, `.employees(..)` | `UserPolicy`, `.users(..)` |
+| `EmployeeDirectory`, `EmployeeContact` | `UserDirectory`, `UserContact` |
+| `Call::connect_employee`, `Call::assigned_employee` | `Call::connect_user`, `Call::assigned_user` |
+| `ConnectedLeg::employee`, `employee_connection`, `customer_connection` | `user`, `user_connection`, `caller_connection` |
+| `RvoipAppBuilder::employee_ring_timeout` | `user_ring_timeout` |
+| `RvoipApp::register_employee_connection`, `resolve_employee_voice_contact` | `register_user_connection`, `resolve_user_voice_contact` |
+| `RejectCause::Employee` | `RejectCause::User` |
+
+`EmployeeDirectory` gives no compiler warning, because Rust cannot deprecate a
+second name for a trait. `Role::Caller`, `Role::User` and `RejectCause::User` are
+constants until 0.7, so write them in full instead of importing them with
+`use Role::*`.
+
+These keep their names until 0.7, because renaming them would break code written
+for 0.6.0: `AppError::EmployeeBusy`, `AppError::EmployeeUnavailable`,
+`AppEventKind::EmployeeLeft`, `LegEndReason::EmployeeLeft`, and the
+`assigned_employee` fields of events.
 
 ## A UCTP listener in the app
 

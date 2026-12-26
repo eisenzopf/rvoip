@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
 use rvoip::app::{
-    AppEvent, AppEventKind, AssignmentPolicy, Capability, CustomerPolicy, EmployeePolicy, Role,
-    RvoipApp, SipConfig, WebRtcConfig,
+    AppEvent, AppEventKind, AssignmentPolicy, CallerPolicy, Capability, Role, RvoipApp, SipConfig,
+    UserPolicy, WebRtcConfig,
 };
 use rvoip::core_traits::adapter::EndReason;
 use rvoip::vapi::{
@@ -113,7 +113,7 @@ async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
     let builder = RvoipApp::builder()
         // RvoipApp currently models an assigned service target even when an
         // extension such as Vapi owns the agent leg.
-        .employees(EmployeePolicy::named(["vapi-agent"]))
+        .users(UserPolicy::named(["vapi-agent"]))
         .router(AssignmentPolicy::fixed("vapi-agent"));
 
     let app = match args.transport {
@@ -129,7 +129,7 @@ async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
             }
             let mut sip = SipConfig::bind(bind.to_string())
                 .domain(args.sip_domain.clone())
-                .allow(Role::Customer, [Capability::Voice]);
+                .allow(Role::Caller, [Capability::Voice]);
             if let Some(advertised) = args.sip_advertise {
                 sip = sip.advertised_addr(advertised);
             }
@@ -137,7 +137,7 @@ async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
                 sip = sip.media_public_addr(media_public);
             }
             builder
-                .customers(CustomerPolicy::sip_only())
+                .callers(CallerPolicy::sip_only())
                 .sip(sip)
                 .build()
                 .await?
@@ -153,10 +153,8 @@ async fn build_app(args: &Args) -> Result<RvoipApp, AnyError> {
                 .bind
                 .unwrap_or_else(|| "127.0.0.1:8081".parse().expect("valid WebRTC default"));
             builder
-                .customers(CustomerPolicy::webrtc_only())
-                .webrtc(
-                    WebRtcConfig::ws(bind.to_string()).allow(Role::Customer, [Capability::Voice]),
-                )
+                .callers(CallerPolicy::webrtc_only())
+                .webrtc(WebRtcConfig::ws(bind.to_string()).allow(Role::Caller, [Capability::Voice]))
                 .build()
                 .await?
         }

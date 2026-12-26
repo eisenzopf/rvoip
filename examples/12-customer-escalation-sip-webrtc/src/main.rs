@@ -9,8 +9,8 @@ use chrono::Utc;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use rvoip::app::{
-    AppEvent, AppEventKind, Capability, ConnectedLeg, CustomerPolicy, EmployeePolicy, HttpConfig,
-    Role, RvoipApp, SipConfig, Transport, VoiceRoutingPolicy, WebRtcConfig,
+    AppEvent, AppEventKind, CallerPolicy, Capability, ConnectedLeg, HttpConfig, Role, RvoipApp,
+    SipConfig, Transport, UserPolicy, VoiceRoutingPolicy, WebRtcConfig,
 };
 use rvoip_core::capability::CodecInfo;
 use rvoip_core::ids::{ConnectionId, StreamId};
@@ -134,18 +134,18 @@ async fn build_call_center_app(args: &Args) -> Result<RvoipApp, AnyError> {
         .http(HttpConfig::bind(args.http_bind.to_string()).serve_static(static_root))
         .webrtc(
             WebRtcConfig::ws(args.ws_bind.to_string())
-                .allow(Role::Customer, [Capability::Text, Capability::Voice])
-                .allow(Role::Employee, [Capability::Text, Capability::Voice])
+                .allow(Role::Caller, [Capability::Text, Capability::Voice])
+                .allow(Role::User, [Capability::Text, Capability::Voice])
                 .escalation_command(CALL_COMMAND),
         )
         .sip(
             SipConfig::bind(args.sip_bind.to_string())
                 .domain(args.domain.clone())
-                .allow(Role::Employee, [Capability::Voice])
+                .allow(Role::User, [Capability::Voice])
                 .registrar_users([(ALICE_USER, args.alice_password.as_str())]),
         )
-        .employees(EmployeePolicy::named([ALICE_USER]))
-        .customers(CustomerPolicy::webrtc_only())
+        .users(UserPolicy::named([ALICE_USER]))
+        .callers(CallerPolicy::webrtc_only())
         .router(rvoip::app::AssignmentPolicy::fixed(ALICE_USER))
         .voice_routing(VoiceRoutingPolicy::prefer([
             Transport::Sip,
@@ -390,7 +390,7 @@ async fn run_media_proof(
     if let Some(adapter) = gateway.app.webrtc_adapter() {
         if let Some(answerer_peer) = adapter
             .routes()
-            .get(leg.customer_connection())
+            .get(leg.caller_connection())
             .map(|route| route.peer.clone())
         {
             let _ = RvoipPeerConnection::prime_remote_track(

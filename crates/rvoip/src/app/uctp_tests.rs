@@ -144,7 +144,7 @@ impl Peer {
         .unwrap_or_else(|_| panic!("no {kind:?} in time"))
     }
 
-    /// Invite a new Session: a call for a customer, a desk for an employee.
+    /// Invite a new Session: a call for a caller, a desk for a user.
     async fn invite(&mut self) {
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.sid = format!("sess_{id}");
@@ -379,9 +379,9 @@ fn the_call(app: &RvoipApp, connection: &ConnectionId) -> Call {
         .expect("the caller has a live call")
 }
 
-/// The employee's active UCTP connection, if the directory has one.
-async fn desk_of(app: &RvoipApp, employee: &str) -> Option<ConnectionId> {
-    match app.resolve_employee_voice_contact(employee).await {
+/// The user's active UCTP connection, if the directory has one.
+async fn desk_of(app: &RvoipApp, user: &str) -> Option<ConnectionId> {
+    match app.resolve_user_voice_contact(user).await {
         Ok(ResolvedVoiceContact::ActiveConnection {
             transport: Transport::Uctp,
             connection_id,
@@ -394,8 +394,8 @@ fn desks(app: &RvoipApp) -> usize {
     app.state.uctp.as_ref().expect("UCTP runs").desk_count()
 }
 
-/// An app with a UCTP listener on loopback. `alice` is an employee; everyone
-/// else is a customer.
+/// An app with a UCTP listener on loopback. `alice` is a user; everyone
+/// else is a caller.
 async fn uctp_app(badges: &Arc<Badges>) -> RvoipApp {
     RvoipApp::builder()
         .uctp(UctpConfig::websocket(
@@ -404,13 +404,13 @@ async fn uctp_app(badges: &Arc<Badges>) -> RvoipApp {
         ))
         .uctp_role(|principal| {
             if principal.subject == "alice" {
-                Role::Employee
+                Role::User
             } else {
-                Role::Customer
+                Role::Caller
             }
         })
-        .customers(CustomerPolicy::only([Transport::Uctp]))
-        .employees(EmployeePolicy::named(["alice"]))
+        .callers(CallerPolicy::only([Transport::Uctp]))
+        .users(UserPolicy::named(["alice"]))
         .on_message(|call, message| async move {
             if message.text == "ping" {
                 call.send_text("pong").await?;
@@ -505,7 +505,7 @@ async fn the_uctp_listener_serves_tls() {
 }
 
 #[tokio::test]
-async fn a_uctp_customer_is_a_call() {
+async fn a_uctp_caller_is_a_call() {
     let badges = Arc::new(Badges::default());
     let app = uctp_app(&badges).await;
     let mut events = app.subscribe_events();
@@ -529,7 +529,7 @@ async fn a_uctp_customer_is_a_call() {
 }
 
 #[tokio::test]
-async fn uctp_customers_need_the_customer_policy() {
+async fn uctp_callers_need_the_caller_policy() {
     let badges = Arc::new(Badges::default());
     let app = RvoipApp::builder()
         .uctp(UctpConfig::websocket(
@@ -548,7 +548,7 @@ async fn uctp_customers_need_the_customer_policy() {
 }
 
 #[tokio::test]
-async fn a_uctp_employee_joins_the_directory_and_never_becomes_a_call() {
+async fn a_uctp_user_joins_the_directory_and_never_becomes_a_call() {
     let badges = Arc::new(Badges::default());
     let app = uctp_app(&badges).await;
     let mut events = app.subscribe_events();
@@ -564,7 +564,7 @@ async fn a_uctp_employee_joins_the_directory_and_never_becomes_a_call() {
     assert_eq!(
         app.state.call_slots.available_permits(),
         DEFAULT_MAX_CALLS,
-        "an employee takes no call slot"
+        "a user takes no call slot"
     );
 
     alice.hang_up().await;
@@ -581,13 +581,13 @@ async fn a_uctp_employee_joins_the_directory_and_never_becomes_a_call() {
                 event.kind,
                 AppEventKind::CallAccepted { .. } | AppEventKind::CallEnded { .. }
             ),
-            "an employee became a call: {event:?}"
+            "a user became a call: {event:?}"
         );
     }
 }
 
 #[tokio::test]
-async fn employees_the_app_does_not_allow_are_turned_away() {
+async fn users_the_app_does_not_allow_are_turned_away() {
     let badges = Arc::new(Badges::default());
     let app = RvoipApp::builder()
         .uctp(UctpConfig::websocket(
@@ -595,12 +595,12 @@ async fn employees_the_app_does_not_allow_are_turned_away() {
             Arc::clone(&badges) as Arc<dyn BearerValidator>,
         ))
         .uctp_role(|principal| match principal.subject.as_str() {
-            "mallory" => Role::Employee,
+            "mallory" => Role::User,
             "panic" => panic!("requested by the test"),
-            _ => Role::Customer,
+            _ => Role::Caller,
         })
-        .customers(CustomerPolicy::only([Transport::Uctp]))
-        .employees(EmployeePolicy::named(["alice"]))
+        .callers(CallerPolicy::only([Transport::Uctp]))
+        .users(UserPolicy::named(["alice"]))
         .build()
         .await
         .expect("build");
@@ -608,12 +608,12 @@ async fn employees_the_app_does_not_allow_are_turned_away() {
 
     let mut mallory = Peer::connect(&app, &badges.issue("mallory")).await;
     mallory.invite().await;
-    assert_eq!(rejected(&mut events).await, RejectCause::Employee);
+    assert_eq!(rejected(&mut events).await, RejectCause::User);
     mallory.next(MessageType::SessionReject).await;
 
     let mut panicky = Peer::connect(&app, &badges.issue("panic")).await;
     panicky.invite().await;
-    assert_eq!(rejected(&mut events).await, RejectCause::Employee);
+    assert_eq!(rejected(&mut events).await, RejectCause::User);
     panicky.next(MessageType::SessionReject).await;
 
     assert_eq!(app.call_count(), 0);
@@ -624,7 +624,7 @@ async fn employees_the_app_does_not_allow_are_turned_away() {
 /// Bridging needs the media of both peers, which is WebRTC carrying Opus.
 #[cfg(feature = "opus")]
 #[tokio::test]
-async fn a_uctp_employee_is_bridged_and_stays_when_the_call_ends() {
+async fn a_uctp_user_is_bridged_and_stays_when_the_call_ends() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let badges = Arc::new(Badges::default());
     let app = uctp_app(&badges).await;
@@ -645,8 +645,8 @@ async fn a_uctp_employee_is_bridged_and_stays_when_the_call_ends() {
     let _carol_media = carol.offer_media().await;
     let call = the_call(&app, &carol_connection);
 
-    let leg = call.connect_employee("alice").await.expect("bridge alice");
-    assert_eq!(leg.employee_connection(), &alice_connection);
+    let leg = call.connect_user("alice").await.expect("bridge alice");
+    assert_eq!(leg.user_connection(), &alice_connection);
     assert_eq!(app.call_count(), 1, "alice is not a call");
 
     carol.hang_up().await;
@@ -670,7 +670,7 @@ async fn a_uctp_employee_is_bridged_and_stays_when_the_call_ends() {
 }
 
 #[tokio::test]
-async fn a_uctp_customer_cannot_reach_another_peers_conversations() {
+async fn a_uctp_caller_cannot_reach_another_peers_conversations() {
     let badges = Arc::new(Badges::default());
     let app = uctp_app(&badges).await;
     let mut events = app.subscribe_events();

@@ -219,8 +219,8 @@ struct CallInner {
     session_id: SessionId,
     connection_id: ConnectionId,
     caller: CallerInfo,
-    customer_participant: ParticipantId,
-    employee_participant: ParticipantId,
+    caller_participant: ParticipantId,
+    user_participant: ParticipantId,
     app: Arc<AppState>,
     state: watch::Sender<CallState>,
     /// Set once. The signal and the final reason are one value, so neither
@@ -230,10 +230,10 @@ struct CallInner {
     /// messages arrive, so whoever sets it never waits.
     new_message: Notify,
     inbox: Mutex<Inbox>,
-    /// The employee on the call, if any. Held while one is being connected,
-    /// so two requests cannot ring two employees.
+    /// The user on the call, if any. Held while one is being connected,
+    /// so two requests cannot ring two users.
     leg: Mutex<Option<ConnectedLeg>>,
-    /// The employee the call is assigned to, if any.
+    /// The user the call is assigned to, if any.
     assigned: std::sync::Mutex<Option<String>>,
 }
 
@@ -279,9 +279,9 @@ impl Call {
         *self.inner.state.borrow()
     }
 
-    /// The employee this call is assigned to, if any: the router's choice,
+    /// The user this call is assigned to, if any: the router's choice,
     /// or the last [`Self::assign`].
-    pub fn assigned_employee(&self) -> Option<String> {
+    pub fn assigned_user(&self) -> Option<String> {
         self.inner
             .assigned
             .lock()
@@ -289,31 +289,35 @@ impl Call {
             .clone()
     }
 
-    /// Assign the call to `employee`, who must be allowed by the app's
-    /// [`EmployeePolicy`](super::EmployeePolicy). Emits
+    /// The former name of [`Self::assigned_user`].
+    #[deprecated(since = "0.6.1", note = "use `assigned_user`")]
+    pub fn assigned_employee(&self) -> Option<String> {
+        self.assigned_user()
+    }
+
+    /// Assign the call to `user`, who must be allowed by the app's
+    /// [`UserPolicy`](super::UserPolicy). Emits
     /// [`AppEventKind::AssignmentChanged`](super::AppEventKind::AssignmentChanged).
     ///
-    /// This changes who the call belongs to, not who is on it: an employee
-    /// already connected stays, and [`Self::connect_employee`] reaches the
-    /// employee it is given.
-    pub fn assign(&self, employee: &str) -> AppResult<()> {
+    /// This changes who the call belongs to, not who is on it: a user
+    /// already connected stays, and [`Self::connect_user`] reaches the
+    /// user it is given.
+    pub fn assign(&self, user: &str) -> AppResult<()> {
         self.ensure_live()?;
         let app = &self.inner.app;
-        if !app.employees.allows(employee) {
-            return Err(AppError::Policy(format!(
-                "employee `{employee}` is not allowed"
-            )));
+        if !app.users.allows(user) {
+            return Err(AppError::Policy(format!("user `{user}` is not allowed")));
         }
         *self
             .inner
             .assigned
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(employee.to_string());
+            .unwrap_or_else(PoisonError::into_inner) = Some(user.to_string());
         app.emit(
             self.inner.id,
             AppEventKind::AssignmentChanged {
                 conversation_id: self.inner.conversation_id.clone(),
-                assigned_employee: employee.to_string(),
+                assigned_employee: user.to_string(),
             },
         );
         Ok(())
@@ -411,9 +415,9 @@ impl Call {
         let message = Message {
             id: MessageId::new(),
             conversation_id: self.inner.conversation_id.clone(),
-            origin: MessageOrigin::Ai(self.inner.employee_participant.clone()),
-            from_participant: self.inner.employee_participant.clone(),
-            to: MessageRecipients::Participants(vec![self.inner.customer_participant.clone()]),
+            origin: MessageOrigin::Ai(self.inner.user_participant.clone()),
+            from_participant: self.inner.user_participant.clone(),
+            to: MessageRecipients::Participants(vec![self.inner.caller_participant.clone()]),
             direction: Direction::Outbound,
             content_type: ContentType::Text,
             body: Bytes::from(text.into()),
@@ -429,43 +433,49 @@ impl Call {
         Ok(())
     }
 
-    /// Connect the caller to `employee` by voice, and return the employee's
+    /// Connect the caller to `user` by voice, and return the user's
     /// leg.
     ///
-    /// A SIP employee is rung, for up to
-    /// [`RvoipAppBuilder::employee_ring_timeout`]. An employee already
+    /// A SIP user is rung, for up to
+    /// [`RvoipAppBuilder::user_ring_timeout`]. A user already
     /// connected over WebRTC or UCTP is bridged at once, and is on one call
     /// at a time: while they are on another, this returns
-    /// [`AppError::EmployeeBusy`]. If the employee does not answer, declines,
-    /// or the caller leaves meanwhile, the employee's phone stops ringing and
+    /// [`AppError::EmployeeBusy`]. If the user does not answer, declines,
+    /// or the caller leaves meanwhile, the user's phone stops ringing and
     /// this returns an error. So does dropping the future.
     ///
-    /// A call has one employee at a time. Asking for the same employee again
+    /// A call has one user at a time. Asking for the same user again
     /// returns the same leg; asking for another while one is connected
     /// returns [`AppError::Policy`]. Once the leg has ended, another can be
-    /// connected. The caller stays on the call when the employee leaves.
+    /// connected. The caller stays on the call when the user leaves.
     ///
-    /// [`RvoipAppBuilder::employee_ring_timeout`]: super::RvoipAppBuilder::employee_ring_timeout
-    pub async fn connect_employee(&self, employee: &str) -> AppResult<ConnectedLeg> {
+    /// [`RvoipAppBuilder::user_ring_timeout`]: super::RvoipAppBuilder::user_ring_timeout
+    pub async fn connect_user(&self, user: &str) -> AppResult<ConnectedLeg> {
         self.ensure_live()?;
         let app = &self.inner.app;
-        if !app.employees.allows(employee) {
-            return Err(AppError::Policy(format!("`{employee}` is not an employee")));
+        if !app.users.allows(user) {
+            return Err(AppError::Policy(format!("`{user}` is not a user")));
         }
         let mut current = self.inner.leg.lock().await;
         self.ensure_live()?;
         if let Some(leg) = current.as_ref().filter(|leg| !leg.is_ended()) {
-            if leg.employee() == employee {
+            if leg.user() == user {
                 return Ok(leg.clone());
             }
             return Err(AppError::Policy(format!(
                 "the call is already connected to `{}`",
-                leg.employee()
+                leg.user()
             )));
         }
-        let leg = app.connect_employee(self, employee).await?;
+        let leg = app.connect_user(self, user).await?;
         *current = Some(leg.clone());
         Ok(leg)
+    }
+
+    /// The former name of [`Self::connect_user`].
+    #[deprecated(since = "0.6.1", note = "use `connect_user`")]
+    pub async fn connect_employee(&self, employee: &str) -> AppResult<ConnectedLeg> {
+        self.connect_user(employee).await
     }
 
     /// Wait until the call is over.
@@ -486,7 +496,7 @@ impl Call {
         }
     }
 
-    /// End the call: hang up on the caller, and on an employee the app rang
+    /// End the call: hang up on the caller, and on a user the app rang
     /// for this call, and release everything it holds. Returns once the call
     /// has left the app and its slot is free again.
     ///
@@ -511,8 +521,8 @@ impl Call {
         Ok(())
     }
 
-    pub(super) fn employee_participant(&self) -> &ParticipantId {
-        &self.inner.employee_participant
+    pub(super) fn user_participant(&self) -> &ParticipantId {
+        &self.inner.user_participant
     }
 
     /// End the call because the app is going away.
@@ -624,7 +634,7 @@ impl Call {
     /// End every leg and close the call's Session and Conversation.
     async fn close(&self) {
         self.inner.state.send_replace(CallState::Ending);
-        // Waits for a request that is still connecting an employee; the call
+        // Waits for a request that is still connecting a user; the call
         // is over, so that request gives up.
         if let Some(leg) = self.inner.leg.lock().await.take() {
             leg.end_with_call().await;
@@ -862,13 +872,13 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
     Arc::new(move |call| {
         let on_message = on_message.clone();
         Box::pin(async move {
-            let mut employee: Option<ConnectedLeg> = None;
+            let mut user: Option<ConnectedLeg> = None;
             loop {
-                let message = match employee.clone() {
+                let message = match user.clone() {
                     Some(leg) => tokio::select! {
                         message = call.next_message() => message,
                         reason = leg.ended() => {
-                            employee = None;
+                            user = None;
                             if matches!(reason, LegEndReason::CallEnded) {
                                 continue;
                             }
@@ -877,7 +887,7 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
                             if call.caller().transport() == Transport::Sip {
                                 return Ok(());
                             }
-                            let _ = call.send_text("The employee has left the call.").await;
+                            let _ = call.send_text("The other person has left the call.").await;
                             continue;
                         }
                     },
@@ -892,16 +902,14 @@ pub(super) fn message_handler(on_message: Option<MessageHandler>) -> CallHandler
                     .trim()
                     .eq_ignore_ascii_case(&app.escalation_command)
                 {
-                    let Some(assigned) = call.assigned_employee() else {
-                        let _ = call.send_text("No employee is available.").await;
+                    let Some(assigned) = call.assigned_user() else {
+                        let _ = call.send_text("Nobody is available.").await;
                         continue;
                     };
-                    match call.connect_employee(&assigned).await {
+                    match call.connect_user(&assigned).await {
                         Ok(leg) => {
-                            employee = Some(leg);
-                            let _ = call
-                                .send_text("Voice bridge established with the assigned employee.")
-                                .await;
+                            user = Some(leg);
+                            let _ = call.send_text("Voice bridge established.").await;
                         }
                         Err(error) => {
                             let _ = call
@@ -940,14 +948,14 @@ pub(super) fn admit(app: &Arc<AppState>, admission: InboundAdmission) {
     if let Some(uctp) = &app.uctp {
         if admission.transport() == CoreTransport::WebSocket {
             match uctp.role_of(&admission) {
-                Seat::Customer => {}
-                Seat::Employee(employee) => {
-                    tokio::spawn(super::uctp::seat(app, call_id, admission, employee));
+                Seat::Caller => {}
+                Seat::User(user) => {
+                    tokio::spawn(super::uctp::seat(app, call_id, admission, user));
                     return;
                 }
                 Seat::Refused => {
                     tokio::spawn(async move {
-                        let cause = RejectCause::Employee;
+                        let cause = RejectCause::User;
                         refuse(&app, call_id, admission, cause, RejectReason::Forbidden).await;
                     });
                     return;
@@ -1085,7 +1093,7 @@ async fn take(
                     connection_id.clone(),
                     InboundAction::Accept {
                         session_id: call.inner.session_id.clone(),
-                        participant_id: call.inner.customer_participant.clone(),
+                        participant_id: call.inner.caller_participant.clone(),
                     },
                 )
                 .await
@@ -1161,12 +1169,10 @@ pub(super) async fn adopt(
             return Err(refused(RejectCause::Transport));
         }
     };
-    if let Some(employee) = &setup.assign_to {
-        if !app.employees.allows(employee) {
+    if let Some(user) = &setup.assign_to {
+        if !app.users.allows(user) {
             refuse(app, call_id, admission, RejectCause::Failed, unavailable()).await;
-            return Err(AppError::Policy(format!(
-                "employee `{employee}` is not allowed"
-            )));
+            return Err(AppError::Policy(format!("user `{user}` is not allowed")));
         }
     }
     let slot = match take_slot(app) {
@@ -1204,14 +1210,14 @@ async fn decide(
     {
         Ok(Some(CallDecision::Accept { assign_to: None })) => Ok(None),
         Ok(Some(CallDecision::Accept {
-            assign_to: Some(employee),
+            assign_to: Some(user),
         })) => {
-            if app.employees.allows(&employee) {
-                Ok(Some(employee))
+            if app.users.allows(&user) {
+                Ok(Some(user))
             } else {
                 tracing::warn!(
                     %connection_id,
-                    "the call router assigned a call to an employee the app does not allow; \
+                    "the call router assigned a call to a user the app does not allow; \
                      turning the caller away"
                 );
                 Err(failed)
@@ -1236,7 +1242,7 @@ fn caller_transport(app: &AppState, transport: CoreTransport) -> Result<Transpor
         CoreTransport::WebSocket if app.uctp.is_some() => Transport::Uctp,
         _ => return Err(RejectReason::NotAcceptable),
     };
-    if !app.customers.allows(transport) {
+    if !app.callers.allows(transport) {
         return Err(RejectReason::Forbidden);
     }
     Ok(transport)
@@ -1268,8 +1274,8 @@ async fn open(
     let mut metadata = HashMap::from([("app_layer".to_string(), "rvoip::app".to_string())]);
     // The assignment the call started with; `Call::assign` changes the call,
     // not this record.
-    if let Some(employee) = &assigned {
-        metadata.insert("assigned_employee".to_string(), employee.clone());
+    if let Some(user) = &assigned {
+        metadata.insert("assigned_employee".to_string(), user.clone());
     }
     let conversation_id = orchestrator
         .open_conversation(tenant, ConversationPolicy::default(), metadata)
@@ -1295,8 +1301,8 @@ async fn open(
             session_id,
             connection_id,
             caller,
-            customer_participant: ParticipantId::new(),
-            employee_participant: ParticipantId::new(),
+            caller_participant: ParticipantId::new(),
+            user_participant: ParticipantId::new(),
             app: Arc::clone(app),
             state: watch::Sender::new(CallState::Accepting),
             end: watch::Sender::new(None),
@@ -1318,7 +1324,7 @@ fn announce(call: &Call) {
             transport: inner.caller.transport,
         },
     );
-    let assigned = call.assigned_employee();
+    let assigned = call.assigned_user();
     app.emit(
         inner.id,
         AppEventKind::ConversationStarted {

@@ -1,9 +1,9 @@
-//! The UCTP listener: start-up, employees' connections and shutdown.
+//! The UCTP listener: start-up, users' connections and shutdown.
 //!
-//! A UCTP customer is a caller like any other and takes the path in
-//! `call.rs`. An employee is admitted into a Session of its own, its desk, and
+//! A caller over UCTP is like any other and takes the path in
+//! `call.rs`. A user is admitted into a Session of its own, its desk, and
 //! added to the directory, so that a call can bridge it in. The desk lasts as
-//! long as the employee's connection.
+//! long as the user's connection.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -26,18 +26,18 @@ use tokio::net::TcpListener;
 use super::call::{self, CallId, RELEASE_LIMIT};
 use super::leg::{LegCleanups, LEG_END_TIMEOUT};
 use super::{
-    parse_socket_addr, AppError, AppResult, AppState, EmployeeContact, RejectCause, Role,
-    Transport, UctpConfig, UctpRoleHook,
+    parse_socket_addr, AppError, AppResult, AppState, RejectCause, Role, Transport, UctpConfig,
+    UctpRoleHook, UserContact,
 };
 
 /// How long dropping the app gives the listener to stop its peers.
 const DROP_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 
-/// The running listener and the employees connected through it.
+/// The running listener and the users connected through it.
 pub(super) struct UctpState {
     pub(super) adapter: Arc<UctpWsAdapter>,
     role: UctpRoleHook,
-    /// Each employee's connection, with the Session that holds it.
+    /// Each user's connection, with the Session that holds it.
     desks: DashMap<ConnectionId, Desk>,
     /// Desks being closed.
     cleanups: Arc<LegCleanups>,
@@ -51,8 +51,8 @@ struct Desk {
 
 /// What the app does with a UCTP peer that invites a Session.
 pub(super) enum Seat {
-    Customer,
-    Employee(String),
+    Caller,
+    User(String),
     Refused,
 }
 
@@ -106,13 +106,13 @@ impl UctpState {
     /// Ask the role hook about the peer.
     pub(super) fn role_of(&self, admission: &InboundAdmission) -> Seat {
         // The adapter admits only authenticated peers; without a principal
-        // there is no one to treat as an employee.
+        // there is no one to treat as a user.
         let Ok(principal) = admission.authenticated_principal() else {
-            return Seat::Customer;
+            return Seat::Caller;
         };
         match catch_unwind(AssertUnwindSafe(|| (self.role)(&principal))) {
-            Ok(Role::Customer) => Seat::Customer,
-            Ok(Role::Employee) => Seat::Employee(principal.subject),
+            Ok(Role::Caller) => Seat::Caller,
+            Ok(Role::User) => Seat::User(principal.subject),
             Err(_) => {
                 tracing::warn!(
                     connection_id = %admission.connection_id(),
@@ -123,7 +123,7 @@ impl UctpState {
         }
     }
 
-    /// The employee's connection ended, or the app is stopping: close its
+    /// The user's connection ended, or the app is stopping: close its
     /// desk, if it has one.
     pub(super) fn leave(&self, orchestrator: &Arc<Orchestrator>, connection_id: &ConnectionId) {
         if let Some((_, desk)) = self.desks.remove(connection_id) {
@@ -135,7 +135,7 @@ impl UctpState {
         }
     }
 
-    /// Close every desk, which hangs up every employee.
+    /// Close every desk, which hangs up every user.
     pub(super) fn close_all(&self, orchestrator: &Arc<Orchestrator>) {
         let connections: Vec<ConnectionId> =
             self.desks.iter().map(|desk| desk.key().clone()).collect();
@@ -172,13 +172,13 @@ impl UctpState {
     }
 }
 
-/// Admit an employee's connection into a desk of its own and add it to the
+/// Admit a user's connection into a desk of its own and add it to the
 /// directory. It never becomes a call.
 pub(super) async fn seat(
     app: Arc<AppState>,
     call_id: CallId,
     admission: InboundAdmission,
-    employee: String,
+    user: String,
 ) {
     let Some(uctp) = app.uctp.as_ref() else {
         return;
@@ -187,8 +187,8 @@ pub(super) async fn seat(
         let unavailable = call::unavailable();
         return call::refuse(&app, call_id, admission, RejectCause::Draining, unavailable).await;
     }
-    if !app.employees.allows(&employee) {
-        let cause = RejectCause::Employee;
+    if !app.users.allows(&user) {
+        let cause = RejectCause::User;
         return call::refuse(&app, call_id, admission, cause, RejectReason::Forbidden).await;
     }
     let connection_id = admission.connection_id().clone();
@@ -197,7 +197,7 @@ pub(super) async fn seat(
     let desk = match open_desk(&app.orchestrator, tenant).await {
         Ok(desk) => desk,
         Err(error) => {
-            tracing::warn!(%connection_id, %error, "failed to open an employee's desk");
+            tracing::warn!(%connection_id, %error, "failed to open a user's desk");
             let cause = RejectCause::Failed;
             return call::refuse(&app, call_id, admission, cause, RejectReason::ServerError).await;
         }
@@ -220,20 +220,20 @@ pub(super) async fn seat(
         Err(error) => Err(error),
     };
     if let Err(error) = accepted {
-        // The employee may have disconnected meanwhile.
-        tracing::warn!(%connection_id, %error, "failed to admit an employee");
+        // The user may have disconnected meanwhile.
+        tracing::warn!(%connection_id, %error, "failed to admit a user");
         call::reject(&app, connection_id.clone(), RejectReason::ServerError).await;
         uctp.leave(&app.orchestrator, &connection_id);
         return;
     }
     app.directory.contact_added(
-        &employee,
-        EmployeeContact::ActiveConnection {
+        &user,
+        UserContact::ActiveConnection {
             transport: Transport::Uctp,
             connection_id: connection_id.clone(),
         },
     );
-    // The employee left, or the app stopped, while the connection was being
+    // The user left, or the app stopped, while the connection was being
     // admitted; its end may have been handled before it was in the directory.
     if app.stopped.load(Ordering::SeqCst)
         || app
@@ -275,14 +275,14 @@ async fn open_desk(
     }
 }
 
-/// End the desk's Session, hanging up the employee if still there, then close
+/// End the desk's Session, hanging up the user if still there, then close
 /// and release its Conversation.
 async fn close_desk(orchestrator: Arc<Orchestrator>, desk: Desk) {
     if let Err(error) = orchestrator
         .end_session_bounded(desk.session_id.clone(), EndReason::Normal, LEG_END_TIMEOUT)
         .await
     {
-        tracing::debug!(session_id = %desk.session_id, %error, "employee's desk was already over");
+        tracing::debug!(session_id = %desk.session_id, %error, "user's desk was already over");
     }
     if let Err(error) = orchestrator
         .close_conversation(desk.conversation_id.clone(), true)
@@ -291,13 +291,13 @@ async fn close_desk(orchestrator: Arc<Orchestrator>, desk: Desk) {
         tracing::warn!(
             conversation_id = %desk.conversation_id,
             %error,
-            "failed to close an employee's desk"
+            "failed to close a user's desk"
         );
     }
     if !call::release_from(&orchestrator, &desk.conversation_id, RELEASE_LIMIT).await {
         tracing::error!(
             conversation_id = %desk.conversation_id,
-            "gave up releasing an employee's desk; core still holds its connection"
+            "gave up releasing a user's desk; core still holds its connection"
         );
     }
 }

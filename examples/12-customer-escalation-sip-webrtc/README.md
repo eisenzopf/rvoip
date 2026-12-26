@@ -14,8 +14,8 @@ process:
   WebRTC audio to SIP/RTP audio through `rvoip-core::Orchestrator`.
 
 The gateway itself is written against the high-level `rvoip::app` API. The app
-code declares that customers use WebRTC, employees can be reached by SIP, Alice
-is the assigned employee, and messages are handled by one async callback. The
+code declares that callers use WebRTC, users can be reached by SIP, Alice
+is the assigned user, and messages are handled by one async callback. The
 example keeps the longer proof-client code only so automated mode can verify the
 real SIP/WebRTC/media path.
 
@@ -119,9 +119,8 @@ This is intentionally a single-gateway proof with one hard-coded agent. It does
 not implement queueing, multi-agent selection, hosted TURN, SFU/MCU, or
 cross-process SIP/WebRTC server federation.
 
-The new app directory can register already-authenticated employee WebRTC/UCTP
-connections with `RvoipApp::register_employee_connection`, but automatic
-employee identity binding from WebRTC WS auth into the app directory is still a
-transport-layer follow-up. Automatic UCTP service startup is also explicit
-future work; the app API rejects it with a clear unsupported-transport error
-instead of silently faking that path.
+A user who connects over WebRTC must be added to the app's directory with
+`RvoipApp::register_user_connection`; the app does not do it from their
+WebSocket sign-in. A user who connects over UCTP is added automatically
+when `RvoipAppBuilder::uctp_role` returns `Role::User`. This example does not
+start a UCTP listener; `RvoipAppBuilder::uctp` adds one.

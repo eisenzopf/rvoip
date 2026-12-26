@@ -1,5 +1,5 @@
 //! Where calls go: the router that admits and assigns each caller, and the
-//! directory that says how to reach an employee.
+//! directory that says how to reach a user.
 
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -13,7 +13,7 @@ use rvoip_core::ids::{ConnectionId, TenantId};
 use super::{CallerInfo, Transport, VoiceRoutingPolicy};
 
 /// Decides, for each caller, whether the app takes the call and which
-/// employee it is assigned to.
+/// user it is assigned to.
 ///
 /// The router runs in the caller's own task, before the app opens the call's
 /// Conversation, so a slow lookup delays only that caller. It has
@@ -63,8 +63,8 @@ impl IncomingCall {
 pub enum CallDecision {
     /// Take the call.
     Accept {
-        /// The employee the call is assigned to, if any. It must be allowed
-        /// by the app's [`EmployeePolicy`](super::EmployeePolicy); a caller
+        /// The user the call is assigned to, if any. It must be allowed
+        /// by the app's [`UserPolicy`](super::UserPolicy); a caller
         /// assigned to anyone else is turned away as
         /// [`RejectReason::Unavailable`].
         assign_to: Option<String>,
@@ -79,10 +79,10 @@ impl CallDecision {
         Self::Accept { assign_to: None }
     }
 
-    /// Take the call and assign it to `employee`.
-    pub fn assign_to(employee: impl Into<String>) -> Self {
+    /// Take the call and assign it to `user`.
+    pub fn assign_to(user: impl Into<String>) -> Self {
         Self::Accept {
-            assign_to: Some(employee.into()),
+            assign_to: Some(user.into()),
         }
     }
 }
@@ -139,14 +139,14 @@ pub(super) async fn route(router: &dyn CallRouter, call: &IncomingCall) -> Optio
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum AssignmentPolicy {
-    /// Take every call and assign it to the named employee.
+    /// Take every call and assign it to the named user.
     Fixed(String),
 }
 
 impl AssignmentPolicy {
-    /// Take every call and assign it to `employee`.
-    pub fn fixed(employee: impl Into<String>) -> Self {
-        Self::Fixed(employee.into())
+    /// Take every call and assign it to `user`.
+    pub fn fixed(user: impl Into<String>) -> Self {
+        Self::Fixed(user.into())
     }
 }
 
@@ -154,18 +154,18 @@ impl AssignmentPolicy {
 impl CallRouter for AssignmentPolicy {
     async fn route(&self, _call: &IncomingCall) -> CallDecision {
         match self {
-            Self::Fixed(employee) => CallDecision::assign_to(employee.clone()),
+            Self::Fixed(user) => CallDecision::assign_to(user.clone()),
         }
     }
 }
 
-/// How an employee can be reached for voice.
+/// How a user can be reached for voice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum EmployeeContact {
+pub enum UserContact {
     /// A SIP address-of-record, dialed at the contact it registered.
     SipAor(String),
-    /// A WebRTC or UCTP connection the employee already has open.
+    /// A WebRTC or UCTP connection the user already has open.
     ActiveConnection {
         /// Transport of the connection.
         transport: Transport,
@@ -174,26 +174,25 @@ pub enum EmployeeContact {
     },
 }
 
-/// Says how to reach an employee for voice.
+/// Says how to reach a user for voice.
 ///
 /// The built-in directory is used unless
 /// [`RvoipAppBuilder::directory`](super::RvoipAppBuilder::directory) sets
 /// another. The app tells the directory about every contact it learns, and
-/// about every employee connection that ends; a directory that keeps its own
+/// about every user connection that ends; a directory that keeps its own
 /// records may ignore both.
 #[async_trait]
-pub trait EmployeeDirectory: Send + Sync {
-    /// The contact to ring or bridge for `employee`, preferring transports in
-    /// the order `policy` lists them. `None` when the employee cannot be
+pub trait UserDirectory: Send + Sync {
+    /// The contact to ring or bridge for `user`, preferring transports in
+    /// the order `policy` lists them. `None` when the user cannot be
     /// reached.
-    async fn resolve(&self, employee: &str, policy: &VoiceRoutingPolicy)
-        -> Option<EmployeeContact>;
+    async fn resolve(&self, user: &str, policy: &VoiceRoutingPolicy) -> Option<UserContact>;
 
-    /// The app learned a contact for `employee`: a SIP address-of-record for
-    /// each named employee when SIP is configured, and each connection passed
-    /// to [`RvoipApp::register_employee_connection`](super::RvoipApp::register_employee_connection).
-    fn contact_added(&self, employee: &str, contact: EmployeeContact) {
-        let _ = (employee, contact);
+    /// The app learned a contact for `user`: a SIP address-of-record for
+    /// each named user when SIP is configured, and each connection passed
+    /// to [`RvoipApp::register_user_connection`](super::RvoipApp::register_user_connection).
+    fn contact_added(&self, user: &str, contact: UserContact) {
+        let _ = (user, contact);
     }
 
     /// A connection has ended. Called for every connection that ends, from
