@@ -13,6 +13,7 @@
 //! - Coordinating request sending through transaction layer
 
 use super::core::DialogManager;
+use super::dialog_peers::is_peer_refused;
 use super::session_coordination::SessionCoordinator;
 use crate::api::config::RelUsage;
 use crate::dialog::{dialog_utils::extract_uri_from_contact, DialogId, DialogState};
@@ -4210,6 +4211,7 @@ impl DialogManager {
             .ok_or_else(|| crate::errors::DialogError::TransactionError {
                 message: safe_operation_failure("late_invite_bye_route", "transaction_not_found"),
             })?;
+        let invite_route = route.clone();
         let next_hop =
             crate::transaction::transport::multiplexed::exact_next_hop_uri_for_request(&bye)
                 .map_err(|_| crate::errors::DialogError::TransactionError {
@@ -4251,6 +4253,9 @@ impl DialogManager {
             }
         }
 
+        if let Some(gate) = self.transaction_manager.peer_gate() {
+            route = gate.answer_route(invite_transaction, &bye, invite_route, route);
+        }
         let bye_transaction = self
             .transaction_manager
             .create_client_transaction_on_route(bye, route)
@@ -6325,6 +6330,19 @@ impl DialogManager {
             && request
                 .to()
                 .is_some_and(|to_header| to_header.tag().is_none());
+        let candidates = match tx_to_dialog {
+            Some(dialog_id) if is_initial_invite => {
+                // The addresses that count belong to the call from its dial.
+                if let Some(peers) = self.listener_peer_policy() {
+                    self.get_dialog_mut(dialog_id)?
+                        .peer
+                        .get_or_insert_with(|| crate::dialog::peer_policy::DialogPeer::new(peers));
+                }
+                candidates
+            }
+            Some(dialog_id) => self.hold_to_peer(dialog_id, &request, candidates).await?,
+            None => candidates,
+        };
         if let (true, Some(dialog_id)) = (is_initial_invite, tx_to_dialog) {
             // Keep the retained-plan state machine off callers' concrete
             // async frames. Several high-level state machines await this
@@ -7236,10 +7254,59 @@ impl DialogManager {
         &self,
         dialog_id: &DialogId,
         transaction_id: &TransactionKey,
-        response: Response,
+        mut response: Response,
         selected_success_delivery: Option<SelectedInviteSuccessDeliveryClaim>,
     ) -> DialogResult<()> {
         info!(transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(transaction_id), status=response.status_code(), reason_len=response.reason_phrase().len(), dialog=%dialog_id, "Transaction received success response");
+
+        let forms_dialog = transaction_id.method() == &Method::Invite
+            && self.get_dialog(dialog_id)?.state != crate::dialog::DialogState::Confirmed;
+        let mut follows_contact = true;
+        if matches!(transaction_id.method(), Method::Invite | Method::Update)
+            && response.status().is_success()
+        {
+            let sent_to = self
+                .transaction_manager
+                .transaction_route(transaction_id)
+                .await
+                .map(|route| route.destination);
+            match self
+                .accept_answer_target(dialog_id, sent_to, &response, forms_dialog)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if is_peer_refused(&error) && forms_dialog => {
+                    return self
+                        .end_call_at_refused_address(
+                            dialog_id,
+                            transaction_id,
+                            &response,
+                            selected_success_delivery,
+                        )
+                        .await;
+                }
+                // A running call keeps its old address.
+                Err(error) if is_peer_refused(&error) => follows_contact = false,
+                Err(error) => return Err(error),
+            }
+            if self
+                .check_media(dialog_id, sent_to, &response.headers, &response.body)
+                .is_err()
+            {
+                if forms_dialog {
+                    return self
+                        .end_call_at_refused_address(
+                            dialog_id,
+                            transaction_id,
+                            &response,
+                            selected_success_delivery,
+                        )
+                        .await;
+                }
+                // Without this answer a running call keeps its old media.
+                response = response.with_body(bytes::Bytes::new());
+            }
+        }
 
         // Opt-in outbound TLS flow retention: read the certificate-verified
         // route and the original request of this INVITE transaction before
@@ -7294,7 +7361,8 @@ impl DialogManager {
             // later in-dialog requests aimed at the original Request-URI.
             // Apply the Contact before publishing confirmation. The dialog
             // enforces the SIPS downgrade invariant in `update_remote_target`.
-            if response.status().is_success()
+            if follows_contact
+                && response.status().is_success()
                 && transaction_id.method() == &rvoip_sip_core::Method::Invite
             {
                 match response.header(&HeaderName::Contact) {
@@ -7604,6 +7672,57 @@ impl DialogManager {
         Ok(())
     }
 
+    /// The answer to our dial names an address that this call may not use. Its
+    /// ACK and BYE go back to where the answer came from, so that the other
+    /// side doesn't leave the line open, and the owner learns the reason.
+    async fn end_call_at_refused_address(
+        &self,
+        dialog_id: &DialogId,
+        transaction_id: &TransactionKey,
+        response: &Response,
+        selected_success_delivery: Option<SelectedInviteSuccessDeliveryClaim>,
+    ) -> DialogResult<()> {
+        self.transaction_manager
+            .send_ack_for_2xx(transaction_id, response)
+            .await
+            .map_err(|_| crate::errors::DialogError::TransactionError {
+                message: safe_operation_failure("refused_answer_ack", "transaction_error"),
+            })?;
+        // A repeated 2xx gets its ACK again, but not a second BYE.
+        if let Some(claim) = selected_success_delivery {
+            claim.commit();
+        }
+        if let Err(error) = self
+            .start_bye_for_late_invite_success(transaction_id, response)
+            .await
+        {
+            warn!(
+                dialog=%dialog_id,
+                error_class = error.diagnostic_class(),
+                "Failed to hang up a call whose answer names a refused address"
+            );
+        }
+        self.fail_refused_dial(dialog_id, transaction_id).await
+    }
+
+    async fn fail_refused_dial(
+        &self,
+        dialog_id: &DialogId,
+        transaction_id: &TransactionKey,
+    ) -> DialogResult<()> {
+        if self.get_session_id(dialog_id).is_none() {
+            return Ok(());
+        }
+        self.notify_session_layer(SessionCoordinationEvent::RequestFailed {
+            dialog_id: Some(dialog_id.clone()),
+            transaction_id: transaction_id.clone(),
+            status_code: 502,
+            reason_phrase: "address refused".to_string(),
+            method: Method::Invite.to_string(),
+        })
+        .await
+    }
+
     /// Handle failure responses from transactions
     async fn handle_transaction_failure_response(
         &self,
@@ -7746,9 +7865,26 @@ impl DialogManager {
         &self,
         dialog_id: &DialogId,
         transaction_id: &TransactionKey,
-        response: Response,
+        mut response: Response,
     ) -> DialogResult<()> {
         debug!(transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(transaction_id), status=response.status_code(), reason_len=response.reason_phrase().len(), dialog=%dialog_id, "Transaction received provisional response");
+
+        let mut refused_media = false;
+        if !response.body().is_empty() {
+            let sent_to = self
+                .transaction_manager
+                .transaction_route(transaction_id)
+                .await
+                .map(|route| route.destination);
+            if self
+                .check_media(dialog_id, sent_to, &response.headers, &response.body)
+                .is_err()
+            {
+                // The phone may ring, but its early media is not used.
+                refused_media = true;
+                response = response.with_body(bytes::Bytes::new());
+            }
+        }
 
         // Update dialog state for early dialogs
         let dialog_created = {
@@ -7831,6 +7967,28 @@ impl DialogManager {
                 };
 
                 if should_send {
+                    let sent_to = self
+                        .transaction_manager
+                        .transaction_route(transaction_id)
+                        .await
+                        .map(|route| route.destination);
+                    let forms_dialog =
+                        self.get_dialog(dialog_id)?.state != crate::dialog::DialogState::Confirmed;
+                    let checked = self
+                        .accept_answer_target(dialog_id, sent_to, &response, forms_dialog)
+                        .await;
+                    let refused = checked.as_ref().is_err_and(is_peer_refused);
+                    // An acknowledged answer is final (RFC 3262 section 5), so
+                    // a dial with a refused one can't go on.
+                    if refused || (refused_media && forms_dialog) {
+                        if !forms_dialog {
+                            return Ok(());
+                        }
+                        let ended = self.fail_refused_dial(dialog_id, transaction_id).await;
+                        self.cancel_invite_transaction_with_dialog(transaction_id)
+                            .await?;
+                        return ended;
+                    }
                     if let Err(e) = self.send_prack(dialog_id, rseq_value).await {
                         warn!(dialog=%dialog_id, rseq=rseq_value, error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&e), "Auto-PRACK failed");
                         // Roll back the ack record so a retransmit can re-trigger.
@@ -7989,8 +8147,12 @@ impl DialogManager {
         info!(transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(transaction_id), dialog=%dialog_id, "ACK received; media may start on UAS side");
 
         // Extract any SDP from the ACK (though typically ACK doesn't have SDP for 2xx responses)
+        let refused_media = self
+            .check_media(dialog_id, None, &request.headers, &request.body)
+            .is_err();
         let negotiated_sdp =
-            rvoip_sip_core::body::session_description_text(&request.headers, &request.body);
+            rvoip_sip_core::body::session_description_text(&request.headers, &request.body)
+                .filter(|_| !refused_media);
         if negotiated_sdp.is_some() {
             info!(body_len = request.body().len(), "ACK contains SDP body");
         } else {

@@ -506,6 +506,12 @@ pub struct DialogConfig {
     /// [`DialogConfig::with_options_policy`].
     #[serde(skip)]
     options_policy: Option<OptionsPolicy>,
+
+    /// The addresses that calls on this listener may use, beside the one that
+    /// was dialled or that called us. `None` follows a peer's `Contact` and
+    /// `Record-Route` anywhere.
+    #[serde(default)]
+    pub peers: Option<crate::dialog::DialogPeerPolicy>,
 }
 
 fn default_min_se() -> u32 {
@@ -635,6 +641,7 @@ impl Default for DialogConfig {
             uas_capabilities: rvoip_sip_core::validation::UasCapabilities::default(),
             subscription_policy: SubscriptionPolicy::default(),
             options_policy: None,
+            peers: None,
         }
     }
 }

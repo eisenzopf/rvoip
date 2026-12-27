@@ -138,7 +138,9 @@ pub mod config;
 pub mod api;
 
 // Re-export main types
-pub use dialog::{Dialog, DialogId, DialogState};
+pub use dialog::{
+    Dialog, DialogId, DialogPeerPolicy, DialogState, InvalidPeerNetwork, PeerNetwork,
+};
 pub use errors::{DialogError, DialogResult};
 pub use events::{DialogEvent, SessionCoordinationEvent};
 pub use manager::{live_dialog_count, DialogManager, UnifiedDialogManager};

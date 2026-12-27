@@ -2215,6 +2215,9 @@ pub struct TransactionManager {
     /// before the transaction user sees it. `None` preserves the historical
     /// unauthenticated-listener behavior.
     request_ingress_authorizer: Option<Arc<dyn SipRequestIngressAuthorizer>>,
+    /// Decides which addresses may speak in a dialog. Empty without a dialog
+    /// layer above.
+    peer_gate: Arc<std::sync::OnceLock<Arc<dyn crate::transaction::peer_gate::DialogPeerGate>>>,
     /// A proxy transaction user forwards an unmatched CANCEL statelessly
     /// instead of applying the UAS default (481). Disabled unless the sole TU
     /// explicitly opts into proxy semantics.
@@ -3124,6 +3127,20 @@ impl TransactionManager {
         authorizer: Option<Arc<dyn SipRequestIngressAuthorizer>>,
     ) {
         self.request_ingress_authorizer = authorizer;
+    }
+
+    /// Install the dialog layer's rule for addresses. The first one stays.
+    pub(crate) fn install_peer_gate(
+        &self,
+        gate: Arc<dyn crate::transaction::peer_gate::DialogPeerGate>,
+    ) {
+        let _ = self.peer_gate.set(gate);
+    }
+
+    pub(crate) fn peer_gate(
+        &self,
+    ) -> Option<&Arc<dyn crate::transaction::peer_gate::DialogPeerGate>> {
+        self.peer_gate.get()
     }
 
     /// Return the currently installed listener authorizer.
@@ -4216,6 +4233,7 @@ impl TransactionManager {
                 index_initial_capacity,
             )),
             request_ingress_authorizer: None,
+            peer_gate: Arc::default(),
             forward_unmatched_cancel_to_tu: Arc::new(AtomicBool::new(false)),
             stateful_proxy_ingress_tx: Arc::new(std::sync::Mutex::new(None)),
             pending_inbound_principals,
@@ -4420,6 +4438,7 @@ impl TransactionManager {
                 index_initial_capacity,
             )),
             request_ingress_authorizer: None,
+            peer_gate: Arc::default(),
             forward_unmatched_cancel_to_tu: Arc::new(AtomicBool::new(false)),
             stateful_proxy_ingress_tx: Arc::new(std::sync::Mutex::new(None)),
             pending_inbound_principals,
@@ -4879,6 +4898,7 @@ impl TransactionManager {
                 index_initial_capacity,
             )),
             request_ingress_authorizer,
+            peer_gate: Arc::default(),
             forward_unmatched_cancel_to_tu: Arc::new(AtomicBool::new(false)),
             stateful_proxy_ingress_tx: Arc::new(std::sync::Mutex::new(None)),
             pending_inbound_principals,
@@ -5063,6 +5083,7 @@ impl TransactionManager {
                 index_initial_capacity,
             )),
             request_ingress_authorizer: None,
+            peer_gate: Arc::default(),
             forward_unmatched_cancel_to_tu: Arc::new(AtomicBool::new(false)),
             stateful_proxy_ingress_tx: Arc::new(std::sync::Mutex::new(None)),
             pending_inbound_principals,
@@ -5206,6 +5227,7 @@ impl TransactionManager {
                 index_initial_capacity,
             )),
             request_ingress_authorizer: None,
+            peer_gate: Arc::default(),
             forward_unmatched_cancel_to_tu: Arc::new(AtomicBool::new(false)),
             stateful_proxy_ingress_tx: Arc::new(std::sync::Mutex::new(None)),
             pending_inbound_principals: Arc::new(dashmap::DashMap::with_capacity(
@@ -8201,6 +8223,15 @@ impl TransactionManager {
         // preserving the authenticated transport/authority/flow selected by
         // the original INVITE whenever its route remains the next hop.
         rvoip_sip_core::validation::validate_wire_request(&ack_request)?;
+        let ack_route = match self.peer_gate() {
+            Some(gate) => gate.answer_route(
+                invite_tx_id,
+                &ack_request,
+                generation.route.clone(),
+                ack_route,
+            ),
+            None => ack_route,
+        };
         Ok((ack_request, ack_route))
     }
 

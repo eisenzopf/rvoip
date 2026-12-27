@@ -15,6 +15,7 @@ pub mod unified;
 
 // Helper modules for dialog operations
 pub mod dialog_operations;
+pub(crate) mod dialog_peers;
 pub mod identity_verify;
 pub mod message_routing;
 pub mod outbound_flow;

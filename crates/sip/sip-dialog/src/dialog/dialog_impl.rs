@@ -25,6 +25,10 @@ use crate::errors::{DialogError, DialogResult};
 /// A SIP dialog as defined in RFC 3261
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Dialog {
+    /// The addresses this dialog may use. `None` follows the peer anywhere.
+    #[serde(skip)]
+    pub(crate) peer: Option<super::peer_policy::DialogPeer>,
+
     /// Unique identifier for this dialog
     pub id: DialogId,
 
@@ -223,6 +227,7 @@ impl Dialog {
             (Scheme::Sips, _) | (_, Scheme::Sips)
         );
         Self {
+            peer: None,
             id: DialogId::new(),
             state: DialogState::Initial,
             call_id,
@@ -434,6 +439,7 @@ impl Dialog {
         let route_set = extract_route_set(response, is_initiator);
 
         Some(Self {
+            peer: None,
             id: DialogId::new(),
             state: DialogState::Confirmed,
             call_id,
@@ -557,6 +563,7 @@ impl Dialog {
         let route_set = extract_route_set(response, is_initiator);
 
         Some(Self {
+            peer: None,
             id: DialogId::new(),
             state: DialogState::Early,
             call_id,
@@ -909,6 +916,17 @@ impl Dialog {
     /// Used for sequence number management during dialog operations.
     pub fn increment_local_cseq(&mut self) {
         self.local_cseq += 1;
+    }
+}
+
+/// The first URI of a Contact header.
+pub(crate) fn contact_uri(header: Option<&TypedHeader>) -> Option<Uri> {
+    match header? {
+        TypedHeader::Contact(contacts) => contacts
+            .0
+            .first()
+            .and_then(|contact| extract_uri_from_contact(contact).ok()),
+        _ => None,
     }
 }
 

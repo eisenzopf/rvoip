@@ -1126,7 +1126,7 @@ impl DialogManager {
         let subscription_manager =
             SubscriptionManager::new(dialogs.clone(), dialog_lookup.clone(), event_tx);
 
-        Ok(Self {
+        let manager = Self {
             transaction_manager,
             local_address,
             config: Arc::new(std::sync::RwLock::new(None)),
@@ -1211,7 +1211,9 @@ impl DialogManager {
                 crate::manager::VerificationPolicy::default(),
             )),
             resolver: Arc::new(std::sync::RwLock::new(None)),
-        })
+        };
+        manager.install_peer_gate();
+        Ok(manager)
     }
 
     /// Configure the RFC 5626 §3.5.1 keep-alive interval for this
@@ -1979,6 +1981,7 @@ impl DialogManager {
             )),
             resolver: Arc::new(std::sync::RwLock::new(None)),
         };
+        manager.install_peer_gate();
 
         // Transaction primary delivery is followed by this manager's own
         // (optionally sharded) queue. Tell compact Timer J/K cleanup to retain

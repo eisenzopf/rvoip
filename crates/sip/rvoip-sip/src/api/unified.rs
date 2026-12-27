@@ -2451,6 +2451,25 @@ pub struct Config {
     #[doc(hidden)]
     pub dtls_present_unadvertised_rtp_certificate_for_testing: bool,
 
+    /// The addresses that calls on this listener may use. `None` (the
+    /// default) follows a peer's `Contact` and `Record-Route` anywhere and
+    /// accepts a request in a call from any source.
+    ///
+    /// With a policy, a call uses only the address that was dialled or that
+    /// called us, and the networks that the policy lists. A request in a call
+    /// from elsewhere, and one that names another address for our requests,
+    /// gets 403. An SDP that asks for audio at an internal address outside
+    /// the policy gets 488. An answer to a dial that names a refused address
+    /// ends the call. If the policy lists networks, new calls are taken only
+    /// from them; without a list, not from internal addresses.
+    ///
+    /// Many carriers answer from other machines than the one that was
+    /// dialled: list their networks before turning this on. It can't be
+    /// combined with [`ice`](Self::ice), because ICE candidates are not
+    /// checked. See
+    /// [`DialogPeerPolicy`](rvoip_sip_dialog::DialogPeerPolicy).
+    pub dialog_peers: Option<rvoip_sip_dialog::DialogPeerPolicy>,
+
     /// Default Digest credentials for UAC 401/407 retry.
     ///
     /// This is the Digest shorthand. When a supported outbound request is
@@ -3840,6 +3859,7 @@ impl std::fmt::Debug for Config {
             )
             .field("session_timer_secs", &self.session_timer_secs)
             .field("session_timer_min_se", &self.session_timer_min_se)
+            .field("dialog_peers", &self.dialog_peers)
             .field("credentials_configured", &self.credentials.is_some())
             .field("auth_configured", &self.auth.is_some())
             .field("pai_configured", &self.pai_uri.is_some())
@@ -4139,6 +4159,7 @@ impl Config {
             session_timer_allow_short_intervals_for_testing: false,
             #[cfg(feature = "test-hooks")]
             dtls_present_unadvertised_rtp_certificate_for_testing: false,
+            dialog_peers: None,
             credentials: None,
             auth: None,
             pai_uri: None,
@@ -4300,6 +4321,7 @@ impl Config {
             session_timer_allow_short_intervals_for_testing: false,
             #[cfg(feature = "test-hooks")]
             dtls_present_unadvertised_rtp_certificate_for_testing: false,
+            dialog_peers: None,
             credentials: None,
             auth: None,
             pai_uri: None,
@@ -6356,6 +6378,20 @@ impl Config {
         }
         for policy in &self.sip_tls_proxy_flow_policies {
             policy.validate().map_err(SessionError::ConfigError)?;
+        }
+
+        // A peer policy judges the addresses in `c=` and `a=rtcp:`. With ICE
+        // the candidates of an SDP would be used too, and nobody judges them.
+        if self.dialog_peers.is_some()
+            && !matches!(
+                self.ice,
+                crate::adapters::ice_adapter::SipIcePolicy::Disabled
+            )
+        {
+            return Err(SessionError::ConfigError(
+                "dialog_peers can't be combined with ICE: ICE candidates are not held to the peer policy"
+                    .to_string(),
+            ));
         }
 
         if let Some(address) = self.sip_advertised_addr {
@@ -9711,6 +9747,21 @@ mod config_tests {
         fn redact(&self, _header: &HeaderName, _value: &str) -> RedactionDecision {
             RedactionDecision::Keep
         }
+    }
+
+    #[test]
+    fn a_peer_policy_and_ice_are_refused_together() {
+        use crate::adapters::ice_adapter::SipIcePolicy;
+        let mut config = Config::local("alice", 5060);
+        assert!(matches!(config.ice, SipIcePolicy::Disabled));
+        config.dialog_peers = Some(Default::default());
+        config.validate().unwrap();
+        for ice in [SipIcePolicy::Lite, SipIcePolicy::Full] {
+            config.ice = ice;
+            assert!(config.validate().is_err());
+        }
+        config.dialog_peers = None;
+        config.validate().unwrap();
     }
 
     #[test]
@@ -15944,6 +15995,7 @@ impl UnifiedCoordinator {
             .with_100rel(config.use_100rel)
             .with_session_timer(config.session_timer_secs)
             .with_min_se(config.session_timer_min_se)
+            .with_dialog_peers(config.dialog_peers.clone())
             .with_dialog_config(|mut dialog| {
                 dialog.advertised_local_address = config.sip_advertised_addr;
                 dialog.local_contact_uri = config.contact_uri.clone();

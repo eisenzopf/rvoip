@@ -906,6 +906,11 @@ impl TransactionManager {
         raw_bytes: Option<bytes::Bytes>,
         timing: Option<TransportReceiveTiming>,
     ) -> Result<()> {
+        if let (Some(gate), Message::Request(request)) = (self.peer_gate(), &message) {
+            if !gate.admits_request(request, source) {
+                return self.refuse_foreign_request(request, ingress_context).await;
+            }
+        }
         match message {
             Message::Request(request) => {
                 // A request without the Via, From, To, Call-ID or CSeq that
@@ -976,6 +981,29 @@ impl TransactionManager {
             "inbound request rejected before processing"
         );
         self.send_response(transaction.id(), response).await
+    }
+
+    /// A request from an address outside its call gets one 403 and no
+    /// transaction. An ACK has no answer (RFC 3261 section 17).
+    async fn refuse_foreign_request(
+        &self,
+        request: &Request,
+        ingress_context: &SipRequestIngressContext,
+    ) -> Result<()> {
+        if request.method() == Method::Ack {
+            return Ok(());
+        }
+        let response = crate::transaction::utils::response_builders::create_response(
+            request,
+            rvoip_sip_core::StatusCode::Forbidden,
+        );
+        self.transport
+            .send_message_via(
+                Message::Response(response),
+                ingress_context.response_route_for_request(request),
+            )
+            .await
+            .map_err(|error| Error::transport_error(error, "Failed to refuse a foreign request"))
     }
 
     async fn enforce_ingress_authorization(

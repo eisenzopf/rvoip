@@ -486,6 +486,12 @@ impl ClientConfigBuilder {
         self
     }
 
+    /// Hold every call to the addresses that this policy allows.
+    pub fn with_dialog_peers(mut self, peers: Option<crate::dialog::DialogPeerPolicy>) -> Self {
+        self.behavior.dialog.peers = peers;
+        self
+    }
+
     /// Build the final configuration
     pub fn build(self) -> DialogManagerConfig {
         DialogManagerConfig::Client(self.behavior)
@@ -540,6 +546,12 @@ impl ServerConfigBuilder {
     /// Set the minimum-session-expires value (RFC 4028 §5).
     pub fn with_min_se(mut self, min_se: u32) -> Self {
         self.behavior.dialog.session_timer_min_se = min_se;
+        self
+    }
+
+    /// Hold every call to the addresses that this policy allows.
+    pub fn with_dialog_peers(mut self, peers: Option<crate::dialog::DialogPeerPolicy>) -> Self {
+        self.behavior.dialog.peers = peers;
         self
     }
 
@@ -616,6 +628,12 @@ impl HybridConfigBuilder {
     /// Set the minimum-session-expires value (RFC 4028 §5).
     pub fn with_min_se(mut self, min_se: u32) -> Self {
         self.behavior.dialog.session_timer_min_se = min_se;
+        self
+    }
+
+    /// Hold every call to the addresses that this policy allows.
+    pub fn with_dialog_peers(mut self, peers: Option<crate::dialog::DialogPeerPolicy>) -> Self {
+        self.behavior.dialog.peers = peers;
         self
     }
 
