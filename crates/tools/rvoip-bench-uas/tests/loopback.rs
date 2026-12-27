@@ -285,14 +285,14 @@ fn a_bad_config_exits_2_before_binding() {
     let dir = support::temp_dir("bad-config");
     let path = dir.join("dut.json");
     std::fs::write(&path, r#"{"run_dir": "/tmp/x", "transport": "sctp"}"#).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rvoip-bench-uas"))
+    let output = std::process::Command::new(support::dut_binary())
         .arg("--config")
         .arg(&path)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("sctp"));
-    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_rvoip-bench-uas"))
+    let missing = std::process::Command::new(support::dut_binary())
         .output()
         .unwrap();
     assert_eq!(missing.status.code(), Some(2));

@@ -20,6 +20,16 @@ pub const TONE_HZ: f32 = 440.0;
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
+/// The DUT binary. Cargo and nextest say where it is when the test runs. The
+/// path known at compile time is wrong when the tests run from a nextest
+/// archive on another machine.
+pub fn dut_binary() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_rvoip-bench-uas").map_or_else(
+        || env!("CARGO_BIN_EXE_rvoip-bench-uas").into(),
+        PathBuf::from,
+    )
+}
+
 /// A fresh directory under the system temp dir.
 pub fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -134,7 +144,7 @@ impl Dut {
         let config_path = dir.join("dut.json");
         std::fs::write(&config_path, config).unwrap();
         let log = std::fs::File::create(dir.join("dut.log")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_rvoip-bench-uas"))
+        let child = Command::new(dut_binary())
             .arg("--config")
             .arg(&config_path)
             .env(
