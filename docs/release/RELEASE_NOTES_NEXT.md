@@ -1,4 +1,4 @@
-# rvoip 0.6.1 Release Notes
+# rvoip 0.6.2 Release Notes
 
 <!-- hand-written:summary:start -->
 RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
@@ -26,11 +26,11 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.6.1.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.6.2.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The [published 0.6.0 notes](https://github.com/eisenzopf/rvoip/blob/v0.6.0/docs/release/RELEASE_NOTES_NEXT.md)
 give the last measured results; they are not a new performance measurement of
-0.6.1. General-user 10,000 CPS full-media capability remains outside this
+0.6.2. General-user 10,000 CPS full-media capability remains outside this
 release's claims.
 
 ## Interoperability

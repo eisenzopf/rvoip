@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.2 — 2026-12-28
+
 ### Fixed
 
 - A phone that is picked up seconds after its dial was cancelled now gets the

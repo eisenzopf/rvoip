@@ -7,10 +7,10 @@
 
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
-[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.6.1)](https://crates.io/crates/rvoip/0.6.1)
-[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.6.1)](https://crates.io/crates/rvoip-sip/0.6.1)
-[![Facade API](https://img.shields.io/docsrs/rvoip/0.6.1?label=Facade%20API)](https://docs.rs/rvoip/0.6.1/rvoip/)
-[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.6.1?label=SIP%20API)](https://docs.rs/rvoip-sip/0.6.1/rvoip_sip/)
+[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.6.2)](https://crates.io/crates/rvoip/0.6.2)
+[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.6.2)](https://crates.io/crates/rvoip-sip/0.6.2)
+[![Facade API](https://img.shields.io/docsrs/rvoip/0.6.2?label=Facade%20API)](https://docs.rs/rvoip/0.6.2/rvoip/)
+[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.6.2?label=SIP%20API)](https://docs.rs/rvoip-sip/0.6.2/rvoip_sip/)
 
 [**Quick start**](#quick-start) · [**Which interface?**](#which-interface-should-i-use) · [**Build something**](#build-something) · [**How it fits together**](#how-it-fits-together) · [**Features**](#features-and-maturity) · [**Performance and interop**](#performance-and-interoperability) · [**For carriers**](docs/CARRIERS.md) · [**Changes**](CHANGELOG.md) · [**Upgrading to 0.6**](docs/MIGRATING_0.6.md)
 
@@ -32,7 +32,7 @@ account.
 
 ```toml
 [dependencies]
-rvoip-sip = "0.6.1"
+rvoip-sip = "0.6.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -88,7 +88,7 @@ connects them to Alice's SIP phone:
 
 ```toml
 [dependencies]
-rvoip = { version = "0.6.1", features = ["app"] }
+rvoip = { version = "0.6.2", features = ["app"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -510,10 +510,10 @@ identity surface; `vapi` and `sip-stir-shaken` are their own facade features;
 everything else is a direct dependency.
 
 ```toml
-rvoip = { version = "0.6.1", features = ["sip", "vapi", "sip-stir-shaken"] }
-rvoip-keycloak = "0.6.1"
-rvoip-redis = "0.6.1"
-rvoip-audit = "0.6.1"
+rvoip = { version = "0.6.2", features = ["sip", "vapi", "sip-stir-shaken"] }
+rvoip-keycloak = "0.6.2"
+rvoip-redis = "0.6.2"
+rvoip-audit = "0.6.2"
 ```
 
 The contracts they implement live in
@@ -576,6 +576,6 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.6.1/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.6.1/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
+**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.6.2/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.6.2/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
 
 </div>
