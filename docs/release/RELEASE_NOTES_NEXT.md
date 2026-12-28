@@ -1,7 +1,7 @@
 # rvoip 0.6.2 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.6.2 is a fix release. It fixes SIP calls that stayed silent, were hung up or missed a hold; a WebRTC memory leak; and a recording that could block a call under load. It adds no features, and code written for 0.6.1 compiles without changes. Read Compatibility for the behaviours that change.
 
 The workspace publishes all 50 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +9,12 @@ The workspace publishes all 50 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- Memory: a closed WebRTC peer connection is now freed once the application drops its handles. Before, each one stayed in memory until the process ended.
+- Session refresh: the answer to a re-INVITE refresh is ACKed at once, so the other side no longer hangs up a healthy call.
+- Late answers: a phone picked up seconds after its dial was cancelled now gets the ACK and BYE that end the call, instead of silence.
+- Hold: an SDP offer with the address 0.0.0.0 puts the call on hold, as older phones mean it. Offers with ICE are not affected.
+- Recording: starting a recording under load can no longer block the call and everybody joining it.
+- Audio: a lost packet no longer changes how later losses are filled, or stops playout at the start of a stream.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -46,13 +51,20 @@ describe the last full run, including the Jambonz OSS 0.9.15 profile:
 CANCEL, and transfer. Its exclusions include G.729, AMR, TLS/SRTP, WebRTC, and
 PSTN. Those boundaries remain historical; this patch does not claim a fresh
 execution or expand them. The transfer `Referred-By` header remains optional.
-The new AI agent support was tested against a simulated Vapi server, not the
-live service.
+The AI agent support added in 0.6.1 was tested against a simulated Vapi server,
+not the live service.
 
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.6.2 is source-compatible with 0.6.1.
+
+These behaviours change:
+
+- A SIP offer with the connection address 0.0.0.0 and no ICE is treated as a hold. Before, it was answered with `sendrecv`. (#712)
+- An ICE offer with the address 0.0.0.0, port 9 and listed candidates now uses ICE. Before, ICE was turned off for that call. (#712)
+- A 422 Session Interval Too Small that demands more than one day is no longer followed. A new call then fails with 422, and a refresh keeps the agreed interval. (#728)
+- `write_rtcp` on a received WebRTC track returns `ErrBufferFull` or `ErrClosedPipe`. Code that matched `Error::Other` for these cases needs the new variants. (#720)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
