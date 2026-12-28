@@ -7,10 +7,10 @@
 
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
-[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.6.0)](https://crates.io/crates/rvoip/0.6.0)
-[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.6.0)](https://crates.io/crates/rvoip-sip/0.6.0)
-[![Facade API](https://img.shields.io/docsrs/rvoip/0.6.0?label=Facade%20API)](https://docs.rs/rvoip/0.6.0/rvoip/)
-[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.6.0?label=SIP%20API)](https://docs.rs/rvoip-sip/0.6.0/rvoip_sip/)
+[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.6.1)](https://crates.io/crates/rvoip/0.6.1)
+[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.6.1)](https://crates.io/crates/rvoip-sip/0.6.1)
+[![Facade API](https://img.shields.io/docsrs/rvoip/0.6.1?label=Facade%20API)](https://docs.rs/rvoip/0.6.1/rvoip/)
+[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.6.1?label=SIP%20API)](https://docs.rs/rvoip-sip/0.6.1/rvoip_sip/)
 
 [**Quick start**](#quick-start) · [**Which interface?**](#which-interface-should-i-use) · [**Build something**](#build-something) · [**How it fits together**](#how-it-fits-together) · [**Features**](#features-and-maturity) · [**Performance and interop**](#performance-and-interoperability) · [**For carriers**](docs/CARRIERS.md) · [**Changes**](CHANGELOG.md) · [**Upgrading to 0.6**](docs/MIGRATING_0.6.md)
 
@@ -32,7 +32,7 @@ account.
 
 ```toml
 [dependencies]
-rvoip-sip = "0.6.0"
+rvoip-sip = "0.6.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -88,7 +88,7 @@ connects them to Alice's SIP phone:
 
 ```toml
 [dependencies]
-rvoip = { version = "0.6.0", features = ["app"] }
+rvoip = { version = "0.6.1", features = ["app"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -279,7 +279,6 @@ call.end(EndReason::Normal).await
 
 Good to know:
 
-- These controls, `dial` and `add_user` are new in 0.6.1.
 - `dial` calls SIP numbers only. Browsers connect to you.
 - Browser callers cannot be transferred, and need the `opus` feature when there
   are three or more people on the call.
@@ -389,7 +388,7 @@ async fn answer(call: Call, agent: Agent) -> AppResult<()> {
 **Hosted agent.** `Agent::vapi`, with the `vapi` feature, uses an assistant hosted
 by Vapi. Example: [`14-vapi-agent`](examples/14-vapi-agent) accepts SIP or WebRTC
 callers. Without `RvoipApp`, use [`rvoip-vapi`](crates/extensions/rvoip-vapi)
-directly. `connect_agent` is new in 0.6.1.
+directly.
 
 **Your own models.** `Agent::from_providers` uses the providers you register on
 `app.orchestrator()`. [`rvoip-harness`](crates/extensions/rvoip-harness) has
@@ -511,10 +510,10 @@ identity surface; `vapi` and `sip-stir-shaken` are their own facade features;
 everything else is a direct dependency.
 
 ```toml
-rvoip = { version = "0.6.0", features = ["sip", "vapi", "sip-stir-shaken"] }
-rvoip-keycloak = "0.6.0"
-rvoip-redis = "0.6.0"
-rvoip-audit = "0.6.0"
+rvoip = { version = "0.6.1", features = ["sip", "vapi", "sip-stir-shaken"] }
+rvoip-keycloak = "0.6.1"
+rvoip-redis = "0.6.1"
+rvoip-audit = "0.6.1"
 ```
 
 The contracts they implement live in
@@ -524,7 +523,7 @@ The contracts they implement live in
 
 ## Upgrading
 
-- [From 0.5 to 0.6](docs/MIGRATING_0.6.md), including the new names in 0.6.1
+- [From 0.5 to 0.6](docs/MIGRATING_0.6.md), including the renamed `RvoipApp` names
 - [From 0.3 to 0.4](docs/MIGRATING_0.4.md)
 - [Changelog](CHANGELOG.md) and [release notes](docs/release/RELEASE_NOTES_NEXT.md)
 
@@ -577,6 +576,6 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.6.0/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.6.0/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
+**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.6.1/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.6.1/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
 
 </div>
