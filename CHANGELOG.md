@@ -2,6 +2,83 @@
 
 ## Unreleased
 
+### Added
+
+- `RvoipApp` calls can be controlled from the handler: `Call::hold`, `resume`,
+  `send_dtmf`, `next_key`, `transfer` (blind, SIP callers only) and
+  `start_recording`. A transport that does not support a control returns an error. (#716)
+
+- `RvoipApp::dial` calls a SIP phone or number and returns a `Call` once it is
+  answered, with the same controls as an inbound one. (#717)
+
+- `Call::connect_agent` puts an AI voice agent on an `RvoipApp` call: one built from
+  your registered speech and dialog providers, or one hosted by Vapi (feature
+  `vapi`). `Call::connect_user` hands the caller over to a person. (#718)
+
+- `Call::add_user` brings more users into an `RvoipApp` call, so that everyone
+  hears everyone. (#719)
+
+### Fixed
+
+- A STUN server URL without a port, such as `stun:stun.example.com`, now uses
+  the default port 3478. Before, it was skipped and the peer gathered no
+  server-reflexive candidate. (#696)
+
+- The track passed to `on_track` now carries the SSRC and the codec that the
+  stream was received with. Before, `ssrcs()` was empty. (#697)
+
+- The answering side of a WebRTC call now uses only the RTCP feedback types that
+  both sides agreed on. Before, its sender also kept types from the offer that
+  rvoip does not support. (#698)
+
+- Every RTCP sender report now goes out together with an SDES CNAME, as RFC 3550
+  requires, so receivers can match audio and video of one sender. (#699)
+
+- A WebRTC peer that has been closed no longer reports itself as connected. (#700)
+
+- Audio and video of one WebRTC peer now share a media stream and a CNAME, so
+  browsers play them in sync.
+  A web page that receives both now sees one `MediaStream` with two
+  tracks, instead of two streams. (#701)
+
+- A SIP caller without session timers no longer refreshes a call, or ends it,
+  when the 2xx carries `Session-Expires` but names no refresher. (#702)
+
+- An outbound SIP call that the other side hangs up is no longer occasionally
+  reported as failed with "SIP media driver failed". It is reported as a
+  normal end. (#707)
+
+- A SIP message, transfer result or keypress that the other side sends just
+  before hanging up is no longer occasionally lost. The app receives it before
+  the call is reported as ended. (#708)
+
+- A SIP call no longer loses its session when the process stood still for longer
+  than an operation's time limit. The operation gets its time once more. (#709)
+
+- Keys a caller pressed just before hanging up are no longer lost. (#716)
+
+- An AI attachment that ends while the caller sends no audio is reported at once.
+  Before, `Event::AiTerminated` waited for the next audio frame. (#718)
+
+### Deprecated
+
+- `RvoipApp` says *caller* and *user* instead of *customer* and *employee*. The
+  0.6.0 names still work and are deprecated; `docs/MIGRATING_0.6.md` lists the new
+  ones. The texts the app sends callers by itself changed too: "The other person
+  has left the call.", "Nobody is available." and "Voice bridge established." (#714)
+
+### Documentation
+
+- The `rvoip` README says which API to use for what, and what `RvoipApp` does not
+  do. The carrier guide and the roadmap no longer list work that 0.6.0 finished. (#714)
+
+- The README starts with a quick start, then says which interface to use for SIP,
+  WebRTC and UCTP and shows an example of each. The long capability, interop,
+  performance and workspace tables moved to `docs/`. (#715)
+
+- The README shows how to control, record and place calls, bring in a second
+  person, and connect an AI agent with `RvoipApp`. (#724)
+
 ## 0.6.0 — 2026-12-25
 
 ### Breaking changes
