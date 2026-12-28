@@ -322,6 +322,10 @@ impl DialogManager {
         }
         let secure = matches!(uri.scheme, rvoip_sip_core::types::uri::Scheme::Sips)
             || matches!(request.uri.scheme, rvoip_sip_core::types::uri::Scheme::Sips);
+        if let Some(contact) = &contact {
+            // Behind a route, too, the Contact becomes our Request-URI.
+            check_uri(contact, secure).map_err(refused)?;
+        }
         self.check_next_hop(policy, Some(source.ip()), secure, &uri)
             .await
             .map(|target| Some((uri, target)))

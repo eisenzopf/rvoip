@@ -6,8 +6,13 @@
 mod phones;
 
 use phones::{answer, contact, header, Caller, Phone, SDP};
-use rvoip_sip_core::{HeaderName, Message, Method, Request, TypedHeader};
+use rvoip_sip_core::{types::uri::Host, HeaderName, Message, Method, Request, TypedHeader, Uri};
 use rvoip_sip_dialog::{DialogPeerPolicy, DialogState};
+use rvoip_sip_transport::{
+    resolver::{ResolvedTarget, Resolver, ResolverError},
+    transport::TransportType,
+};
+use std::sync::Arc;
 use std::{net::SocketAddr, time::Duration};
 
 /// A caller whose policy lists these networks.
@@ -360,6 +365,83 @@ async fn a_new_call_that_names_a_foreign_address_is_refused_before_it_rings() {
             }
         }
     }
+    caller.stop().await;
+}
+
+/// A new call behind a route is refused like an answer if its Contact would
+/// change our later requests.
+#[tokio::test]
+async fn a_new_call_behind_a_route_whose_contact_changes_the_request_is_refused() {
+    let (caller, phone) = (caller(&["127.0.0.1"]).await, Phone::on("127.0.0.1").await);
+    let address = phone.address();
+    for (id, changed) in ["?Subject=x", ";method=BYE"].iter().enumerate() {
+        let text = format!(
+            "INVITE sip:connect@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {address};branch=z9hG4bKrouted{id}\r\n\
+             From: <sip:phone@127.0.0.1>;tag=phone{id}\r\nTo: <sip:connect@127.0.0.1>\r\n\
+             Call-ID: routed-{id}-{address}\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\n\
+             Record-Route: <sip:{address};lr>\r\n\
+             Contact: <sip:phone@{address}{changed}>\r\nContent-Length: 0\r\n\r\n"
+        );
+        phone
+            .0
+            .send_to(text.as_bytes(), caller.address)
+            .await
+            .unwrap();
+        loop {
+            let (message, _) = phone.next_within(Duration::from_secs(5)).await.unwrap();
+            if let Message::Response(response) = message {
+                if response.status_code() >= 200 {
+                    assert_eq!(response.status_code(), 403, "{changed}");
+                    break;
+                }
+            }
+        }
+    }
+    caller.stop().await;
+}
+
+/// A name in a Contact is looked up once, when it is checked. A later lookup
+/// that leads elsewhere doesn't move the requests of the call.
+#[tokio::test]
+async fn a_name_that_later_leads_elsewhere_does_not_move_the_call() {
+    struct Moving(std::sync::Mutex<SocketAddr>);
+    #[async_trait::async_trait]
+    impl Resolver for Moving {
+        async fn resolve(&self, uri: &Uri) -> Result<Vec<ResolvedTarget>, ResolverError> {
+            let address = match &uri.host {
+                Host::Address(ip) => SocketAddr::new(*ip, uri.port.unwrap_or(5060)),
+                _ => *self.0.lock().unwrap(),
+            };
+            Ok(vec![ResolvedTarget::immediate(address, TransportType::Udp)])
+        }
+    }
+    let (caller, phone, other) = (
+        caller(&["127.0.0.2"]).await,
+        Phone::on("127.0.0.1").await,
+        Phone::on("127.0.0.2").await,
+    );
+    let lookup = Arc::new(Moving(std::sync::Mutex::new(phone.address())));
+    let manager = caller.api.dialog_manager().inner_manager();
+    manager.set_resolver(Some(lookup.clone()));
+
+    let (id, invite, from) = caller.dial(&phone).await;
+    let named = format!(
+        "Contact: <sip:phone@carrier.test:{}>",
+        phone.address().port()
+    );
+    phone.answer(&invite, from, "200 OK", &[named]).await;
+    phone.request(Method::Ack).await;
+    caller.confirmed(&id).await;
+
+    // The name now leads to a machine that the policy would even allow.
+    *lookup.0.lock().unwrap() = other.address();
+    for method in [Method::Info, Method::Bye] {
+        caller.ask(&id, method.clone()).await;
+        let (request, from) = phone.request(method).await;
+        phone.answer(&request, from, "200 OK", &[]).await;
+    }
+    other.hears_nothing().await;
     caller.stop().await;
 }
 
