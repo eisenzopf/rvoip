@@ -222,13 +222,16 @@ fn audio_direction(session: &SdpSession) -> Option<rvoip_sip_core::MediaDirectio
         .find(|m| m.media == "audio")?;
     let direction = audio.direction.or(session.direction);
     // RFC 3264 section 8.4: older equipment holds a call with the address
-    // 0.0.0.0 instead of a direction.
+    // 0.0.0.0 instead of a direction. From an ICE peer the same address only
+    // says that the media path is not known yet; such a peer holds with a
+    // direction (RFC 8839 sections 4.2.5 and 4.4.1.1.1).
     let silent = audio
         .connection_info
         .as_ref()
         .or(session.connection_info.as_ref())
         .and_then(|connection| connection.connection_address.parse::<IpAddr>().ok())
-        .is_some_and(|address| address.is_unspecified());
+        .is_some_and(|address| address.is_unspecified())
+        && crate::adapters::ice_adapter::extract_remote_ice(session).is_none();
     if !silent {
         return direction;
     }
@@ -9513,6 +9516,14 @@ a=fmtp:101 0-15\r\n";
             (Inactive, Inactive),
         ] {
             assert_eq!(offer(&format!("a={asked}\r\n")), Some(meant), "{asked}");
+        }
+
+        // An ICE peer has no address to name yet, and holds with a direction.
+        let ice = "a=ice-ufrag:8hhY\r\na=ice-pwd:asd88fgpdd777uzjYhagZg1x\r\n";
+        assert_eq!(offer(ice), None);
+        for asked in [SendRecv, SendOnly, RecvOnly, Inactive] {
+            let lines = format!("{ice}a={asked}\r\n");
+            assert_eq!(offer(&lines), Some(asked), "{asked} with ICE");
         }
     }
 
