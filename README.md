@@ -131,7 +131,7 @@ from another one. `RvoipApp` is a developer preview.
 | A SIP phone, or a scripted caller | [`rvoip-sip`](crates/sip/rvoip-sip): `Endpoint` | SIP | Beta-qualified |
 | An IVR or another SIP server that answers calls | [`rvoip-sip`](crates/sip/rvoip-sip): `CallbackPeer` | SIP | Beta-qualified |
 | A PBX, registrar, proxy, B2BUA or trunk gateway | [`rvoip-sip`](crates/sip/rvoip-sip): `UnifiedCoordinator` | SIP | Beta-qualified |
-| A server that takes callers and connects them to people | [`rvoip`](crates/rvoip): `RvoipApp`, feature `app` | SIP, WebRTC, UCTP | Developer preview |
+| A server that takes or places calls and connects people | [`rvoip`](crates/rvoip): `RvoipApp`, feature `app` | SIP, WebRTC, UCTP | Developer preview |
 | An AI voice agent | `RvoipApp`, plus feature `vapi` (hosted) or `voip-3` (your own models) | SIP, WebRTC | Developer preview |
 | WebRTC signalling and media on their own | [`rvoip-webrtc`](crates/webrtc/rvoip-webrtc): `WebRtcServer`, or `WebRtcClient` for a native client | WebRTC | Developer preview |
 | UCTP over QUIC, WebTransport or WebSocket on its own | [`rvoip-quic`](crates/uctp/rvoip-quic), [`rvoip-webtransport`](crates/uctp/rvoip-webtransport), [`rvoip-websocket`](crates/uctp/rvoip-websocket) | UCTP | Developer preview |
@@ -237,6 +237,59 @@ bridging. Start from [`10-call-center-b2bua`](examples/10-call-center-b2bua), an
 from [`15-sip-policy`](examples/15-sip-policy) to screen callers before they
 reach your code. Carriers should read [For carriers](docs/CARRIERS.md).
 
+### A server that connects calls
+
+`RvoipApp` runs your handler once for each caller. This one asks the caller to
+press a key, then either transfers them or records the call and brings in two
+people:
+
+```rust,no_run
+use rvoip::app::*;
+
+async fn answer(call: Call) -> AppResult<()> {
+    let Some(key) = call.next_key().await else {
+        return Ok(()); // the caller hung up
+    };
+    if key == '9' {
+        call.transfer("sip:sales@example.com").await?; // the caller leaves for sales
+        return Ok(());
+    }
+    let _recording = call.start_recording("calls").await?; // stops with the call
+    let alice = call.connect_user("alice").await?;
+    call.add_user("bob").await?; // now all three hear each other
+    alice.ended().await;
+    Ok(()) // returning ends the call for everyone
+}
+```
+
+Pass it to the builder with `.on_call(answer)`. A `Call` can also `hold`,
+`resume` and `send_dtmf`.
+
+To place a call instead, use `dial`. You get the same `Call` once it is answered:
+
+```rust,no_run
+use rvoip::app::*;
+
+# async fn remind(app: &RvoipApp) -> AppResult<()> {
+let call = app.dial(Dial::sip("sip:bob@192.0.2.10")).await?;
+call.connect_user("alice").await?.ended().await;
+call.end(EndReason::Normal).await
+# }
+```
+
+Good to know:
+
+- These controls, `dial` and `add_user` are new in 0.6.1.
+- `dial` calls SIP numbers only. Browsers connect to you.
+- Browser callers cannot be transferred, and need the `opus` feature when there
+  are three or more people on the call.
+- Recordings go to a sink you register on `app.orchestrator()`. They cover the
+  caller and anyone rung for the call, but not a user who was already connected
+  to the app.
+
+The [`rvoip` README](crates/rvoip/README.md#high-level-gateway-builder) covers
+each of these, and [what `RvoipApp` does not do](crates/rvoip/README.md#what-rvoipapp-does-not-do).
+
 ### Browser callers with WebRTC
 
 Browsers connect to `RvoipApp` with the WebRTC support they already have. Here a
@@ -310,32 +363,36 @@ an `Orchestrator`. The protocol is described in
 
 ### An AI voice agent
 
-**Hosted agent.** [`rvoip-vapi`](crates/extensions/rvoip-vapi) connects a caller
-to a Vapi agent. The agent joins the call as its own participant:
+`connect_agent` puts an AI agent on a call, and `connect_user` hands the caller to
+a person. The agent keeps talking until the person answers. This handler falls
+back to Alice if the agent fails:
 
 ```rust,no_run
-use std::sync::Arc;
-use rvoip::Orchestrator;
-use rvoip::core_traits::ids::ConnectionId;
+use rvoip::app::*;
 use rvoip::vapi::{VapiAdapter, VapiApiKey, VapiAssistant, VapiCallOptions, VapiConfig};
 
-# async fn attach(orchestrator: Arc<Orchestrator>, caller: ConnectionId)
-# -> Result<(), Box<dyn std::error::Error>> {
-let key = VapiApiKey::new(std::env::var("VAPI_API_KEY")?)?;
-let adapter = VapiAdapter::new(VapiConfig::new(key))?;
-let options = VapiCallOptions::new(VapiAssistant::saved(std::env::var("VAPI_ASSISTANT_ID")?));
+// Make one agent for the whole app.
+fn hosted_agent(key: String, assistant_id: String) -> Result<Agent, Box<dyn std::error::Error>> {
+    let vapi = VapiAdapter::new(VapiConfig::new(VapiApiKey::new(key)?))?;
+    Ok(Agent::vapi(vapi, VapiCallOptions::new(VapiAssistant::saved(assistant_id))))
+}
 
-// Joins a distinct AI participant, originates the agent leg, bridges audio.
-let mut call = adapter.attach_agent(&orchestrator, caller, options).await?;
-call.say("One moment while I look that up.", false, true).await?;
-let _outcome = call.wait().await;
-# Ok(())
-# }
+async fn answer(call: Call, agent: Agent) -> AppResult<()> {
+    let agent = call.connect_agent(agent).await?;
+    if agent.ended().await == AgentEndReason::Failed {
+        call.connect_user("alice").await?.ended().await;
+    }
+    Ok(())
+}
 ```
 
-Example: [`14-vapi-agent`](examples/14-vapi-agent) accepts SIP or WebRTC callers.
+**Hosted agent.** `Agent::vapi`, with the `vapi` feature, uses an assistant hosted
+by Vapi. Example: [`14-vapi-agent`](examples/14-vapi-agent) accepts SIP or WebRTC
+callers. Without `RvoipApp`, use [`rvoip-vapi`](crates/extensions/rvoip-vapi)
+directly. `connect_agent` is new in 0.6.1.
 
-**Your own models.** [`rvoip-harness`](crates/extensions/rvoip-harness) has
+**Your own models.** `Agent::from_providers` uses the providers you register on
+`app.orchestrator()`. [`rvoip-harness`](crates/extensions/rvoip-harness) has
 interfaces for speech recognition, speech synthesis, dialog and recording, and
 [`rvoip-vcon`](crates/extensions/rvoip-vcon) writes signed records of the
 conversation. Example: [`11-ai-harness-demo`](examples/11-ai-harness-demo) runs
@@ -496,7 +553,7 @@ path. [`docs/RELEASING.md`](docs/RELEASING.md) describes the release train.
 Remaining major items, beyond the developer-preview products above:
 
 - **SIP-over-QUIC** and **RTP-over-QUIC (RoQ)** transport profiles.
-- Integrated multi-party **SFU/MCU** products beyond the existing media primitives.
+- Integrated multi-party **SFU/MCU** products beyond `Call::add_user` and the media primitives.
 - Production graduation of **AAuth** as its standards work and deployment evidence mature.
 - Deeper **AI participants** with multi-agent orchestration beyond today's provider harness.
 - Additional qualification and release gates for the developer-preview products.

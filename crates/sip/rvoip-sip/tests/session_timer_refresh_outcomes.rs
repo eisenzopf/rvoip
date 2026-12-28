@@ -67,6 +67,8 @@ struct MockPeer {
     script: Mutex<VecDeque<Reply>>,
     default_reply: Reply,
     seen: Mutex<Vec<Seen>>,
+    /// CSeq number of each ACK. This peer never repeats a 2xx.
+    acks: Mutex<Vec<u32>>,
 }
 
 impl MockPeer {
@@ -178,6 +180,8 @@ async fn run_mock_peer(sock: Arc<UdpSocket>, peer: Arc<MockPeer>) {
         };
         let method = request.method();
         if method == Method::Ack {
+            let cseq = request.cseq().expect("CSeq").sequence();
+            peer.acks.lock().unwrap().push(cseq);
             continue;
         }
         let branch = request
@@ -299,6 +303,7 @@ async fn start_call(
         script: Mutex::new(script.into()),
         default_reply,
         seen: Mutex::new(Vec::new()),
+        acks: Mutex::new(Vec::new()),
     });
     let task = tokio::spawn(run_mock_peer(sock, Arc::clone(&mock)));
 
@@ -376,6 +381,27 @@ async fn reinvite_refresh_answered_491_is_retried_after_glare_backoff() {
         h.mock.seen()
     );
     assert!(h.handle.is_active().await, "call is still up");
+    h.shutdown().await;
+}
+
+/// RFC 3261 §13.2.2.4: the 2xx to a refresh re-INVITE is ACKed when it arrives.
+/// §13.3.1.4 has the peer repeat it until then, and hang up without an ACK.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_to_a_reinvite_refresh_is_acked_at_once() {
+    let h = start_call(4, Some(ALLOW_NO_UPDATE), vec![], default_ok(4), 47900).await;
+
+    h.wait_until(Duration::from_secs(10), "the refresh", |mock| {
+        !mock.refreshes().is_empty()
+    })
+    .await;
+    assert_eq!(h.mock.refreshes()[0].method, Method::Invite);
+    // One ACK for the call itself and one for its refresh.
+    h.wait_until(Duration::from_secs(1), "the ACK of the refresh", |mock| {
+        mock.acks.lock().unwrap().len() >= 2
+    })
+    .await;
+    let acks = h.mock.acks.lock().unwrap().clone();
+    assert!(acks[1] > acks[0], "{acks:?}");
     h.shutdown().await;
 }
 

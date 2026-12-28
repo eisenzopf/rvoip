@@ -4827,6 +4827,29 @@ impl SessionCrossCrateEventHandler {
         if initial_snapshot.session_refresh_phase
             == crate::session_store::state::SessionRefreshPhase::ReinviteInFlight
         {
+            // The dialog layer leaves the ACK of an answer with SDP to us. The
+            // peer repeats its 2xx until it has the ACK, and may then hang up
+            // (RFC 3261 section 13.3.1.4).
+            if let Some((response, transaction_id)) = parsed_response
+                .as_ref()
+                .zip(response_transaction.as_ref())
+                .filter(|(response, _)| {
+                    rvoip_sip_core::body::session_description(&response.headers, &response.body)
+                        .is_some()
+                })
+            {
+                if let Err(error) = self
+                    .dialog_adapter
+                    .send_invite_2xx_ack_exact(handle, transaction_id, response)
+                    .await
+                {
+                    warn!(
+                        session_id = %session_id,
+                        %error,
+                        "could not ACK the answer to a refresh; its repetition is ACKed"
+                    );
+                }
+            }
             if let Err(error) = self
                 .state_machine
                 .process_session_refresh_exact(handle, SessionRefreshStateInput::ReinviteSucceeded)
