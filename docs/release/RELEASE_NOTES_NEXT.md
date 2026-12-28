@@ -1,4 +1,4 @@
-# rvoip 0.6.0 Release Notes
+# rvoip 0.6.1 Release Notes
 
 <!-- hand-written:summary:start -->
 RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.

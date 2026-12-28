@@ -32,7 +32,7 @@ account.
 
 ```toml
 [dependencies]
-rvoip-sip = "0.6.0"
+rvoip-sip = "0.6.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -88,7 +88,7 @@ connects them to Alice's SIP phone:
 
 ```toml
 [dependencies]
-rvoip = { version = "0.6.0", features = ["app"] }
+rvoip = { version = "0.6.1", features = ["app"] }
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -511,10 +511,10 @@ identity surface; `vapi` and `sip-stir-shaken` are their own facade features;
 everything else is a direct dependency.
 
 ```toml
-rvoip = { version = "0.6.0", features = ["sip", "vapi", "sip-stir-shaken"] }
-rvoip-keycloak = "0.6.0"
-rvoip-redis = "0.6.0"
-rvoip-audit = "0.6.0"
+rvoip = { version = "0.6.1", features = ["sip", "vapi", "sip-stir-shaken"] }
+rvoip-keycloak = "0.6.1"
+rvoip-redis = "0.6.1"
+rvoip-audit = "0.6.1"
 ```
 
 The contracts they implement live in

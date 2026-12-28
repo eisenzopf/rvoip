@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.1 — 2026-12-28
+
 ### Added
 
 - `RvoipApp` calls can be controlled from the handler: `Call::hold`, `resume`,
