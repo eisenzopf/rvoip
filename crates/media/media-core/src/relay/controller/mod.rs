@@ -128,6 +128,8 @@ struct RtpPlayoutBuffer {
     startup_started_at: Option<Instant>,
     gap_started_at: Option<Instant>,
     last_timestamp: Option<u32>,
+    /// `last_timestamp` was received, not worked out for a missing packet.
+    last_timestamp_received: bool,
     timestamp_step: Option<u32>,
 }
 
@@ -140,6 +142,7 @@ impl RtpPlayoutBuffer {
             startup_started_at: None,
             gap_started_at: None,
             last_timestamp: None,
+            last_timestamp_received: false,
             timestamp_step: None,
         }
     }
@@ -319,6 +322,7 @@ impl RtpPlayoutBuffer {
             if distance > RTP_MAX_CONCEALMENT_PACKETS {
                 self.expected_sequence = Some(nearest_sequence);
                 self.gap_started_at = None;
+                self.last_timestamp_received = false;
                 continue;
             }
 
@@ -333,20 +337,18 @@ impl RtpPlayoutBuffer {
                         // interval than that.
                         (elapsed < RTP_TIMESTAMP_HALF_RANGE)
                             .then_some(elapsed / (u32::from(distance) + 1))
+                            .filter(|step| *step > 0)
                     })
             }) else {
-                // A backward or discontinuous timestamp cannot size the gap,
-                // and dividing it by the distance once asked for a ~2^32
-                // sample frame. Resume at the received media and learn the
+                // A backward, discontinuous or unchanged timestamp cannot size
+                // the gap, and dividing a backward one by the distance once
+                // asked for a ~2^32 sample frame. Resume at the received media and learn the
                 // cadence again from what follows.
                 self.expected_sequence = Some(nearest_sequence);
                 self.gap_started_at = None;
                 self.last_timestamp = None;
                 continue;
             };
-            if step == 0 {
-                break;
-            }
             // Without a played predecessor (the slot before the gap was a
             // telephone event), the missing packet sits `distance` frames
             // before the received one.
@@ -365,6 +367,7 @@ impl RtpPlayoutBuffer {
                 continue;
             };
             self.last_timestamp = Some(timestamp);
+            self.last_timestamp_received = false;
             self.timestamp_step = Some(step);
             self.expected_sequence = Some(expected.wrapping_add(1));
             // The hold is per gap, not per missing packet: the next missing
@@ -381,7 +384,11 @@ impl RtpPlayoutBuffer {
     }
 
     fn observe_timestamp(&mut self, timestamp: u32) {
-        if let Some(previous) = self.last_timestamp {
+        // The timestamp of a missing packet is an estimate. The step from it to
+        // the packet after the gap is one frame plus the error of the estimate,
+        // which can be a few samples, so only two received packets in a row
+        // tell the frame size.
+        if let Some(previous) = self.last_timestamp.filter(|_| self.last_timestamp_received) {
             let step = timestamp.wrapping_sub(previous);
             // A backward clock step on the same SSRC is not a frame size; a
             // concealment frame sized from it would be gigabytes of silence.
@@ -403,6 +410,7 @@ impl RtpPlayoutBuffer {
             }
         }
         self.last_timestamp = Some(timestamp);
+        self.last_timestamp_received = true;
     }
 
     /// Inline receive fast path. True when [`Self::push`] of this packet
@@ -790,7 +798,7 @@ mod rtp_playout_tests {
     }
 
     #[test]
-    fn expired_gap_without_timestamp_progress_does_not_rearm_a_busy_timer() {
+    fn expired_gap_without_timestamp_progress_resumes_without_a_busy_timer() {
         let start = Instant::now();
         let mut buffer = RtpPlayoutBuffer::new();
         let mut first = packet(100);
@@ -799,8 +807,77 @@ mod rtp_playout_tests {
         let mut next = packet(102);
         next.header.timestamp = 0;
         assert!(buffer.push(next, start).is_empty());
-        assert!(buffer.tick(start + RTP_REORDER_HOLD).is_empty());
+        let ready = buffer.tick(start + RTP_REORDER_HOLD);
+        assert_eq!(ready.iter().map(sequence).collect::<Vec<_>>(), [102]);
         assert_eq!(buffer.next_deadline(start + RTP_REORDER_HOLD), None);
+    }
+
+    fn packet_at(sequence: u16, timestamp: u32) -> RtpPacket {
+        let mut packet = packet(sequence);
+        packet.header.timestamp = timestamp;
+        packet
+    }
+
+    #[test]
+    fn a_gap_between_equal_timestamps_does_not_stop_playout() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        let mut played = buffer.push(packet_at(100, 16_000), start);
+        for n in 2..200u16 {
+            let at = start + Duration::from_millis(u64::from(n) * 20);
+            // 102 repeats the timestamp of 100; 101 is lost.
+            let timestamp = 16_000 + u32::from(n - 2) * 160;
+            played.extend(buffer.push(packet_at(100 + n, timestamp), at));
+            played.extend(buffer.tick(at));
+        }
+        let expected = std::iter::once(100).chain(102..300).collect::<Vec<_>>();
+        assert_eq!(played.iter().map(sequence).collect::<Vec<_>>(), expected);
+        assert!(buffer.pending.is_empty());
+    }
+
+    #[test]
+    fn a_skipped_gap_is_not_learned_as_the_frame_size() {
+        let start = Instant::now();
+        let mut buffer = RtpPlayoutBuffer::new();
+        buffer.push(packet_at(100, 16_000), start);
+        buffer.push(packet_at(120, 19_200), start);
+        buffer.push(packet_at(122, 19_520), start);
+        buffer.tick(start + RTP_REORDER_HOLD);
+        let ready = buffer.tick(start + RTP_REORDER_HOLD * 2);
+        assert_eq!(ready.iter().map(sequence).collect::<Vec<_>>(), [121, 122]);
+        assert!(matches!(
+            ready[0],
+            RtpPlayoutItem::Gap {
+                samples_per_channel: 160,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_gap_does_not_change_the_learned_frame_size() {
+        // The packet after the gap is a few samples off the estimate.
+        for offset in [3u32, 40, 300] {
+            let start = Instant::now();
+            let mut buffer = RtpPlayoutBuffer::new();
+            buffer.push(packet_at(100, 16_000), start);
+            buffer.push(packet_at(101, 16_160), start);
+            buffer.push(packet_at(103, 16_320 + offset), start);
+            buffer.push(packet_at(105, 16_640 + offset), start);
+            let first = buffer.tick(start + RTP_REORDER_HOLD);
+            assert_eq!(first.iter().map(sequence).collect::<Vec<_>>(), [102, 103]);
+            let second = buffer.tick(start + RTP_REORDER_HOLD * 2);
+            assert_eq!(second.iter().map(sequence).collect::<Vec<_>>(), [104, 105]);
+            for ready in [&first, &second] {
+                assert!(matches!(
+                    ready[0],
+                    RtpPlayoutItem::Gap {
+                        samples_per_channel: 160,
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     #[test]
