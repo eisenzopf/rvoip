@@ -1,7 +1,7 @@
 # rvoip 0.6.1 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.6.1 makes `RvoipApp`, still a developer preview, a more complete way to build a call server. Your handler can now hold, transfer and record a call, read the caller's key presses, place outbound SIP calls, connect an AI agent, and bring several people into one call. It also fixes messages, transfer results and key presses lost just before a hangup, and several WebRTC problems. Code written for 0.6.0 still compiles; some `RvoipApp` names are deprecated. Read Compatibility before upgrading.
 
 The workspace publishes all 50 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,61 +9,67 @@ The workspace publishes all 50 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- Call controls: `Call::hold`, `resume`, `send_dtmf`, `next_key`, `transfer` and `start_recording`.
+- Outbound calls: `RvoipApp::dial` calls a SIP phone or number and gives you the same `Call` as an inbound one.
+- AI agents: `Call::connect_agent` puts an agent on the call, built from your own providers or hosted by Vapi, and `connect_user` hands the caller to a person.
+- Calls with several people: `Call::add_user` brings in more users, and everyone hears everyone.
+- Clearer names: `RvoipApp` says *caller* and *user* instead of *customer* and *employee*. The old names still work.
+- SIP reliability: messages, transfer results and key presses sent just before a hangup are no longer lost, and a normal hangup is no longer occasionally reported as a media failure.
+- WebRTC: audio and video of one peer play in sync, STUN URLs without a port work, and `on_track` reports the stream's SSRC and codec.
+- Documentation: the README starts with a quick start and says which interface to use for what.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
 
 ## Release checks
 
-This release uses the full `release-minor` profile. It runs the workspace unit,
-integration, regression, example and doc tests; formatting, Clippy,
-feature-bundle builds and package inventory checks; fuzz and dependency checks;
-load tests and one-hour and two-hour soaks; interoperability runs against
-external PBXs, proxies and test tools; and the RFC 7502 benchmark
-confirmation. Final crate archives are built and verified once by the protected
-publisher. Signed evidence binds the complete selected gate set to the
-qualified source commit. See the qualification record below and the GitHub
-release attachments for commands, results, and fresh/reused evidence.
+This release uses `release-patch-smoke`: regular unit, integration, regression,
+example, and doc tests; explicit direct ICE and TURN relay checks; formatting,
+Clippy, feature-bundle builds, and package inventory checks. Final crate
+archives are built and verified once by the protected publisher. Signed evidence binds
+the complete selected gate set to the qualified source commit. See the
+qualification record below and the GitHub release attachments for commands,
+results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-These results come from the candidate's protected qualification run, on the
-machines and with the workloads recorded in its evidence:
-
-| Test | Result |
-| --- | --- |
-| Call setup with real media, 2,000 CPS target, three runs | 65,000 of 65,000 calls succeeded in each run; the achieved rate averaged 1,857 CPS; setup latency p99 was 2.4 to 2.7 ms |
-| One-hour soak, 30 calls at a time | 587 of 587 calls succeeded; nothing retained after the drain; memory growth 9.9 MB per hour against a limit of 15 |
-| Two-hour soak, 500 calls at a time, caller and receiver in separate processes | 19,655 of 19,655 calls succeeded; nothing retained after the drain; receiver memory growth 5.5 MB per hour against a limit of 15 |
-| High-density media burst, 160 CPS | every call succeeded; nothing retained after the drain |
-
-The release qualification also requires the RFC 7502 confirmation of the
-recorded session establishment rates on the pinned testbed. The signed
-qualification artifact is the authority for every measured result, and the
-GitHub release links it. General-user 10,000 CPS full-media capability remains
-outside this release's claims.
+**NOT RUN for 0.6.1.** The shorter path intentionally omits benchmarks, load,
+long-running soak/fuzz campaigns, and extended external interoperability jobs.
+The [published 0.6.0 notes](https://github.com/eisenzopf/rvoip/blob/v0.6.0/docs/release/RELEASE_NOTES_NEXT.md)
+give the last measured results; they are not a new performance measurement of
+0.6.1. General-user 10,000 CPS full-media capability remains outside this
+release's claims.
 
 ## Interoperability
 
-The candidate passed the external interoperability matrix:
+The extended Asterisk, FreeSWITCH, Jambonz OSS, Kamailio, OpenSIPS, and SIPp
+release matrix was not repeated by this patch profile. Regular automated
+integration tests remain included. Use the full release profile when that
+extended qualification is required.
 
-- Asterisk and FreeSWITCH, including session timers.
-- Jambonz OSS 0.9.15 over UDP with plain RTP: `Endpoint`, `StreamPeer` and
-  `CallbackPeer`, PCMU/PCMA audio, DTMF, CANCEL, and transfer. G.729, AMR,
-  TLS/SRTP, WebRTC and PSTN are outside the Jambonz profile. The transfer
-  `Referred-By` header remains optional.
-- Kamailio and OpenSIPS over UDP, TCP and TLS, with rvoip before and after the
-  proxy.
-- SIPp, libsrtp, and AMR-NB and AMR-WB rate changes over UDP and TLS.
-
-The qualification does not place calls through live AI voice or speech
-providers.
+For context, the [published 0.6.0 notes](https://github.com/eisenzopf/rvoip/blob/v0.6.0/docs/release/RELEASE_NOTES_NEXT.md)
+describe the last full run, including the Jambonz OSS 0.9.15 profile:
+`Endpoint`, `StreamPeer`, and `CallbackPeer` over UDP, PCMU/PCMA audio, DTMF,
+CANCEL, and transfer. Its exclusions include G.729, AMR, TLS/SRTP, WebRTC, and
+PSTN. Those boundaries remain historical; this patch does not claim a fresh
+execution or expand them. The transfer `Referred-By` header remains optional.
+The new AI agent support was tested against a simulated Vapi server, not the
+live service.
 
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.6.1 is source-compatible with 0.6.0. The old `RvoipApp` names still work but give deprecation warnings, so a build that treats warnings as errors needs the new names first; `docs/MIGRATING_0.6.md` lists them.
+
+These behaviours change:
+
+- `RvoipApp` sends callers different wording: "The other person has left the call.", "Nobody is available." and "Voice bridge established." (#714)
+- Key presses, SIP messages and transfer results that arrive just before a hangup are now delivered, before the call is reported as ended. Before, they could be lost. (#708, #716)
+- A web page that receives audio and video from one rvoip WebRTC peer sees one `MediaStream` with two tracks instead of two streams. (#701)
+- A closed WebRTC peer no longer reports itself as connected. (#700)
+- A SIP call no longer refreshes, or ends, on a session timer when the answer names no refresher. (#702)
+- `Event::AiTerminated` arrives as soon as an AI attachment ends, even when the caller is silent. (#718)
+- The numeric value of `AppEventKind::CallEnded` changed. This matters only to code that casts the enum to an integer.
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change

@@ -1,8 +1,7 @@
 # Migrating from rvoip 0.5 to 0.6.0
 
-0.6.0 is not released yet. This guide follows the changes as they are merged,
-and is written for an application on 0.5.11. It shows each breaking change with
-before and after code. The [changelog](../CHANGELOG.md) will list every change.
+This guide is written for an application on 0.5.11. It shows each breaking change with
+before and after code. The [changelog](../CHANGELOG.md) lists every change.
 
 <!--
 Each area of rvoip has its own top-level section, so add a new one next to
