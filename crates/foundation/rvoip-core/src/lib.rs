@@ -155,6 +155,7 @@ pub mod signing;
 pub mod store;
 pub mod stream;
 pub mod subscriptions;
+pub mod transcription;
 pub mod vcon;
 pub mod virtual_publisher;
 

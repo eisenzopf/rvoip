@@ -733,6 +733,25 @@ impl GraceWindow {
     }
 }
 
+/// Join dual-leg run tasks that a shutdown drain ended. Returns how many were
+/// still running at the deadline. A task still running then is detached, not
+/// aborted: it finishes its bounded provider close on its own.
+async fn join_run_tasks_until(
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    deadline: tokio::time::Instant,
+) -> usize {
+    let mut still_running = 0;
+    for mut handle in handles {
+        if tokio::time::timeout_at(deadline, &mut handle)
+            .await
+            .is_err()
+        {
+            still_running += 1;
+        }
+    }
+    still_running
+}
+
 /// Tracks provider-teardown tasks (AI attachments, transcriptions) so a
 /// drain can wait for them. It never refuses a task: teardown is already
 /// bounded by the provider teardown timeout, and a refused teardown would
@@ -2058,6 +2077,9 @@ pub struct Orchestrator {
     /// Cancelled by a transcription drain. A start still waiting in
     /// `open_stream` stops waiting, and its stream is closed if it opens.
     transcription_drain: CancellationToken,
+    /// Dual-leg transcription services registered for shutdown. Held weakly:
+    /// a service holds this orchestrator, so a strong reference would cycle.
+    dual_drains: Mutex<Vec<Weak<dyn crate::transcription::DualDrain>>>,
     /// Set by `drain_sessions`; `start_session` is refused afterwards.
     sessions_draining: AtomicBool,
     /// Sessions waiting out `Config::session_grace_period` with no
@@ -3257,6 +3279,7 @@ impl Orchestrator {
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
             transcription_drain: CancellationToken::new(),
+            dual_drains: Mutex::new(Vec::new()),
             sessions_draining: AtomicBool::new(false),
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
@@ -3382,6 +3405,7 @@ impl Orchestrator {
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
             transcription_drain: CancellationToken::new(),
+            dual_drains: Mutex::new(Vec::new()),
             sessions_draining: AtomicBool::new(false),
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
@@ -6679,8 +6703,36 @@ impl Orchestrator {
     }
 
     /// Current bound on cooperative provider teardown.
-    fn provider_teardown_timeout(&self) -> Duration {
+    pub(crate) fn provider_teardown_timeout(&self) -> Duration {
         Duration::from_millis(self.provider_teardown_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// The current cross-transport bridge generation that owns `conn`, if any.
+    ///
+    /// This is the authoritative assignment generation for dual-leg observers:
+    /// it changes when the bridge is replaced (operator handoff), not only when
+    /// the two peers change.
+    pub fn bridge_id_for_connection(&self, conn: &ConnectionId) -> Option<BridgeId> {
+        self.cross_bridge_owners
+            .get(conn)
+            .map(|owner| owner.value().clone())
+    }
+
+    /// Resolve a Connection's Session even when it was attached without
+    /// `route_inbound_connection` (for example in-process/mock adapters that
+    /// supply a `SessionId` directly on the inbound event).
+    pub(crate) fn session_for_connection(&self, connection_id: &ConnectionId) -> Option<SessionId> {
+        if let Some(session) = self.sessions_by_connection.get(connection_id) {
+            return Some(session.value().clone());
+        }
+        self.sessions.iter().find_map(|entry| {
+            let guard = entry.value().read().expect("session lock poisoned");
+            if guard.connections.contains_key(connection_id) {
+                Some(entry.key().clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// Set how long AI-attachment and transcription teardown waits for the
@@ -6885,36 +6937,57 @@ impl Orchestrator {
     }
 
     /// Stop admitting transcriptions, stop every live one (closing its ASR
-    /// stream under the bounded provider teardown) and join the teardowns
+    /// streams under the bounded provider teardown) and join the teardowns
     /// within the provider teardown timeout plus a short margin.
     ///
-    /// A `start_transcription` already in flight is waited for as well, as
-    /// in [`Self::drain_ai_attachments`].
+    /// Covers both single-connection transcriptions and dual-leg
+    /// transcriptions run by a [`crate::transcription::DualTranscriptionService`]
+    /// registered with this orchestrator. A dual-leg run ends with reason
+    /// `shutdown`.
     ///
-    /// Terminal: `start_transcription` is refused once this begins. Returns
-    /// how many teardowns (and starts in flight) were still running at the
-    /// deadline.
+    /// A `start_transcription` (or dual-leg start) already in flight is waited
+    /// for as well, as in [`Self::drain_ai_attachments`].
+    ///
+    /// Terminal: `start_transcription` and dual-leg starts are refused once
+    /// this begins. Returns how many teardowns (single-connection and
+    /// dual-leg, and starts in flight) were still running at the deadline.
     pub async fn drain_transcriptions(&self) -> usize {
-        self.begin_transcription_drain();
-        self.transcription_teardown_tasks
-            .join_until(self.provider_drain_deadline())
-            .await
+        let dual = self.begin_transcription_drain();
+        let deadline = self.provider_drain_deadline();
+        let (single, dual) = tokio::join!(
+            self.transcription_teardown_tasks.join_until(deadline),
+            join_run_tasks_until(dual, deadline),
+        );
+        single + dual
     }
 
     /// [`Self::drain_ai_attachments`] and [`Self::drain_transcriptions`]
     /// together. Both stop admission and start every teardown before either
     /// is awaited, so a caller that gives up early (a hung provider, a short
     /// budget) still leaves both refused and every teardown under way. The
-    /// two joins then run concurrently. Returns the teardowns still running.
+    /// joins then run concurrently. Returns the teardowns still running, as
+    /// [`Self::drain_transcriptions`] does.
     pub async fn drain_ai_and_transcriptions(&self) -> usize {
         self.begin_ai_attachment_drain();
-        self.begin_transcription_drain();
+        let dual = self.begin_transcription_drain();
         let deadline = self.provider_drain_deadline();
-        let (ai, transcriptions) = tokio::join!(
+        let (ai, transcriptions, dual) = tokio::join!(
             self.ai_teardown_tasks.join_until(deadline),
             self.transcription_teardown_tasks.join_until(deadline),
+            join_run_tasks_until(dual, deadline),
         );
-        ai + transcriptions
+        ai + transcriptions + dual
+    }
+
+    /// Register a dual-leg transcription service for shutdown. Entries whose
+    /// service has been dropped are pruned here.
+    pub(crate) fn register_dual_drain(&self, drain: Weak<dyn crate::transcription::DualDrain>) {
+        let mut drains = self
+            .dual_drains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drains.retain(|entry| entry.strong_count() > 0);
+        drains.push(drain);
     }
 
     /// Refuse new AI attachments and start tearing down every live one.
@@ -6930,8 +7003,10 @@ impl Orchestrator {
         }
     }
 
-    /// Refuse new transcriptions and start tearing down every live one.
-    fn begin_transcription_drain(&self) {
+    /// Refuse new transcriptions and start tearing down every live one,
+    /// including the dual-leg runs of registered services. Returns the
+    /// dual-leg run tasks for the caller to join.
+    fn begin_transcription_drain(&self) -> Vec<tokio::task::JoinHandle<()>> {
         self.transcriptions_draining.store(true, Ordering::SeqCst);
         self.transcription_drain.cancel();
         let ids: Vec<_> = self
@@ -6942,6 +7017,17 @@ impl Orchestrator {
         for transcription_id in ids {
             self.remove_transcription_owner(&transcription_id);
         }
+        let drains: Vec<Arc<dyn crate::transcription::DualDrain>> = self
+            .dual_drains
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        drains
+            .iter()
+            .flat_map(|drain| drain.begin_drain())
+            .collect()
     }
 
     fn remove_listener_owner(&self, id: &crate::ids::ListenerId) -> bool {
@@ -18051,7 +18137,7 @@ impl Orchestrator {
     /// Attach a bounded observer channel to a Connection's reusable source
     /// graph. The returned route owns its graph membership and removes itself
     /// on drop, which makes attachment cancellation leak-free.
-    async fn media_tap_for_connection(
+    pub(crate) async fn media_tap_for_connection(
         &self,
         connection_id: ConnectionId,
         channel_capacity: usize,

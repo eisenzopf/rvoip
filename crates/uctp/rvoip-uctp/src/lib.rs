@@ -57,3 +57,4 @@ pub use crate::state::{
 pub use crate::types::MessageType;
 
 pub mod application;
+pub mod transcription;
