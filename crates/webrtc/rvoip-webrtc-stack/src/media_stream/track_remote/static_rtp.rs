@@ -2,7 +2,7 @@ use crate::error::{Error, Result};
 use crate::media_stream::Track;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
-use crate::runtime::{Mutex, Receiver, Sender};
+use crate::runtime::{Mutex, Receiver, Sender, TrySendError};
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
     MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
@@ -142,10 +142,49 @@ impl TrackRemote for TrackRemoteStaticRTP {
                 self.receiver_id,
                 packets,
             ))
-            .map_err(|e| Error::Other(format!("{:?}", e)))
+            .map_err(|refusal| match refusal {
+                TrySendError::Full(_) => Error::ErrBufferFull,
+                TrySendError::Disconnected(_) => Error::ErrClosedPipe,
+            })
     }
 
     async fn poll(&self) -> Option<TrackRemoteEvent> {
         self.evt_rx.lock().await.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::channel;
+
+    #[tokio::test]
+    async fn receiver_feedback_tells_a_full_queue_from_a_closed_one() {
+        let (driver, events) = channel(1);
+        let (_track_events, evt_rx) = channel(1);
+        let track = TrackRemoteStaticRTP::new(
+            MediaStreamTrack::new(
+                "stream".into(),
+                "track".into(),
+                "video".into(),
+                RtpCodecKind::Video,
+                vec![],
+            ),
+            RTCRtpReceiverId::default(),
+            driver,
+            evt_rx,
+        );
+        track.write_rtcp(vec![]).await.unwrap();
+        assert_eq!(
+            track.write_rtcp(vec![]).await,
+            Err(Error::ErrBufferFull),
+            "a full queue may take the same packet later"
+        );
+        drop(events);
+        assert_eq!(
+            track.write_rtcp(vec![]).await,
+            Err(Error::ErrClosedPipe),
+            "a closed queue is final"
+        );
     }
 }
