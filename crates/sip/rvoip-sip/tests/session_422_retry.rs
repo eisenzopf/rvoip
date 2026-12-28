@@ -150,6 +150,8 @@ struct MockUas {
     /// How many 422s to issue before succeeding with 200 OK. `u32::MAX`
     /// means "always 422" (cap-exhaustion test).
     reject_count: u32,
+    /// The `Min-SE` of each 422.
+    min_se: u32,
 }
 
 async fn run_mock_uas(sock: Arc<UdpSocket>, uas: Arc<MockUas>, uas_rtp_port: u16) {
@@ -179,7 +181,7 @@ async fn run_mock_uas(sock: Arc<UdpSocket>, uas: Arc<MockUas>, uas_rtp_port: u16
                 }
 
                 let bytes = if count < uas.reject_count {
-                    build_422(&request, UAS_MIN_SE)
+                    build_422(&request, uas.min_se)
                 } else {
                     build_200(&request, uas_rtp_port)
                 };
@@ -237,6 +239,7 @@ async fn invite_422_retry_bumps_session_expires_and_succeeds() {
         retry_session_expires: Arc::new(Mutex::new(None)),
         retry_min_se: Arc::new(Mutex::new(None)),
         reject_count: 1, // First INVITE gets 422, retry succeeds.
+        min_se: UAS_MIN_SE,
     });
 
     let uas_handle = tokio::spawn(run_mock_uas(sock.clone(), uas.clone(), uas_rtp_port));
@@ -316,6 +319,7 @@ async fn invite_422_retry_cap_surfaces_call_failed() {
         retry_session_expires: Arc::new(Mutex::new(None)),
         retry_min_se: Arc::new(Mutex::new(None)),
         reject_count: u32::MAX, // Always reject with 422.
+        min_se: UAS_MIN_SE,
     });
 
     let uas_handle = tokio::spawn(run_mock_uas(sock.clone(), uas.clone(), uas_rtp_port));
@@ -367,6 +371,55 @@ async fn invite_422_retry_cap_surfaces_call_failed() {
     }
 
     uas_handle.abort();
+}
+
+/// A 422 that demands more than a day between refreshes is not followed: the
+/// call fails instead of running with an interval that proves nothing.
+#[tokio::test]
+async fn invite_422_that_demands_an_endless_interval_is_not_retried() {
+    for demanded in [86_401, u32::MAX] {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("mock uas bind"));
+        let uas_port = sock.local_addr().expect("mock uas address").port();
+        let uas = Arc::new(MockUas {
+            invite_count: Arc::new(AtomicU32::new(0)),
+            retry_session_expires: Arc::new(Mutex::new(None)),
+            retry_min_se: Arc::new(Mutex::new(None)),
+            reject_count: 1, // A retry would be answered.
+            min_se: demanded,
+        });
+        let rtp = UdpSocket::bind("127.0.0.1:0").await.expect("RTP bind");
+        let rtp_port = rtp.local_addr().expect("RTP address").port();
+        let uas_handle = tokio::spawn(run_mock_uas(sock.clone(), uas.clone(), rtp_port));
+
+        let mut peer = StreamPeer::with_config(client_config())
+            .await
+            .expect("peer");
+        let call_id = peer
+            .invite(format!("sip:bob@127.0.0.1:{}", uas_port))
+            .send()
+            .await
+            .expect("invite.send()");
+        let outcome = timeout(
+            Duration::from_secs(10),
+            wait_for_terminal(&mut peer, &call_id),
+        )
+        .await
+        .expect("call settled within 10s");
+        sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(uas.invite_count.load(Ordering::SeqCst), 1, "{demanded}");
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Failed {
+                    status_code: 422,
+                    ..
+                }
+            ),
+            "{demanded}: {outcome:?}"
+        );
+        uas_handle.abort();
+    }
 }
 
 // --- 422 interleaved with 401/407 authentication ----------------------------

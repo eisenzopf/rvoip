@@ -6092,7 +6092,11 @@ impl SessionCrossCrateEventHandler {
 
         const CAP: u8 = 2;
         let current_retries = snapshot.session_timer_retry_count;
-        let can_retry = min_se_secs > 0 && current_retries < CAP;
+        // An interval above the limit is not retried with: the call fails
+        // with 422 instead of running without a refresh that proves it.
+        let can_retry =
+            crate::state_machine::actions::accepted_session_interval_demand(min_se_secs).is_some()
+                && current_retries < CAP;
 
         if can_retry {
             match process_event_exact_on_fresh_task(

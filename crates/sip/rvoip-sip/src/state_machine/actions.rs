@@ -160,6 +160,19 @@ pub(crate) fn session_peer_expiry_secs(interval_secs: u32) -> u32 {
         .max(1)
 }
 
+/// The longest session interval that a peer may demand with a 422. RFC 4028
+/// names no upper limit, but the interval decides how soon a call that has
+/// gone away is noticed. A day is far above what carriers ask for.
+pub(crate) const MAX_DEMANDED_SESSION_INTERVAL_SECS: u32 = 24 * 60 * 60;
+
+/// The `Min-SE` of a 422 if it is an interval that the call can be retried
+/// with.
+pub(crate) fn accepted_session_interval_demand(min_se: u32) -> Option<u32> {
+    (1..=MAX_DEMANDED_SESSION_INTERVAL_SECS)
+        .contains(&min_se)
+        .then_some(min_se)
+}
+
 /// Retries (491 glare, 422 Min-SE and the one extra attempt after another
 /// rejection) allowed within one session interval before a rejected refresh
 /// is left to expire.
@@ -188,7 +201,8 @@ fn session_refresh_glare_backoff(role: crate::state_table::Role) -> std::time::D
 /// - 491 Request Pending: retry the same method after the RFC 3261 §14.1
 ///   glare backoff.
 /// - 422 Session Interval Too Small: retry at once with the response's
-///   `Min-SE` as both the floor and the minimum interval (§7.4).
+///   `Min-SE` as both the floor and the minimum interval (§7.4), unless it
+///   is above [`MAX_DEMANDED_SESSION_INTERVAL_SECS`].
 /// - anything else (488, 403, 500, …): the session was simply not refreshed
 ///   this time. It stays up; one more refresh is attempted halfway to the
 ///   BYE deadline (once per interval), and if that also fails, or retries
@@ -239,7 +253,10 @@ fn handle_session_refresh_rejection(
         422 if retry_allowed => {
             let peer_min_se = dialog_adapter
                 .session_refresh_peer_policy_lane_owned(session)?
-                .min_se;
+                .min_se
+                .and_then(accepted_session_interval_demand);
+            // A demand above the limit is a refusal like any other: the
+            // interval stays, and the session expires unless it is refreshed.
             if let Some(min_se) = peer_min_se {
                 session.session_refresh_retries += 1;
                 session.session_timer_min_se = Some(
@@ -7316,6 +7333,20 @@ mod rfc4028_session_timer_tests {
                 "{other:?}"
             );
             assert_eq!(other.as_millis() % 10, 0);
+        }
+    }
+
+    #[test]
+    fn a_422_cannot_demand_an_interval_above_the_limit() {
+        use super::{accepted_session_interval_demand, MAX_DEMANDED_SESSION_INTERVAL_SECS};
+        assert_eq!(accepted_session_interval_demand(0), None);
+        assert_eq!(accepted_session_interval_demand(120), Some(120));
+        assert_eq!(
+            accepted_session_interval_demand(MAX_DEMANDED_SESSION_INTERVAL_SECS),
+            Some(MAX_DEMANDED_SESSION_INTERVAL_SECS)
+        );
+        for endless in [MAX_DEMANDED_SESSION_INTERVAL_SECS + 1, u32::MAX] {
+            assert_eq!(accepted_session_interval_demand(endless), None);
         }
     }
 
