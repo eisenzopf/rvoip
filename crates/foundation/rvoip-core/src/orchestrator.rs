@@ -13809,50 +13809,27 @@ impl Orchestrator {
             RecordingTarget::Connection(_) => None,
             RecordingTarget::Session(sid) => Some(sid.clone()),
         };
-        // Resolve target → list of Connections to tap.
+        // Resolve target → list of Connections to tap. The Session is let go
+        // before the Conversation is asked for its tenant: closing a
+        // Conversation takes the two in the other order.
         let (conns, tenant_id) = match target {
             RecordingTarget::Connection(c) => {
-                let tid = self
-                    .session_of(&c)
-                    .and_then(|sid| {
-                        self.sessions.get(&sid).map(|e| {
-                            self.conversations
-                                .get(
-                                    &e.value()
-                                        .read()
-                                        .expect("sess lock poisoned")
-                                        .conversation_id,
-                                )
-                                .map(|c| {
-                                    c.value()
-                                        .read()
-                                        .expect("conv lock poisoned")
-                                        .tenant_id
-                                        .clone()
-                                })
-                        })
-                    })
-                    .flatten();
+                let tid = self.tenant_of_connection(&c);
                 (vec![c], tid)
             }
             RecordingTarget::Session(sid) => {
-                let (cs, tid) = self
+                let (cs, conversation_id) = self
                     .sessions
                     .get(&sid)
                     .map(|e| {
                         let s = e.value().read().expect("sess lock poisoned");
-                        let conns = s.connections.keys().cloned().collect::<Vec<_>>();
-                        let tid = self.conversations.get(&s.conversation_id).map(|c| {
-                            c.value()
-                                .read()
-                                .expect("conv lock poisoned")
-                                .tenant_id
-                                .clone()
-                        });
-                        (conns, tid)
+                        (
+                            s.connections.keys().cloned().collect::<Vec<_>>(),
+                            s.conversation_id.clone(),
+                        )
                     })
                     .ok_or_else(|| RvoipError::SessionNotFound(sid))?;
-                (cs, tid)
+                (cs, self.tenant_of_conversation(&conversation_id))
             }
         };
         if conns.is_empty() {
