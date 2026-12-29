@@ -656,6 +656,12 @@ def legacy_gate(record: dict[str, Any], records: list[dict[str, Any]], packages:
     }
 
 
+# Limits for crates whose tests don't fit safely in the usual hour. rvoip-sip
+# takes about 45 minutes on a hosted runner. On a slow one it was stopped at 60,
+# after every test had passed.
+CORE_GATE_TIMEOUT_MINUTES = {"rvoip-sip": 90}
+
+
 def core_gate(package: dict[str, Any], root: Path, weights: dict[str, int]) -> dict[str, Any]:
     name = package["name"]
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -681,7 +687,7 @@ def core_gate(package: dict[str, Any], root: Path, weights: dict[str, int]) -> d
         "working_directory": ".",
         "dependencies": ["source.remote-clean"],
         "resource_class": "github-standard",
-        "timeout_minutes": 60,
+        "timeout_minutes": CORE_GATE_TIMEOUT_MINUTES.get(name, 60),
         "retry_on_exit_codes": [75],
         "max_infrastructure_retries": 1,
         "affected_crates": [name],
