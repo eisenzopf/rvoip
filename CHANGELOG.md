@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.3 — 2026-12-29
+
 ### Fixed
 
 - A SIP application can now limit a call to the addresses of its carrier with
