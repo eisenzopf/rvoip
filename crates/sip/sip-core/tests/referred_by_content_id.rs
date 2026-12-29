@@ -40,8 +40,14 @@ fn a_content_id_that_was_set_is_returned() {
 #[test]
 fn a_received_content_id_is_returned_in_every_written_form() {
     for (wire, expected) in [
-        ("<sip:alice@example.com>;cid=12345@example.com", "12345@example.com"),
-        ("<sip:alice@example.com>;cid=\"12345@example.com\"", "12345@example.com"),
+        (
+            "<sip:alice@example.com>;cid=12345@example.com",
+            "12345@example.com",
+        ),
+        (
+            "<sip:alice@example.com>;cid=\"12345@example.com\"",
+            "12345@example.com",
+        ),
         ("<sip:alice@example.com>;cid=abc123", "abc123"),
         ("<sip:alice@example.com>;cid=example.com", "example.com"),
         ("<sip:alice@example.com>;cid=192.0.2.7", "192.0.2.7"),
