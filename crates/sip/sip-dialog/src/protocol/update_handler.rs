@@ -138,13 +138,15 @@ impl DialogManager {
         // around for retransmission. Required because UPDATE responses must
         // echo the UPDATE's Via/branch per RFC 3261 §17.2.
         self.link_transaction_to_dialog_indexed(&transaction_id, &dialog_id);
-        let checked = self.check_offered_target(&dialog_id, &request).await;
-        if let Some(status) = checked.err().as_ref().and_then(refusal_status) {
-            let response = response_builders::create_response(&request, status);
-            self.send_unowned_final_response_classified(&transaction_id, response)
-                .await?;
-            self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
-            return Ok(());
+        if self.limits_peers() {
+            let checked = Box::pin(self.check_offered_target(&dialog_id, &request)).await;
+            if let Some(status) = checked.err().as_ref().and_then(refusal_status) {
+                let response = response_builders::create_response(&request, status);
+                self.send_unowned_final_response_classified(&transaction_id, response)
+                    .await?;
+                self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+                return Ok(());
+            }
         }
         self.pending_response_transaction_by_dialog
             .insert(dialog_id.clone(), transaction_id.clone());

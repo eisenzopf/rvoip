@@ -102,7 +102,11 @@ impl PeerGate {
 
     fn peer_of_transaction(&self, transaction: &TransactionKey) -> Option<DialogPeer> {
         self.dialog_of_transaction(transaction)
-            .and_then(|id| self.dialogs.get(&id).and_then(|dialog| dialog.peer.clone()))
+            .and_then(|id| {
+                self.dialogs
+                    .get(&id)
+                    .and_then(|dialog| dialog.peer.as_deref().cloned())
+            })
             .or_else(|| listener_policy(&self.config).map(DialogPeer::new))
     }
 }
@@ -227,7 +231,14 @@ pub(crate) fn refusal_status(error: &DialogError) -> Option<StatusCode> {
 }
 
 impl DialogManager {
-    pub(crate) fn install_peer_gate(&self) {
+    /// Install the address gate if the configuration limits addresses.
+    ///
+    /// Without a policy no gate is installed. [`Self::limits_peers`] is then
+    /// false, and requests, answers and dialogs skip all of this module.
+    pub(crate) fn install_peer_gate_if_configured(&self) {
+        if self.listener_peer_policy().is_none() {
+            return;
+        }
         self.transaction_manager
             .install_peer_gate(Arc::new(PeerGate {
                 config: self.config.clone(),
@@ -240,6 +251,13 @@ impl DialogManager {
             }));
     }
 
+    /// Whether an address policy was configured. Every caller asks this first:
+    /// it is one atomic load, where the checks look up and copy dialogs.
+    #[inline]
+    pub(crate) fn limits_peers(&self) -> bool {
+        self.transaction_manager.peer_gate().is_some()
+    }
+
     /// What holds the requests of this dialog, and whether they need a
     /// protected transport. A request can outlive its dialog; the policy of
     /// the listener still holds for it then.
@@ -247,7 +265,8 @@ impl DialogManager {
         match self.get_dialog(dialog_id) {
             Ok(dialog) => dialog
                 .peer
-                .clone()
+                .as_deref()
+                .cloned()
                 .map(|peer| (peer, dialog.secure_transport_required)),
             Err(_) => self
                 .listener_peer_policy()

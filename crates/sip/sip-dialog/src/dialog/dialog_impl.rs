@@ -26,8 +26,9 @@ use crate::errors::{DialogError, DialogResult};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Dialog {
     /// The addresses this dialog may use. `None` follows the peer anywhere.
+    /// Boxed, so that a dialog without a policy pays for one pointer.
     #[serde(skip)]
-    pub(crate) peer: Option<super::peer_policy::DialogPeer>,
+    pub(crate) peer: Option<Box<super::peer_policy::DialogPeer>>,
 
     /// Unique identifier for this dialog
     pub id: DialogId,

@@ -236,13 +236,18 @@ impl DialogManager {
         }
 
         let mut peer = None;
-        if let Some(policy) = self.listener_peer_policy() {
-            match self.check_new_call(&policy, &request, source).await {
+        let policy = if self.limits_peers() {
+            self.listener_peer_policy()
+        } else {
+            None
+        };
+        if let Some(policy) = policy {
+            match Box::pin(self.check_new_call(&policy, &request, source)).await {
                 Ok(next_hop) => {
                     let mut own = crate::dialog::peer_policy::DialogPeer::new(policy);
                     own.answered = Some(source.ip());
                     own.next_hop = next_hop;
-                    peer = Some(own);
+                    peer = Some(Box::new(own));
                 }
                 Err(error) => {
                     let status = refusal_status(&error).unwrap_or(StatusCode::Forbidden);
@@ -419,13 +424,15 @@ impl DialogManager {
             self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
             return Ok(None);
         }
-        let checked = self.check_offered_target(&dialog_id, &request).await;
-        if let Some(status) = checked.err().as_ref().and_then(refusal_status) {
-            let response = response_builders::create_response(&request, status);
-            self.send_unowned_final_response_classified(&transaction_id, response)
-                .await?;
-            self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
-            return Ok(None);
+        if self.limits_peers() {
+            let checked = Box::pin(self.check_offered_target(&dialog_id, &request)).await;
+            if let Some(status) = checked.err().as_ref().and_then(refusal_status) {
+                let response = response_builders::create_response(&request, status);
+                self.send_unowned_final_response_classified(&transaction_id, response)
+                    .await?;
+                self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+                return Ok(None);
+            }
         }
 
         if owner == InviteCausalOwner::AcknowledgedSession {

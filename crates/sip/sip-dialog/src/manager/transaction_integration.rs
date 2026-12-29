@@ -4211,7 +4211,11 @@ impl DialogManager {
             .ok_or_else(|| crate::errors::DialogError::TransactionError {
                 message: safe_operation_failure("late_invite_bye_route", "transaction_not_found"),
             })?;
-        let invite_route = route.clone();
+        // Only the address gate needs the INVITE's own route again.
+        let gate = self
+            .transaction_manager
+            .peer_gate()
+            .map(|gate| (gate, route.clone()));
         let next_hop =
             crate::transaction::transport::multiplexed::exact_next_hop_uri_for_request(&bye)
                 .map_err(|_| crate::errors::DialogError::TransactionError {
@@ -4253,7 +4257,7 @@ impl DialogManager {
             }
         }
 
-        if let Some(gate) = self.transaction_manager.peer_gate() {
+        if let Some((gate, invite_route)) = gate {
             route = gate.answer_route(invite_transaction, &bye, invite_route, route);
         }
         let bye_transaction = self
@@ -6330,17 +6334,17 @@ impl DialogManager {
             && request
                 .to()
                 .is_some_and(|to_header| to_header.tag().is_none());
-        let candidates = match tx_to_dialog {
+        let candidates = match tx_to_dialog.filter(|_| self.limits_peers()) {
             Some(dialog_id) if is_initial_invite => {
                 // The addresses that count belong to the call from its dial.
                 if let Some(peers) = self.listener_peer_policy() {
-                    self.get_dialog_mut(dialog_id)?
-                        .peer
-                        .get_or_insert_with(|| crate::dialog::peer_policy::DialogPeer::new(peers));
+                    self.get_dialog_mut(dialog_id)?.peer.get_or_insert_with(|| {
+                        Box::new(crate::dialog::peer_policy::DialogPeer::new(peers))
+                    });
                 }
                 candidates
             }
-            Some(dialog_id) => self.hold_to_peer(dialog_id, &request, candidates).await?,
+            Some(dialog_id) => Box::pin(self.hold_to_peer(dialog_id, &request, candidates)).await?,
             None => candidates,
         };
         if let (true, Some(dialog_id)) = (is_initial_invite, tx_to_dialog) {
@@ -7259,31 +7263,31 @@ impl DialogManager {
     ) -> DialogResult<()> {
         info!(transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(transaction_id), status=response.status_code(), reason_len=response.reason_phrase().len(), dialog=%dialog_id, "Transaction received success response");
 
-        let forms_dialog = transaction_id.method() == &Method::Invite
-            && self.get_dialog(dialog_id)?.state != crate::dialog::DialogState::Confirmed;
         let mut follows_contact = true;
-        if matches!(transaction_id.method(), Method::Invite | Method::Update)
+        if self.limits_peers()
+            && matches!(transaction_id.method(), Method::Invite | Method::Update)
             && response.status().is_success()
         {
+            let forms_dialog = transaction_id.method() == &Method::Invite
+                && self.get_dialog(dialog_id)?.state != crate::dialog::DialogState::Confirmed;
             let sent_to = self
                 .transaction_manager
                 .transaction_route(transaction_id)
                 .await
                 .map(|route| route.destination);
-            match self
-                .accept_answer_target(dialog_id, sent_to, &response, forms_dialog)
+            // Boxed, so that these futures don't enlarge the common path's own.
+            match Box::pin(self.accept_answer_target(dialog_id, sent_to, &response, forms_dialog))
                 .await
             {
                 Ok(()) => {}
                 Err(error) if is_peer_refused(&error) && forms_dialog => {
-                    return self
-                        .end_call_at_refused_address(
-                            dialog_id,
-                            transaction_id,
-                            &response,
-                            selected_success_delivery,
-                        )
-                        .await;
+                    return Box::pin(self.end_call_at_refused_address(
+                        dialog_id,
+                        transaction_id,
+                        &response,
+                        selected_success_delivery,
+                    ))
+                    .await;
                 }
                 // A running call keeps its old address.
                 Err(error) if is_peer_refused(&error) => follows_contact = false,
@@ -7294,14 +7298,13 @@ impl DialogManager {
                 .is_err()
             {
                 if forms_dialog {
-                    return self
-                        .end_call_at_refused_address(
-                            dialog_id,
-                            transaction_id,
-                            &response,
-                            selected_success_delivery,
-                        )
-                        .await;
+                    return Box::pin(self.end_call_at_refused_address(
+                        dialog_id,
+                        transaction_id,
+                        &response,
+                        selected_success_delivery,
+                    ))
+                    .await;
                 }
                 // Without this answer a running call keeps its old media.
                 response = response.with_body(bytes::Bytes::new());
@@ -7870,7 +7873,7 @@ impl DialogManager {
         debug!(transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(transaction_id), status=response.status_code(), reason_len=response.reason_phrase().len(), dialog=%dialog_id, "Transaction received provisional response");
 
         let mut refused_media = false;
-        if !response.body().is_empty() {
+        if self.limits_peers() && !response.body().is_empty() {
             let sent_to = self
                 .transaction_manager
                 .transaction_route(transaction_id)
@@ -7967,27 +7970,33 @@ impl DialogManager {
                 };
 
                 if should_send {
-                    let sent_to = self
-                        .transaction_manager
-                        .transaction_route(transaction_id)
-                        .await
-                        .map(|route| route.destination);
-                    let forms_dialog =
-                        self.get_dialog(dialog_id)?.state != crate::dialog::DialogState::Confirmed;
-                    let checked = self
-                        .accept_answer_target(dialog_id, sent_to, &response, forms_dialog)
+                    if self.limits_peers() {
+                        let sent_to = self
+                            .transaction_manager
+                            .transaction_route(transaction_id)
+                            .await
+                            .map(|route| route.destination);
+                        let forms_dialog = self.get_dialog(dialog_id)?.state
+                            != crate::dialog::DialogState::Confirmed;
+                        let checked = Box::pin(self.accept_answer_target(
+                            dialog_id,
+                            sent_to,
+                            &response,
+                            forms_dialog,
+                        ))
                         .await;
-                    let refused = checked.as_ref().is_err_and(is_peer_refused);
-                    // An acknowledged answer is final (RFC 3262 section 5), so
-                    // a dial with a refused one can't go on.
-                    if refused || (refused_media && forms_dialog) {
-                        if !forms_dialog {
-                            return Ok(());
+                        let refused = checked.as_ref().is_err_and(is_peer_refused);
+                        // An acknowledged answer is final (RFC 3262 section 5), so
+                        // a dial with a refused one can't go on.
+                        if refused || (refused_media && forms_dialog) {
+                            if !forms_dialog {
+                                return Ok(());
+                            }
+                            let ended = self.fail_refused_dial(dialog_id, transaction_id).await;
+                            self.cancel_invite_transaction_with_dialog(transaction_id)
+                                .await?;
+                            return ended;
                         }
-                        let ended = self.fail_refused_dial(dialog_id, transaction_id).await;
-                        self.cancel_invite_transaction_with_dialog(transaction_id)
-                            .await?;
-                        return ended;
                     }
                     if let Err(e) = self.send_prack(dialog_id, rseq_value).await {
                         warn!(dialog=%dialog_id, rseq=rseq_value, error=%crate::transaction::safe_diagnostics::SafeOpaqueError::new(&e), "Auto-PRACK failed");
@@ -8147,9 +8156,10 @@ impl DialogManager {
         info!(transaction=%crate::transaction::safe_diagnostics::SafeTransactionKey::new(transaction_id), dialog=%dialog_id, "ACK received; media may start on UAS side");
 
         // Extract any SDP from the ACK (though typically ACK doesn't have SDP for 2xx responses)
-        let refused_media = self
-            .check_media(dialog_id, None, &request.headers, &request.body)
-            .is_err();
+        let refused_media = self.limits_peers()
+            && self
+                .check_media(dialog_id, None, &request.headers, &request.body)
+                .is_err();
         let negotiated_sdp =
             rvoip_sip_core::body::session_description_text(&request.headers, &request.body)
                 .filter(|_| !refused_media);
