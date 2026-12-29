@@ -2255,7 +2255,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "sip_message",
@@ -2305,7 +2305,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "uri",
@@ -2355,7 +2355,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "header",
@@ -2405,7 +2405,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "sdp",
@@ -2455,7 +2455,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "rtp_packet",
@@ -2505,7 +2505,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "rtcp_packet",
@@ -2555,7 +2555,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "srtp_unprotect",
@@ -2605,7 +2605,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "dtls_record",
@@ -2655,7 +2655,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "stun_response",
@@ -2705,7 +2705,7 @@
       "category": "Security",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "g711_unpack",
@@ -7020,7 +7020,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "amr_unpack",
@@ -7035,7 +7035,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run amr_unpack --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run amr_unpack --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -7064,7 +7064,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "amr_decode",
@@ -7079,7 +7079,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run amr_decode --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run amr_decode --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -7108,7 +7108,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "amr_encode",
@@ -7123,7 +7123,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run amr_encode --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run amr_encode --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -9849,7 +9849,7 @@
       "retry_on_exit_codes": [
         75
       ],
-      "timeout_minutes": 60,
+      "timeout_minutes": 90,
       "working_directory": "."
     },
     {
@@ -10738,7 +10738,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "sip_message",
@@ -10753,7 +10753,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run sip_message --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run sip_message --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -10782,7 +10782,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "uri",
@@ -10797,7 +10797,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run uri --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run uri --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -10826,7 +10826,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "header",
@@ -10841,7 +10841,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run header --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run header --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -10870,7 +10870,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "sdp",
@@ -10885,7 +10885,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run sdp --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run sdp --fuzz-dir {workspace}/crates/sip/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -10914,7 +10914,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "rtp_packet",
@@ -10929,7 +10929,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run rtp_packet --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run rtp_packet --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -10958,7 +10958,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "rtcp_packet",
@@ -10973,7 +10973,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run rtcp_packet --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run rtcp_packet --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -11002,7 +11002,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "srtp_unprotect",
@@ -11017,7 +11017,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run srtp_unprotect --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run srtp_unprotect --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -11046,7 +11046,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "dtls_record",
@@ -11061,7 +11061,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run dtls_record --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run dtls_record --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -11090,7 +11090,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "stun_response",
@@ -11105,7 +11105,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run stun_response --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run stun_response --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [
@@ -11134,7 +11134,7 @@
       "category": "Remote release framework",
       "command": [
         "cargo",
-        "+nightly",
+        "+nightly-2026-12-28",
         "fuzz",
         "run",
         "g711_unpack",
@@ -11149,7 +11149,7 @@
       "dependencies": [
         "source.remote-clean"
       ],
-      "display_command": "cargo +nightly fuzz run g711_unpack --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
+      "display_command": "cargo +nightly-2026-12-28 fuzz run g711_unpack --fuzz-dir {workspace}/crates/media/fuzz --target x86_64-unknown-linux-gnu -- -runs=1000 -max_total_time=10",
       "estimated_seconds": 1,
       "executor": "argv",
       "expected_outputs": [

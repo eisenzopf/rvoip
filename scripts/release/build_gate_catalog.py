@@ -18,6 +18,11 @@ SOURCE = Path(
     "crates/sip/rvoip-sip/docs/releases/beta/20260724T231400Z/gate-results.json"
 )
 OUTPUT = Path("scripts/release/gates.json")
+# The fuzz builds need a nightly compiler. It is pinned, because a new nightly
+# can reject a dependency: the one of 2026-12-29 doesn't compile asn1-rs 0.7.2.
+# To move it, change the date here, in scripts/ci/run_checks.py and in the
+# workflows that install it, then run this script again.
+FUZZ_TOOLCHAIN = "nightly-2026-12-28"
 LEGACY_UNSTRUCTURED = {
     "source.clean-start",
     "source.canonical-2k",
@@ -387,7 +392,7 @@ for _suffix, _target in {**FUZZ_TARGETS, **AMR_FUZZ_TARGETS}.items():
     )
     COMMAND_OVERRIDES[f"security.fuzz-{_suffix}"] = [
         "cargo",
-        "+nightly",
+        f"+{FUZZ_TOOLCHAIN}",
         "fuzz",
         "run",
         _target,
@@ -656,6 +661,12 @@ def legacy_gate(record: dict[str, Any], records: list[dict[str, Any]], packages:
     }
 
 
+# Limits for crates whose tests don't fit safely in the usual hour. rvoip-sip
+# takes about 45 minutes on a hosted runner. On a slow one it was stopped at 60,
+# after every test had passed.
+CORE_GATE_TIMEOUT_MINUTES = {"rvoip-sip": 90}
+
+
 def core_gate(package: dict[str, Any], root: Path, weights: dict[str, int]) -> dict[str, Any]:
     name = package["name"]
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -681,7 +692,7 @@ def core_gate(package: dict[str, Any], root: Path, weights: dict[str, int]) -> d
         "working_directory": ".",
         "dependencies": ["source.remote-clean"],
         "resource_class": "github-standard",
-        "timeout_minutes": 60,
+        "timeout_minutes": CORE_GATE_TIMEOUT_MINUTES.get(name, 60),
         "retry_on_exit_codes": [75],
         "max_infrastructure_retries": 1,
         "affected_crates": [name],
@@ -1154,7 +1165,7 @@ def security_gates() -> list[dict[str, Any]]:
                 executor="argv",
                 command=[
                     "cargo",
-                    "+nightly",
+                    f"+{FUZZ_TOOLCHAIN}",
                     "fuzz",
                     "run",
                     target,

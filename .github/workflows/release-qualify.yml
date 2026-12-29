@@ -284,7 +284,7 @@ jobs:
         if: matrix.needs_nightly
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
 
       - name: Install cargo-fuzz
         if: matrix.needs_nightly

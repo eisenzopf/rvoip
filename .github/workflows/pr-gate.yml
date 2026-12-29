@@ -210,7 +210,7 @@ jobs:
         if: matrix.gate == 'release-tooling'
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-12-28
 
       - name: Install cargo-fuzz for release fuzz validation
         if: matrix.gate == 'release-tooling'

@@ -263,6 +263,19 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("run_checks.py sip-integration", text)
         self.assertIn("--job 'sip-tests=${{ needs.sip-tests.result }}'", text)
 
+    def test_every_fuzz_build_uses_the_same_pinned_nightly(self) -> None:
+        catalog = (ROOT / "scripts/release/build_gate_catalog.py").read_text()
+        pinned = re.search(r'^FUZZ_TOOLCHAIN = "(nightly-\d{4}-\d\d-\d\d)"$', catalog, re.M)
+        self.assertIsNotNone(pinned)
+        for name in ("main-ci", "pr-gate", "release-qualify"):
+            text = (ROOT / f".github/workflows/{name}.yml").read_text()
+            self.assertEqual(
+                re.findall(r"toolchain: (nightly\S*)", text), [pinned[1]], name
+            )
+        for name in ("ci/run_checks.py", "release/gates.json"):
+            text = (ROOT / "scripts" / name).read_text()
+            self.assertEqual(set(re.findall(r"\+(nightly[\w-]*)", text)), {pinned[1]}, name)
+
     def test_main_release_tooling_installs_its_fuzz_toolchain(self) -> None:
         text = (ROOT / ".github/workflows/main-ci.yml").read_text()
         specialty = text.split("\n  specialty:\n", maxsplit=1)[1].split(

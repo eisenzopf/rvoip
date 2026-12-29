@@ -299,6 +299,11 @@ class GateFrameworkTests(unittest.TestCase):
             {gate for shard in soak_shards for gate in shard["gates"]},
         )
 
+    def test_the_sip_crate_has_time_to_finish_on_a_slow_runner(self) -> None:
+        by_id = {gate["id"]: gate for gate in self.catalog["gates"]}
+        self.assertEqual(by_id["core.rvoip-sip"]["timeout_minutes"], 90)
+        self.assertEqual(by_id["core.rvoip-sip-dialog"]["timeout_minutes"], 60)
+
     def test_release_requires_a_current_candidate_performance_evaluation(
         self,
     ) -> None:
