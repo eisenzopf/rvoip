@@ -584,6 +584,8 @@ impl RequestDispatchKind {
                     Self::RequestBuildFailed
                 } else if message.starts_with("TLS proxy flow") {
                     Self::SendFailed
+                } else if crate::manager::dialog_peers::is_peer_refused(error) {
+                    Self::AdmissionRefused
                 } else {
                     Self::Other
                 }

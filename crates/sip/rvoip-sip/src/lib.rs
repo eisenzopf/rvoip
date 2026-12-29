@@ -541,6 +541,7 @@ pub use profiled_adapter::{
     ProfiledSipAdapter, SipEgressProfilePolicy, SipEgressProfileRegistration, SipProfileSrtpPolicy,
     SipProfiledAdapterError, MAX_INSTALLED_SIP_EGRESS_PROFILES,
 };
+pub use rvoip_sip_dialog::{DialogPeerPolicy, InvalidPeerNetwork, PeerNetwork};
 /// Standalone SIP policy evaluator, enabled by the `sip-policy` feature.
 #[cfg(feature = "sip-policy")]
 pub use rvoip_sip_policy as policy;

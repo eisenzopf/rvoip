@@ -30,7 +30,7 @@ use crate::manager::transaction_integration::{
     allow_lists_update, detect_peer_100rel_support, negotiate_uas_refresh_session_timer,
     negotiate_uas_session_timer, UasSessionTimerDecision,
 };
-use crate::manager::{DialogLookup, DialogManager};
+use crate::manager::{dialog_peers::refusal_status, DialogLookup, DialogManager};
 use crate::transaction::utils::response_builders;
 use crate::transaction::TransactionKey;
 use rvoip_sip_core::types::min_se::MinSE;
@@ -235,6 +235,30 @@ impl DialogManager {
             return Ok(None);
         }
 
+        let mut peer = None;
+        let policy = if self.limits_peers() {
+            self.listener_peer_policy()
+        } else {
+            None
+        };
+        if let Some(policy) = policy {
+            match Box::pin(self.check_new_call(&policy, &request, source)).await {
+                Ok(next_hop) => {
+                    let mut own = crate::dialog::peer_policy::DialogPeer::new(policy);
+                    own.answered = Some(source.ip());
+                    own.next_hop = next_hop;
+                    peer = Some(Box::new(own));
+                }
+                Err(error) => {
+                    let status = refusal_status(&error).unwrap_or(StatusCode::Forbidden);
+                    let response = response_builders::create_response(&request, status);
+                    self.send_unowned_final_response_classified(&transaction_id, response)
+                        .await?;
+                    return Ok(None);
+                }
+            }
+        }
+
         // Create early dialog
         let dialog_id = match self.create_early_dialog_from_invite(&request).await {
             Ok(dialog_id) => dialog_id,
@@ -275,6 +299,7 @@ impl DialogManager {
         };
 
         if let Ok(mut dialog) = self.get_dialog_mut(&dialog_id) {
+            dialog.peer = peer;
             dialog.peer_supports_100rel = peer_supports_100rel;
             dialog.invite_cseq = invite_cseq;
             dialog.session_expires_secs = negotiated_session_secs;
@@ -398,6 +423,16 @@ impl DialogManager {
                 .await?;
             self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
             return Ok(None);
+        }
+        if self.limits_peers() {
+            let checked = Box::pin(self.check_offered_target(&dialog_id, &request)).await;
+            if let Some(status) = checked.err().as_ref().and_then(refusal_status) {
+                let response = response_builders::create_response(&request, status);
+                self.send_unowned_final_response_classified(&transaction_id, response)
+                    .await?;
+                self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+                return Ok(None);
+            }
         }
 
         if owner == InviteCausalOwner::AcknowledgedSession {

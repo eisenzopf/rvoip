@@ -1979,6 +1979,7 @@ impl DialogManager {
             )),
             resolver: Arc::new(std::sync::RwLock::new(None)),
         };
+        manager.install_peer_gate_if_configured();
 
         // Transaction primary delivery is followed by this manager's own
         // (optionally sharded) queue. Tell compact Timer J/K cleanup to retain
@@ -4192,6 +4193,7 @@ impl DialogManager {
         if let Ok(mut guard) = self.config.write() {
             *guard = Some(config);
         }
+        self.install_peer_gate_if_configured();
     }
 
     /// Get a clone of the current configuration (if any).
@@ -5442,6 +5444,21 @@ mod outbound_flow_handler_tests {
         *manager.session_coordinator.write().await = Some(sc_tx);
 
         (manager, sc_rx)
+    }
+
+    #[tokio::test]
+    async fn only_a_configured_address_policy_installs_the_gate() {
+        let (mut manager, _events) = make_manager().await;
+        let local = "127.0.0.1:5060".parse().unwrap();
+        assert!(!manager.limits_peers());
+        manager.set_config(crate::config::DialogManagerConfig::hybrid(local).build());
+        assert!(!manager.limits_peers(), "no policy, so nothing to check");
+        manager.set_config(
+            crate::config::DialogManagerConfig::hybrid(local)
+                .with_dialog_peers(Some(crate::dialog::DialogPeerPolicy::default()))
+                .build(),
+        );
+        assert!(manager.limits_peers());
     }
 
     async fn make_recording_manager() -> (DialogManager, Arc<CancelRecordingTransport>) {

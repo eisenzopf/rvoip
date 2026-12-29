@@ -97,6 +97,7 @@ pub mod key;
 mod lifecycle_scheduler;
 pub mod logic;
 pub mod overload;
+pub(crate) mod peer_gate;
 pub mod runner;
 pub mod safe_diagnostics;
 pub(crate) mod slot_cleanup;

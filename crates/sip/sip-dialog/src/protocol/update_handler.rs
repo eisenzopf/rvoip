@@ -25,7 +25,9 @@ use crate::events::SessionCoordinationEvent;
 use crate::manager::transaction_integration::{
     allow_lists_update, negotiate_uas_refresh_session_timer, UasSessionTimerDecision,
 };
-use crate::manager::{DialogManager, SessionCoordinator, SourceExtractor};
+use crate::manager::{
+    dialog_peers::refusal_status, DialogManager, SessionCoordinator, SourceExtractor,
+};
 use crate::transaction::utils::response_builders;
 use rvoip_sip_core::types::min_se::MinSE;
 use rvoip_sip_core::{Request, StatusCode, TypedHeader};
@@ -136,6 +138,16 @@ impl DialogManager {
         // around for retransmission. Required because UPDATE responses must
         // echo the UPDATE's Via/branch per RFC 3261 §17.2.
         self.link_transaction_to_dialog_indexed(&transaction_id, &dialog_id);
+        if self.limits_peers() {
+            let checked = Box::pin(self.check_offered_target(&dialog_id, &request)).await;
+            if let Some(status) = checked.err().as_ref().and_then(refusal_status) {
+                let response = response_builders::create_response(&request, status);
+                self.send_unowned_final_response_classified(&transaction_id, response)
+                    .await?;
+                self.retire_unowned_response_indexes(&dialog_id, &transaction_id);
+                return Ok(());
+            }
+        }
         self.pending_response_transaction_by_dialog
             .insert(dialog_id.clone(), transaction_id.clone());
 
@@ -169,13 +181,14 @@ mod exact_update_response_tests {
         assert!(source.contains("StatusCode::CallOrTransactionDoesNotExist"));
         assert!(source.contains("StatusCode::ServiceUnavailable"));
         // RFC 4028 §9: the 422 for a refresh below our Min-SE is the third
-        // exact, classified final response this handler authors itself.
+        // exact, classified final response this handler authors itself. The
+        // refusal of an address outside the peer policy is the fourth.
         assert!(source.contains("StatusCode::SessionIntervalTooSmall"));
         assert_eq!(
             source
                 .matches("send_unowned_final_response_classified")
                 .count(),
-            3
+            4
         );
         let dispatch_failure = source
             .split("if self.notify_session_layer(event).await.is_err()")
