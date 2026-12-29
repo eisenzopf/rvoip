@@ -2357,3 +2357,660 @@ async fn recording_participant_provenance_follows_each_vcon_link() {
         );
     }
 }
+
+// --- Transcription leg pump: scripted provider ------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScriptPush {
+    Accept,
+    /// Never finishes a push.
+    BlockForever,
+    /// Fails a push with an empty payload, as a provider that ends on one would.
+    RejectEmpty,
+    /// Fails every push, after recording that it did.
+    RejectAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ScriptNext {
+    /// Never returns.
+    Pending,
+    /// One result that is only available after a push has failed.
+    AfterFailedPush,
+    /// One result, available once a push has started (never before).
+    AfterPush,
+    /// One result that appears only once `close` has been called, then `None`.
+    FinalOnClose,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Script {
+    push: ScriptPush,
+    next: ScriptNext,
+    /// `open_stream` never returns.
+    hang_open: bool,
+    /// `open_stream` returns the stream after this delay.
+    open_delay: Duration,
+    /// `close` takes this long before it returns.
+    close_delay: Duration,
+    /// `close` never returns.
+    close_hang: bool,
+    /// `open_stream` fails, after `open_delay`.
+    open_error: bool,
+    /// `open_stream` panics, after `open_delay`.
+    open_panic: bool,
+}
+
+impl Script {
+    fn new(push: ScriptPush, next: ScriptNext) -> Self {
+        Self {
+            push,
+            next,
+            hang_open: false,
+            open_delay: Duration::ZERO,
+            close_delay: Duration::ZERO,
+            close_hang: false,
+            open_error: false,
+            open_panic: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScriptState {
+    opened: std::sync::atomic::AtomicUsize,
+    close_started: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicUsize,
+    closed_flag: std::sync::atomic::AtomicBool,
+    failed_push: std::sync::atomic::AtomicBool,
+    yielded: std::sync::atomic::AtomicBool,
+    pushes: Mutex<Vec<usize>>,
+}
+
+struct ScriptedAsr {
+    script: Script,
+    state: Arc<ScriptState>,
+}
+
+struct ScriptedStream {
+    script: Script,
+    state: Arc<ScriptState>,
+}
+
+fn scripted_result(text: &str) -> rvoip_harness::AsrResult {
+    rvoip_harness::AsrResult {
+        stream_id: StreamId::new(),
+        speaker: None,
+        text: text.into(),
+        confidence: 1.0,
+        is_final: true,
+    }
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrProvider for ScriptedAsr {
+    async fn open_stream(
+        &self,
+        _: ConnectionId,
+        _: rvoip_harness::AsrConfig,
+    ) -> RvResult<Box<dyn rvoip_harness::AsrStream>> {
+        TeardownProbe::bump(&self.state.opened);
+        if self.script.hang_open {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(self.script.open_delay).await;
+        if self.script.open_panic {
+            panic!("fake open panic");
+        }
+        if self.script.open_error {
+            return Err(RvoipError::InvalidState("fake open failure"));
+        }
+        Ok(Box::new(ScriptedStream {
+            script: self.script,
+            state: self.state.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl rvoip_harness::AsrStream for ScriptedStream {
+    async fn push(&self, frame: MediaFrame) -> RvResult<()> {
+        self.state.pushes.lock().unwrap().push(frame.payload.len());
+        match self.script.push {
+            ScriptPush::Accept => Ok(()),
+            ScriptPush::BlockForever => std::future::pending().await,
+            ScriptPush::RejectEmpty if frame.payload.is_empty() => {
+                Err(RvoipError::InvalidState("empty payload"))
+            }
+            ScriptPush::RejectEmpty => Ok(()),
+            ScriptPush::RejectAll => {
+                self.state
+                    .failed_push
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(RvoipError::InvalidState("fake push failure"))
+            }
+        }
+    }
+    async fn next(&self) -> Option<rvoip_harness::AsrResult> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.script.next {
+            ScriptNext::Pending => std::future::pending().await,
+            ScriptNext::AfterPush => loop {
+                if !self.state.yielded.load(SeqCst) && !self.state.pushes.lock().unwrap().is_empty()
+                {
+                    self.state.yielded.store(true, SeqCst);
+                    return Some(scripted_result("heard"));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            },
+            ScriptNext::AfterFailedPush => loop {
+                if !self.state.yielded.load(SeqCst) && self.state.failed_push.load(SeqCst) {
+                    self.state.yielded.store(true, SeqCst);
+                    return Some(scripted_result("last"));
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            },
+            ScriptNext::FinalOnClose => loop {
+                if self.state.closed_flag.load(SeqCst) {
+                    if !self.state.yielded.swap(true, SeqCst) {
+                        return Some(scripted_result("goodbye"));
+                    }
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            },
+        }
+    }
+    async fn close(&self) -> RvResult<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        TeardownProbe::bump(&self.state.close_started);
+        tokio::time::sleep(self.script.close_delay).await;
+        if self.script.close_hang {
+            std::future::pending::<()>().await;
+        }
+        TeardownProbe::bump(&self.state.closed);
+        self.state.closed_flag.store(true, SeqCst);
+        Ok(())
+    }
+}
+
+/// A fixture whose "scripted" ASR provider behaves as `script` says. The
+/// inbound feeder from `ai_fixture` keeps frames coming.
+async fn scripted_fixture(script: Script) -> (AiFixture, Arc<ScriptState>) {
+    let fx = ai_fixture(BlockAt::Next, CloseMode::Ok, None).await;
+    fx.orch
+        .set_provider_teardown_timeout(Duration::from_millis(300));
+    let state = Arc::new(ScriptState::default());
+    fx.orch.register_asr_provider(
+        "scripted",
+        Arc::new(ScriptedAsr {
+            script,
+            state: state.clone(),
+        }),
+    );
+    (fx, state)
+}
+
+/// Texts of the `TranscriptTurn` events received so far.
+fn turn_texts(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<String> {
+    let mut texts = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::TranscriptTurn { text, .. } = event {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+/// Reasons of the `TranscriptionFailed` events received so far.
+fn transcription_failures(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+) -> Vec<rvoip_core::events::TranscriptionFailure> {
+    let mut reasons = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Event::TranscriptionFailed { reason, .. } = event {
+            reasons.push(reason);
+        }
+    }
+    reasons
+}
+
+#[tokio::test]
+async fn stop_reads_the_final_result_a_provider_finalizes_on_close() {
+    let (fx, state) =
+        scripted_fixture(Script::new(ScriptPush::Accept, ScriptNext::FinalOnClose)).await;
+    let mut events = fx.orch.subscribe_events();
+    let tid = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the stream to open", || {
+        TeardownProbe::get(&state.opened) == 1
+    })
+    .await;
+
+    fx.orch.stop_transcription(tid).await.unwrap();
+    assert_eq!(turn_texts(&mut events), vec!["goodbye".to_string()]);
+    assert_eq!(TeardownProbe::get(&state.closed), 1);
+}
+
+#[tokio::test]
+async fn end_of_audio_reads_the_final_result_a_provider_finalizes_on_close() {
+    let (fx, state) =
+        scripted_fixture(Script::new(ScriptPush::Accept, ScriptNext::FinalOnClose)).await;
+    let mut events = fx.orch.subscribe_events();
+    fx.orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the stream to open", || {
+        TeardownProbe::get(&state.opened) == 1
+    })
+    .await;
+
+    fx.stream.close_inbound();
+    wait_until("the stream to close", || {
+        TeardownProbe::get(&state.closed) == 1
+    })
+    .await;
+    wait_until("the final result", || {
+        turn_texts(&mut events).contains(&"goodbye".to_string())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_returns_within_the_teardown_bound_when_next_never_returns() {
+    let (fx, state) = scripted_fixture(Script::new(ScriptPush::Accept, ScriptNext::Pending)).await;
+    let tid = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the stream to open", || {
+        TeardownProbe::get(&state.opened) == 1
+    })
+    .await;
+
+    let started = tokio::time::Instant::now();
+    fx.orch.stop_transcription(tid).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(TeardownProbe::get(&state.closed), 1);
+}
+
+#[tokio::test]
+async fn results_are_read_while_a_push_is_pending() {
+    let (fx, state) =
+        scripted_fixture(Script::new(ScriptPush::BlockForever, ScriptNext::AfterPush)).await;
+    let mut events = fx.orch.subscribe_events();
+    let tid = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the first push to start", || {
+        !state.pushes.lock().unwrap().is_empty()
+    })
+    .await;
+
+    // The push never finishes, yet the result the provider already has is
+    // reported.
+    wait_until("the result to arrive during the push", || {
+        turn_texts(&mut events).contains(&"heard".to_string())
+    })
+    .await;
+    fx.orch.stop_transcription(tid).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_hung_open_stream_fails_start_within_the_teardown_bound() {
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.hang_open = true;
+    let (fx, _state) = scripted_fixture(script).await;
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        fx.orch
+            .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted"),
+    )
+    .await
+    .expect("start returns within the bound instead of waiting for open_stream");
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(fx.orch.transcription_count(), 0);
+}
+
+#[tokio::test]
+async fn a_stream_opened_after_the_bound_is_closed_once() {
+    // The bound is 300 ms. The start gives up at 300 ms, and the tracked
+    // cleanup waits one more bound (to about 600 ms) for the open. A 400 ms
+    // open lands after the start gave up and inside that window, with margin
+    // on both sides.
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.open_delay = Duration::from_millis(400);
+    let (fx, state) = scripted_fixture(script).await;
+    let result = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await;
+    assert!(result.is_err(), "start gives up at the bound: {result:?}");
+    assert_eq!(fx.orch.transcription_count(), 0);
+
+    wait_until("the late stream to close", || {
+        TeardownProbe::get(&state.closed) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(TeardownProbe::get(&state.opened), 1);
+    assert_eq!(TeardownProbe::get(&state.closed), 1, "closed exactly once");
+}
+
+#[tokio::test]
+async fn an_empty_payload_is_not_pushed_to_the_provider() {
+    let (fx, state) =
+        scripted_fixture(Script::new(ScriptPush::RejectEmpty, ScriptNext::Pending)).await;
+    let mut events = fx.orch.subscribe_events();
+    let tid = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the first push", || {
+        !state.pushes.lock().unwrap().is_empty()
+    })
+    .await;
+
+    fx.stream
+        .inbound()
+        .send(MediaFrame {
+            payload: Bytes::new(),
+            ..playback_test_frame()
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !state.pushes.lock().unwrap().contains(&0),
+        "an empty payload reached the provider"
+    );
+    assert!(transcription_failures(&mut events).is_empty());
+    fx.orch.stop_transcription(tid).await.unwrap();
+}
+
+#[tokio::test]
+async fn results_already_produced_are_read_after_a_push_error() {
+    let (fx, _state) = scripted_fixture(Script::new(
+        ScriptPush::RejectAll,
+        ScriptNext::AfterFailedPush,
+    ))
+    .await;
+    let mut events = fx.orch.subscribe_events();
+    fx.orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    wait_until(
+        "the push failure and the result produced before the stop",
+        || {
+            while let Ok(event) = events.try_recv() {
+                seen.push(event);
+            }
+            seen.iter()
+                .any(|e| matches!(e, Event::TranscriptionFailed { .. }))
+                && seen
+                    .iter()
+                    .any(|e| matches!(e, Event::TranscriptTurn { text, .. } if text == "last"))
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_drain_waits_for_a_stop_that_is_still_closing_the_stream() {
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.close_delay = Duration::from_millis(150);
+    let (fx, state) = scripted_fixture(script).await;
+    let tid = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the stream to open", || {
+        TeardownProbe::get(&state.opened) == 1
+    })
+    .await;
+
+    let stop = tokio::spawn({
+        let orch = fx.orch.clone();
+        async move { orch.stop_transcription(tid).await }
+    });
+    wait_until("close to start", || {
+        TeardownProbe::get(&state.close_started) == 1
+    })
+    .await;
+
+    fx.orch.drain_transcriptions().await;
+    assert_eq!(
+        TeardownProbe::get(&state.closed),
+        1,
+        "the drain returned before the stop's close finished"
+    );
+    stop.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_tap_failure_closes_the_stream_within_the_teardown_bound() {
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.close_hang = true;
+    let (fx, state) = scripted_fixture(script).await;
+    // The media route ends before the tap attaches, so start fails after
+    // it has opened the stream.
+    fx.stream.close_inbound();
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        fx.orch
+            .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted"),
+    )
+    .await
+    .expect("a failed start does not wait for an unbounded close");
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        TeardownProbe::get(&state.opened),
+        1,
+        "the stream was opened"
+    );
+}
+
+#[tokio::test]
+async fn a_drain_cancels_a_start_blocked_in_open_stream() {
+    let (fx, release) = gated_fixture().await;
+    let start = tokio::spawn({
+        let orch = fx.orch.clone();
+        let connid = fx.connid.clone();
+        async move {
+            orch.start_transcription(RecordingTarget::Connection(connid), "gated")
+                .await
+        }
+    });
+    let probe = fx.probe.clone();
+    wait_until("open_stream to start", || {
+        TeardownProbe::get(&probe.opened) == 1
+    })
+    .await;
+
+    let drain = tokio::spawn({
+        let orch = fx.orch.clone();
+        async move { orch.drain_transcriptions().await }
+    });
+    // The drain does not wait for the provider's open: the start gives up.
+    let start_result = tokio::time::timeout(Duration::from_secs(1), start)
+        .await
+        .expect("the drain cancels the start instead of waiting for open_stream")
+        .unwrap();
+    assert!(matches!(start_result, Err(RvoipError::InvalidState(_))));
+
+    // The drain still waits for the open that is in flight, then closes the
+    // stream it yields, exactly once.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !drain.is_finished(),
+        "the drain waits for the open in flight"
+    );
+    release.add_permits(1);
+    assert_eq!(drain.await.unwrap(), 0);
+    assert_eq!(
+        TeardownProbe::get(&fx.probe.closed),
+        1,
+        "stream closed once"
+    );
+}
+
+/// Set when tokio reports a `JoinHandle` polled after its output was taken.
+static JOIN_HANDLE_POLLED_AFTER_COMPLETION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Install (once) a panic hook that records that panic and then runs the
+/// previous hook, so the panic is still reported as usual.
+fn watch_for_join_handle_reuse() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|text| text.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            if message.contains("JoinHandle polled after completion") {
+                JOIN_HANDLE_POLLED_AFTER_COMPLETION
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            previous(info);
+        }));
+    });
+}
+
+#[tokio::test]
+async fn a_failed_open_is_reported_without_polling_its_finished_task_again() {
+    watch_for_join_handle_reuse();
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.open_error = true;
+    let (fx, _state) = scripted_fixture(script).await;
+
+    let result = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await;
+    assert!(
+        matches!(result, Err(RvoipError::InvalidState("fake open failure"))),
+        "{result:?}"
+    );
+    // The drain waits for the tracked cleanup of the failed open.
+    fx.orch.drain_transcriptions().await;
+    assert!(
+        !JOIN_HANDLE_POLLED_AFTER_COMPLETION.load(std::sync::atomic::Ordering::SeqCst),
+        "the finished open task was polled again"
+    );
+}
+
+#[tokio::test]
+async fn a_panicking_open_is_reported_without_polling_its_finished_task_again() {
+    watch_for_join_handle_reuse();
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.open_panic = true;
+    let (fx, _state) = scripted_fixture(script).await;
+
+    let result = fx
+        .orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(RvoipError::AdmissionRejected("ASR stream did not open"))
+        ),
+        "{result:?}"
+    );
+    fx.orch.drain_transcriptions().await;
+    assert!(
+        !JOIN_HANDLE_POLLED_AFTER_COMPLETION.load(std::sync::atomic::Ordering::SeqCst),
+        "the finished open task was polled again"
+    );
+}
+
+#[tokio::test]
+async fn a_drain_that_wins_against_an_open_still_closes_the_stream_once() {
+    let mut script = Script::new(ScriptPush::Accept, ScriptNext::Pending);
+    script.open_delay = Duration::from_millis(150);
+    let (fx, state) = scripted_fixture(script).await;
+    let start = tokio::spawn({
+        let orch = fx.orch.clone();
+        let connid = fx.connid.clone();
+        async move {
+            orch.start_transcription(RecordingTarget::Connection(connid), "scripted")
+                .await
+        }
+    });
+    wait_until("open_stream to start", || {
+        TeardownProbe::get(&state.opened) == 1
+    })
+    .await;
+
+    // The drain begins while the open is still in flight, so it wins.
+    fx.orch.drain_transcriptions().await;
+    assert!(matches!(
+        start.await.unwrap(),
+        Err(RvoipError::InvalidState(_))
+    ));
+    assert_eq!(
+        TeardownProbe::get(&state.closed),
+        1,
+        "the stream that opened after the drain began is closed once"
+    );
+}
+
+#[tokio::test]
+async fn a_hangup_reads_the_final_result_a_provider_finalizes_on_close() {
+    let (fx, state) =
+        scripted_fixture(Script::new(ScriptPush::Accept, ScriptNext::FinalOnClose)).await;
+    let mut events = fx.orch.subscribe_events();
+    fx.orch
+        .start_transcription(RecordingTarget::Connection(fx.connid.clone()), "scripted")
+        .await
+        .unwrap();
+    wait_until("the stream to open", || {
+        TeardownProbe::get(&state.opened) == 1
+    })
+    .await;
+
+    fx.tx
+        .send(AdapterEvent::Ended {
+            connection_id: fx.connid.clone(),
+            reason: EndReason::Normal,
+        })
+        .await
+        .unwrap();
+    wait_until("the stream to close", || {
+        TeardownProbe::get(&state.closed) == 1
+    })
+    .await;
+    let mut seen = Vec::new();
+    wait_until("the final result after the hangup", || {
+        while let Ok(event) = events.try_recv() {
+            seen.push(event);
+        }
+        seen.iter()
+            .any(|e| matches!(e, Event::TranscriptTurn { text, .. } if text == "goodbye"))
+    })
+    .await;
+}
