@@ -1159,6 +1159,40 @@ fn assignment_still_current(service: &DualTranscriptionService, session: &Sessio
         .unwrap_or(false)
 }
 
+/// Open one leg's ASR stream. The open is bounded by the provider teardown
+/// timeout and ends early when the run stops (a stop, hangup, assignment
+/// change or drain). It runs in its own task, so an open that is abandoned
+/// still gets its stream closed if the provider answers later.
+async fn open_leg(
+    service: &DualTranscriptionService,
+    session: &SessionShared,
+    connection: ConnectionId,
+    config: AsrConfig,
+) -> Option<Box<dyn AsrStream>> {
+    let limit = service.orch.provider_teardown_timeout();
+    let provider = Arc::clone(&service.provider);
+    let mut open = tokio::spawn(async move { provider.open_stream(connection, config).await });
+    let joined = tokio::select! {
+        _ = session.stop.cancelled() => None,
+        joined = tokio::time::timeout(limit, &mut open) => Some(joined),
+    };
+    match joined {
+        Some(Ok(Ok(Ok(stream)))) => Some(stream),
+        // The provider refused the open, or the task failed.
+        Some(Ok(_)) => None,
+        // Timed out or stopped: the open is still pending. Close its stream
+        // if it ever opens, and give up on it after the same bound.
+        Some(Err(_)) | None => {
+            tokio::spawn(async move {
+                if let Ok(Ok(Ok(stream))) = tokio::time::timeout(limit, open).await {
+                    let _ = tokio::time::timeout(limit, stream.close()).await;
+                }
+            });
+            None
+        }
+    }
+}
+
 async fn run_session_into(service: Arc<DualTranscriptionService>, session: Arc<SessionShared>) {
     if session.is_terminal() {
         return;
@@ -1180,16 +1214,11 @@ async fn run_session_into(service: Arc<DualTranscriptionService>, session: Arc<S
         partial_results: true,
     };
 
-    let customer_stream = match service
-        .provider
-        .open_stream(session.customer.clone(), config.clone())
-        .await
-    {
-        Ok(stream) => stream,
-        Err(_) => {
-            session.fail("asr_open_failed");
-            return;
-        }
+    let Some(customer_stream) =
+        open_leg(&service, &session, session.customer.clone(), config.clone()).await
+    else {
+        session.fail("asr_open_failed");
+        return;
     };
     if session.is_terminal() {
         let _ = tokio::time::timeout(
@@ -1199,21 +1228,15 @@ async fn run_session_into(service: Arc<DualTranscriptionService>, session: Arc<S
         .await;
         return;
     }
-    let agent_stream = match service
-        .provider
-        .open_stream(session.agent.clone(), config)
-        .await
-    {
-        Ok(stream) => stream,
-        Err(_) => {
-            let _ = tokio::time::timeout(
-                service.orch.provider_teardown_timeout(),
-                customer_stream.close(),
-            )
-            .await;
-            session.fail("asr_open_failed");
-            return;
-        }
+    let Some(agent_stream) = open_leg(&service, &session, session.agent.clone(), config).await
+    else {
+        let _ = tokio::time::timeout(
+            service.orch.provider_teardown_timeout(),
+            customer_stream.close(),
+        )
+        .await;
+        session.fail("asr_open_failed");
+        return;
     };
     if session.is_terminal() {
         let _ = tokio::time::timeout(

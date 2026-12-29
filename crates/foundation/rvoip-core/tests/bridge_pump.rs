@@ -5810,6 +5810,8 @@ mod dual_transcription_tests {
     struct ScriptedAsrProvider {
         streams: StdMutex<HashMap<ConnectionId, Arc<ScriptedStream>>>,
         fail_open: StdMutex<HashSet<ConnectionId>>,
+        hang_open: StdMutex<HashSet<ConnectionId>>,
+        opens: StdMutex<usize>,
     }
 
     impl ScriptedAsrProvider {
@@ -5825,6 +5827,15 @@ mod dual_transcription_tests {
         fn fail_open(&self, connection: ConnectionId) {
             self.fail_open.lock().unwrap().insert(connection);
         }
+
+        /// The provider accepts the open call and never answers it.
+        fn hang_open(&self, connection: ConnectionId) {
+            self.hang_open.lock().unwrap().insert(connection);
+        }
+
+        fn open_attempts(&self) -> usize {
+            *self.opens.lock().unwrap()
+        }
     }
 
     #[async_trait]
@@ -5834,6 +5845,10 @@ mod dual_transcription_tests {
             conn: ConnectionId,
             _config: AsrConfig,
         ) -> rvoip_core::error::Result<Box<dyn AsrStream>> {
+            *self.opens.lock().unwrap() += 1;
+            if self.hang_open.lock().unwrap().contains(&conn) {
+                return std::future::pending().await;
+            }
             if self.fail_open.lock().unwrap().contains(&conn) {
                 return Err(RvoipError::AdmissionRejected("scripted asr open failure"));
             }
@@ -7153,5 +7168,68 @@ mod dual_transcription_tests {
             .expect_err("a draining service refuses new starts");
         assert_eq!(refused.code, StartErrorCode::Draining);
         assert_eq!(refused.code_u16(), 503);
+    }
+
+    #[tokio::test]
+    async fn hung_stream_open_fails_the_run_within_the_teardown_timeout() {
+        let (orch, _sa, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-ho", "as-ho").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        provider.hang_open(conn_a.clone());
+        let _agent_asr = provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service =
+            DualTranscriptionService::new(Arc::clone(&orch), source.clone(), provider.clone());
+        orch.set_provider_teardown_timeout(Duration::from_millis(300));
+
+        accepted(
+            service
+                .start(request("call-ho", "as-ho", "p1", "kho"), sink)
+                .await
+                .expect("start"),
+        );
+        let failed = wait_for(&mut events, |event| {
+            matches!(event, TranscriptionEvent::Failed { .. })
+        })
+        .await;
+        assert!(
+            matches!(&failed, TranscriptionEvent::Failed { reason, .. } if reason == "asr_open_failed"),
+            "unexpected terminal event: {failed:?}"
+        );
+        assert_eq!(service.status("call-ho").state, RunState::Failed.as_str());
+    }
+
+    #[tokio::test]
+    async fn drain_does_not_wait_for_a_hung_stream_open() {
+        let (orch, _sa, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-hd", "as-hd").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        provider.hang_open(conn_a.clone());
+        let _agent_asr = provider.register(conn_b.clone());
+        let (sink, _events) = TestSink::pair();
+        let service =
+            DualTranscriptionService::new(Arc::clone(&orch), source.clone(), provider.clone());
+        orch.set_provider_teardown_timeout(Duration::from_secs(2));
+
+        accepted(
+            service
+                .start(request("call-hd", "as-hd", "p1", "khd"), sink)
+                .await
+                .expect("start"),
+        );
+        // The run is inside the hung open before the drain begins.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while provider.open_attempts() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the run reached the provider open");
+
+        assert_eq!(
+            orch.drain_transcriptions().await,
+            0,
+            "a drain must end a run that is waiting in a provider open"
+        );
     }
 }
