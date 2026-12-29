@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## 0.6.3 — 2026-12-29
+
+### Fixed
+
+- A SIP application can now limit a call to the addresses of its carrier with
+  `Config::dialog_peers`. Requests from other sources are refused, and a peer can
+  no longer direct our requests or audio to an internal machine. The setting is
+  off by default. List the carrier's networks before you turn it on. (#725)
+
+- A WebRTC audio packet with an empty payload no longer reaches transcription or
+  AI attachments as an audio frame. Before, a provider that rejected an empty
+  frame stopped the transcription with a generic push failure, about every five
+  seconds on a Chromium leg. (#729)
+
+- Parsing a `WWW-Authenticate` header with a folded line no longer keeps a copy
+  of the value in memory for the life of the process. (#733)
+
+- A SIP message with a host name that ends in two dots is now refused with a
+  parse error instead of a panic in the parser. (#736)
+
+- A transcription no longer loses its final text when it stops, the call hangs up or the audio ends. A provider that hangs while opening a stream no longer blocks starting or draining a transcription, and a stream that opens late is closed. Empty audio frames are no longer sent to the transcription provider. In a per-member Session transcription, one member's ended audio now stops only that member's transcript. (#738)
+
+- Reading the expiry or preference of a contact, as for every answer to a
+  REGISTER, no longer keeps memory for the life of the process. (#739)
+
 ## 0.6.2 — 2026-12-28
 
 ### Fixed

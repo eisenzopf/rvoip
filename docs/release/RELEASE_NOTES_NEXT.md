@@ -1,7 +1,7 @@
-# rvoip 0.6.2 Release Notes
+# rvoip 0.6.3 Release Notes
 
 <!-- hand-written:summary:start -->
-rvoip 0.6.2 is a fix release. It fixes SIP calls that stayed silent, were hung up or missed a hold; a WebRTC memory leak; and a recording that could block a call under load. It adds no features, and code written for 0.6.1 compiles without changes. Read Compatibility for the behaviours that change.
+rvoip 0.6.3 is a fix release. Transcriptions keep their last words, two memory leaks in the SIP parser are closed, and a malformed host name no longer makes the parser panic. It also adds one opt-in setting that limits a SIP call to known addresses. Read Compatibility for the behaviours that change.
 
 The workspace publishes all 50 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,12 +9,12 @@ The workspace publishes all 50 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- Memory: a closed WebRTC peer connection is now freed once the application drops its handles. Before, each one stayed in memory until the process ended.
-- Session refresh: the answer to a re-INVITE refresh is ACKed at once, so the other side no longer hangs up a healthy call.
-- Late answers: a phone picked up seconds after its dial was cancelled now gets the ACK and BYE that end the call, instead of silence.
-- Hold: an SDP offer with the address 0.0.0.0 puts the call on hold, as older phones mean it. Offers with ICE are not affected.
-- Recording: starting a recording under load can no longer block the call and everybody joining it.
-- Audio: a lost packet no longer changes how later losses are filled, or stops playout at the start of a stream.
+- Memory: reading the expiry or preference of a contact, as for every answer to a REGISTER, no longer keeps memory for the life of the process. Neither does a `WWW-Authenticate` header with a folded line.
+- Parser: a SIP message with a host name that ends in two dots is refused with a parse error instead of a panic.
+- Transcription: the final text is no longer lost when a transcription stops, the call hangs up or the audio ends. A provider that hangs while opening a stream no longer blocks the start.
+- Group transcription: when one member's audio ends, only that member's transcript stops.
+- WebRTC: an audio packet with an empty payload no longer reaches a transcription or AI provider, where it could stop the transcription.
+- SIP: `Config::dialog_peers` can limit a call to the addresses of your carrier. It is off by default.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -31,11 +31,11 @@ results, and fresh/reused evidence.
 
 ## Performance evaluation
 
-**NOT RUN for 0.6.2.** The shorter path intentionally omits benchmarks, load,
+**NOT RUN for 0.6.3.** The shorter path intentionally omits benchmarks, load,
 long-running soak/fuzz campaigns, and extended external interoperability jobs.
 The [published 0.6.0 notes](https://github.com/eisenzopf/rvoip/blob/v0.6.0/docs/release/RELEASE_NOTES_NEXT.md)
 give the last measured results; they are not a new performance measurement of
-0.6.2. General-user 10,000 CPS full-media capability remains outside this
+0.6.3. General-user 10,000 CPS full-media capability remains outside this
 release's claims.
 
 ## Interoperability
@@ -57,14 +57,17 @@ not the live service.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-0.6.2 is source-compatible with 0.6.1.
+0.6.3 is source-compatible with 0.6.2.
 
 These behaviours change:
 
-- A SIP offer with the connection address 0.0.0.0 and no ICE is treated as a hold. Before, it was answered with `sendrecv`. (#712)
-- An ICE offer with the address 0.0.0.0, port 9 and listed candidates now uses ICE. Before, ICE was turned off for that call. (#712)
-- A 422 Session Interval Too Small that demands more than one day is no longer followed. A new call then fails with 422, and a refresh keeps the agreed interval. (#728)
-- `write_rtcp` on a received WebRTC track returns `ErrBufferFull` or `ErrClosedPipe`. Code that matched `Error::Other` for these cases needs the new variants. (#720)
+- Starting a transcription fails if the provider does not open its stream within the provider teardown timeout, 5 seconds by default. Before, it waited without a limit. `Orchestrator::set_provider_teardown_timeout` changes the limit. (#738)
+- Stopping a transcription reads the provider's last results first, within the same limit, so final text can arrive after the stop was requested. (#738)
+- In a per-member Session transcription, the end of one member's audio no longer ends the transcription for the others. (#738)
+- A transcription provider no longer receives empty audio frames, and an empty WebRTC audio packet no longer reaches an AI attachment. (#729, #738)
+- A SIP message with a host name that ends in two dots is refused. (#736)
+
+`Config::dialog_peers` changes nothing until you set it. Many carriers answer from other machines than the one that was dialled, so list their networks before you turn it on. It can't be combined with ICE. (#725)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
@@ -75,38 +78,27 @@ migrations in the historical 0.5.0 changelog.
 
 ### Fixed
 
-- A phone that is picked up seconds after its dial was cancelled now gets the
-  ACK and the BYE that end the call. Before, `SipAdapter` forgot a cancelled
-  dial after two seconds, and the person who picked up heard silence until the
-  phone gave up. (#710)
-- The 2xx to a session refresh by re-INVITE is now ACKed as soon as it arrives.
-  Before, only a repeated 2xx was ACKed, so a peer could wait for the ACK and
-  hang up a healthy call. (#711)
-- An SDP offer with the connection address 0.0.0.0 now puts the call on hold, as
-  older phones mean it (RFC 3264 section 8.4). Before, it was answered with
-  `sendrecv`. An offer with ICE is not a hold: there, 0.0.0.0 with port 9 means
-  that the address is not known yet, and ICE now goes on even when the offer also
-  lists candidates (RFC 8839 section 4.2.5). (#712)
-- `write_rtcp` on a received WebRTC track now returns `ErrBufferFull` when its
-  queue is full and `ErrClosedPipe` when the connection has ended. Before, both
-  were `Error::Other` with a debug string. (#720)
-- Starting a recording no longer holds the Session while it waits for its
-  Conversation. Under load, this could stop the recording, a closing Conversation
-  and everybody joining the call for good. (#721)
-- A closed WebRTC peer connection is now freed once the application drops its
-  handles. Before, each one stayed in memory until the process ended. (#722)
-- A lost audio packet no longer changes the frame size that later losses are
-  filled with. A loss between two packets with the same timestamp at the start
-  of a stream no longer stops its playout. (#726)
-- A 422 Session Interval Too Small that demands more than one day between
-  session refreshes is no longer followed. Before, any value was accepted, and
-  the call ran with a session timer that never came due. (#728)
+- A SIP application can now limit a call to the addresses of its carrier with
+  `Config::dialog_peers`. Requests from other sources are refused, and a peer can
+  no longer direct our requests or audio to an internal machine. The setting is
+  off by default. List the carrier's networks before you turn it on. (#725)
+- A WebRTC audio packet with an empty payload no longer reaches transcription or
+  AI attachments as an audio frame. Before, a provider that rejected an empty
+  frame stopped the transcription with a generic push failure, about every five
+  seconds on a Chromium leg. (#729)
+- Parsing a `WWW-Authenticate` header with a folded line no longer keeps a copy
+  of the value in memory for the life of the process. (#733)
+- A SIP message with a host name that ends in two dots is now refused with a
+  parse error instead of a panic in the parser. (#736)
+- A transcription no longer loses its final text when it stops, the call hangs up or the audio ends. A provider that hangs while opening a stream no longer blocks starting or draining a transcription, and a stream that opens late is closed. Empty audio frames are no longer sent to the transcription provider. In a per-member Session transcription, one member's ended audio now stops only that member's transcript. (#738)
+- Reading the expiry or preference of a contact, as for every answer to a
+  REGISTER, no longer keeps memory for the life of the process. (#739)
 <!-- generated:changes:end -->
 
 <!-- generated:qualification:start -->
 ## Qualification record
 
-Candidate `b8acc6df53115b27808c8902fd62ca664366881a` passed `77` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/52366379609): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
+Candidate `dd2537d5e0ab1b9507d51d688d781a09994f1c79` passed `77` gates in the protected `release-patch-smoke` [workflow run](https://github.com/eisenzopf/rvoip/actions/runs/52596010754): workspace crate tests, integration and regression tests, standalone examples, doc tests, direct ICE and TURN relay regressions, and package inventory checks. Benchmarks, load/soak tests, long fuzz campaigns, and external interoperability qualification were intentionally not run. This is reduced patch qualification.
 
-The `0.6.2` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
+The `0.6.3` version-bump commit must pass the same profile, bound to its exact commit, before protected publication. Reused receipts require matching inputs; the release archives include the accepted-gate ledger and explicit NOT RUN performance report.
 <!-- generated:qualification:end -->
