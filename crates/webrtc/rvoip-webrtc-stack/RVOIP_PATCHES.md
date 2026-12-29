@@ -86,6 +86,23 @@ the callback. rvoip creates the track with the coding of the packet that opened
 it. Further simulcast layers are still added as each one opens. Regression:
 `peer_connection::driver::track_open_tests`.
 
+## A closed peer connection is freed
+
+Upstream's shared `PeerConnectionRef` owned the transceivers and the event
+handler, while every transceiver, sender, receiver and data channel held an
+`Arc` back to it. That cycle kept a closed connection in memory for good. In
+rvoip the transceiver map and the handler belong to the peer connection and its
+driver, so both go when the driver ends and the application drops its handle.
+Regressions: `peer_connection::lifetime_tests`.
+
+## Receiver feedback tells a full queue from a closed one
+
+`TrackRemote::write_rtcp` queues its packets for the driver without waiting.
+Upstream reported every refusal as `Error::Other` with a debug string. rvoip
+returns `ErrBufferFull` when the queue is full, so the caller may send the same
+packets later, and `ErrClosedPipe` when the driver has ended. Regression:
+`media_stream::track_remote::static_rtp::tests`.
+
 ## Examples: in-tree signaling helper on hyper 1
 
 Upstream's examples import the `rtc-signal` crate for SDP signaling and use

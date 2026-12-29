@@ -426,7 +426,10 @@ pub(crate) fn extract_remote_ice(sdp: &SdpSession) -> Option<RemoteIce> {
     };
     // RFC 8839 §4.3: a default destination missing from the candidate set
     // means something between the peers rewrote the SDP. Detect, do not run.
+    // 0.0.0.0 or :: with port 9 is the exception: the peer has no default
+    // address yet, and ICE goes on as usual.
     let mismatch = match default_addr {
+        Some(default) if default.ip().is_unspecified() && default.port() == 9 => false,
         Some(default) if !candidates.is_empty() => {
             !candidates.iter().any(|candidate| candidate.addr == default)
         }
@@ -638,6 +641,23 @@ mod tests {
         ));
         let remote = extract_remote_ice(&sdp).expect("ice present");
         assert!(remote.mismatch);
+    }
+
+    #[test]
+    fn a_default_that_is_not_known_yet_is_no_mismatch() {
+        for address in ["IP4 0.0.0.0", "IP6 ::"] {
+            let offer = |port: u16| {
+                let sdp = parse(&format!(
+                    "v=0\r\no=- 1 1 IN IP4 198.51.100.7\r\ns=-\r\nc=IN {address}\r\nt=0 0\r\n\
+                     m=audio {port} RTP/AVP 0\r\n\
+                     a=ice-ufrag:8hhY\r\na=ice-pwd:asd88fgpdd777uzjYhagZg1x\r\n\
+                     a=candidate:1 1 UDP 2130706431 192.0.2.55 5004 typ host\r\n"
+                ));
+                extract_remote_ice(&sdp).expect("ice present")
+            };
+            assert!(!offer(9).mismatch, "{address} port 9");
+            assert!(offer(6000).mismatch, "{address} port 6000");
+        }
     }
 
     #[test]

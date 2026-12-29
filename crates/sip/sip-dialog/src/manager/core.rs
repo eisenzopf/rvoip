@@ -3902,6 +3902,7 @@ impl DialogManager {
             return false;
         }
 
+        let abandoned = self.abandon_unanswered_invites(dialog_id).await;
         let mut transaction_ids = Vec::new();
 
         if let Some(transaction_id) = self.pending_response_transaction_for_dialog(dialog_id) {
@@ -3918,6 +3919,10 @@ impl DialogManager {
         transaction_ids.retain(|transaction_id| seen.insert(transaction_id.clone()));
 
         for transaction_id in transaction_ids {
+            if abandoned.iter().any(|kept| **kept == transaction_id) {
+                self.cleanup_transaction_receiver(&transaction_id);
+                continue;
+            }
             if let Err(_error) = self
                 .transaction_manager
                 .terminate_transaction(&transaction_id)
@@ -7106,6 +7111,7 @@ mod outbound_flow_handler_tests {
             cancel_dispatch_state:
                 crate::manager::transaction_integration::InviteCancelDispatchState::Idle,
             cancel_transaction: None,
+            abandoned_invite: None,
             fork_cleanup: None,
             expires_at: Instant::now() - Duration::from_millis(1),
             expiry_generation: 0,
@@ -8574,6 +8580,7 @@ mod outbound_flow_handler_tests {
                     cancel_dispatch_state:
                         crate::manager::transaction_integration::InviteCancelDispatchState::Idle,
                     cancel_transaction: None,
+                    abandoned_invite: None,
                     fork_cleanup: None,
                     expires_at: now + Duration::from_secs(90),
                     expiry_generation: 0,

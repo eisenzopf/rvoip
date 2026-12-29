@@ -1,7 +1,7 @@
-# RTP-core example status for 0.6.0
+# RTP-core example status for 0.6.2
 
 This file replaces an older debugging report that described prototype security
-paths as complete or production-ready. Those claims are not valid for 0.6.0.
+paths as complete or production-ready. Those claims are not valid for 0.6.2.
 
 ## Available security examples
 

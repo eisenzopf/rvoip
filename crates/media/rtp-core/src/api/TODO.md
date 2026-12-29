@@ -1,4 +1,4 @@
-# RTP Core API Security Status for 0.6.0
+# RTP Core API Security Status for 0.6.2
 
 The previous status report claimed incomplete security prototypes were
 production-ready. That report is superseded by this fail-closed status.

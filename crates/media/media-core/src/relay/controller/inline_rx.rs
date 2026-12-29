@@ -2000,6 +2000,7 @@ mod tests {
             assert_eq!(fast_items, slow_items, "seq {seq}");
             assert_eq!(fast.expected_sequence, slow.expected_sequence);
             assert_eq!(fast.last_timestamp, slow.last_timestamp);
+            assert_eq!(fast.last_timestamp_received, slow.last_timestamp_received);
             assert_eq!(fast.timestamp_step, slow.timestamp_step);
             assert_eq!(fast.gap_started_at, slow.gap_started_at);
             assert_eq!(fast.startup_started_at, slow.startup_started_at);
