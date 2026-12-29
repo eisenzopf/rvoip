@@ -43,26 +43,32 @@ pub fn parse_www_authenticate(input: &[u8]) -> ParseResult<'_, Vec<Challenge>> {
             || (w[0] == b'\n' && (w[1] == b' ' || w[1] == b'\t'))
     });
 
-    let processed_input: &[u8] = if has_line_folding {
-        // If line folding is present, pre-process the input to unfold it
-        let unfolded = unfold_lws(input);
+    if !has_line_folding {
+        return parse_unfolded_challenges(input);
+    }
 
-        // This is a bit of a hack, but we need to store the unfolded bytes somewhere
-        // so they survive for the duration of this function
-        let bytes_box = Box::new(unfolded);
-        let bytes_ref = Box::leak(bytes_box);
+    // Folded lines are joined in a copy that lives only for this call. The
+    // challenges own their text. What is left over, and any error, is told in
+    // terms of the caller's input: nothing may point into the copy.
+    let unfolded = unfold_lws(input);
+    match parse_unfolded_challenges(&unfolded) {
+        Ok((rest, challenges)) => {
+            let left = rest.len().min(input.len());
+            Ok((&input[input.len() - left..], challenges))
+        }
+        Err(Err::Error(error)) => Err(Err::Error(make_error(input, error.code))),
+        Err(Err::Failure(error)) => Err(Err::Failure(make_error(input, error.code))),
+        Err(Err::Incomplete(needed)) => Err(Err::Incomplete(needed)),
+    }
+}
 
-        bytes_ref.as_slice()
-    } else {
-        // No line folding, use input directly
-        input
-    };
-
+/// The challenges of a value without folded lines.
+fn parse_unfolded_challenges(input: &[u8]) -> ParseResult<'_, Vec<Challenge>> {
     // Trim any leading whitespace
     let (input, _) = opt(take_while(|c| {
         c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
     }))
-    .parse(processed_input)?;
+    .parse(input)?;
 
     // Parse the first challenge
     match challenge(input) {
