@@ -649,7 +649,7 @@ def specialty_commands(
             (
                 [
                     "cargo",
-                    "+nightly",
+                    "+nightly-2026-12-28",
                     "fuzz",
                     "check",
                     "--fuzz-dir",
@@ -663,7 +663,7 @@ def specialty_commands(
             (
                 [
                     "cargo",
-                    "+nightly",
+                    "+nightly-2026-12-28",
                     "fuzz",
                     "check",
                     "--fuzz-dir",
