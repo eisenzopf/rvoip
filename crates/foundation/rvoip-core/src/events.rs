@@ -7,6 +7,7 @@ use crate::ids::{
 use crate::participant::ParticipantRole;
 use crate::store::VconHandle;
 use crate::stream::QualitySnapshot;
+use crate::transcript::{TranscriptSegment, TranscriptionEndReason};
 use crate::vcon::VconRef;
 use crate::DataMessage;
 use chrono::{DateTime, Utc};
@@ -84,6 +85,10 @@ pub enum TranscriptionFailure {
     TeardownTimedOut,
     /// The transcription task ended abnormally (for example, it panicked).
     TaskFailed,
+    /// The leg's ASR stream did not open: the provider failed, or did not
+    /// open it within the provider teardown timeout. Reported on the leg of
+    /// a Session member or a handoff target, which never ran.
+    OpenFailed,
 }
 
 impl TranscriptionFailure {
@@ -94,6 +99,7 @@ impl TranscriptionFailure {
             Self::CloseFailed => "close_failed",
             Self::TeardownTimedOut => "teardown_timed_out",
             Self::TaskFailed => "task_failed",
+            Self::OpenFailed => "open_failed",
         }
     }
 }
@@ -432,6 +438,41 @@ pub enum Event {
         confidence: f32,
         is_final: bool,
         assigned_provider: Option<String>,
+        at: DateTime<Utc>,
+    },
+    /// One segment of a run started with
+    /// [`Orchestrator::start_transcription_with`](crate::Orchestrator::start_transcription_with).
+    /// Such a run emits only these, never `TranscriptTurn`. Boxed so that
+    /// every event does not pay for its size.
+    TranscriptSegment(Box<TranscriptSegment>),
+    /// A run started with `start_transcription_with` is running. It precedes
+    /// the run's first segment and leg event.
+    TranscriptionStarted {
+        transcription_id: TranscriptionId,
+        at: DateTime<Utc>,
+    },
+    /// One leg of a per-segment run ended. Each leg that ran emits this once,
+    /// after its last segment; the run's other legs may continue. A leg whose
+    /// stream never opened emits this with `Failed(OpenFailed)` and no
+    /// segments, and it counts as nothing else.
+    TranscriptionLegEnded {
+        transcription_id: TranscriptionId,
+        participant_id: ParticipantId,
+        connection_id: ConnectionId,
+        reason: TranscriptionEndReason,
+        at: DateTime<Utc>,
+    },
+    /// A per-segment run ended. It is the run's last event, emitted once,
+    /// after every leg's end. `reason` is why the run was stopped, drained
+    /// or ended: a stop or a drain, the audio of its only leg ending, or the
+    /// failure of the current leg of a Connection run, including a leg closed
+    /// out at teardown. A leg retired by a handoff does not decide it, and a
+    /// failure of one leg of a Session run does not decide the reason. `last_seq`
+    /// is the highest segment `seq` emitted, or 0 when none was.
+    TranscriptionEnded {
+        transcription_id: TranscriptionId,
+        reason: TranscriptionEndReason,
+        last_seq: u64,
         at: DateTime<Utc>,
     },
     RecordingStarted {
@@ -801,6 +842,22 @@ impl fmt::Debug for Event {
                 .field("confidence", confidence)
                 .field("is_final", is_final)
                 .field("assigned_provider_present", &assigned_provider.is_some())
+                .finish(),
+            Self::TranscriptSegment(segment) => formatter
+                .debug_tuple("TranscriptSegment")
+                .field(segment)
+                .finish(),
+            Self::TranscriptionStarted { .. } => formatter.write_str("TranscriptionStarted"),
+            Self::TranscriptionLegEnded { reason, .. } => formatter
+                .debug_struct("TranscriptionLegEnded")
+                .field("reason", reason)
+                .finish(),
+            Self::TranscriptionEnded {
+                reason, last_seq, ..
+            } => formatter
+                .debug_struct("TranscriptionEnded")
+                .field("reason", reason)
+                .field("last_seq", last_seq)
                 .finish(),
             Self::RecordingStarted { .. } => formatter.write_str("RecordingStarted"),
             Self::RecordingStopped { .. } => formatter.write_str("RecordingStopped"),
@@ -1290,6 +1347,55 @@ impl Event {
                 is_final: *is_final,
                 assigned_provider: assigned_provider.clone(),
             },
+            TranscriptSegment(segment) => RvoipCoreCrossCrateEvent::TranscriptSegment {
+                transcription_id: segment.transcription_id.to_string(),
+                seq: segment.seq,
+                segment_id: segment.segment_id,
+                revision: segment.revision,
+                is_final: segment.is_final,
+                participant_id: segment.participant_id.to_string(),
+                role: segment.role.map(|role| role.as_str().to_string()),
+                session_id: segment.session_id.as_ref().map(|id| id.to_string()),
+                connection_id: segment.connection_id.to_string(),
+                stream_id: segment.stream_id.to_string(),
+                text: segment.text.clone(),
+                confidence: segment.confidence,
+                started_at: segment.started_at.to_rfc3339(),
+                start_is_estimated: segment.start_is_estimated,
+                duration_ms: segment
+                    .duration
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+                language: segment.language.clone(),
+                provider: segment.provider.clone(),
+                model: segment.model.clone(),
+            },
+            TranscriptionStarted {
+                transcription_id, ..
+            } => RvoipCoreCrossCrateEvent::TranscriptionStarted {
+                transcription_id: transcription_id.to_string(),
+            },
+            TranscriptionLegEnded {
+                transcription_id,
+                participant_id,
+                connection_id,
+                reason,
+                ..
+            } => RvoipCoreCrossCrateEvent::TranscriptionLegEnded {
+                transcription_id: transcription_id.to_string(),
+                participant_id: participant_id.to_string(),
+                connection_id: connection_id.to_string(),
+                reason: reason.as_str().to_string(),
+            },
+            TranscriptionEnded {
+                transcription_id,
+                reason,
+                last_seq,
+                ..
+            } => RvoipCoreCrossCrateEvent::TranscriptionEnded {
+                transcription_id: transcription_id.to_string(),
+                reason: reason.as_str().to_string(),
+                last_seq: *last_seq,
+            },
             RecordingStarted { recording_id, .. } => RvoipCoreCrossCrateEvent::RecordingStarted {
                 recording_id: recording_id.to_string(),
             },
@@ -1693,6 +1799,63 @@ mod credential_diagnostic_tests {
             panic!("core event projected outside the core namespace");
         };
         inner
+    }
+
+    #[test]
+    fn transcript_segments_project_their_fields_and_no_text_in_debug() {
+        use crate::ids::{ConnectionId, ParticipantId, StreamId, TranscriptionId};
+        use crate::transcript::{SpeakerRole, TranscriptSegment};
+        let transcription_id = TranscriptionId::new();
+        let segment = TranscriptSegment {
+            transcription_id: transcription_id.clone(),
+            seq: 7,
+            segment_id: 3,
+            revision: 2,
+            is_final: true,
+            participant_id: ParticipantId::new(),
+            role: Some(SpeakerRole::Caller),
+            session_id: None,
+            connection_id: ConnectionId::new(),
+            stream_id: StreamId::new(),
+            text: "projected words".into(),
+            started_at: Utc::now(),
+            start_is_estimated: true,
+            duration: Some(std::time::Duration::from_millis(1500)),
+            confidence: 0.25,
+            language: Some("it".into()),
+            provider: None,
+            model: None,
+        };
+        let debug = format!("{:?}", Event::TranscriptSegment(Box::new(segment.clone())));
+        assert!(!debug.contains("projected"), "text in Debug: {debug}");
+        match projected_core(Event::TranscriptSegment(Box::new(segment))) {
+            RvoipCoreCrossCrateEvent::TranscriptSegment {
+                transcription_id: id,
+                seq,
+                segment_id,
+                revision,
+                is_final,
+                session_id,
+                role,
+                text,
+                duration_ms,
+                language,
+                provider,
+                model,
+                ..
+            } => {
+                assert_eq!(id, transcription_id.to_string());
+                assert_eq!((seq, segment_id, revision, is_final), (7, 3, 2, true));
+                assert_eq!(role.as_deref(), Some("caller"), "the role's stable name");
+                assert_eq!(session_id, None);
+                assert_eq!(text, "projected words");
+                assert_eq!(duration_ms, Some(1500));
+                assert_eq!(language.as_deref(), Some("it"));
+                assert_eq!(provider, None, "an absent provider stays absent");
+                assert_eq!(model, None);
+            }
+            other => panic!("unexpected projection: {other:?}"),
+        }
     }
 
     #[test]

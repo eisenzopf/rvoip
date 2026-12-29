@@ -5655,3 +5655,601 @@ async fn ending_a_session_leaves_the_other_sessions_bridged_call_up() {
     assert_eq!(unbridged, 1);
     assert_eq!(ended, vec![sessions[0].clone()]);
 }
+
+/// Segment results per Connection, for the per-segment handoff tests. Opens,
+/// pushes and closes can be made to fail, hang or take time, per Connection.
+#[derive(Default)]
+struct ScriptedSegments {
+    queues: StdMutex<
+        std::collections::HashMap<
+            ConnectionId,
+            std::collections::VecDeque<rvoip_harness::AsrSegment>,
+        >,
+    >,
+    fail_open: StdMutex<std::collections::HashSet<ConnectionId>>,
+    fail_push: StdMutex<std::collections::HashSet<ConnectionId>>,
+    fail_close: StdMutex<std::collections::HashSet<ConnectionId>>,
+    hang_close: StdMutex<std::collections::HashSet<ConnectionId>>,
+    hang_close_all: AtomicBool,
+    push_delay_ms: AtomicUsize,
+    open_delay_ms: AtomicUsize,
+}
+
+impl ScriptedSegments {
+    fn feed(&self, connection_id: &ConnectionId, text: &str) {
+        let result = AsrResult {
+            stream_id: StreamId::new(),
+            speaker: None,
+            text: text.into(),
+            confidence: 0.5,
+            is_final: true,
+        };
+        self.queues
+            .lock()
+            .unwrap()
+            .entry(connection_id.clone())
+            .or_default()
+            .push_back(rvoip_harness::AsrSegment::new(result));
+    }
+}
+
+#[derive(Default)]
+struct ScriptedSegmentAsr(Arc<ScriptedSegments>);
+
+impl std::ops::Deref for ScriptedSegmentAsr {
+    type Target = ScriptedSegments;
+    fn deref(&self) -> &ScriptedSegments {
+        &self.0
+    }
+}
+
+struct ScriptedSegmentStream {
+    connection_id: ConnectionId,
+    shared: Arc<ScriptedSegments>,
+}
+
+#[async_trait]
+impl AsrStream for ScriptedSegmentStream {
+    async fn push(&self, _frame: MediaFrame) -> rvoip_core::error::Result<()> {
+        let delay = self.shared.push_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
+        if self
+            .shared
+            .fail_push
+            .lock()
+            .unwrap()
+            .contains(&self.connection_id)
+        {
+            return Err(RvoipError::InvalidState("scripted push failure"));
+        }
+        Ok(())
+    }
+    async fn next(&self) -> Option<AsrResult> {
+        self.next_segment().await.map(|segment| segment.result)
+    }
+    async fn next_segment(&self) -> Option<rvoip_harness::AsrSegment> {
+        loop {
+            let queued = self
+                .shared
+                .queues
+                .lock()
+                .unwrap()
+                .get_mut(&self.connection_id)
+                .and_then(std::collections::VecDeque::pop_front);
+            if queued.is_some() {
+                return queued;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    async fn close(&self) -> rvoip_core::error::Result<()> {
+        let hangs = self.shared.hang_close_all.load(Ordering::SeqCst)
+            || self
+                .shared
+                .hang_close
+                .lock()
+                .unwrap()
+                .contains(&self.connection_id);
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        if self
+            .shared
+            .fail_close
+            .lock()
+            .unwrap()
+            .contains(&self.connection_id)
+        {
+            return Err(RvoipError::InvalidState("scripted close failure"));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AsrProvider for ScriptedSegmentAsr {
+    async fn open_stream(
+        &self,
+        connection_id: ConnectionId,
+        _config: AsrConfig,
+    ) -> rvoip_core::error::Result<Box<dyn AsrStream>> {
+        let delay = self.open_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
+        if self.fail_open.lock().unwrap().contains(&connection_id) {
+            return Err(RvoipError::InvalidState("scripted open failure"));
+        }
+        Ok(Box::new(ScriptedSegmentStream {
+            connection_id,
+            shared: Arc::clone(&self.0),
+        }))
+    }
+}
+
+/// Receive events into `log` until `done` holds for it.
+async fn receive_events_until(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    log: &mut Vec<Event>,
+    what: &str,
+    done: impl Fn(&[Event]) -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        while let Ok(event) = events.try_recv() {
+            log.push(event);
+        }
+        if done(log) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn segment_list(log: &[Event]) -> Vec<rvoip_core::TranscriptSegment> {
+    log.iter()
+        .filter_map(|event| match event {
+            Event::TranscriptSegment(segment) => Some((**segment).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn leg_end_list(log: &[Event]) -> Vec<(ConnectionId, rvoip_core::TranscriptionEndReason)> {
+    log.iter()
+        .filter_map(|event| match event {
+            Event::TranscriptionLegEnded {
+                connection_id,
+                reason,
+                ..
+            } => Some((connection_id.clone(), *reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_end_list(log: &[Event]) -> Vec<(rvoip_core::TranscriptionEndReason, u64)> {
+    log.iter()
+        .filter_map(|event| match event {
+            Event::TranscriptionEnded {
+                reason, last_seq, ..
+            } => Some((*reason, *last_seq)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_segment_run_follows_a_handoff_and_keeps_its_numbering() {
+    // a is one participant; b and c are two devices of another.
+    let (orch, _streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let asr = Arc::new(ScriptedSegmentAsr::default());
+    orch.register_asr_provider("segments", asr.clone());
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let mut events = orch.subscribe_events();
+    let mut log = Vec::new();
+    let tid = orch
+        .start_transcription_with(
+            RecordingTarget::Connection(cb.clone()),
+            "segments",
+            rvoip_core::TranscriptionOptions::new(),
+        )
+        .await
+        .expect("transcribe the source");
+    asr.feed(cb, "before");
+    receive_events_until(&mut events, &mut log, "the first segment", |log| {
+        segment_list(log).len() == 1
+    })
+    .await;
+
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+    asr.feed(cc, "after");
+    receive_events_until(
+        &mut events,
+        &mut log,
+        "the segment after the handoff",
+        |log| segment_list(log).len() == 2,
+    )
+    .await;
+    orch.stop_transcription(tid)
+        .await
+        .expect("the run is still live");
+    receive_events_until(&mut events, &mut log, "the run to end", |log| {
+        matches!(log.last(), Some(Event::TranscriptionEnded { .. }))
+    })
+    .await;
+
+    let segments = segment_list(&log);
+    assert_eq!(segments[0].connection_id, *cb, "before: the source device");
+    assert_eq!(segments[1].connection_id, *cc, "after: the new device");
+    assert!(segments[0].seq < segments[1].seq, "seq keeps counting");
+    assert_ne!(
+        segments[0].segment_id, segments[1].segment_id,
+        "a new segment after the handoff"
+    );
+    assert_eq!(
+        segments[0].participant_id, segments[1].participant_id,
+        "a handoff to the same participant keeps the participant_id; a handoff to another participant is not followed by this run"
+    );
+    assert!(segments
+        .iter()
+        .all(|s| s.transcription_id == segments[0].transcription_id));
+    assert_eq!(run_end_list(&log).len(), 1, "one end for the run");
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn a_handoff_whose_target_does_not_open_ends_a_connection_run_with_that_failure() {
+    let (orch, _streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let asr = Arc::new(ScriptedSegmentAsr::default());
+    asr.fail_open.lock().unwrap().insert(cc.clone());
+    orch.register_asr_provider("segments", asr.clone());
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let mut events = orch.subscribe_events();
+    let mut log = Vec::new();
+    let tid = orch
+        .start_transcription_with(
+            RecordingTarget::Connection(cb.clone()),
+            "segments",
+            rvoip_core::TranscriptionOptions::new(),
+        )
+        .await
+        .expect("transcribe the source");
+    asr.feed(cb, "before");
+    receive_events_until(&mut events, &mut log, "the first segment", |log| {
+        segment_list(log).len() == 1
+    })
+    .await;
+
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+    receive_events_until(&mut events, &mut log, "the run to end", |log| {
+        !run_end_list(log).is_empty()
+    })
+    .await;
+    drain_into(&mut events, &mut log);
+
+    let failure = rvoip_core::TranscriptionEndReason::Failed(
+        rvoip_core::events::TranscriptionFailure::OpenFailed,
+    );
+    let leg_ends = leg_end_list(&log);
+    assert!(
+        leg_ends.contains(&(cc.clone(), failure)),
+        "the target's failed open is reported on its leg: {leg_ends:?}"
+    );
+    assert!(
+        leg_ends.contains(&(cb.clone(), rvoip_core::TranscriptionEndReason::AudioEnded)),
+        "the source's leg ends with its audio: {leg_ends:?}"
+    );
+    assert_eq!(
+        run_end_list(&log),
+        vec![(failure, 1)],
+        "a Connection run left with no leg ends with the failure"
+    );
+    assert!(matches!(log.last(), Some(Event::TranscriptionEnded { .. })));
+    assert!(orch.stop_transcription(tid).await.is_err());
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn a_handoff_source_that_will_not_close_reports_only_its_leg_end() {
+    let (orch, _streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let asr = Arc::new(ScriptedSegmentAsr::default());
+    asr.hang_close_all.store(true, Ordering::SeqCst);
+    orch.register_asr_provider("segments", asr.clone());
+    orch.set_provider_teardown_timeout(Duration::from_millis(300));
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let mut events = orch.subscribe_events();
+    let mut log = Vec::new();
+    let tid = orch
+        .start_transcription_with(
+            RecordingTarget::Connection(cb.clone()),
+            "segments",
+            rvoip_core::TranscriptionOptions::new(),
+        )
+        .await
+        .expect("transcribe the source");
+    asr.feed(cb, "before");
+    receive_events_until(&mut events, &mut log, "the first segment", |log| {
+        segment_list(log).len() == 1
+    })
+    .await;
+
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+    let timed_out = rvoip_core::TranscriptionEndReason::Failed(
+        rvoip_core::events::TranscriptionFailure::TeardownTimedOut,
+    );
+    receive_events_until(&mut events, &mut log, "the source's leg end", |log| {
+        leg_end_list(log).contains(&(cb.clone(), timed_out))
+    })
+    .await;
+    drain_into(&mut events, &mut log);
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, Event::TranscriptionFailed { .. }))
+            .count(),
+        0,
+        "a per-segment run reports a stuck source through its leg end only"
+    );
+    assert!(
+        run_end_list(&log).is_empty(),
+        "the target still carries the run"
+    );
+    orch.stop_transcription(tid)
+        .await
+        .expect("the run is still live");
+    receive_events_until(&mut events, &mut log, "the run to end", |log| {
+        !run_end_list(log).is_empty()
+    })
+    .await;
+    assert_eq!(run_end_list(&log).len(), 1, "one end for the run");
+    orch.unbridge_connections(receipt.bridge_id)
+        .await
+        .expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+fn drain_into(events: &mut tokio::sync::broadcast::Receiver<Event>, log: &mut Vec<Event>) {
+    while let Ok(event) = events.try_recv() {
+        log.push(event);
+    }
+}
+
+/// Start a per-segment run on `cb`, hand it to `cc`, and return the run's
+/// id, the event log so far, and the receipt of the committed handoff.
+async fn handoff_segment_run_from(
+    orch: &Arc<Orchestrator>,
+    asr: &ScriptedSegmentAsr,
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    log: &mut Vec<Event>,
+    (ca, cb, cc): (&ConnectionId, &ConnectionId, &ConnectionId),
+) -> (rvoip_core::ids::TranscriptionId, rvoip_core::ids::BridgeId) {
+    let bridge = orch
+        .bridge_connections(ca.clone(), cb.clone())
+        .await
+        .expect("original bridge");
+    let tid = orch
+        .start_transcription_with(
+            RecordingTarget::Connection(cb.clone()),
+            "segments",
+            rvoip_core::TranscriptionOptions::new(),
+        )
+        .await
+        .expect("transcribe the source");
+    asr.feed(cb, "before");
+    receive_events_until(events, log, "the first segment", |log| {
+        segment_list(log).len() == 1
+    })
+    .await;
+    let staged = orch
+        .prepare_peer_handoff(
+            bridge,
+            ca.clone(),
+            cc.clone(),
+            bidirectional_plan(),
+            Arc::new(SelectiveDataPolicy::default()),
+        )
+        .await
+        .expect("stage");
+    let receipt = orch
+        .commit_peer_handoff_with_timeout_and_receipt(staged, Duration::from_secs(1))
+        .await
+        .expect("commit");
+    (tid, receipt.bridge_id)
+}
+
+#[tokio::test]
+async fn a_source_whose_close_fails_during_a_handoff_does_not_end_the_run() {
+    let (orch, _streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let asr = Arc::new(ScriptedSegmentAsr::default());
+    asr.fail_close.lock().unwrap().insert(cb.clone());
+    orch.register_asr_provider("segments", asr.clone());
+    let mut events = orch.subscribe_events();
+    let mut log = Vec::new();
+    let (tid, bridge) =
+        handoff_segment_run_from(&orch, &asr, &mut events, &mut log, (ca, cb, cc)).await;
+    let failed = rvoip_core::TranscriptionEndReason::Failed(
+        rvoip_core::events::TranscriptionFailure::CloseFailed,
+    );
+    receive_events_until(&mut events, &mut log, "the source's leg end", |log| {
+        leg_end_list(log).contains(&(cb.clone(), failed))
+    })
+    .await;
+    asr.feed(cc, "after");
+    receive_events_until(&mut events, &mut log, "the target's segment", |log| {
+        segment_list(log).len() == 2
+    })
+    .await;
+    assert!(
+        run_end_list(&log).is_empty(),
+        "a healthy target keeps the run going"
+    );
+    orch.stop_transcription(tid)
+        .await
+        .expect("the run is still live");
+    receive_events_until(&mut events, &mut log, "the run to end", |log| {
+        !run_end_list(log).is_empty()
+    })
+    .await;
+    assert_eq!(segment_list(&log)[1].connection_id, *cc);
+    assert_eq!(
+        run_end_list(&log),
+        vec![(rvoip_core::TranscriptionEndReason::Stopped, 2)],
+        "the run ends with the reason it was stopped for"
+    );
+    orch.unbridge_connections(bridge).await.expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn a_source_that_times_out_closing_during_a_handoff_does_not_end_the_run() {
+    let (orch, _streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let asr = Arc::new(ScriptedSegmentAsr::default());
+    asr.hang_close.lock().unwrap().insert(cb.clone());
+    orch.register_asr_provider("segments", asr.clone());
+    orch.set_provider_teardown_timeout(Duration::from_millis(300));
+    let mut events = orch.subscribe_events();
+    let mut log = Vec::new();
+    let (tid, bridge) =
+        handoff_segment_run_from(&orch, &asr, &mut events, &mut log, (ca, cb, cc)).await;
+    let timed_out = rvoip_core::TranscriptionEndReason::Failed(
+        rvoip_core::events::TranscriptionFailure::TeardownTimedOut,
+    );
+    receive_events_until(&mut events, &mut log, "the source's leg end", |log| {
+        leg_end_list(log).contains(&(cb.clone(), timed_out))
+    })
+    .await;
+    asr.feed(cc, "after");
+    receive_events_until(&mut events, &mut log, "the target's segment", |log| {
+        segment_list(log).len() == 2
+    })
+    .await;
+    assert!(run_end_list(&log).is_empty());
+    orch.stop_transcription(tid)
+        .await
+        .expect("the run is still live");
+    receive_events_until(&mut events, &mut log, "the run to end", |log| {
+        !run_end_list(log).is_empty()
+    })
+    .await;
+    assert_eq!(
+        run_end_list(&log),
+        vec![(rvoip_core::TranscriptionEndReason::Stopped, 2)]
+    );
+    orch.unbridge_connections(bridge).await.expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}
+
+#[tokio::test]
+async fn a_source_push_failure_while_the_target_opens_does_not_end_the_run() {
+    let (orch, streams, connections, _adapter) =
+        setup_participant_session_orchestrator(&[0, 1, 1]).await;
+    let (ca, cb, cc) = (&connections[0], &connections[1], &connections[2]);
+    let asr = Arc::new(ScriptedSegmentAsr::default());
+    asr.fail_push.lock().unwrap().insert(cb.clone());
+    asr.push_delay_ms.store(300, Ordering::SeqCst);
+    orch.register_asr_provider("segments", asr.clone());
+    let mut events = orch.subscribe_events();
+    let mut log = Vec::new();
+    let (tid, bridge) =
+        handoff_segment_run_from(&orch, &asr, &mut events, &mut log, (ca, cb, cc)).await;
+    // The target's stream opens slowly, after the handoff has begun.
+    asr.open_delay_ms.store(800, Ordering::SeqCst);
+    let b = &streams[1];
+    b.inject(mk_frame(b.id(), 21)).await;
+    let failed = rvoip_core::TranscriptionEndReason::Failed(
+        rvoip_core::events::TranscriptionFailure::PushFailed,
+    );
+    receive_events_until(&mut events, &mut log, "the source's push to fail", |log| {
+        leg_end_list(log).contains(&(cb.clone(), failed))
+    })
+    .await;
+    asr.feed(cc, "after");
+    receive_events_until(&mut events, &mut log, "the target's segment", |log| {
+        segment_list(log).len() == 2
+    })
+    .await;
+    assert!(run_end_list(&log).is_empty());
+    orch.stop_transcription(tid)
+        .await
+        .expect("the run is still live");
+    receive_events_until(&mut events, &mut log, "the run to end", |log| {
+        !run_end_list(log).is_empty()
+    })
+    .await;
+    assert_eq!(
+        run_end_list(&log),
+        vec![(rvoip_core::TranscriptionEndReason::Stopped, 2)]
+    );
+    orch.unbridge_connections(bridge).await.expect("cleanup");
+    orch.drain_connection_lifecycle_tasks().await;
+}

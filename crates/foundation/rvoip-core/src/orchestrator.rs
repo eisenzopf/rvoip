@@ -55,6 +55,10 @@ use crate::stream::{
     BridgedDataMessageDecision, DataMessageBridgePolicy, MediaReceiverReservation,
     PassThroughDataMessageBridgePolicy, StreamKind, StreamSelector, StreamWaitError,
 };
+use crate::transcript::{
+    LegContext, LegEndGuard, LegSegmenter, SegmentLeg, SegmentRun, TranscriptionEndReason,
+    TranscriptionOptions,
+};
 #[cfg(feature = "vcon")]
 use crate::vcon::VconBuilderHandle;
 use crate::DataMessage;
@@ -2127,6 +2131,9 @@ pub(crate) struct RecordingHandle {
 }
 pub(crate) struct TranscriptionHandle {
     pub media: MediaTapHandle,
+    /// The shared state of a per-segment run; `None` for a run started by the
+    /// older starts, which emit `TranscriptTurn`.
+    pub segments: Option<Arc<SegmentRun>>,
     /// Every Connection with its own ASR stream in this transcription.
     pub connection_ids: Vec<ConnectionId>,
     /// The Session for a `RecordingTarget::Session` transcription.
@@ -6589,6 +6596,10 @@ impl Orchestrator {
         for route_id in handle.media.route_ids_for(connection_id) {
             self.retired_tap_routes.insert(route_id);
         }
+        let segmented = handle.segments.is_some();
+        if let Some(run) = &handle.segments {
+            run.note_leg_reason(connection_id, TranscriptionEndReason::AudioEnded);
+        }
         let legs = handle.media.take_for(connection_id);
         if let Some(stop) = handle.leg_stops.remove(connection_id) {
             // Signal rather than abort, so the task closes its ASR stream.
@@ -6617,7 +6628,7 @@ impl Orchestrator {
                     timed_out = true;
                 }
             }
-            if timed_out {
+            if timed_out && !segmented {
                 Self::report_transcription_teardown(
                     &events,
                     cross_crate_publisher.as_deref(),
@@ -6628,11 +6639,21 @@ impl Orchestrator {
         });
     }
 
-    fn remove_transcription_owner(&self, id: &crate::ids::TranscriptionId) -> bool {
+    /// Remove a transcription and tear its legs down. `reason` is why it is
+    /// ending; a per-segment run reports it, unless a leg failed.
+    fn remove_transcription_owner(
+        &self,
+        id: &crate::ids::TranscriptionId,
+        reason: TranscriptionEndReason,
+    ) -> bool {
         let Some((_, mut handle)) = self.transcriptions.remove(id) else {
             return false;
         };
         self.forget_session_transcription(handle.session_id.as_ref(), id);
+        let segments = handle.segments.take();
+        if let Some(run) = &segments {
+            run.note_cancel(reason);
+        }
         // Signal rather than abort, so the task still closes its ASR stream.
         let stop = handle.media.begin_cooperative_stop();
         drop(handle);
@@ -6641,15 +6662,56 @@ impl Orchestrator {
         let events = self.events.clone();
         let cross_crate_publisher = self.cross_crate_publisher.clone();
         self.transcription_teardown_tasks.spawn(async move {
-            let outcome = stop.finish(timeout).await;
-            Self::report_transcription_teardown(
+            Self::complete_teardown(
                 &events,
                 cross_crate_publisher.as_deref(),
                 id,
-                outcome,
-            );
+                segments,
+                stop,
+                timeout,
+            )
+            .await;
         });
         true
+    }
+
+    /// Finish a torn-down transcription. A run of the older starts reports a
+    /// failed teardown. A per-segment run instead waits, bounded, for its legs
+    /// to emit their ends, then emits its own end once if it was announced.
+    async fn complete_teardown(
+        events: &broadcast::Sender<Event>,
+        cross_crate_publisher: Option<&CrossCrateEventPublisher>,
+        transcription_id: crate::ids::TranscriptionId,
+        segments: Option<Arc<SegmentRun>>,
+        stop: CooperativeStop,
+        timeout: Duration,
+    ) {
+        let outcome = stop.finish(timeout).await;
+        match segments {
+            None => Self::report_transcription_teardown(
+                events,
+                cross_crate_publisher,
+                transcription_id,
+                outcome,
+            ),
+            Some(run) => {
+                // Every admitted leg is awaited: the legs signalled above were
+                // aborted at their deadline and finish at once, and a leg of a
+                // run retired earlier is still counted. So the run's end comes
+                // after every leg's end.
+                if !run.wait_legs_idle(timeout).await {
+                    warn!(
+                        transcription_id = %run.transcription_id,
+                        "a transcription leg did not end in time; closing the run"
+                    );
+                }
+                // Legs still live are closed out here, and the run's end is
+                // emitted after them, under the run's lock.
+                run.close(|event| {
+                    let _ = Self::emit_to_channels(events, cross_crate_publisher, event);
+                });
+            }
+        }
     }
 
     /// Emit [`Event::TranscriptionFailed`] when bounded transcription
@@ -6940,7 +7002,7 @@ impl Orchestrator {
             .map(|entry| entry.key().clone())
             .collect();
         for transcription_id in ids {
-            self.remove_transcription_owner(&transcription_id);
+            self.remove_transcription_owner(&transcription_id, TranscriptionEndReason::Drained);
         }
     }
 
@@ -7013,7 +7075,10 @@ impl Orchestrator {
                             orchestrator.retired_tap_routes.remove(status.id());
                         }
                         _ => {
-                            orchestrator.remove_transcription_owner(&transcription_id);
+                            orchestrator.remove_transcription_owner(
+                                &transcription_id,
+                                TranscriptionEndReason::AudioEnded,
+                            );
                         }
                     }
                 }
@@ -7135,7 +7200,10 @@ impl Orchestrator {
             if session_scoped {
                 self.retire_transcription_leg(&transcription_id, conn);
             } else {
-                self.remove_transcription_owner(&transcription_id);
+                self.remove_transcription_owner(
+                    &transcription_id,
+                    TranscriptionEndReason::AudioEnded,
+                );
             }
         }
 
@@ -14188,7 +14256,7 @@ impl Orchestrator {
         target: crate::commands::RecordingTarget,
         provider_ref: impl Into<String>,
     ) -> Result<crate::ids::TranscriptionId> {
-        self.start_transcription_inner(target, provider_ref.into(), false)
+        self.start_transcription_inner(target, provider_ref.into(), false, None)
             .await
     }
 
@@ -14208,8 +14276,41 @@ impl Orchestrator {
             crate::commands::RecordingTarget::Session(session_id),
             provider_ref.into(),
             true,
+            None,
         )
         .await
+    }
+
+    /// Start a transcription that emits one
+    /// [`Event::TranscriptSegment`](crate::events::Event::TranscriptSegment)
+    /// per result, instead of `TranscriptTurn`, and that announces itself and
+    /// ends with [`Event::TranscriptionStarted`](crate::events::Event::TranscriptionStarted),
+    /// [`Event::TranscriptionLegEnded`](crate::events::Event::TranscriptionLegEnded)
+    /// and [`Event::TranscriptionEnded`](crate::events::Event::TranscriptionEnded).
+    /// Nothing is emitted for a start that returns an error.
+    ///
+    /// A `Connection` target is one leg, and the run ends when that leg
+    /// ends: when its audio ends, or, if the leg fails, with that failure. A
+    /// `Session` target has a leg for every member, including members that
+    /// join later. A member hanging up ends only its own leg, and a leg that
+    /// fails is reported on its own, so the run goes on. A Session run does
+    /// not end when its last leg ends: it keeps running with no leg, and
+    /// members who join later are covered, until it is stopped or drained.
+    /// Every leg must belong to a Session, so a Connection outside one is
+    /// refused.
+    ///
+    /// Each run has one kind of text event: a run started by the older
+    /// starts emits only `TranscriptTurn`, and this method emits only
+    /// `TranscriptSegment`.
+    pub async fn start_transcription_with(
+        self: &Arc<Self>,
+        target: crate::commands::RecordingTarget,
+        provider_ref: impl Into<String>,
+        options: TranscriptionOptions,
+    ) -> Result<crate::ids::TranscriptionId> {
+        let per_member = matches!(target, crate::commands::RecordingTarget::Session(_));
+        self.start_transcription_inner(target, provider_ref.into(), per_member, Some(options))
+            .await
     }
 
     async fn start_transcription_inner(
@@ -14217,6 +14318,7 @@ impl Orchestrator {
         target: crate::commands::RecordingTarget,
         provider_name: String,
         per_member: bool,
+        segments: Option<TranscriptionOptions>,
     ) -> Result<crate::ids::TranscriptionId> {
         use crate::commands::RecordingTarget;
         let _admission = self.transcription_teardown_tasks.admit();
@@ -14270,16 +14372,49 @@ impl Orchestrator {
         for connection_id in &conns {
             let _ = self.adapter_for(connection_id)?;
         }
+        // Every leg of a per-segment run needs its participant, so a refused
+        // start opens nothing.
+        let contexts = match segments.is_some() {
+            true => Some(
+                conns
+                    .iter()
+                    .map(|connection_id| {
+                        self.leg_context(connection_id)
+                            .ok_or(RvoipError::InvalidState("connection is not in a session"))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            false => None,
+        };
         let lifecycle_tickets = self.capture_connection_lifecycles(&conns)?;
 
         let tid = crate::ids::TranscriptionId::new();
+        let segment_run = segments.map(|options| {
+            Arc::new(SegmentRun::new(
+                tid.clone(),
+                provider_name.clone(),
+                options,
+                covered_session.is_some(),
+            ))
+        });
+        // Legs of a per-segment run wait on this gate; it opens once the
+        // start has succeeded, and a failed start drops the sender.
+        let (go, gate) = tokio::sync::watch::channel(false);
         let mut media = MediaTapHandle::default();
         let stop = media.shutdown_token();
         let mut covered = HashSet::new();
         let mut leg_stops = HashMap::new();
         let mut unattached = None;
-        for connection_id in &conns {
+        for (index, connection_id) in conns.iter().enumerate() {
             let leg_stop = stop.child_token();
+            let segment = segment_run
+                .as_ref()
+                .zip(contexts.as_ref())
+                .map(|(run, contexts)| SegmentLeg {
+                    run: Arc::clone(run),
+                    context: contexts[index].clone(),
+                    gate: Some(gate.clone()),
+                });
             match self
                 .open_transcription_leg(
                     &tid,
@@ -14287,6 +14422,7 @@ impl Orchestrator {
                     &provider,
                     &provider_name,
                     leg_stop.clone(),
+                    segment,
                 )
                 .await
             {
@@ -14304,6 +14440,8 @@ impl Orchestrator {
                     unattached = Some(error);
                 }
                 Err(error) => {
+                    // Legs waiting on the gate exit once it is dropped.
+                    drop(go);
                     let _ = media
                         .begin_cooperative_stop()
                         .finish(self.provider_teardown_timeout())
@@ -14319,6 +14457,7 @@ impl Orchestrator {
         }
         let statuses = media.leg_statuses();
         if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
+            drop(go);
             let _ = media
                 .begin_cooperative_stop()
                 .finish(self.provider_teardown_timeout())
@@ -14346,6 +14485,7 @@ impl Orchestrator {
                 session_id: covered_session.clone(),
                 provider,
                 provider_name,
+                segments: segment_run.clone(),
                 covered: Arc::new(Mutex::new(covered)),
                 leg_stops,
                 _observer: ObserverCount::new(if covered_session.is_some() {
@@ -14365,10 +14505,20 @@ impl Orchestrator {
         // A drain that began while this start was in flight either saw the
         // insert above or is seen here; either way the stream is torn down.
         if self.transcriptions_draining.load(Ordering::SeqCst) {
-            self.remove_transcription_owner(&tid);
+            self.remove_transcription_owner(&tid, TranscriptionEndReason::Drained);
             return Err(RvoipError::InvalidState("transcriptions are draining"));
         }
         self.supervise_transcription_routes(tid.clone(), statuses);
+        if let Some(run) = &segment_run {
+            if !run.announce(|event| self.emit(event)) {
+                // The run was asked to stop while it started. Its legs are
+                // closed by that stop, and no start is announced for it.
+                return Err(RvoipError::InvalidState(
+                    "transcription ended while starting",
+                ));
+            }
+        }
+        go.send_replace(true);
         if let Some(session_id) = covered_session {
             // Cover a Connection bound while the streams above were opening.
             self.schedule_session_coverage(session_id, None);
@@ -14376,9 +14526,34 @@ impl Orchestrator {
         Ok(tid)
     }
 
+    /// The participant and Session of `connection_id`, for a leg of a
+    /// per-segment run. `None` when the Connection is not in a Session.
+    fn leg_context(&self, connection_id: &ConnectionId) -> Option<LegContext> {
+        let session_id = self.session_of(connection_id)?;
+        let participant_id = self.sessions.get(&session_id).and_then(|entry| {
+            entry
+                .value()
+                .read()
+                .expect("sess lock poisoned")
+                .connections
+                .get(connection_id)
+                .map(|connection| connection.participant_id.clone())
+        })?;
+        Some(LegContext {
+            connection_id: connection_id.clone(),
+            participant_id,
+            session_id: Some(session_id),
+        })
+    }
+
     /// Open one Connection's ASR stream and tap, and spawn the task that
     /// feeds it. The task stops when `stop` is cancelled and then closes the
     /// stream itself.
+    ///
+    /// `segment` is set for a leg of a per-segment run: its results are
+    /// numbered and emitted as segments, and its end is emitted once. A leg
+    /// opened by a start waits for the start's gate, so a start that fails
+    /// emits nothing and only closes the stream.
     async fn open_transcription_leg(
         self: &Arc<Self>,
         transcription_id: &crate::ids::TranscriptionId,
@@ -14386,37 +14561,99 @@ impl Orchestrator {
         provider: &Arc<dyn crate::harness::AsrProvider>,
         provider_name: &str,
         stop: CancellationToken,
+        segment: Option<SegmentLeg>,
     ) -> Result<(MediaTapRoute, tokio::task::JoinHandle<()>)> {
+        let config = match &segment {
+            Some(leg) => crate::harness::AsrConfig {
+                language: leg.run.options.language().map(str::to_string),
+                model: leg.run.options.model().map(str::to_string),
+                partial_results: leg.run.options.partial_results(),
+            },
+            None => crate::harness::AsrConfig::default(),
+        };
         let stream = self
-            .open_asr_stream(provider, connection_id.clone(), &stop)
+            .open_asr_stream(provider, connection_id.clone(), &stop, config)
             .await?;
+        // A leg is admitted as soon as its stream is open. A run that has
+        // begun to end refuses it: the stream is closed and nothing is emitted.
+        let key = match &segment {
+            Some(leg) => match leg.run.admit_leg(&leg.context) {
+                Some(key) => Some(key),
+                None => {
+                    self.close_asr_stream_bounded(stream);
+                    return Err(RvoipError::InvalidState("transcription ended"));
+                }
+            },
+            None => None,
+        };
         let (route, mut receiver) = match self.media_tap_for_connection(connection_id, 64).await {
             Ok(tap) => tap,
             Err(error) => {
+                if let (Some(leg), Some(key)) = (&segment, key) {
+                    leg.run.release_leg(key);
+                }
                 self.close_asr_stream_bounded(stream);
                 return Err(error);
             }
+        };
+        // The admitted leg's count is owned by this guard from here on, so it
+        // is taken back even if the task is dropped before it ever runs.
+        let mut end = match (&segment, key) {
+            (Some(leg), Some(key)) => Some(LegEndGuard::new(
+                Arc::clone(self),
+                Arc::clone(&leg.run),
+                key,
+                &leg.context,
+            )),
+            _ => None,
         };
         let me = Arc::clone(self);
         let transcription_id = transcription_id.clone();
         let provider_name = provider_name.to_string();
         let limit = self.provider_teardown_timeout();
+        let mut segment = segment;
+        let gate = segment.as_mut().and_then(|leg| leg.gate.take());
+        let run_id = transcription_id.clone();
         let task = tokio::spawn(async move {
-            let turn = |result: crate::harness::AsrResult| {
-                me.emit(Event::TranscriptTurn {
-                    stream_id: result.stream_id,
-                    speaker: result.speaker,
-                    text: result.text,
-                    confidence: result.confidence,
-                    is_final: result.is_final,
-                    assigned_provider: Some(provider_name.clone()),
-                    at: Utc::now(),
-                });
+            // The gate alone decides: it opens once the run has been
+            // announced, and is dropped if the start fails. So a leg runs
+            // exactly when its run was announced, whatever a stop does
+            // in the meantime; a stop only ends a leg that is running.
+            let running = match gate {
+                Some(mut gate) => gate.wait_for(|go| *go).await.is_ok(),
+                None => true,
+            };
+            if !running {
+                if let Some(guard) = end.as_mut() {
+                    guard.release_unrun();
+                }
+            }
+            let segment_mode = segment.is_some();
+            let mut segmenter = LegSegmenter::default();
+            let mut turn = |item: crate::harness::AsrSegment| match &segment {
+                Some(leg) => leg
+                    .run
+                    .record(&mut segmenter, &leg.context, item, |event| me.emit(event)),
+                None => {
+                    let result = item.result;
+                    me.emit(Event::TranscriptTurn {
+                        stream_id: result.stream_id,
+                        speaker: result.speaker,
+                        text: result.text,
+                        confidence: result.confidence,
+                        is_final: result.is_final,
+                        assigned_provider: Some(provider_name.clone()),
+                        at: Utc::now(),
+                    });
+                }
             };
             // Results keep being read while a push is in flight, and a failed
             // push or the end of the audio leaves the loop for the teardown,
             // which still reads what the provider has left.
             'pump: loop {
+                if !running {
+                    break;
+                }
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     frame = receiver.recv() => {
@@ -14432,25 +14669,33 @@ impl Orchestrator {
                                 _ = stop.cancelled() => break 'pump,
                                 pushed = &mut pushing => {
                                     if pushed.is_err() {
-                                        me.emit(Event::TranscriptionFailed {
-                                            transcription_id: transcription_id.clone(),
-                                            reason: TranscriptionFailure::PushFailed,
-                                            at: Utc::now(),
-                                        });
+                                        match &segment {
+                                            Some(leg) => leg.run.note_leg_reason(
+                                                &leg.context.connection_id,
+                                                TranscriptionEndReason::Failed(
+                                                    TranscriptionFailure::PushFailed,
+                                                ),
+                                            ),
+                                            None => me.emit(Event::TranscriptionFailed {
+                                                transcription_id: transcription_id.clone(),
+                                                reason: TranscriptionFailure::PushFailed,
+                                                at: Utc::now(),
+                                            }),
+                                        }
                                         break 'pump;
                                     }
                                     break;
                                 }
-                                result = stream.next() => {
-                                    let Some(result) = result else { break 'pump; };
-                                    turn(result);
+                                item = next_item(&*stream, segment_mode) => {
+                                    let Some(item) = item else { break 'pump; };
+                                    turn(item);
                                 }
                             }
                         }
                     }
-                    result = stream.next() => {
-                        let Some(result) = result else { break; };
-                        turn(result);
+                    item = next_item(&*stream, segment_mode) => {
+                        let Some(item) = item else { break; };
+                        turn(item);
                     }
                 }
             }
@@ -14467,26 +14712,41 @@ impl Orchestrator {
             let closed = loop {
                 tokio::select! {
                     closed = &mut closing => break closed,
-                    result = stream.next(), if !ended => match result {
-                        Some(result) => turn(result),
+                    item = next_item(&*stream, segment_mode), if !ended => match item {
+                        Some(item) => turn(item),
                         None => ended = true,
                     },
                 }
             };
             if !ended {
                 while tokio::time::Instant::now() < deadline {
-                    match tokio::time::timeout(Duration::ZERO, stream.next()).await {
-                        Ok(Some(result)) => turn(result),
+                    match tokio::time::timeout(Duration::ZERO, next_item(&*stream, segment_mode))
+                        .await
+                    {
+                        Ok(Some(item)) => turn(item),
                         _ => break,
                     }
                 }
             }
             if closed.is_err() {
-                me.emit(Event::TranscriptionFailed {
-                    transcription_id,
-                    reason: TranscriptionFailure::CloseFailed,
-                    at: Utc::now(),
-                });
+                match &segment {
+                    Some(leg) => leg.run.note_leg_reason(
+                        &leg.context.connection_id,
+                        TranscriptionEndReason::Failed(TranscriptionFailure::CloseFailed),
+                    ),
+                    None => me.emit(Event::TranscriptionFailed {
+                        transcription_id,
+                        reason: TranscriptionFailure::CloseFailed,
+                        at: Utc::now(),
+                    }),
+                }
+            }
+            if let (Some(end), Some(leg)) = (end.as_mut(), segment.as_ref()) {
+                let reason = leg.run.leg_end_reason(&leg.context.connection_id);
+                // A failure that ends a Connection run is reported with it.
+                if end.finish(reason) {
+                    me.remove_transcription_owner(&run_id, reason);
+                }
             }
         });
         Ok((route, task))
@@ -14501,15 +14761,12 @@ impl Orchestrator {
         provider: &Arc<dyn crate::harness::AsrProvider>,
         connection_id: ConnectionId,
         stop: &CancellationToken,
+        config: crate::harness::AsrConfig,
     ) -> Result<Arc<dyn crate::harness::AsrStream>> {
         let limit = self.provider_teardown_timeout();
         let mut open = tokio::spawn({
             let provider = Arc::clone(provider);
-            async move {
-                provider
-                    .open_stream(connection_id, crate::harness::AsrConfig::default())
-                    .await
-            }
+            async move { provider.open_stream(connection_id, config).await }
         });
         let abort = open.abort_handle();
         let outcome = tokio::select! {
@@ -14747,7 +15004,7 @@ impl Orchestrator {
         session_id: &SessionId,
         connection_id: &ConnectionId,
     ) {
-        let Some((provider, provider_name, covered, stop)) =
+        let Some((provider, provider_name, covered, stop, segments)) =
             self.transcriptions.get(transcription_id).and_then(|entry| {
                 let handle = entry.value();
                 (handle.session_id.as_ref() == Some(session_id)).then(|| {
@@ -14756,6 +15013,7 @@ impl Orchestrator {
                         handle.provider_name.clone(),
                         Arc::clone(&handle.covered),
                         handle.media.shutdown_token(),
+                        handle.segments.clone(),
                     )
                 })
             })
@@ -14779,18 +15037,54 @@ impl Orchestrator {
         // A child token stops this leg alone, and still follows the
         // transcription's own stop.
         let leg_stop = stop.child_token();
-        let Ok((route, task)) = self
+        let segment = match &segments {
+            Some(run) => match self.leg_context(connection_id) {
+                Some(context) if context.session_id.as_ref() == Some(session_id) => {
+                    Some(SegmentLeg {
+                        run: Arc::clone(run),
+                        context,
+                        gate: None,
+                    })
+                }
+                _ => {
+                    Self::release_coverage(&covered, connection_id);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let report = segment
+            .as_ref()
+            .map(|leg| (Arc::clone(&leg.run), leg.context.clone()));
+        let (route, task) = match self
             .open_transcription_leg(
                 transcription_id,
                 connection_id.clone(),
                 &provider,
                 &provider_name,
                 leg_stop.clone(),
+                segment,
             )
             .await
-        else {
-            Self::release_coverage(&covered, connection_id);
-            return;
+        {
+            Ok(opened) => opened,
+            Err(error) => {
+                if let Some((run, context)) = report {
+                    // A member without audio yet is retried, not failed; a
+                    // run that is ending refuses the leg silently; a failed
+                    // open is reported once per Connection.
+                    let retry = matches!(error, RvoipError::AdmissionRejected("no audio stream"));
+                    if !retry && !run.is_ending() && run.note_open_failure(connection_id) {
+                        run.report_unopened(
+                            &context,
+                            TranscriptionEndReason::Failed(TranscriptionFailure::OpenFailed),
+                            |event| self.emit(event),
+                        );
+                    }
+                }
+                Self::release_coverage(&covered, connection_id);
+                return;
+            }
         };
         // Hold the Connection's lifecycle lock from the check until the leg
         // is in the handle, so a teardown either fails the check or finds
@@ -14874,6 +15168,10 @@ impl Orchestrator {
     pub async fn stop_transcription(&self, id: crate::ids::TranscriptionId) -> Result<()> {
         if let Some((_, mut handle)) = self.transcriptions.remove(&id) {
             self.forget_session_transcription(handle.session_id.as_ref(), &id);
+            let segments = handle.segments.take();
+            if let Some(run) = &segments {
+                run.note_cancel(TranscriptionEndReason::Stopped);
+            }
             let stop = handle.media.begin_cooperative_stop();
             drop(handle);
             // Tracked, so a drain that begins while this stop is closing the
@@ -14883,13 +15181,15 @@ impl Orchestrator {
             let cross_crate_publisher = self.cross_crate_publisher.clone();
             let (done, finished) = tokio::sync::oneshot::channel();
             self.transcription_teardown_tasks.spawn(async move {
-                let outcome = stop.finish(timeout).await;
-                Self::report_transcription_teardown(
+                Self::complete_teardown(
                     &events,
                     cross_crate_publisher.as_deref(),
                     id,
-                    outcome,
-                );
+                    segments,
+                    stop,
+                    timeout,
+                )
+                .await;
                 let _ = done.send(());
             });
             let _ = finished.await;
@@ -17249,7 +17549,8 @@ impl Orchestrator {
             }
             recordings.push(entry.key().clone());
         }
-        let mut transcriptions = Vec::new();
+        let mut transcriptions: Vec<(crate::ids::TranscriptionId, Option<Arc<SegmentRun>>)> =
+            Vec::new();
         for mut entry in self.transcriptions.iter_mut() {
             let handle = entry.value_mut();
             if handle.session_id.is_some() || !handle.connection_ids.contains(source) {
@@ -17262,7 +17563,8 @@ impl Orchestrator {
             if !handle.connection_ids.contains(target) {
                 handle.connection_ids.push(target.clone());
             }
-            transcriptions.push(entry.key().clone());
+            let segments = handle.segments.clone();
+            transcriptions.push((entry.key().clone(), segments));
         }
         for mut entry in self.listener_tasks.iter_mut() {
             let handle = entry.value_mut();
@@ -17296,6 +17598,20 @@ impl Orchestrator {
         let Some(orchestrator) = self.self_weak.get().and_then(Weak::upgrade) else {
             return;
         };
+        // Marked now, not when the move task starts: a source that fails
+        // before then must not end a Connection run whose target is about to
+        // open. Each mark is released by its move, or by its drop if the move
+        // never runs.
+        let transcription_moves: Vec<PendingTranscriptionMove> = transcriptions
+            .into_iter()
+            .map(|(transcription_id, segments)| {
+                PendingTranscriptionMove::begin(
+                    Arc::clone(&orchestrator),
+                    transcription_id,
+                    segments,
+                )
+            })
+            .collect();
         let source = source.clone();
         let target = target.clone();
         let spawned = self.connection_lifecycle_tasks.spawn(async move {
@@ -17304,9 +17620,10 @@ impl Orchestrator {
                     .move_recording(&recording_id, &source, &target)
                     .await;
             }
-            for transcription_id in transcriptions {
+            for pending in transcription_moves {
+                let transcription_id = pending.transcription_id.clone();
                 orchestrator
-                    .move_transcription(&transcription_id, &source, &target)
+                    .move_transcription(&transcription_id, pending, &source, &target)
                     .await;
             }
         });
@@ -17380,20 +17697,25 @@ impl Orchestrator {
     }
 
     /// Give a transcription an ASR stream on `target`, then stop its
-    /// `source` stream.
+    /// `source` stream. The source's leg ends with its audio. In a per-segment
+    /// run, a target that cannot be given a stream is reported on its own leg
+    /// and the source is still stopped; a Connection run left with no leg then
+    /// ends with that failure.
     async fn move_transcription(
         self: &Arc<Self>,
         transcription_id: &crate::ids::TranscriptionId,
+        mut pending: PendingTranscriptionMove,
         source: &ConnectionId,
         target: &ConnectionId,
     ) {
-        let Some((provider, provider_name, stop)) =
+        let Some((provider, provider_name, stop, segments)) =
             self.transcriptions.get(transcription_id).map(|entry| {
                 let handle = entry.value();
                 (
                     Arc::clone(&handle.provider),
                     handle.provider_name.clone(),
                     handle.media.shutdown_token(),
+                    handle.segments.clone(),
                 )
             })
         else {
@@ -17402,17 +17724,38 @@ impl Orchestrator {
         if stop.is_cancelled() {
             return;
         }
+        // In a per-segment run the target's audio belongs to the target's
+        // participant. A target without one cannot be given a leg.
+        let target_context = match &segments {
+            Some(_) => self.leg_context(target),
+            None => None,
+        };
+        let segment = match (&segments, &target_context) {
+            (Some(run), Some(context)) => Some(SegmentLeg {
+                run: Arc::clone(run),
+                context: context.clone(),
+                gate: None,
+            }),
+            _ => None,
+        };
         let leg_stop = stop.child_token();
-        let opened = self
-            .open_transcription_leg(
+        let opened = if segments.is_some() && target_context.is_none() {
+            Err(RvoipError::InvalidState(
+                "handoff target is not in a session",
+            ))
+        } else {
+            self.open_transcription_leg(
                 transcription_id,
                 target.clone(),
                 &provider,
                 &provider_name,
                 leg_stop.clone(),
+                segment,
             )
-            .await;
+            .await
+        };
         let Some(mut entry) = self.transcriptions.get_mut(transcription_id) else {
+            // The pending mark is released by the guard as this returns.
             leg_stop.cancel();
             // The transcription stopped while the target opened. Its close is
             // tracked, so a drain waits for it as well.
@@ -17427,7 +17770,13 @@ impl Orchestrator {
             }
             return;
         };
+        let segmented = segments.is_some();
+        if let Some(run) = &segments {
+            // Before the source is signalled to stop, so its end is its own.
+            run.retire_leg(source);
+        }
         let mut statuses = Vec::new();
+        let mut target_failed = false;
         let handle = entry.value_mut();
         match opened {
             Ok((route, task)) => {
@@ -17440,18 +17789,45 @@ impl Orchestrator {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(target.clone());
             }
-            Err(error) => warn!(
-                transcription_id = %transcription_id,
-                %error,
-                "transcription could not open a stream for the handoff target"
-            ),
+            Err(error) => {
+                if segmented {
+                    target_failed = true;
+                } else {
+                    warn!(
+                        transcription_id = %transcription_id,
+                        %error,
+                        "transcription could not open a stream for the handoff target"
+                    );
+                }
+            }
         }
         if let Some(stop) = handle.leg_stops.remove(source) {
             stop.cancel();
         }
         let retired = handle.media.take_for(source);
+        // Released here, after the target is current or has failed. If no
+        // leg is left, the run ends with its reason, or with OpenFailed when
+        // the target never opened.
+        let ended = pending.release();
         drop(entry);
         self.supervise_transcription_routes(transcription_id.clone(), statuses);
+        if target_failed {
+            if let (Some(run), Some(context)) = (&segments, &target_context) {
+                run.report_unopened(
+                    context,
+                    TranscriptionEndReason::Failed(TranscriptionFailure::OpenFailed),
+                    |event| self.emit(event),
+                );
+            }
+        }
+        if let Some(reason) = ended {
+            let reason = if target_failed {
+                TranscriptionEndReason::Failed(TranscriptionFailure::OpenFailed)
+            } else {
+                reason
+            };
+            self.remove_transcription_owner(transcription_id, reason);
+        }
         let deadline = tokio::time::Instant::now() + self.provider_teardown_timeout();
         for (mut route, mut task) in retired {
             if let Some(route) = route.take() {
@@ -17459,11 +17835,15 @@ impl Orchestrator {
             }
             if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
                 task.abort();
-                self.emit(Event::TranscriptionFailed {
-                    transcription_id: transcription_id.clone(),
-                    reason: TranscriptionFailure::TeardownTimedOut,
-                    at: Utc::now(),
-                });
+                // A per-segment run reports a leg that will not close through
+                // that leg's own end, so nothing is emitted here.
+                if !segmented {
+                    self.emit(Event::TranscriptionFailed {
+                        transcription_id: transcription_id.clone(),
+                        reason: TranscriptionFailure::TeardownTimedOut,
+                        at: Utc::now(),
+                    });
+                }
             }
         }
     }
@@ -20251,6 +20631,7 @@ mod transcription_route_tests {
                 session_id: Some(SessionId::new()),
                 provider: Arc::new(NoAsr),
                 provider_name: "none".into(),
+                segments: None,
                 covered: Arc::new(Mutex::new(HashSet::from([member]))),
                 leg_stops: HashMap::new(),
                 _observer: ObserverCount::new(&orchestrator.session_observers),
@@ -20273,5 +20654,64 @@ mod transcription_route_tests {
         .await
         .expect("the member's leg is retired");
         assert!(orchestrator.retired_tap_routes.is_empty());
+    }
+}
+
+/// The next item a transcription pump reads. A per-segment run reads the
+/// stream's segments; the older starts read its results, unchanged, with no
+/// timing, language or model.
+async fn next_item(
+    stream: &dyn crate::harness::AsrStream,
+    segment_mode: bool,
+) -> Option<crate::harness::AsrSegment> {
+    if segment_mode {
+        stream.next_segment().await
+    } else {
+        stream.next().await.map(crate::harness::AsrSegment::new)
+    }
+}
+
+/// A pending handoff move of one transcription. It marks the run as opening
+/// a leg from the moment the handoff is committed, so the source leg's failure
+/// cannot end a Connection run whose target has not yet opened. [`Self::release`]
+/// clears the mark once the move has opened the target or failed. Dropping it
+/// first, for a move that never runs, clears the mark and ends the run if
+/// nothing is left.
+pub(crate) struct PendingTranscriptionMove {
+    orchestrator: Arc<Orchestrator>,
+    transcription_id: crate::ids::TranscriptionId,
+    run: Option<Arc<SegmentRun>>,
+}
+
+impl PendingTranscriptionMove {
+    fn begin(
+        orchestrator: Arc<Orchestrator>,
+        transcription_id: crate::ids::TranscriptionId,
+        run: Option<Arc<SegmentRun>>,
+    ) -> Self {
+        if let Some(run) = &run {
+            run.begin_open();
+        }
+        Self {
+            orchestrator,
+            transcription_id,
+            run,
+        }
+    }
+
+    /// Clear the mark. Returns the reason a Connection run with nothing left
+    /// to transcribe ends for, if it has one.
+    fn release(&mut self) -> Option<TranscriptionEndReason> {
+        self.run.take()?.end_open()
+    }
+}
+
+impl Drop for PendingTranscriptionMove {
+    fn drop(&mut self) {
+        if let Some(reason) = self.release() {
+            let _ = self
+                .orchestrator
+                .remove_transcription_owner(&self.transcription_id, reason);
+        }
     }
 }
