@@ -2055,6 +2055,9 @@ pub struct Orchestrator {
     /// Set by `drain_transcriptions`; `start_transcription` is refused
     /// afterwards.
     transcriptions_draining: AtomicBool,
+    /// Cancelled by a transcription drain. A start still waiting in
+    /// `open_stream` stops waiting, and its stream is closed if it opens.
+    transcription_drain: CancellationToken,
     /// Set by `drain_sessions`; `start_session` is refused afterwards.
     sessions_draining: AtomicBool,
     /// Sessions waiting out `Config::session_grace_period` with no
@@ -2461,6 +2464,20 @@ impl MediaTapHandle {
         self.routes
             .iter()
             .filter_map(MediaTapRoute::status)
+            .collect()
+    }
+
+    /// Like [`Self::statuses`], with the Connection each route taps.
+    fn leg_statuses(&self) -> Vec<(Option<ConnectionId>, MediaGraphRouteStatus)> {
+        // `routes`, `tasks` and `connections` change together (push, push_for,
+        // take_for, and each stop clears them together), so index i is one leg.
+        debug_assert_eq!(self.routes.len(), self.connections.len());
+        self.routes
+            .iter()
+            .zip(&self.connections)
+            .filter_map(|(route, connection)| {
+                route.status().map(|status| (connection.clone(), status))
+            })
             .collect()
     }
 
@@ -3239,6 +3256,7 @@ impl Orchestrator {
             transcription_teardown_tasks: ProviderTeardownTasks::default(),
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
+            transcription_drain: CancellationToken::new(),
             sessions_draining: AtomicBool::new(false),
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
@@ -3363,6 +3381,7 @@ impl Orchestrator {
             transcription_teardown_tasks: ProviderTeardownTasks::default(),
             ai_draining: AtomicBool::new(false),
             transcriptions_draining: AtomicBool::new(false),
+            transcription_drain: CancellationToken::new(),
             sessions_draining: AtomicBool::new(false),
             session_grace: Arc::new(DashMap::new()),
             session_grace_generation: std::sync::atomic::AtomicU64::new(0),
@@ -6914,6 +6933,7 @@ impl Orchestrator {
     /// Refuse new transcriptions and start tearing down every live one.
     fn begin_transcription_drain(&self) {
         self.transcriptions_draining.store(true, Ordering::SeqCst);
+        self.transcription_drain.cancel();
         let ids: Vec<_> = self
             .transcriptions
             .iter()
@@ -6963,9 +6983,9 @@ impl Orchestrator {
     fn supervise_transcription_routes(
         self: &Arc<Self>,
         transcription_id: crate::ids::TranscriptionId,
-        statuses: Vec<MediaGraphRouteStatus>,
+        legs: Vec<(Option<ConnectionId>, MediaGraphRouteStatus)>,
     ) {
-        for status in statuses {
+        for (connection_id, status) in legs {
             let weak = Arc::downgrade(self);
             let transcription_id = transcription_id.clone();
             tokio::spawn(async move {
@@ -6978,7 +6998,21 @@ impl Orchestrator {
                     {
                         return;
                     }
-                    orchestrator.remove_transcription_owner(&transcription_id);
+                    // In a per-member Session transcription, one member's ended
+                    // audio ends only that member's leg; the others keep running.
+                    let per_member = orchestrator
+                        .transcriptions
+                        .get(&transcription_id)
+                        .is_some_and(|entry| entry.session_id.is_some());
+                    match connection_id {
+                        Some(connection_id) if per_member => {
+                            orchestrator
+                                .retire_transcription_leg(&transcription_id, &connection_id);
+                        }
+                        _ => {
+                            orchestrator.remove_transcription_owner(&transcription_id);
+                        }
+                    }
                 }
             });
         }
@@ -14280,7 +14314,7 @@ impl Orchestrator {
                 return Err(error);
             }
         }
-        let statuses = media.statuses();
+        let statuses = media.leg_statuses();
         if let Err(error) = self.validate_connection_lifecycles(&lifecycle_tickets) {
             let _ = media
                 .begin_cooperative_stop()
@@ -14350,57 +14384,101 @@ impl Orchestrator {
         provider_name: &str,
         stop: CancellationToken,
     ) -> Result<(MediaTapRoute, tokio::task::JoinHandle<()>)> {
-        let stream: Arc<dyn crate::harness::AsrStream> = Arc::from(
-            provider
-                .open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
-                .await?,
-        );
+        let stream = self
+            .open_asr_stream(provider, connection_id.clone(), &stop)
+            .await?;
         let (route, mut receiver) = match self.media_tap_for_connection(connection_id, 64).await {
             Ok(tap) => tap,
             Err(error) => {
-                let _ = stream.close().await;
+                self.close_asr_stream_bounded(stream);
                 return Err(error);
             }
         };
         let me = Arc::clone(self);
         let transcription_id = transcription_id.clone();
         let provider_name = provider_name.to_string();
+        let limit = self.provider_teardown_timeout();
         let task = tokio::spawn(async move {
-            loop {
+            let turn = |result: crate::harness::AsrResult| {
+                me.emit(Event::TranscriptTurn {
+                    stream_id: result.stream_id,
+                    speaker: result.speaker,
+                    text: result.text,
+                    confidence: result.confidence,
+                    is_final: result.is_final,
+                    assigned_provider: Some(provider_name.clone()),
+                    at: Utc::now(),
+                });
+            };
+            // Results keep being read while a push is in flight, and a failed
+            // push or the end of the audio leaves the loop for the teardown,
+            // which still reads what the provider has left.
+            'pump: loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     frame = receiver.recv() => {
                         let Some(frame) = frame else { break; };
-                        let pushed = tokio::select! {
-                            _ = stop.cancelled() => break,
-                            pushed = stream.push(frame) => pushed,
-                        };
-                        if pushed.is_err() {
-                            me.emit(Event::TranscriptionFailed {
-                                transcription_id: transcription_id.clone(),
-                                reason: TranscriptionFailure::PushFailed,
-                                at: Utc::now(),
-                            });
-                            break;
+                        // An empty payload carries no audio; the provider never sees it.
+                        if frame.payload.is_empty() {
+                            continue;
+                        }
+                        let pushing = stream.push(frame);
+                        tokio::pin!(pushing);
+                        loop {
+                            tokio::select! {
+                                _ = stop.cancelled() => break 'pump,
+                                pushed = &mut pushing => {
+                                    if pushed.is_err() {
+                                        me.emit(Event::TranscriptionFailed {
+                                            transcription_id: transcription_id.clone(),
+                                            reason: TranscriptionFailure::PushFailed,
+                                            at: Utc::now(),
+                                        });
+                                        break 'pump;
+                                    }
+                                    break;
+                                }
+                                result = stream.next() => {
+                                    let Some(result) = result else { break 'pump; };
+                                    turn(result);
+                                }
+                            }
                         }
                     }
                     result = stream.next() => {
                         let Some(result) = result else { break; };
-                        me.emit(Event::TranscriptTurn {
-                            stream_id: result.stream_id,
-                            speaker: result.speaker,
-                            text: result.text,
-                            confidence: result.confidence,
-                            is_final: result.is_final,
-                            assigned_provider: Some(provider_name.clone()),
-                            at: Utc::now(),
-                        });
+                        turn(result);
                     }
                 }
             }
             // Teardown signals `stop` and waits for this close under a
-            // deadline; aborting the task is only the timeout fallback.
-            if stream.close().await.is_err() {
+            // deadline; aborting the task is only the timeout fallback. Results
+            // the provider produces while it closes are read as they come, so
+            // a provider that finalizes on close still delivers its last words.
+            // The teardown does not wait for a `next` that is still pending
+            // once the close has returned: it takes only what is already there.
+            let deadline = tokio::time::Instant::now() + limit;
+            let closing = stream.close();
+            tokio::pin!(closing);
+            let mut ended = false;
+            let closed = loop {
+                tokio::select! {
+                    closed = &mut closing => break closed,
+                    result = stream.next(), if !ended => match result {
+                        Some(result) => turn(result),
+                        None => ended = true,
+                    },
+                }
+            };
+            if !ended {
+                while tokio::time::Instant::now() < deadline {
+                    match tokio::time::timeout(Duration::ZERO, stream.next()).await {
+                        Ok(Some(result)) => turn(result),
+                        _ => break,
+                    }
+                }
+            }
+            if closed.is_err() {
                 me.emit(Event::TranscriptionFailed {
                     transcription_id,
                     reason: TranscriptionFailure::CloseFailed,
@@ -14409,6 +14487,79 @@ impl Orchestrator {
             }
         });
         Ok((route, task))
+    }
+
+    /// Open one ASR stream, waiting at most the provider teardown timeout. A
+    /// stop of the leg, or a transcription drain, ends the wait early. When
+    /// the wait ends without a stream, a tracked task still closes the stream
+    /// if the provider opens it later, so every stream opened is closed once.
+    async fn open_asr_stream(
+        &self,
+        provider: &Arc<dyn crate::harness::AsrProvider>,
+        connection_id: ConnectionId,
+        stop: &CancellationToken,
+    ) -> Result<Arc<dyn crate::harness::AsrStream>> {
+        let limit = self.provider_teardown_timeout();
+        let mut open = tokio::spawn({
+            let provider = Arc::clone(provider);
+            async move {
+                provider
+                    .open_stream(connection_id, crate::harness::AsrConfig::default())
+                    .await
+            }
+        });
+        let abort = open.abort_handle();
+        let outcome = tokio::select! {
+            _ = stop.cancelled() => {
+                Err(RvoipError::InvalidState("transcription stopped while opening"))
+            }
+            _ = self.transcription_drain.cancelled() => {
+                Err(RvoipError::InvalidState("transcriptions are draining"))
+            }
+            joined = tokio::time::timeout(limit, &mut open) => match joined {
+                // The open finished. Its result is taken here, and the handle
+                // is never polled again.
+                Ok(Ok(opened)) => {
+                    return opened.map(|stream| -> Arc<dyn crate::harness::AsrStream> {
+                        Arc::from(stream)
+                    });
+                }
+                Ok(Err(_)) => {
+                    return Err(RvoipError::AdmissionRejected("ASR stream did not open"));
+                }
+                Err(_) => Err(RvoipError::AdmissionRejected("ASR stream did not open in time")),
+            },
+        };
+        // The wait ended while the open was still pending, or had finished
+        // without being taken. Close whatever it yields, once, within the bound.
+        self.transcription_teardown_tasks.spawn(async move {
+            let mut open = open;
+            match tokio::time::timeout(limit, &mut open).await {
+                Ok(Ok(Ok(stream))) => {
+                    let _ = tokio::time::timeout(limit, stream.close()).await;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // Give up on the open. If it finished just before the
+                    // abort, its stream is still closed; the abort does not
+                    // drop a stream that was already produced.
+                    abort.abort();
+                    if let Ok(Ok(stream)) = (&mut open).await {
+                        let _ = tokio::time::timeout(limit, stream.close()).await;
+                    }
+                }
+            }
+        });
+        outcome
+    }
+
+    /// Close `stream` under the provider teardown timeout, in a tracked task
+    /// so a drain waits for the close as well.
+    fn close_asr_stream_bounded(&self, stream: Arc<dyn crate::harness::AsrStream>) {
+        let limit = self.provider_teardown_timeout();
+        self.transcription_teardown_tasks.spawn(async move {
+            let _ = tokio::time::timeout(limit, stream.close()).await;
+        });
     }
 
     /// Cover Connections of `session_id` that a live Session recording or
@@ -14667,7 +14818,11 @@ impl Orchestrator {
                 });
                 return;
             };
-            let statuses = route.status().into_iter().collect::<Vec<_>>();
+            let statuses = route
+                .status()
+                .map(|status| (Some(connection_id.clone()), status))
+                .into_iter()
+                .collect::<Vec<_>>();
             let handle = entry.value_mut();
             handle.media.push_for(connection_id.clone(), route, task);
             handle.leg_stops.insert(connection_id.clone(), leg_stop);
@@ -14718,13 +14873,23 @@ impl Orchestrator {
             self.forget_session_transcription(handle.session_id.as_ref(), &id);
             let stop = handle.media.begin_cooperative_stop();
             drop(handle);
-            let outcome = stop.finish(self.provider_teardown_timeout()).await;
-            Self::report_transcription_teardown(
-                &self.events,
-                self.cross_crate_publisher.as_deref(),
-                id,
-                outcome,
-            );
+            // Tracked, so a drain that begins while this stop is closing the
+            // streams waits for them too.
+            let timeout = self.provider_teardown_timeout();
+            let events = self.events.clone();
+            let cross_crate_publisher = self.cross_crate_publisher.clone();
+            let (done, finished) = tokio::sync::oneshot::channel();
+            self.transcription_teardown_tasks.spawn(async move {
+                let outcome = stop.finish(timeout).await;
+                Self::report_transcription_teardown(
+                    &events,
+                    cross_crate_publisher.as_deref(),
+                    id,
+                    outcome,
+                );
+                let _ = done.send(());
+            });
+            let _ = finished.await;
             Ok(())
         } else {
             Err(RvoipError::AdmissionRejected("transcription not found"))
@@ -17246,13 +17411,24 @@ impl Orchestrator {
             .await;
         let Some(mut entry) = self.transcriptions.get_mut(transcription_id) else {
             leg_stop.cancel();
+            // The transcription stopped while the target opened. Its close is
+            // tracked, so a drain waits for it as well.
+            if let Ok((route, mut task)) = opened {
+                drop(route);
+                let timeout = self.provider_teardown_timeout();
+                self.transcription_teardown_tasks.spawn(async move {
+                    if tokio::time::timeout(timeout, &mut task).await.is_err() {
+                        task.abort();
+                    }
+                });
+            }
             return;
         };
         let mut statuses = Vec::new();
         let handle = entry.value_mut();
         match opened {
             Ok((route, task)) => {
-                statuses.extend(route.status());
+                statuses.extend(route.status().map(|status| (Some(target.clone()), status)));
                 handle.media.push_for(target.clone(), route, task);
                 handle.leg_stops.insert(target.clone(), leg_stop);
                 handle

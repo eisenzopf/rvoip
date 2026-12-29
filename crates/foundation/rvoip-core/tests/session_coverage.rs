@@ -848,3 +848,41 @@ async fn a_late_joiner_during_a_drain_is_refused_and_not_left_transcribing() {
         "a new transcription is refused after the drain"
     );
 }
+
+#[tokio::test]
+async fn a_member_whose_audio_ends_does_not_stop_the_others_transcription() {
+    let call = Call::new().await;
+    let a = call.join().await;
+    let b = call.join().await;
+    let asr = Arc::new(CountingAsr::default());
+    call.orch.register_asr_provider("counting", asr.clone());
+    let transcription_id = call
+        .orch
+        .start_session_transcription_per_member(call.session_id.clone(), "counting")
+        .await
+        .unwrap();
+    call.send(&a, 1).await;
+    call.send(&b, 1).await;
+
+    // A's audio ends (its inbound source is dropped); A stays in the Session.
+    call.adapter.streams.lock().unwrap().remove(&a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        call.orch.transcription_count(),
+        1,
+        "A's audio ending stopped the whole transcription"
+    );
+    let before = asr.pushed.lock().unwrap().get(&b).copied().unwrap_or(0);
+    call.send(&b, 2).await;
+    let pushed = Arc::clone(&asr.pushed);
+    eventually(
+        || pushed.lock().unwrap().get(&b).copied().unwrap_or(0) > before,
+        "the other member is still transcribed",
+    )
+    .await;
+
+    call.orch
+        .stop_transcription(transcription_id)
+        .await
+        .expect("the transcription is still running");
+}
