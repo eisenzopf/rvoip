@@ -1,7 +1,7 @@
 # rvoip 0.6.3 Release Notes
 
 <!-- hand-written:summary:start -->
-RELEASE-NOTES-TODO: say in two or three sentences what this release adds, changes and fixes, for a user deciding whether to upgrade.
+rvoip 0.6.3 is a fix release. Transcriptions keep their last words, two memory leaks in the SIP parser are closed, and a malformed host name no longer makes the parser panic. It also adds one opt-in setting that limits a SIP call to known addresses. Read Compatibility for the behaviours that change.
 
 The workspace publishes all 50 public crates together; the Rust requirement is 1.95.
 <!-- hand-written:summary:end -->
@@ -9,7 +9,12 @@ The workspace publishes all 50 public crates together; the Rust requirement is 1
 ## Highlights
 
 <!-- hand-written:highlights:start -->
-- RELEASE-NOTES-TODO: one bullet per change a user should know about, most important first.
+- Memory: reading the expiry or preference of a contact, as for every answer to a REGISTER, no longer keeps memory for the life of the process. Neither does a `WWW-Authenticate` header with a folded line.
+- Parser: a SIP message with a host name that ends in two dots is refused with a parse error instead of a panic.
+- Transcription: the final text is no longer lost when a transcription stops, the call hangs up or the audio ends. A provider that hangs while opening a stream no longer blocks the start.
+- Group transcription: when one member's audio ends, only that member's transcript stops.
+- WebRTC: an audio packet with an empty payload no longer reaches a transcription or AI provider, where it could stop the transcription.
+- SIP: `Config::dialog_peers` can limit a call to the addresses of your carrier. It is off by default.
 <!-- hand-written:highlights:end -->
 
 Each change is listed under "Changes in this release" below.
@@ -52,7 +57,17 @@ not the live service.
 ## Compatibility
 
 <!-- hand-written:compatibility:start -->
-RELEASE-NOTES-TODO: say what stays compatible and list every default behaviour that changes, or say that none does.
+0.6.3 is source-compatible with 0.6.2.
+
+These behaviours change:
+
+- Starting a transcription fails if the provider does not open its stream within the provider teardown timeout, 5 seconds by default. Before, it waited without a limit. `Orchestrator::set_provider_teardown_timeout` changes the limit. (#738)
+- Stopping a transcription reads the provider's last results first, within the same limit, so final text can arrive after the stop was requested. (#738)
+- In a per-member Session transcription, the end of one member's audio no longer ends the transcription for the others. (#738)
+- A transcription provider no longer receives empty audio frames, and an empty WebRTC audio packet no longer reaches an AI attachment. (#729, #738)
+- A SIP message with a host name that ends in two dots is refused. (#736)
+
+`Config::dialog_peers` changes nothing until you set it. Many carriers answer from other machines than the one that was dialled, so list their networks before you turn it on. It can't be combined with ICE. (#725)
 <!-- hand-written:compatibility:end -->
 
 Applications upgrading from 0.4.x must also follow the breaking-change
