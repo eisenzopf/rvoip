@@ -2250,10 +2250,7 @@ impl DialogAdapter {
             _ => None,
         }) {
             for address in contact.addresses() {
-                let expires = address
-                    .get_param("expires")
-                    .flatten()
-                    .and_then(|value| value.parse::<u32>().ok());
+                let expires = address.expires();
                 if first_contact_expires.is_none() {
                     first_contact_expires = expires;
                 }
@@ -8841,4 +8838,61 @@ pub(crate) fn apply_outbound_extras_policy_with_auth(
             })?;
     validated.push(authorization);
     Ok(validated)
+}
+
+#[cfg(test)]
+mod registration_expiry_tests {
+    use super::DialogAdapter;
+    use rvoip_sip_core::{parse_message, Message};
+
+    fn accepted(contacts: &str, headers: &str) -> u32 {
+        let wire = format!(
+            "SIP/2.0 200 OK\r\n\
+Via: SIP/2.0/UDP pc33.example.com;branch=z9hG4bK776asdhds\r\n\
+To: <sip:alice@example.com>;tag=a6c85cf\r\n\
+From: <sip:alice@example.com>;tag=1928301774\r\n\
+Call-ID: a84b4c76e66710\r\n\
+CSeq: 1 REGISTER\r\n\
+{contacts}{headers}Content-Length: 0\r\n\r\n"
+        );
+        let Message::Response(response) = parse_message(wire.as_bytes()).expect("a response")
+        else {
+            panic!("not a response");
+        };
+        DialogAdapter::accepted_registration_expires(&response, "<sip:alice@192.0.2.4:5060>", 300)
+    }
+
+    #[test]
+    fn the_registrars_expiry_is_the_one_of_the_registered_contact() {
+        // Another device's contact comes first.
+        assert_eq!(
+            accepted(
+                "Contact: <sip:alice@192.0.2.9:5060>;expires=60\r\n\
+Contact: <sip:alice@192.0.2.4:5060>;expires=1800\r\n",
+                "Expires: 7200\r\n"
+            ),
+            1800
+        );
+        // Some registrars write the value in quotes.
+        assert_eq!(
+            accepted(
+                "Contact: <sip:alice@192.0.2.4:5060>;expires=\"1800\"\r\n",
+                ""
+            ),
+            1800
+        );
+        // A registrar behind NAT may answer with a rewritten contact.
+        assert_eq!(
+            accepted("Contact: <sip:alice@198.51.100.7:40000>;expires=90\r\n", ""),
+            90
+        );
+        assert_eq!(
+            accepted(
+                "Contact: <sip:alice@192.0.2.4:5060>\r\n",
+                "Expires: 7200\r\n"
+            ),
+            7200
+        );
+        assert_eq!(accepted("Contact: <sip:alice@192.0.2.4:5060>\r\n", ""), 300);
+    }
 }

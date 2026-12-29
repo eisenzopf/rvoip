@@ -3,6 +3,7 @@
 //! The first input was found by the `header` fuzz target.
 
 use rvoip_sip_core::parser::headers::www_authenticate::parse_www_authenticate;
+use rvoip_sip_core::types::Contact;
 use rvoip_sip_core::{parse_message, Header, HeaderName, TypedHeader};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -134,5 +135,23 @@ fn a_folded_value_reads_as_the_same_value_on_one_line() {
         assert!(!rest.is_empty());
         let input = trailing.as_ptr_range();
         assert!(input.contains(&rest.as_ptr()));
+    }
+}
+
+/// The answer to a REGISTER is read this way, once per contact.
+#[test]
+fn reading_a_contacts_expiry_and_preference_keeps_no_memory() {
+    for value in [
+        "<sip:alice@example.com>;expires=3600;q=0.7",
+        "<sip:alice@example.com>;expires=\"3600\";q=\"0.7\"",
+    ] {
+        let contact = Contact::from_str(value).expect("a contact");
+        assert_eq!(contact.expires(), Some(3600), "{value}");
+        assert_eq!(contact.q().map(|q| q.into_inner()), Some(0.7), "{value}");
+        let kept = kept_after(|| {
+            let _ = contact.expires();
+            let _ = contact.q();
+        });
+        assert_eq!(kept, 0, "bytes kept after {ROUNDS} reads of {value}");
     }
 }

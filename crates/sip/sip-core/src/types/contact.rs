@@ -386,10 +386,7 @@ impl Contact {
     /// assert_eq!(contact.expires(), None);
     /// ```
     pub fn expires(&self) -> Option<u32> {
-        self.address()
-            .and_then(|addr| addr.get_param("expires"))
-            .flatten()
-            .and_then(|s| s.parse::<u32>().ok())
+        self.address().and_then(Address::expires)
     }
 
     /// Sets or replaces the expires parameter on the *first* contact.
@@ -458,11 +455,7 @@ impl Contact {
     /// assert_eq!(contact.q().map(|v| v.into_inner()), Some(0.8));
     /// ```
     pub fn q(&self) -> Option<NotNan<f32>> {
-        self.address()
-            .and_then(|addr| addr.get_param("q"))
-            .flatten()
-            .and_then(|s| s.parse::<f32>().ok())
-            .and_then(|f| NotNan::new(f).ok())
+        self.address().and_then(Address::q)
     }
 
     /// Sets or replaces the q parameter on the *first* contact.
