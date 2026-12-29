@@ -551,7 +551,11 @@ pub(crate) fn spawn_inbound_pump_tracked(
                         .concealment
                         .into_iter()
                         .flat_map(|run| run.frames());
-                    let received = std::iter::once((pkt.header.timestamp, pkt.payload.clone()));
+                    // A zero-length payload carries no audio, so no frame is
+                    // forwarded for it. The loss tracker above has already
+                    // seen the packet, and concealment frames are never empty.
+                    let received = (!pkt.payload.is_empty())
+                        .then(|| (pkt.header.timestamp, pkt.payload.clone()));
                     for (timestamp_rtp, payload) in concealed.chain(received) {
                         // D4 follow-up — emit codec payload bytes only (no RTP
                         // header). The orchestrator's `Transcoder` consumes
@@ -983,6 +987,54 @@ mod tests {
                 received,
                 vec![(0, 3), (1, 3), (2, 1), (3, 1), (4, 3), (11, 3)],
                 "(frame, payload bytes) forwarded by the inbound pump"
+            );
+        }
+
+        /// Chromium sends an Opus packet with a zero-length payload about every
+        /// 5 s. It carries no audio, so the pump forwards no frame for it, but
+        /// it still counts as a received packet.
+        #[tokio::test]
+        async fn empty_opus_payload_is_counted_but_not_forwarded() {
+            let (remote, events) = ScriptedRemoteTrack::opus(REMOTE_SSRC, 64);
+            let (frames_tx, mut frames_rx) = mpsc::channel(64);
+            let stats = Arc::new(InboundStats::default());
+            let pump = spawn_inbound_pump(
+                remote,
+                StreamId::new(),
+                frames_tx,
+                Arc::clone(&stats),
+                DEFAULT_INBOUND_SEND_DEADLINE_MS,
+                None,
+                None,
+            );
+            let mut empty = silent_rtp_packet_for_ssrc(REMOTE_SSRC, 101, 960);
+            empty.payload = bytes::Bytes::new();
+            for packet in [
+                silent_rtp_packet_for_ssrc(REMOTE_SSRC, 100, 0),
+                empty,
+                silent_rtp_packet_for_ssrc(REMOTE_SSRC, 102, 2 * 960),
+            ] {
+                events
+                    .send(TrackRemoteEvent::OnRtpPacket(packet))
+                    .await
+                    .unwrap();
+            }
+            events.send(TrackRemoteEvent::OnEnded).await.unwrap();
+
+            let mut received = Vec::new();
+            while let Some(frame) = frames_rx.recv().await {
+                received.push((frame.timestamp_rtp / 960, frame.payload.len()));
+            }
+            pump.await.unwrap();
+            assert_eq!(
+                received,
+                vec![(0, 3), (2, 3)],
+                "the empty payload at frame 1 is not forwarded and nothing is concealed for it"
+            );
+            assert_eq!(
+                stats.packets.load(Ordering::Relaxed),
+                3,
+                "every RTP packet, empty or not, is still counted as received"
             );
         }
     }
