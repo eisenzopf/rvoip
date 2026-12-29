@@ -7008,6 +7008,9 @@ impl Orchestrator {
                         Some(connection_id) if per_member => {
                             orchestrator
                                 .retire_transcription_leg(&transcription_id, &connection_id);
+                            // Retiring marks the route for this supervisor, which
+                            // is already past its check.
+                            orchestrator.retired_tap_routes.remove(status.id());
                         }
                         _ => {
                             orchestrator.remove_transcription_owner(&transcription_id);
@@ -20194,5 +20197,81 @@ mod media_graph_placement_tests {
         );
         drop(source_runtime);
         drop(target_runtime);
+    }
+}
+
+#[cfg(test)]
+mod transcription_route_tests {
+    use super::*;
+
+    struct NoAsr;
+
+    #[async_trait::async_trait]
+    impl crate::harness::AsrProvider for NoAsr {
+        async fn open_stream(
+            &self,
+            _: ConnectionId,
+            _: crate::harness::AsrConfig,
+        ) -> Result<Box<dyn crate::harness::AsrStream>> {
+            Err(RvoipError::InvalidState("not used"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_whose_audio_ends_leaves_no_retired_route_behind() {
+        let orchestrator = Orchestrator::new(Config::default());
+        let id = crate::ids::TranscriptionId::new();
+        let member = ConnectionId::new();
+        let codec = CodecInfo {
+            name: "pcmu".into(),
+            clock_rate_hz: 8_000,
+            channels: 1,
+            fmtp: None,
+            payload_type: None,
+        };
+        let (audio, source) = tokio::sync::mpsc::channel(1);
+        let graph =
+            crate::media_graph::start_media_graph(source, codec.clone(), Default::default())
+                .unwrap();
+        let (sink, _frames) = tokio::sync::mpsc::channel(1);
+        let route = graph.add_managed_sink(codec, sink).unwrap();
+        route.wait_active().await.unwrap();
+        let mut media = MediaTapHandle::default();
+        media.push_for(
+            member.clone(),
+            MediaTapRoute::new(route),
+            tokio::spawn(async {}),
+        );
+        let legs = media.leg_statuses();
+        orchestrator.transcriptions.insert(
+            id.clone(),
+            TranscriptionHandle {
+                media,
+                connection_ids: vec![member.clone()],
+                session_id: Some(SessionId::new()),
+                provider: Arc::new(NoAsr),
+                provider_name: "none".into(),
+                covered: Arc::new(Mutex::new(HashSet::from([member]))),
+                leg_stops: HashMap::new(),
+                _observer: ObserverCount::new(&orchestrator.session_observers),
+            },
+        );
+        orchestrator.supervise_transcription_routes(id.clone(), legs);
+
+        drop(audio);
+        // The supervisor retires the leg and forgets the route in one step,
+        // so on this single-threaded runtime both are seen together.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !orchestrator
+                .transcriptions
+                .get(&id)
+                .is_some_and(|entry| entry.connection_ids.is_empty())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the member's leg is retired");
+        assert!(orchestrator.retired_tap_routes.is_empty());
     }
 }
