@@ -31,7 +31,8 @@ fn parse_hostname(input: &[u8]) -> ParseResult<'_, &[u8]> {
     let top_label_valid = labels
         .rsplit(|&c| c == b'.')
         .next()
-        .is_some_and(|top| top[0].is_ascii_alphabetic());
+        .and_then(|top| top.first())
+        .is_some_and(u8::is_ascii_alphabetic);
     if !labels_valid || !top_label_valid {
         return Err(error());
     }
@@ -69,6 +70,34 @@ pub fn hostname(input: &[u8]) -> ParseResult<'_, Host> {
 mod tests {
     use super::*;
     use nom::Parser;
+
+    #[test]
+    fn a_hostname_ending_in_two_dots_is_refused() {
+        // One trailing dot marks a fully qualified name. A second one leaves
+        // an empty last label, which is no hostname.
+        for input in [
+            &b"example.com.."[..],
+            b"b..",
+            b"a..b",
+            b"h.example.com..;branch=x",
+        ] {
+            assert!(hostname(input).is_err(), "{:?}", str::from_utf8(input));
+        }
+        assert_eq!(
+            hostname(b"example.com."),
+            Ok((&[][..], Host::Domain("example.com.".to_string())))
+        );
+    }
+
+    #[test]
+    fn a_message_whose_host_ends_in_two_dots_is_refused() {
+        for message in [
+            "INVITE sip:bob@example.com.. SIP/2.0\r\nVia: SIP/2.0/UDP h.example.com;branch=z9hG4bK1\r\nFrom: <sip:a@example.com>;tag=1\r\nTo: <sip:bob@example.com>\r\nCall-ID: 1\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+            "INVITE sip:bob@example.com SIP/2.0\r\nVia: SIP/2.0/UDP h.example.com..;branch=z9hG4bK1\r\nFrom: <sip:a@example.com>;tag=1\r\nTo: <sip:bob@example.com>\r\nCall-ID: 1\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(crate::parse_message(message.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn test_hostname_basic() {
