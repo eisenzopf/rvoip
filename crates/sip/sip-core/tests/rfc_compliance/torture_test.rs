@@ -909,7 +909,7 @@ fn uri_param(uri: &Uri, key: &str) -> Option<Option<String>> {
 fn addr_param(address: &Address, key: &str) -> Option<Option<String>> {
     address
         .get_param(key)
-        .map(|value| value.map(str::to_string))
+        .map(|value| value.map(|text| text.into_owned()))
 }
 
 fn host_string(host: &Host) -> String {

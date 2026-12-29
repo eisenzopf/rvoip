@@ -1700,15 +1700,23 @@ impl MediaDescription {
     ///     println!("Media ID: {}", value);
     /// }
     /// ```
-    pub fn get_generic_attribute_value(&self, key: &str) -> Option<Option<&str>> {
+    pub fn get_generic_attribute_value(
+        &self,
+        key: &str,
+    ) -> Option<Option<std::borrow::Cow<'_, str>>> {
+        use std::borrow::Cow;
         self.generic_attributes.iter().find_map(|a| match a {
-            ParsedAttribute::Value(k, v) if k.eq_ignore_ascii_case(key) => Some(Some(v.as_str())),
+            ParsedAttribute::Value(k, v) if k.eq_ignore_ascii_case(key) => {
+                Some(Some(Cow::Borrowed(v.as_str())))
+            }
             ParsedAttribute::Flag(k) if k.eq_ignore_ascii_case(key) => Some(None),
-            ParsedAttribute::Other(k, v) if k.eq_ignore_ascii_case(key) => Some(v.as_deref()),
-            // Add checks for dedicated fields
+            ParsedAttribute::Other(k, v) if k.eq_ignore_ascii_case(key) => {
+                Some(v.as_deref().map(Cow::Borrowed))
+            }
+            // A typed value is written out into an owned string.
             ParsedAttribute::Ptime(v) if key.eq_ignore_ascii_case("ptime") => {
-                Some(Some(Box::leak(v.to_string().into_boxed_str())))
-            } // Leak! Needs better way
+                Some(Some(Cow::Owned(v.to_string())))
+            }
             ParsedAttribute::Direction(_)
                 if key.eq_ignore_ascii_case(
                     self.direction
