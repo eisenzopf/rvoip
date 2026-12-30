@@ -61,6 +61,14 @@ mod tests {
     #[derive(Debug, Clone)]
     struct MockTransport {
         local_addr: SocketAddr,
+        write_gate: Arc<
+            Mutex<
+                Option<(
+                    tokio::sync::oneshot::Sender<()>,
+                    tokio::sync::oneshot::Receiver<()>,
+                )>,
+            >,
+        >,
         sent_messages: Arc<Mutex<Vec<(Message, SocketAddr)>>>,
         should_fail_send: Arc<AtomicBool>,
         raw_send_count: Arc<AtomicUsize>,
@@ -73,6 +81,7 @@ mod tests {
         fn new(addr: &str) -> Self {
             Self {
                 local_addr: SocketAddr::from_str(addr).unwrap(),
+                write_gate: Default::default(),
                 sent_messages: Arc::new(Mutex::new(Vec::new())),
                 should_fail_send: Arc::new(AtomicBool::new(false)),
                 raw_send_count: Arc::new(AtomicUsize::new(0)),
@@ -84,6 +93,7 @@ mod tests {
         fn with_send_failure(addr: &str, should_fail: bool) -> Self {
             Self {
                 local_addr: SocketAddr::from_str(addr).unwrap(),
+                write_gate: Default::default(),
                 sent_messages: Arc::new(Mutex::new(Vec::new())),
                 should_fail_send: Arc::new(AtomicBool::new(should_fail)),
                 raw_send_count: Arc::new(AtomicUsize::new(0)),
@@ -127,6 +137,11 @@ mod tests {
             message: Message,
             destination: SocketAddr,
         ) -> std::result::Result<(), rvoip_sip_transport::Error> {
+            if let Some((send_started_tx, resume_rx)) = self.write_gate.lock().await.take() {
+                send_started_tx.send(()).unwrap();
+                resume_rx.await.unwrap();
+            }
+
             // Check if we should simulate a failure
             if self.should_fail_send.load(Ordering::SeqCst) {
                 println!("MockTransport::send_message - Simulating failure");
@@ -173,6 +188,11 @@ mod tests {
             bytes: bytes::Bytes,
             destination: SocketAddr,
         ) -> std::result::Result<(), rvoip_sip_transport::Error> {
+            if let Some((send_started_tx, resume_rx)) = self.write_gate.lock().await.take() {
+                send_started_tx.send(()).unwrap();
+                resume_rx.await.unwrap();
+            }
+
             if self.should_fail_send.load(Ordering::SeqCst) {
                 println!("MockTransport::send_message_raw - Simulating failure");
                 return Err(rvoip_sip_transport::error::Error::ProtocolError(
@@ -6535,6 +6555,287 @@ mod tests {
         Ok(())
     }
 
+    async fn assert_ack_retention_and_replay(
+        manager: &TransactionManager,
+        transport: &MockTransport,
+        tx_id: &TransactionKey,
+        source: SocketAddr,
+    ) -> Result<()> {
+        {
+            let entry = manager
+                .invite_2xx_response_cache
+                .get(tx_id)
+                .expect("Acknowledged INVITE 2xx should remain cached");
+            let acked_at = entry.acked_at.expect("ACK should be recorded");
+            assert_eq!(
+                entry.expires_at,
+                acked_at + super::super::INVITE_2XX_ACKED_RESPONSE_RETENTION,
+                "A fresh response should use the normal short ACK retention"
+            );
+        }
+
+        // A duplicate INVITE still gets a reply even though automatic retries stopped.
+        let before = transport.get_sent_messages().await.len();
+        let raw_before = transport.raw_send_count();
+        let replayed = manager
+            .retransmit_cached_invite_2xx_response_on_route(
+                tx_id,
+                TransportRoute::new(source).with_transport_type(TransportType::Udp),
+            )
+            .await?;
+        assert!(replayed, "Duplicate INVITE should hit the retained cache");
+        let messages = transport.get_sent_messages().await;
+        assert_eq!(messages.len(), before + 1);
+        let (message, destination) = &messages[before];
+        assert!(matches!(message, Message::Response(resp) if resp.status_code() == 200));
+        assert_eq!(*destination, source);
+        assert_eq!(transport.raw_send_count(), raw_before + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_ack_suppresses_invite_2xx_retransmission() -> Result<()> {
+        let transport = Arc::new(MockTransport::new("127.0.0.1:5060"));
+        let (transport_tx, transport_rx) = mpsc::channel(16);
+        let (manager, mut event_rx) =
+            TransactionManager::new(transport.clone(), transport_rx, Some(16)).await?;
+        let invite_request = create_test_invite().map_err(|e| Error::Other(e.to_string()))?;
+        let source: SocketAddr = "192.0.2.100:5060".parse().unwrap();
+        let transaction = manager
+            .create_server_transaction(invite_request.clone(), source)
+            .await?;
+
+        let tx_id = transaction.id().clone();
+        let ok_response = create_test_response(&invite_request, StatusCode::Ok, Some("OK"));
+        let (send_started_tx, send_started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *transport.write_gate.lock().await = Some((send_started_tx, resume_rx));
+        let send_response = manager.send_response(&tx_id, ok_response);
+        let simulate_sipp = async {
+            send_started_rx.await.unwrap();
+            let ack_request = create_test_ack().unwrap();
+            transport_tx
+                .send(TransportEvent::MessageReceived {
+                    message: Message::Request(ack_request),
+                    source,
+                    destination: transport.local_addr().unwrap(),
+                    transport_type: TransportType::Udp,
+                    flow_id: None,
+                    raw_bytes: None,
+                    timing: None,
+                    connection_metadata: None,
+                })
+                .await
+                .unwrap();
+            loop {
+                if let TransactionEvent::AckRequest { transaction_id, .. } =
+                    event_rx.recv().await.unwrap()
+                {
+                    assert_eq!(transaction_id, tx_id);
+                    break;
+                }
+            }
+            resume_tx.send(()).unwrap();
+        };
+        let (send_result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(send_response, simulate_sipp)
+        })
+        .await
+        .expect("ACK processing and response sending should complete within 5 seconds");
+
+        send_result?;
+        let messages_before = transport.get_sent_messages().await.len();
+
+        {
+            let due_at = Instant::now() - Duration::from_millis(1);
+
+            let mut scheduler = manager
+                .invite_2xx_response_due_queue
+                .lock()
+                .expect("Failed to acquire retransmission scheduler lock");
+
+            let mut entry = manager
+                .invite_2xx_response_cache
+                .get_mut(&tx_id)
+                .expect("INVITE 2xx response should be registered in the cache");
+
+            assert_eq!(entry.next_retransmit_at, entry.expires_at);
+            entry.next_retransmit_at = due_at;
+            entry.deadline_generation = scheduler.schedule(tx_id.clone(), due_at, entry.expires_at);
+        }
+
+        let retransmissions = manager.retransmit_due_invite_2xx_responses().await;
+
+        let messages_after = transport.get_sent_messages().await.len();
+
+        assert_eq!(
+            retransmissions, 0,
+            "An early ACK should suppress INVITE 2xx retransmissions"
+        );
+
+        assert_eq!(
+            messages_before, messages_after,
+            "No additional 200 OK should be sent after receiving an ACK"
+        );
+
+        assert_ack_retention_and_replay(&manager, &transport, &tx_id, source).await?;
+        manager.shutdown().await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_invite_2xx_send_leaves_no_retransmission_entry() -> Result<()> {
+        let transport = Arc::new(MockTransport::new("127.0.0.1:5060"));
+        let (_transport_tx, transport_rx) = mpsc::channel(16);
+        let (manager, _event_rx) =
+            TransactionManager::new(transport.clone(), transport_rx, Some(16)).await?;
+
+        let invite_request = create_test_invite().map_err(|e| Error::Other(e.to_string()))?;
+        let source: SocketAddr = "192.0.2.100:5060".parse().unwrap();
+        let transaction = manager
+            .create_server_transaction(invite_request.clone(), source)
+            .await?;
+        let tx_id = transaction.id().clone();
+        let ok_response = create_test_response(&invite_request, StatusCode::Ok, Some("OK"));
+
+        transport.set_send_failure(true);
+        let send_result = manager.send_response(&tx_id, ok_response).await;
+        assert!(
+            send_result.is_err(),
+            "Sending the INVITE 2xx response should fail"
+        );
+        transport.set_send_failure(false);
+        assert!(
+            !manager.invite_2xx_response_cache.contains_key(&tx_id),
+            "Failed INVITE 2xx send must not populate the retransmission cache"
+        );
+
+        // Exercise the cache registration path used during transaction termination.
+        manager.cache_invite_2xx_response_for(&tx_id).await;
+        assert!(
+            !manager.invite_2xx_response_cache.contains_key(&tx_id),
+            "Transaction termination must not cache a failed INVITE 2xx response"
+        );
+        assert!(
+            !manager
+                .invite_2xx_response_due_queue
+                .lock()
+                .expect("Failed to acquire retransmission scheduler lock")
+                .by_transaction
+                .contains_key(&tx_id),
+            "Failed INVITE 2xx send must not schedule a retransmission"
+        );
+
+        manager.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_ack_after_compact_transition_suppresses_invite_2xx_retransmission() -> Result<()>
+    {
+        let transport = Arc::new(MockTransport::new("127.0.0.1:5060"));
+        let (transport_tx, transport_rx) = mpsc::channel(16);
+        let (manager, mut event_rx) =
+            TransactionManager::new(transport.clone(), transport_rx, Some(16)).await?;
+
+        let invite_request = create_test_invite().map_err(|e| Error::Other(e.to_string()))?;
+        let source: SocketAddr = "192.0.2.100:5060".parse().unwrap();
+        let transaction = manager
+            .create_server_transaction(invite_request.clone(), source)
+            .await?;
+        let tx_id = transaction.id().clone();
+        let ok_response = create_test_response(&invite_request, StatusCode::Ok, Some("OK"));
+        manager.send_response(&tx_id, ok_response.clone()).await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager.server_transactions.contains_key(&tx_id)
+                || !manager.compact_non_invite_tombstones.contains_key(&tx_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("INVITE transaction should transition to compact Timer L storage");
+        assert!(
+            !transaction.is_protocol_terminated(),
+            "Timer L retention must remain active"
+        );
+
+        // Reproduce a cache miss while the transaction is compact.
+        manager.remove_invite_2xx_response_cache(&tx_id);
+        assert!(
+            !manager.invite_2xx_response_cache.contains_key(&tx_id),
+            "Retransmission cache should be empty for this transaction"
+        );
+
+        let (send_started_tx, send_started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *transport.write_gate.lock().await = Some((send_started_tx, resume_rx));
+        let send_response = manager.send_response(&tx_id, ok_response);
+        let simulate_sipp = async {
+            send_started_rx.await.unwrap();
+            let ack_request = create_test_ack().unwrap();
+            transport_tx
+                .send(TransportEvent::MessageReceived {
+                    message: Message::Request(ack_request),
+                    source,
+                    destination: transport.local_addr().unwrap(),
+                    transport_type: TransportType::Udp,
+                    flow_id: None,
+                    raw_bytes: None,
+                    timing: None,
+                    connection_metadata: None,
+                })
+                .await
+                .unwrap();
+            loop {
+                if let TransactionEvent::AckRequest { transaction_id, .. } =
+                    event_rx.recv().await.unwrap()
+                {
+                    assert_eq!(transaction_id, tx_id);
+                    break;
+                }
+            }
+            resume_tx.send(()).unwrap();
+        };
+        let (send_result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(send_response, simulate_sipp)
+        })
+        .await
+        .expect("Compact response sending and ACK processing should complete");
+        send_result?;
+
+        let messages_before = transport.get_sent_messages().await.len();
+        // Make the retransmission immediately due without sleeping.
+        {
+            let due_at = Instant::now() - Duration::from_millis(1);
+            let mut scheduler = manager
+                .invite_2xx_response_due_queue
+                .lock()
+                .expect("Failed to acquire retransmission scheduler lock");
+            let mut entry = manager
+                .invite_2xx_response_cache
+                .get_mut(&tx_id)
+                .expect("Compact INVITE 2xx response should be cached");
+            assert_eq!(entry.next_retransmit_at, entry.expires_at);
+            entry.next_retransmit_at = due_at;
+            entry.deadline_generation = scheduler.schedule(tx_id.clone(), due_at, entry.expires_at);
+        }
+        let retransmissions = manager.retransmit_due_invite_2xx_responses().await;
+        let messages_after = transport.get_sent_messages().await.len();
+        assert_eq!(
+            retransmissions, 0,
+            "An early ACK after compact transition should suppress retransmissions"
+        );
+        assert_eq!(
+            messages_before, messages_after,
+            "No additional 200 OK should be sent after the compact-path ACK"
+        );
+
+        assert_ack_retention_and_replay(&manager, &transport, &tx_id, source).await?;
+        manager.shutdown().await;
+        Ok(())
+    }
     #[tokio::test]
     async fn invite_2xx_is_retransmitted_until_ack() -> Result<()> {
         let transport = Arc::new(MockTransport::new("127.0.0.1:5060"));
@@ -6661,28 +6962,7 @@ mod tests {
             "proactive maintenance should not send ACKed entries"
         );
 
-        let retransmitted = manager
-            .retransmit_cached_invite_2xx_response_on_route(
-                &transaction_id,
-                rvoip_sip_transport::TransportRoute::new(source)
-                    .with_transport_type(TransportType::Udp),
-            )
-            .await?;
-        assert!(
-            retransmitted,
-            "duplicate INVITE should still hit the ACK-retained cache"
-        );
-        let sent_messages = transport.get_sent_messages().await;
-        assert_eq!(sent_messages.len(), 1);
-        assert!(
-            matches!(sent_messages[0].0, Message::Response(ref resp) if resp.status_code() == 200)
-        );
-        assert_eq!(sent_messages[0].1, source);
-        assert_eq!(
-            transport.raw_send_count(),
-            1,
-            "ACK-retained duplicate response should use pre-built wire bytes"
-        );
+        assert_ack_retention_and_replay(&manager, &transport, &transaction_id, source).await?;
 
         {
             let expired_at = Instant::now() - Duration::from_millis(1);
@@ -6694,6 +6974,7 @@ mod tests {
                 .invite_2xx_response_cache
                 .get_mut(&transaction_id)
                 .expect("ACK-retained entry should still exist");
+            assert_eq!(entry.next_retransmit_at, entry.expires_at);
             entry.expires_at = expired_at;
             entry.next_retransmit_at = expired_at;
             entry.deadline_generation =

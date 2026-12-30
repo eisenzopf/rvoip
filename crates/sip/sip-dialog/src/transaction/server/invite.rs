@@ -733,6 +733,15 @@ impl TransactionLogic<ServerTransactionData, ServerInviteTimerHandles> for Serve
                 data.mark_final_response_write_in_flight();
             }
         }
+
+        let owner = data
+            .transaction_admission_owner
+            .get()
+            .filter(|_| is_success);
+        if let Some(owner) = owner {
+            owner.begin_invite_2xx();
+        }
+
         let write_result = data
             .transport
             .send_message_via(
@@ -756,6 +765,11 @@ impl TransactionLogic<ServerTransactionData, ServerInviteTimerHandles> for Serve
             common_logic::send_transport_error_event(&data.id, &data.events_tx).await;
             return Err(Error::transport_error(error, "Failed to send response"));
         }
+
+        if let Some(owner) = owner {
+            owner.invite_2xx_written();
+        }
+
         if is_provisional {
             *response_guard = Some(response);
         } else if !accepted_2xx {

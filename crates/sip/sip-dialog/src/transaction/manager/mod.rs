@@ -1927,6 +1927,7 @@ impl TransactionAdmissionRegistry {
                         key: key.clone(),
                         generation,
                         response_route_owner: AtomicUsize::new(0),
+                        invite_2xx: AtomicU8::new(0),
                         delayed_offer_ack_answers: OnceLock::new(),
                     }),
                 })
@@ -1940,6 +1941,7 @@ struct TransactionAdmissionOwnerInner {
     key: TransactionKey,
     generation: u64,
     response_route_owner: AtomicUsize,
+    invite_2xx: AtomicU8,
     delayed_offer_ack_answers: OnceLock<Arc<DelayedOfferAckAnswers>>,
 }
 
@@ -1978,9 +1980,45 @@ pub struct TransactionAdmissionOwner {
     _inner: Arc<TransactionAdmissionOwnerInner>,
 }
 
+const INVITE_2XX_STARTED: u8 = 1;
+const INVITE_2XX_ACKED: u8 = 2;
+const INVITE_2XX_PENDING_REGISTRATION: u8 = 4;
+
 impl TransactionAdmissionOwner {
     pub(crate) fn generation(&self) -> u64 {
         self._inner.generation
+    }
+
+    pub(crate) fn begin_invite_2xx(&self) {
+        self._inner
+            .invite_2xx
+            .fetch_or(INVITE_2XX_STARTED, Ordering::Release);
+    }
+
+    pub(crate) fn invite_2xx_written(&self) {
+        self._inner
+            .invite_2xx
+            .fetch_or(INVITE_2XX_PENDING_REGISTRATION, Ordering::Release);
+    }
+
+    fn note_invite_ack(&self) {
+        if self._inner.invite_2xx.load(Ordering::Acquire) & INVITE_2XX_STARTED != 0 {
+            self._inner
+                .invite_2xx
+                .fetch_or(INVITE_2XX_ACKED, Ordering::Release);
+        }
+    }
+
+    fn invite_2xx_acked(&self) -> bool {
+        self._inner.invite_2xx.load(Ordering::Acquire) & INVITE_2XX_ACKED != 0
+    }
+
+    fn claim_invite_2xx_registration(&self) -> bool {
+        self._inner
+            .invite_2xx
+            .fetch_and(!INVITE_2XX_PENDING_REGISTRATION, Ordering::AcqRel)
+            & INVITE_2XX_PENDING_REGISTRATION
+            != 0
     }
 
     fn install_response_route_owner(&self, owner: usize) {
@@ -9118,6 +9156,12 @@ impl TransactionManager {
             let Some((wire_bytes, route, admission_owner)) = compact else {
                 return;
             };
+            if admission_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.claim_invite_2xx_registration())
+            {
+                return;
+            }
             let response = match rvoip_sip_core::parse_message(wire_bytes.as_ref()) {
                 Ok(rvoip_sip_core::Message::Response(response))
                     if response.status().is_success() =>
@@ -9163,6 +9207,14 @@ impl TransactionManager {
             return;
         }
 
+        let admission_owner = tx.data().transaction_admission_owner();
+        if admission_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.claim_invite_2xx_registration())
+        {
+            return;
+        }
+
         let now = Instant::now();
         let wire_bytes =
             bytes::Bytes::from(rvoip_sip_core::Message::Response(response.clone()).to_bytes());
@@ -9178,7 +9230,7 @@ impl TransactionManager {
                 next_retransmit_at: now + self.timer_settings.t1,
                 retransmit_interval: self.timer_settings.t1,
                 deadline_generation: 0,
-                _admission_owner: tx.data().transaction_admission_owner(),
+                _admission_owner: admission_owner,
             },
         );
     }
@@ -9197,6 +9249,18 @@ impl TransactionManager {
                 .invite_2xx_response_due_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if entry
+                ._admission_owner
+                .as_ref()
+                .is_some_and(|owner| owner.invite_2xx_acked())
+            {
+                let now = Instant::now();
+                let retained_until =
+                    (now + INVITE_2XX_ACKED_RESPONSE_RETENTION).min(entry.expires_at);
+                entry.acked_at = Some(now);
+                entry.expires_at = retained_until;
+                entry.next_retransmit_at = retained_until;
+            }
             entry.deadline_generation = scheduler.schedule(
                 transaction_id.clone(),
                 entry.next_retransmit_at,
@@ -9638,6 +9702,20 @@ impl TransactionManager {
                 entry.next_retransmit_at = retained_until;
                 entry.deadline_generation =
                     scheduler.schedule(transaction_id.clone(), retained_until, retained_until);
+            }
+        } else {
+            let owner = self
+                .server_transactions
+                .get(transaction_id)
+                .and_then(|tx| tx.data().transaction_admission_owner())
+                .or_else(|| {
+                    self.compact_non_invite_tombstones
+                        .get(transaction_id)
+                        .and_then(|entry| entry.admission_owner())
+                });
+
+            if let Some(owner) = owner {
+                owner.note_invite_ack();
             }
         }
     }
