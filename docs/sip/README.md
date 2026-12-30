@@ -9,6 +9,9 @@ Documentation for the `rvoip` SIP stack (`rvoip-sip`, `rvoip-sip-dialog`,
 - **[REMOTE_ENDPOINT_PROFILE.md](REMOTE_ENDPOINT_PROFILE.md)** — the bounded
   SIP Outbound/TLS and mandatory SDES-SRTP deployment contract for remote
   phones behind NAT, including affinity and release-evidence limits.
+- **[SIP_CORE_STRONGER_TYPES_PROPOSAL.md](SIP_CORE_STRONGER_TYPES_PROPOSAL.md)** — proposal
+  (for review, no code): typed parameter accessors, a lint against leaks, a
+  tested parse-write-parse property and nightly fuzzing for `rvoip-sip-core`.
 - **[SIP_RFC_COMPLIANCE.md](SIP_RFC_COMPLIANCE.md)** — the comprehensive SIP RFC
   compliance matrix: every SIP and SIP-adjacent RFC by number, with title,
   description, implementation status, and the **test/interop evidence** that
