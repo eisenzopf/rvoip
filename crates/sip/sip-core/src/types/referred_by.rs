@@ -266,12 +266,12 @@ impl ReferredBy {
     /// let referred_by = ReferredBy::from_str(header).unwrap();
     ///
     /// // Verify we can get the cid parameter
-    /// assert_eq!(referred_by.get_param("cid"), Some(Some("12345@example.com")));
+    /// assert_eq!(referred_by.get_param("cid"), Some(Some("12345@example.com".into())));
     ///
     /// // Non-existent parameter
     /// assert_eq!(referred_by.get_param("unknown"), None);
     /// ```
-    pub fn get_param(&self, key: &str) -> Option<Option<&str>> {
+    pub fn get_param(&self, key: &str) -> Option<Option<std::borrow::Cow<'_, str>>> {
         self.0.get_param(key)
     }
 
@@ -300,7 +300,11 @@ impl ReferredBy {
     /// ```
     pub fn cid(&self) -> Option<&str> {
         // Extract the cid parameter value
-        self.get_param("cid").and_then(|opt_val| opt_val)
+        // `cid` is kept as text, so its value is always borrowed.
+        match self.get_param("cid") {
+            Some(Some(std::borrow::Cow::Borrowed(value))) => Some(value),
+            _ => None,
+        }
     }
 
     /// Set the Content-ID (cid) parameter
@@ -461,7 +465,7 @@ impl FromStr for ReferredBy {
     ///
     /// // Parse with cid parameter
     /// let referred_by = ReferredBy::from_str("<sip:carol@example.com>;cid=12345@example.com").unwrap();
-    /// assert_eq!(referred_by.get_param("cid"), Some(Some("12345@example.com")));
+    /// assert_eq!(referred_by.get_param("cid"), Some(Some("12345@example.com".into())));
     ///
     /// // Invalid input
     /// let result = ReferredBy::from_str("invalid-input");
@@ -591,7 +595,7 @@ mod tests {
         // The parameter should be in the Address params
         assert_eq!(referred_by.params().len(), 1);
         assert!(referred_by.has_param("tag"));
-        assert_eq!(referred_by.get_param("tag"), Some(Some("1234")));
+        assert_eq!(referred_by.get_param("tag"), Some(Some("1234".into())));
     }
 
     #[test]

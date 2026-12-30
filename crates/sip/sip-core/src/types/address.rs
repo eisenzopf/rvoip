@@ -55,6 +55,7 @@ use crate::types::uri::Uri;
 use nom::Parser;
 use ordered_float::NotNan;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
@@ -646,7 +647,8 @@ impl Address {
     /// - `Some(None)` if the parameter exists but has no value (flag parameter)
     /// - `None` if the parameter doesn't exist
     ///
-    /// For typed parameters (like Expires, Q, etc.), this returns the string representation.
+    /// A value kept as text is borrowed. A typed value (Expires, Q and the like)
+    /// is written out into an owned string that the caller drops.
     ///
     /// # Examples
     ///
@@ -666,46 +668,37 @@ impl Address {
     /// addr.set_param("custom", Some("value"));
     ///
     /// // Test parameter retrieval
-    /// assert_eq!(addr.get_param("tag"), Some(Some("1234")));
+    /// assert_eq!(addr.get_param("tag"), Some(Some("1234".into())));
     /// assert_eq!(addr.get_param("lr"), Some(None)); // Flag parameter
-    /// assert_eq!(addr.get_param("custom"), Some(Some("value")));
+    /// assert_eq!(addr.get_param("custom"), Some(Some("value".into())));
     /// ```
-    pub fn get_param(&self, key: &str) -> Option<Option<&str>> {
+    pub fn get_param(&self, key: &str) -> Option<Option<Cow<'_, str>>> {
+        fn text(value: &str) -> Option<Option<Cow<'_, str>>> {
+            Some(Some(Cow::Borrowed(value)))
+        }
+        fn written<'a>(value: impl fmt::Display) -> Option<Option<Cow<'a, str>>> {
+            Some(Some(Cow::Owned(value.to_string())))
+        }
         self.params.iter().find_map(|p| match p {
-            Param::Branch(val) if key.eq_ignore_ascii_case("branch") => Some(Some(val.as_str())),
-            Param::Tag(val) if key.eq_ignore_ascii_case("tag") => Some(Some(val.as_str())),
-            Param::Expires(val) if key.eq_ignore_ascii_case("expires") => {
-                Some(Some(Box::leak(val.to_string().into_boxed_str())))
-            } // Inefficient leak!
-            Param::Received(val) if key.eq_ignore_ascii_case("received") => {
-                Some(Some(Box::leak(val.to_string().into_boxed_str())))
-            }
-            Param::Maddr(val) if key.eq_ignore_ascii_case("maddr") => Some(Some(val.as_str())),
-            Param::Ttl(val) if key.eq_ignore_ascii_case("ttl") => {
-                Some(Some(Box::leak(val.to_string().into_boxed_str())))
-            }
-            Param::Lr if key.eq_ignore_ascii_case("lr") => Some(None), // Keep as Some(None) for flag params
-            Param::Q(val) if key.eq_ignore_ascii_case("q") => {
-                Some(Some(Box::leak(val.to_string().into_boxed_str())))
-            }
-            Param::Transport(val) if key.eq_ignore_ascii_case("transport") => {
-                Some(Some(val.as_str()))
-            }
-            Param::User(val) if key.eq_ignore_ascii_case("user") => Some(Some(val.as_str())),
-            Param::Method(val) if key.eq_ignore_ascii_case("method") => Some(Some(val.as_str())),
-            // Wrap the Option<&str> in Some to match expected Option<Option<&str>>
+            Param::Branch(val) if key.eq_ignore_ascii_case("branch") => text(val),
+            Param::Tag(val) if key.eq_ignore_ascii_case("tag") => text(val),
+            Param::Expires(val) if key.eq_ignore_ascii_case("expires") => written(val),
+            Param::Received(val) if key.eq_ignore_ascii_case("received") => written(val),
+            Param::Maddr(val) if key.eq_ignore_ascii_case("maddr") => text(val),
+            Param::Ttl(val) if key.eq_ignore_ascii_case("ttl") => written(val),
+            Param::Lr if key.eq_ignore_ascii_case("lr") => Some(None), // a flag
+            Param::Q(val) if key.eq_ignore_ascii_case("q") => written(val),
+            Param::Transport(val) if key.eq_ignore_ascii_case("transport") => text(val),
+            Param::User(val) if key.eq_ignore_ascii_case("user") => text(val),
+            Param::Method(val) if key.eq_ignore_ascii_case("method") => text(val),
             Param::Other(k, v_opt) if k.eq_ignore_ascii_case(key) => {
-                Some(v_opt.as_ref().and_then(|gv| gv.as_str()))
+                Some(v_opt.as_ref().and_then(|gv| gv.as_str()).map(Cow::Borrowed))
             }
-            Param::Handling(val) if key.eq_ignore_ascii_case("handling") => {
-                Some(Some(val.as_str()))
-            }
-            Param::Duration(val) if key.eq_ignore_ascii_case("duration") => {
-                Some(Some(Box::leak(val.to_string().into_boxed_str())))
-            }
+            Param::Handling(val) if key.eq_ignore_ascii_case("handling") => text(val),
+            Param::Duration(val) if key.eq_ignore_ascii_case("duration") => written(val),
             Param::Rport(val) if key.eq_ignore_ascii_case("rport") => match val {
-                Some(port) => Some(Some(Box::leak(port.to_string().into_boxed_str()))),
-                None => Some(None), // Flag parameter
+                Some(port) => written(port),
+                None => Some(None), // a flag
             },
             _ => None,
         })
@@ -733,7 +726,7 @@ impl Address {
     ///
     /// // Set a parameter with a value
     /// addr.set_param("custom", Some("value"));
-    /// assert_eq!(addr.get_param("custom"), Some(Some("value")));
+    /// assert_eq!(addr.get_param("custom"), Some(Some("value".into())));
     ///
     /// // For flag parameters like 'lr', it's better to use the specific enum variant
     /// addr.params.push(Param::Lr);
@@ -741,7 +734,7 @@ impl Address {
     ///
     /// // Replace an existing parameter
     /// addr.set_param("custom", Some("new-value"));
-    /// assert_eq!(addr.get_param("custom"), Some(Some("new-value")));
+    /// assert_eq!(addr.get_param("custom"), Some(Some("new-value".into())));
     /// ```
     pub fn set_param(&mut self, key: impl Into<String>, value: Option<impl Into<String>>) {
         let key_string = key.into();
