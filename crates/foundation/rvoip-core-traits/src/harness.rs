@@ -12,10 +12,12 @@ use crate::ids::{
 };
 use crate::stream::MediaFrame;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod tools;
 pub use tools::*;
@@ -65,10 +67,110 @@ impl fmt::Debug for AsrResult {
     }
 }
 
+/// One result as the engine records it: the [`AsrResult`] plus the timing,
+/// language and model a provider may report. Built with [`AsrSegment::new`]
+/// and the `with_*` setters; the struct is `#[non_exhaustive]`.
+///
+/// Every field a provider does not report is `None`, and the engine then
+/// fills in what it knows: the arrival time, the configured language and
+/// model.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct AsrSegment {
+    pub result: AsrResult,
+    /// When the speech started, if the provider knows it.
+    pub started_at: Option<DateTime<Utc>>,
+    /// How long the speech lasted, if the provider knows it.
+    pub duration: Option<Duration>,
+    /// The language the provider recognised, if it reports one.
+    pub language: Option<String>,
+    /// The model that produced this result, if the provider reports it.
+    pub model: Option<String>,
+}
+
+impl AsrSegment {
+    /// A segment with only the result; timing, language and model unset.
+    pub fn new(result: AsrResult) -> Self {
+        Self {
+            result,
+            started_at: None,
+            duration: None,
+            language: None,
+            model: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_started_at(mut self, started_at: DateTime<Utc>) -> Self {
+        self.started_at = Some(started_at);
+        self
+    }
+
+    #[must_use]
+    pub fn with_duration(mut self, duration: Duration) -> Self {
+        self.duration = Some(duration);
+        self
+    }
+
+    #[must_use]
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+}
+
+impl From<AsrResult> for AsrSegment {
+    fn from(result: AsrResult) -> Self {
+        Self::new(result)
+    }
+}
+
+impl fmt::Debug for AsrSegment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AsrSegment")
+            .field("result", &self.result)
+            .field("started_at_present", &self.started_at.is_some())
+            .field("duration_present", &self.duration.is_some())
+            .field("language_present", &self.language.is_some())
+            .field("model_present", &self.model.is_some())
+            .finish()
+    }
+}
+
+/// One open ASR stream.
+///
+/// # Cancellation
+///
+/// `next` and `next_segment` may be dropped at any await point, and rvoip
+/// does so: when a push completes first, when a stop is signalled, or at a
+/// teardown deadline. A call that is dropped must not lose a result: the
+/// next call returns it. A stream must therefore keep results it has
+/// produced until they are returned by one of these calls, and must not
+/// treat the drop of a pending call as consumed.
+///
+/// `push`, `next` and `next_segment` may run concurrently with each other.
+/// In particular, `next` and `next_segment` may be pending while a `push`
+/// is in progress, so results are not starved by a slow push.
 #[async_trait]
 pub trait AsrStream: Send + Sync {
     async fn push(&self, frame: MediaFrame) -> Result<()>;
     async fn next(&self) -> Option<AsrResult>;
+    /// The next result with its timing, language and model.
+    ///
+    /// The default returns what [`Self::next`] returns, wrapped with no
+    /// timing, language or model. A provider that reports any of them
+    /// overrides this method. The cancellation and concurrency rules of
+    /// [`AsrStream`] apply to it as they do to `next`.
+    async fn next_segment(&self) -> Option<AsrSegment> {
+        self.next().await.map(AsrSegment::new)
+    }
     async fn close(&self) -> Result<()>;
 }
 

@@ -155,6 +155,7 @@ pub mod signing;
 pub mod store;
 pub mod stream;
 pub mod subscriptions;
+mod transcript;
 pub mod vcon;
 pub mod virtual_publisher;
 
@@ -249,6 +250,9 @@ pub use store::{
 pub use stream::{
     KeyframeRequest, MediaFeedbackStats, MediaFrame, MediaReadiness, MediaReceiverReservation,
     MediaStream, MediaStreamHandle, QualitySnapshot, StreamKind, StreamSelector, StreamWaitError,
+};
+pub use transcript::{
+    SpeakerRole, TranscriptSegment, TranscriptionEndReason, TranscriptionOptions,
 };
 pub use vcon::{
     DefaultVconBuilder, VconAnalysis, VconAnalysisKind, VconAttachment, VconBuilderHandle,

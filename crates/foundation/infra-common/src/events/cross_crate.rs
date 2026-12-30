@@ -2977,6 +2977,53 @@ pub enum RvoipCoreCrossCrateEvent {
         reason: String,
     },
 
+    /// A transcription run that emits per-segment results has started. No
+    /// transcript text is carried.
+    TranscriptionStarted {
+        transcription_id: String,
+    },
+    /// One transcript segment of a run. `seq` orders the whole run; a
+    /// segment's `revision` counts its updates, the last one being
+    /// `is_final`. `started_at` is RFC 3339, and it is the arrival time
+    /// when `start_is_estimated`. `role` is `caller` or `user` when a target
+    /// or authorizer supplied it, else absent. `provider` and `model` are
+    /// absent for segments not produced by an ASR provider.
+    TranscriptSegment {
+        transcription_id: String,
+        seq: u64,
+        segment_id: u64,
+        revision: u32,
+        is_final: bool,
+        participant_id: String,
+        role: Option<String>,
+        session_id: Option<String>,
+        connection_id: String,
+        stream_id: String,
+        text: String,
+        confidence: f32,
+        started_at: String,
+        start_is_estimated: bool,
+        duration_ms: Option<u64>,
+        language: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+    },
+    /// One leg of a run ended; the other legs of the run may continue.
+    /// `reason` is a stable lowercase name.
+    TranscriptionLegEnded {
+        transcription_id: String,
+        participant_id: String,
+        connection_id: String,
+        reason: String,
+    },
+    /// The run ended; it is the last event of the run. `last_seq` is the
+    /// highest `seq` emitted, or 0 when no segment was emitted.
+    TranscriptionEnded {
+        transcription_id: String,
+        reason: String,
+        last_seq: u64,
+    },
+
     // --- vCon ---
     VconReady {
         session_id: String,
@@ -3177,6 +3224,10 @@ impl RvoipCoreCrossCrateEvent {
             Self::RecordingComplete { .. } => "rvoip_core.recording_complete",
             Self::RecordingFailed { .. } => "rvoip_core.recording_failed",
             Self::TranscriptionFailed { .. } => "rvoip_core.transcription_failed",
+            Self::TranscriptionStarted { .. } => "rvoip_core.transcription_started",
+            Self::TranscriptSegment { .. } => "rvoip_core.transcript_segment",
+            Self::TranscriptionLegEnded { .. } => "rvoip_core.transcription_leg_ended",
+            Self::TranscriptionEnded { .. } => "rvoip_core.transcription_ended",
             Self::VconReady { .. } => "rvoip_core.vcon_ready",
             Self::RecordingVconLinked { .. } => "rvoip_core.recording_vcon_linked",
             Self::RecordingParticipantProvenance { .. } => {
@@ -3252,6 +3303,10 @@ impl RvoipCoreCrossCrateEvent {
         "rvoip_core.recording_complete",
         "rvoip_core.recording_failed",
         "rvoip_core.transcription_failed",
+        "rvoip_core.transcription_started",
+        "rvoip_core.transcript_segment",
+        "rvoip_core.transcription_leg_ended",
+        "rvoip_core.transcription_ended",
         "rvoip_core.vcon_ready",
         "rvoip_core.recording_vcon_linked",
         "rvoip_core.recording_participant_provenance",
