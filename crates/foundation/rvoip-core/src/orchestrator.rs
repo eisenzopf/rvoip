@@ -14282,11 +14282,11 @@ impl Orchestrator {
     }
 
     /// Start a transcription that emits one
-    /// [`Event::TranscriptSegment`](crate::events::Event::TranscriptSegment)
+    /// [`Event::TranscriptSegment`]
     /// per result, instead of `TranscriptTurn`, and that announces itself and
-    /// ends with [`Event::TranscriptionStarted`](crate::events::Event::TranscriptionStarted),
-    /// [`Event::TranscriptionLegEnded`](crate::events::Event::TranscriptionLegEnded)
-    /// and [`Event::TranscriptionEnded`](crate::events::Event::TranscriptionEnded).
+    /// ends with [`Event::TranscriptionStarted`],
+    /// [`Event::TranscriptionLegEnded`]
+    /// and [`Event::TranscriptionEnded`].
     /// Nothing is emitted for a start that returns an error.
     ///
     /// A `Connection` target is one leg, and the run ends when that leg
