@@ -30,6 +30,21 @@ const AUDIO_RECEIVE_CHANNEL_FRAMES: usize = 128;
 // ownership to ten 20 ms application frames (200 ms).
 const AUDIO_SEND_PENDING_FRAMES: usize = 9;
 
+/// Hand one received frame to the application. An application can keep its
+/// receiver without draining it, so the end of the session must also interrupt
+/// the wait for room in the queue.
+async fn forward_received_audio(
+    sender: &mpsc::Sender<AudioFrame>,
+    cancellation: &mut tokio::sync::watch::Receiver<bool>,
+    frame: AudioFrame,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancellation.wait_for(|cancelled| *cancelled) => false,
+        result = sender.send(frame) => result.is_ok(),
+    }
+}
+
 /// Type alias so callers can refer to a session by `CallId`.
 pub type CallId = SessionId;
 
@@ -1389,6 +1404,7 @@ impl SessionHandle {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     changed = receive_cancellation.changed() => {
                         if changed.is_err() || *receive_cancellation.borrow() {
                             break;
@@ -1396,8 +1412,8 @@ impl SessionHandle {
                     }
                     frame = subscriber.receiver.recv() => {
                         let Some(frame) = frame else { break; };
-                        if recv_tx.send(frame).await.is_err() {
-                            break; // AudioReceiver dropped
+                        if !forward_received_audio(&recv_tx, &mut receive_cancellation, frame).await {
+                            break; // Session ended or AudioReceiver dropped
                         }
                     }
                 }
@@ -2098,6 +2114,33 @@ mod tests {
         let wire = header.to_string();
         assert!(!wire.contains(['\r', '\n']), "{wire:?}");
         assert!(wire.ends_with(r#"Q.850 ;cause=16 ;text="a b""#), "{wire:?}");
+    }
+
+    #[tokio::test]
+    async fn received_audio_stops_at_the_end_of_the_session_while_the_receiver_stays_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (stop, mut cancellation) = tokio::sync::watch::channel(false);
+        let frame = |sample| AudioFrame::new(vec![sample; 160], 8000, 1, 0);
+        assert!(forward_received_audio(&tx, &mut cancellation, frame(1)).await);
+        {
+            let blocked = forward_received_audio(&tx, &mut cancellation, frame(2));
+            tokio::pin!(blocked);
+            // The send is pending before the session ends, without a timer.
+            tokio::select! {
+                biased;
+                _ = &mut blocked => panic!("a full receiver must apply backpressure"),
+                _ = std::future::ready(()) => {}
+            }
+            stop.send(true).expect("the pump still listens");
+            let forwarded = tokio::time::timeout(Duration::from_secs(1), blocked)
+                .await
+                .expect("the end must not depend on the application reading");
+            assert!(!forwarded);
+        }
+        assert_eq!(rx.try_recv().expect("the first frame").samples[0], 1);
+        // With room in the queue, the end of the session still wins.
+        assert!(!forward_received_audio(&tx, &mut cancellation, frame(3)).await);
+        assert!(rx.try_recv().is_err());
     }
 
     fn test_config(port: u16) -> Config {
