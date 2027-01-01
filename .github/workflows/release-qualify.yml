@@ -276,7 +276,7 @@ jobs:
       # the exact candidate.
       - name: Restore hosted shard Rust cache
         if: matrix.hosted
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: release-hosted-${{ matrix.id }}
 
@@ -288,13 +288,13 @@ jobs:
 
       - name: Install cargo-fuzz
         if: matrix.needs_nightly
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-fuzz@0.13.2
 
       - name: Install cargo-deny
         if: matrix.needs_cargo_deny
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-deny@0.20.2
 
@@ -359,7 +359,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Restore bench DUT build cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: release-bench-dut
       - name: Install DUT build dependencies
@@ -402,7 +402,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Restore bench DUT build cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: release-bench-dut
       - name: Install DUT build dependencies
@@ -458,7 +458,7 @@ jobs:
           toolchain: 1.95.0
 
       - name: Restore bench DUT build cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: release-bench-dut
 
