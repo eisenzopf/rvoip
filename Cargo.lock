@@ -310,7 +310,7 @@ dependencies = [
  "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
 ]
 
@@ -372,9 +372,9 @@ dependencies = [
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2411,7 +2411,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2663,7 +2663,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
  "x25519-dalek",
  "x509-parser 0.16.0",
 ]
@@ -3429,7 +3429,7 @@ dependencies = [
  "ipnet",
  "jni",
  "rand 0.10.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tinyvec",
  "tokio",
  "tracing",
@@ -3451,7 +3451,7 @@ dependencies = [
  "rand 0.10.5",
  "ring",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tinyvec",
  "tracing",
  "url",
@@ -3478,7 +3478,7 @@ dependencies = [
  "resolv-conf",
  "smallvec",
  "system-configuration",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -3499,7 +3499,7 @@ dependencies = [
  "ipnet",
  "prefix-trie",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -4097,7 +4097,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -4254,7 +4254,7 @@ checksum = "bde5057d6143cc94e861d90f591b9303d6716c6b9602309150bd068853c10899"
 dependencies = [
  "hashbrown 0.16.1",
  "portable-atomic",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4314,7 +4314,7 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "rustls-native-certs",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -4600,7 +4600,7 @@ dependencies = [
  "metrics-util",
  "quanta",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -4844,7 +4844,7 @@ dependencies = [
  "nokhwa-bindings-windows",
  "nokhwa-core",
  "paste",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4894,7 +4894,7 @@ checksum = "b1cba20bebd3bd9ae22f9273ade5bbe49da3e047c8512b53fbaf8b4b9c80d496"
 dependencies = [
  "bytes",
  "image",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -5276,7 +5276,7 @@ dependencies = [
  "futures-sink",
  "js-sys",
  "pin-project-lite",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -5306,7 +5306,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prost",
  "reqwest 0.13.4",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -5333,7 +5333,7 @@ dependencies = [
  "percent-encoding",
  "portable-atomic",
  "rand 0.9.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -6214,7 +6214,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "rustls",
  "socket2 0.6.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "web-time",
@@ -6240,7 +6240,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tinyvec",
  "tracing",
  "web-time",
@@ -6430,7 +6430,7 @@ dependencies = [
  "palette",
  "serde",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "unicode-segmentation",
  "unicode-truncate",
  "unicode-width",
@@ -6528,9 +6528,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.5"
+version = "1.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83cab959dede97fd49a1b0bdceb5cecede918c8ae4d64f1002a85d9d7e37555d"
+checksum = "6643a5433313aed133ba2ef16d3511b4c28b6f2ba10441cd3099d3ff014d29d1"
 dependencies = [
  "arc-swap",
  "arcstr",
@@ -6869,7 +6869,7 @@ dependencies = [
  "ring",
  "sha1 0.10.7",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "zeroize",
 ]
 
@@ -6963,7 +6963,7 @@ dependencies = [
  "rand 0.10.5",
  "rtc-rtp",
  "rtc-shared",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -7002,7 +7002,7 @@ dependencies = [
  "rtc-shared",
  "rustc-hash 2.1.3",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -7028,7 +7028,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "substring",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "url",
  "winapi",
 ]
@@ -7091,13 +7091,13 @@ dependencies = [
 
 [[package]]
 name = "rtcp"
-version = "0.17.4"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b3e1736930b02383df4f7ae6c8e0cb305587815cf5477aa8dee3c9e323bd1d5"
+checksum = "e60aaef80357a592aa7bb7183d31f7ba6ae9b5712b6916077547d6bfcb87c4c5"
 dependencies = [
  "bytes",
  "thiserror 1.0.69",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
 ]
 
 [[package]]
@@ -7117,9 +7117,9 @@ dependencies = [
 
 [[package]]
 name = "rtp"
-version = "0.17.4"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85cf989db65139c8773bc4159573d74fa6f9465f728516e498d7cf8f05ceb207"
+checksum = "111e7cfca2bee87a8ec5cc216ef362d96fcc21c12e2998cb5f981d353573334e"
 dependencies = [
  "bytes",
  "memchr",
@@ -7127,7 +7127,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "thiserror 1.0.69",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
 ]
 
 [[package]]
@@ -7350,7 +7350,7 @@ dependencies = [
  "rvoip-webtransport",
  "serde_json",
  "serial_test",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "toml",
  "tracing",
@@ -7375,7 +7375,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
@@ -7409,7 +7409,7 @@ dependencies = [
  "rvoip-webrtc",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
@@ -7434,7 +7434,7 @@ dependencies = [
 name = "rvoip-audio-send-queue"
 version = "0.6.3"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
 ]
 
@@ -7449,7 +7449,7 @@ dependencies = [
  "rvoip-auth-core",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -7479,7 +7479,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-test",
  "tracing",
@@ -7528,7 +7528,7 @@ dependencies = [
  "rvoip-uctp",
  "rvoip-webrtc",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "webpki-roots 1.0.12",
@@ -7540,7 +7540,7 @@ version = "0.6.3"
 dependencies = [
  "criterion",
  "opus",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -7575,7 +7575,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7595,7 +7595,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "uuid",
  "zeroize",
@@ -7625,7 +7625,7 @@ dependencies = [
  "hmac 0.13.0",
  "rand 0.10.5",
  "sha1 0.11.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -7655,7 +7655,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
 ]
@@ -7681,7 +7681,7 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7701,7 +7701,7 @@ dependencies = [
  "rvoip-auth-core",
  "rvoip-core-traits",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "url",
 ]
@@ -7717,7 +7717,7 @@ dependencies = [
  "rustls-native-certs",
  "rvoip-auth-core",
  "rvoip-core-traits",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
 ]
 
@@ -7748,7 +7748,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -7776,7 +7776,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -7832,7 +7832,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tokio-util",
@@ -7851,7 +7851,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "url",
@@ -7870,7 +7870,7 @@ dependencies = [
  "rvoip-auth-core",
  "rvoip-core-traits",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "url",
 ]
@@ -7894,7 +7894,7 @@ dependencies = [
  "rvoip-uctp",
  "rvoip-vcon",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7915,7 +7915,7 @@ dependencies = [
  "rvoip-moq",
  "rvoip-saml",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -7989,14 +7989,14 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "socket2 0.6.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
- "webrtc-srtp 0.17.4",
- "webrtc-util 0.17.4",
+ "webrtc-srtp 0.17.5",
+ "webrtc-util 0.17.5",
  "winapi",
  "x509-parser 0.18.1",
 ]
@@ -8011,7 +8011,7 @@ dependencies = [
  "rvoip-users-core",
  "serde",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "uuid",
 ]
@@ -8031,7 +8031,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -8099,7 +8099,7 @@ dependencies = [
  "strum",
  "sysinfo",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -8125,7 +8125,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tracing",
  "uuid",
 ]
@@ -8150,7 +8150,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -8182,7 +8182,7 @@ dependencies = [
  "rvoip-sip-policy",
  "rvoip-sip-transport",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -8202,7 +8202,7 @@ dependencies = [
  "rvoip-sip-dialog",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -8234,7 +8234,7 @@ dependencies = [
  "sha2 0.11.3",
  "socket2 0.6.7",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
@@ -8262,7 +8262,7 @@ dependencies = [
  "rvoip-sip-dialog",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
  "tokio",
  "tracing",
@@ -8314,7 +8314,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -8356,7 +8356,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -8384,7 +8384,7 @@ dependencies = [
  "rvoip-core",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
@@ -8409,7 +8409,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "url",
  "uuid",
@@ -8429,7 +8429,7 @@ dependencies = [
  "rvoip-vcon",
  "serde_json",
  "sqlx",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "uuid",
@@ -8445,7 +8445,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "url",
  "uuid",
@@ -8473,7 +8473,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
@@ -8527,7 +8527,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
@@ -8568,7 +8568,7 @@ dependencies = [
  "tokio-util",
  "turn 0.17.3",
  "url",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
 ]
 
 [[package]]
@@ -8590,7 +8590,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
@@ -8620,7 +8620,7 @@ dependencies = [
  "rvoip-core",
  "rvoip-uctp",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-util",
  "tracing",
@@ -9159,7 +9159,7 @@ checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
 dependencies = [
  "num-bigint",
  "num-traits",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
 ]
 
@@ -9292,7 +9292,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -9362,7 +9362,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tracing",
  "uuid",
 ]
@@ -9398,7 +9398,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tracing",
  "uuid",
  "whoami",
@@ -9424,7 +9424,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sqlx-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tracing",
  "url",
  "uuid",
@@ -9521,7 +9521,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "url",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
 ]
 
 [[package]]
@@ -9647,11 +9647,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -9667,13 +9667,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -9790,9 +9791,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.55.0"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -10198,7 +10199,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "utf-8",
 ]
 
@@ -10215,7 +10216,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -10233,7 +10234,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sha1 0.11.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -10277,7 +10278,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
 ]
 
 [[package]]
@@ -10446,9 +10447,9 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
@@ -10682,7 +10683,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed7c8bae4cf1891be08792b6eaf905527b73ff558601c1799d4c2741bc4b3c6a"
 dependencies = [
  "bytes",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "url",
  "web-transport-quinn",
  "web-transport-wasm",
@@ -10697,7 +10698,7 @@ dependencies = [
  "bytes",
  "http",
  "sfv",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "url",
 ]
@@ -10715,7 +10716,7 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-native-certs",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "url",
@@ -10740,7 +10741,7 @@ checksum = "115a271830e2473e3bd8a2b3619dcdb0b95c41683261cc31703d64046c8fe1e9"
 dependencies = [
  "bytes",
  "js-sys",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -11000,9 +11001,9 @@ dependencies = [
 
 [[package]]
 name = "webrtc-srtp"
-version = "0.17.4"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3a8bbdec5fd83c734fe8d5eba953ca226e4e0b04c763cdc4cc49854c0933a9"
+checksum = "bfd8d5cbdf4a13910e48b60bab86a56a36741703a01aeb4aa5ff051fb012b2cb"
 dependencies = [
  "aead 0.5.2",
  "aes 0.8.4",
@@ -11012,13 +11013,13 @@ dependencies = [
  "ctr 0.9.2",
  "hmac 0.12.1",
  "log",
- "rtcp 0.17.4",
- "rtp 0.17.4",
+ "rtcp 0.17.5",
+ "rtp 0.17.5",
  "sha1 0.10.7",
  "subtle",
  "thiserror 1.0.69",
  "tokio",
- "webrtc-util 0.17.4",
+ "webrtc-util 0.17.5",
 ]
 
 [[package]]
@@ -11043,9 +11044,9 @@ dependencies = [
 
 [[package]]
 name = "webrtc-util"
-version = "0.17.4"
+version = "0.17.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f557bf7402b4495bab51660c74fd430067b3a5fb699e702a112a80da0d37295"
+checksum = "5b7549fa14037be02004c8f7b3e3e0a318450d7360e0f2ab02ead8ec9ed41a5b"
 dependencies = [
  "async-trait",
  "bitflags 1.3.2",
@@ -11559,7 +11560,7 @@ dependencies = [
  "oid-registry 0.8.1",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "time",
 ]
 
