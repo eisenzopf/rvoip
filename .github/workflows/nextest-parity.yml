@@ -28,10 +28,10 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest@0.9.140
-      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: nextest-parity
       - name: Install system dependencies
@@ -87,7 +87,7 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: nextest@0.9.140
       - name: Install archived-test runtime dependencies

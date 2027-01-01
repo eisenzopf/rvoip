@@ -155,7 +155,7 @@ jobs:
           components: clippy
 
       - name: Restore content-addressed Rust cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: pr-shard-${{ matrix.shard_id }}
 
@@ -214,7 +214,7 @@ jobs:
 
       - name: Install cargo-fuzz for release fuzz validation
         if: matrix.gate == 'release-tooling'
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
         with:
           tool: cargo-fuzz@0.13.2
 
@@ -222,7 +222,7 @@ jobs:
       # a PR's first run of the unified build starts warm (~15-20 min instead
       # of ~35-45 min cold). Every other gate keeps its PR-only key.
       - name: Restore content-addressed Rust cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: ${{ matrix.gate == 'workspace-all-features' && 'main' || 'pr' }}-specialty-${{ matrix.gate }}
 
@@ -291,7 +291,7 @@ jobs:
           components: clippy
 
       - name: Restore SIP lane cache
-        uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
+        uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         with:
           shared-key: pr-sip-${{ matrix.id }}
 
